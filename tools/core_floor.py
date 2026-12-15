@@ -5,7 +5,10 @@ Used by the `core-floor` job in .github/workflows/tests.yml:
     python3 tools/core_floor.py '<constraint>' <packagist p2 json>
 
 exits 0 when a published stable release satisfies the constraint, and 1 when
-none does or when the constraint is not one this check can read. A check
+none does or when the constraint is not one this check can read. A constraint
+of alternatives (`^0.155.1 || ^0.156`) passes only when EVERY alternative has a
+published release: each one is a range this package claims to support, and a
+claimed range with nothing to install is one CI never tested. A check
 that cannot read the constraint FAILS: a skipped check must never read as a
 passed one.
 
@@ -21,7 +24,24 @@ import sys
 
 def satisfying(constraint, versions):
     """The published versions that satisfy `constraint`, or None when the
-    constraint cannot be read."""
+    constraint cannot be read. Alternatives are joined by ` || `; when any
+    alternative has no published release the answer is empty, so the run fails
+    rather than passing on the alternatives that do."""
+    alternatives = re.split(r" *\|\| *", constraint)
+    found = []
+    for alternative in alternatives:
+        matched = satisfying_one(alternative, versions)
+        if matched is None:
+            return None
+        if not matched:
+            return []
+        found.extend(v for v in matched if v not in found)
+    return found
+
+
+def satisfying_one(constraint, versions):
+    """The published versions that satisfy one `^0.N` or `^0.N.M`, or None
+    when it cannot be read."""
     # ^0.N: any 0.N.P. ^0.N.M: 0.N.P with P >= M (a caret on 0.N allows
     # patch releases only), and ^0.0.M is exactly 0.0.M, as in Composer.
     # Stable releases only, ASCII digits only; anything else is unread.
@@ -50,7 +70,7 @@ def main(argv):
         versions = [v["version"] for v in json.load(handle)["packages"]["particle-academy/prism"]]
     found = satisfying(constraint, versions)
     if found is None:
-        print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N and ^0.N.M.")
+        print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N and ^0.N.M, alone or joined by \" || \".")
         return 1
     if not found:
         print(f"::error::particle-academy/prism {constraint} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
@@ -77,7 +97,17 @@ CASES = [
     ("~0.155", ["v0.155.0"], None),
     (">=0.155", ["v0.155.0"], None),
     ("^0.155.1.2", ["v0.155.1"], None),
-    ("^0.155.1 || ^0.156", ["v0.155.1"], None),
+    # Alternatives: every one must have a published release.
+    ("^0.155.1 || ^0.156", ["v0.155.1"], False),
+    ("^0.155.1 || ^0.156", ["v0.156.0"], False),
+    ("^0.155.1 || ^0.156", ["v0.155.0", "v0.156.0"], False),
+    ("^0.155.1 || ^0.156", ["v0.155.1", "v0.156.0"], True),
+    ("^0.155.1||^0.156", ["v0.155.1", "v0.156.0"], True),
+    ("^0.155.1 || ~0.156", ["v0.155.1", "v0.156.0"], None),
+    ("^0.155.1 | ^0.156", ["v0.155.1", "v0.156.0"], None),
+    ("^0.155.1 || ", ["v0.155.1"], None),
+    (" || ^0.156", ["v0.156.0"], None),
+    ("^0.155.1 ||| ^0.156", ["v0.155.1", "v0.156.0"], None),
     ("", ["v0.155.0"], None),
     # ^0.0.M is exactly 0.0.M, as in Composer.
     ("^0.0.3", ["v0.0.3"], True),
