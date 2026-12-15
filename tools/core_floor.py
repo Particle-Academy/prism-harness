@@ -12,6 +12,12 @@ claimed range with nothing to install is one CI never tested. A check
 that cannot read the constraint FAILS: a skipped check must never read as a
 passed one.
 
+    python3 tools/core_floor.py --leg <prefer-lowest|prefer-stable> '<constraint>'
+
+prints the core minor (`0.N`) that matrix leg must install: the lowest
+admitted minor for prefer-lowest, the highest for prefer-stable. It exits 1,
+printing nothing, when the constraint cannot be read.
+
     python3 tools/core_floor.py --self-test
 
 runs the cases at the bottom of this file.
@@ -67,9 +73,28 @@ def satisfying_one(constraint, versions):
     return found
 
 
+def leg_minor(constraint, leg):
+    """The `0.N` a matrix leg must install, or None when the constraint cannot
+    be read or the leg is unknown. Ordered by number, not by position."""
+    if leg not in ("prefer-lowest", "prefer-stable"):
+        return None
+    if satisfying(constraint, []) is None:
+        return None
+    minors = [int(re.fullmatch(r"\^0\.([0-9]+)(?:\.[0-9]+)?", a, re.ASCII).group(1))
+              for a in re.split(r" *\|\| *", constraint)]
+    return f"0.{min(minors) if leg == 'prefer-lowest' else max(minors)}"
+
+
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
+    if len(argv) == 4 and argv[1] == "--leg":
+        minor = leg_minor(argv[3], argv[2])
+        if minor is None:
+            print(f"::error::Cannot tell which core the {argv[2]!r} leg must install from {argv[3]!r}.", file=sys.stderr)
+            return 1
+        print(minor)
+        return 0
     constraint, path = argv[1], argv[2]
     with open(path, encoding="utf-8") as handle:
         versions = [v["version"] for v in json.load(handle)["packages"]["particle-academy/prism"]]
@@ -129,15 +154,37 @@ CASES = [
 ]
 
 
+# (constraint, leg, expected minor, or None = refused)
+LEG_CASES = [
+    ("^0.155.1 || ^0.156", "prefer-lowest", "0.155"),
+    ("^0.155.1 || ^0.156", "prefer-stable", "0.156"),
+    ("^0.156 || ^0.155.1", "prefer-lowest", "0.155"),
+    ("^0.156 || ^0.155.1", "prefer-stable", "0.156"),
+    ("^0.155", "prefer-lowest", "0.155"),
+    ("^0.155", "prefer-stable", "0.155"),
+    ("^0.155 || ^0.156", "prefer-dist", None),
+    ("~0.155 || ^0.156", "prefer-stable", None),
+    ("^0.154 || ^0.155 || ^0.156", "prefer-stable", None),
+    ("", "prefer-lowest", None),
+    ("null", "prefer-stable", None),
+]
+
+
 def self_test():
     failed = 0
+    for constraint, leg, expected in LEG_CASES:
+        got = leg_minor(constraint, leg)
+        if got != expected:
+            failed += 1
+            print(f"FAIL --leg {leg} {constraint!r}: expected {expected!r}, got {got!r}")
     for constraint, versions, expected in CASES:
         found = satisfying(constraint, versions)
         got = None if found is None else bool(found)
         if got is not expected:
             failed += 1
             print(f"FAIL {constraint!r} over {versions}: expected {expected}, got {got}")
-    print(f"{len(CASES) - failed} of {len(CASES)} core-floor cases pass")
+    total = len(CASES) + len(LEG_CASES)
+    print(f"{total - failed} of {total} core-floor cases pass")
     return 1 if failed else 0
 
 

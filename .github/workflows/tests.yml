@@ -97,12 +97,10 @@ jobs:
         env:
           STABILITY: ${{ matrix.stability }}
         run: |
+          python3 tools/core_floor.py --self-test
           constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
-          if [ "$STABILITY" = prefer-lowest ]; then
-            want="$(printf '%s' "$constraint" | sed -E 's/^\^(0\.[0-9]+).*/\1/')"
-          else
-            want="$(printf '%s' "$constraint" | sed -E 's/.*\^(0\.[0-9]+).*/\1/')"
-          fi
+          want="$(python3 tools/core_floor.py --leg "$STABILITY" "$constraint")" || exit 1
+          [ -n "$want" ] || exit 1
           got="$(composer show particle-academy/prism --format=json | jq -r '.versions[0]')"
           case "${got#v}" in
             "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
