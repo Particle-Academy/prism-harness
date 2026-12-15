@@ -101,7 +101,7 @@ jobs:
           constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
           want="$(python3 tools/core_floor.py --leg "$STABILITY" "$constraint")" || exit 1
           [ -n "$want" ] || exit 1
-          got="$(composer show particle-academy/prism --format=json | jq -r '.versions[0]')"
+          got="$(composer show particle-academy/prism --format=json | jq -er '.versions | if length == 1 then .[0] else error("expected exactly one installed version") end')" || exit 1
           case "${got#v}" in
             "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
             *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;

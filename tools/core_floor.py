@@ -28,40 +28,55 @@ import re
 import sys
 
 
-def satisfying(constraint, versions):
-    """The published versions that satisfy `constraint`, or None when the
-    constraint cannot be read. Alternatives are joined by ` || `; when any
-    alternative has no published release the answer is empty, so the run fails
-    rather than passing on the alternatives that do."""
+CARET = r"\^0\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?"
+
+
+def alternatives_of(constraint):
+    """The parsed `^0.N` / `^0.N.M` alternatives of `constraint`, as
+    (minor, floor-or-None) pairs, or None when ANY alternative cannot be read.
+    Every alternative is read before any is used, so an unreadable one is
+    reported as unreadable wherever it stands."""
     alternatives = re.split(r" *\|\| *", constraint)
     # CI installs only the lowest (prefer-lowest) and the highest
     # (prefer-stable) admitted core, so a third, middle alternative would be
     # claimed but never tested. Refused until a matrix leg installs it.
     if len(alternatives) > 2:
         return None
-    found = []
+    parsed = []
     for alternative in alternatives:
-        matched = satisfying_one(alternative, versions)
-        if matched is None:
+        # ASCII digits only, no leading zeros; anything else is unread.
+        match = re.fullmatch(CARET, alternative, re.ASCII)
+        if match is None:
             return None
+        parsed.append((int(match.group(1)), int(match.group(2)) if match.group(2) is not None else None))
+    return parsed
+
+
+def satisfying(constraint, versions):
+    """The published versions that satisfy `constraint`, or None when the
+    constraint cannot be read. Alternatives are joined by ` || `; when any
+    alternative has no published release the answer is empty, so the run fails
+    rather than passing on the alternatives that do."""
+    parsed = alternatives_of(constraint)
+    if parsed is None:
+        return None
+    found = []
+    for minor, floor in parsed:
+        matched = satisfying_one(minor, floor, versions)
         if not matched:
             return []
         found.extend(v for v in matched if v not in found)
     return found
 
 
-def satisfying_one(constraint, versions):
-    """The published versions that satisfy one `^0.N` or `^0.N.M`, or None
-    when it cannot be read."""
+def satisfying_one(minor, floor, versions):
+    """The published versions that satisfy one parsed `^0.N` (floor None) or
+    `^0.N.M`."""
     # ^0.N: any 0.N.P. ^0.N.M: 0.N.P with P >= M (a caret on 0.N allows
     # patch releases only), and ^0.0.M is exactly 0.0.M, as in Composer.
-    # Stable releases only, ASCII digits only; anything else is unread.
-    match = re.fullmatch(r"\^0\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?", constraint, re.ASCII)
-    if match is None:
-        return None
-    minor = int(match.group(1))
-    floor = int(match.group(2)) if match.group(2) is not None else 0
-    exact = minor == 0 and match.group(2) is not None
+    # Stable releases only, ASCII digits only.
+    exact = minor == 0 and floor is not None
+    floor = floor or 0
     found = []
     for version in versions:
         release = re.fullmatch(r"v?0\.([0-9]+)\.([0-9]+)", version, re.ASCII)
@@ -78,10 +93,10 @@ def leg_minor(constraint, leg):
     be read or the leg is unknown. Ordered by number, not by position."""
     if leg not in ("prefer-lowest", "prefer-stable"):
         return None
-    if satisfying(constraint, []) is None:
+    parsed = alternatives_of(constraint)
+    if parsed is None:
         return None
-    minors = [int(re.fullmatch(r"\^0\.([0-9]+)(?:\.[0-9]+)?", a, re.ASCII).group(1))
-              for a in re.split(r" *\|\| *", constraint)]
+    minors = [minor for minor, _ in parsed]
     return f"0.{min(minors) if leg == 'prefer-lowest' else max(minors)}"
 
 
@@ -138,6 +153,12 @@ CASES = [
     ("^0.155.1 || ", ["v0.155.1"], None),
     (" || ^0.156", ["v0.156.0"], None),
     ("^0.155.1 ||| ^0.156", ["v0.155.1", "v0.156.0"], None),
+    # An unreadable alternative is unreadable wherever it stands, even when
+    # an earlier alternative has nothing published.
+    ("^0.155.1 || ~0.156", ["v0.155.0"], None),
+    ("^0.155.1 || ^0.0156", [], None),
+    ("^0.155 || ^0.156.01", ["v0.155.0", "v0.156.1"], None),
+    ("^0.155 || ^0.156 ", ["v0.155.0", "v0.156.0"], None),
     ("^0.155.1\t||\t^0.156", ["v0.155.1", "v0.156.0"], None),
     # At most two alternatives: CI installs only the lowest and the highest.
     ("^0.154 || ^0.155 || ^0.156", ["v0.154.0", "v0.155.0", "v0.156.0"], None),
@@ -165,6 +186,11 @@ LEG_CASES = [
     ("^0.155 || ^0.156", "prefer-dist", None),
     ("~0.155 || ^0.156", "prefer-stable", None),
     ("^0.154 || ^0.155 || ^0.156", "prefer-stable", None),
+    ("^0.155 || ~0.156", "prefer-stable", None),
+    ("^0.155 || ^0.0156", "prefer-stable", None),
+    ("^0.155 || ^0.156.01", "prefer-stable", None),
+    ("^0.155 || ^0.156 ", "prefer-stable", None),
+    ("^0.155 || ^0.0156", "prefer-lowest", None),
     ("", "prefer-lowest", None),
     ("null", "prefer-stable", None),
 ]
