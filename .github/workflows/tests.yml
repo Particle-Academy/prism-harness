@@ -88,6 +88,24 @@ jobs:
       - name: List installed dependencies
         run: composer show -D
 
+      # Each leg must install the core it is meant to test: prefer-lowest the
+      # lowest admitted minor, prefer-stable the highest. Without this a leg
+      # that silently resolves another core still passes, and a test skipped on
+      # an older core reads as one that ran.
+      - name: The leg installed the core it is meant to test
+        env:
+          STABILITY: ${{ matrix.stability }}
+        run: |
+          python3 tools/core_floor.py --self-test
+          constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
+          want="$(python3 tools/core_floor.py --leg "$STABILITY" "$constraint")" || exit 1
+          [ -n "$want" ] || exit 1
+          got="$(composer show particle-academy/prism --format=json | jq -er '.versions | if length == 1 then .[0] else error("expected exactly one installed version") end')" || exit 1
+          case "${got#v}" in
+            "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
+            *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;
+          esac
+
       # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
       # composer.lock is gitignored -- correct for a library, since consumers
       # resolve their own -- Dependabot has no lock to scan, so it reported zero
