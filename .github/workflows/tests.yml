@@ -30,36 +30,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The parser is tested before it is trusted: a check that reads a
+      # constraint wrongly passes a run whose tests never ran.
+      - name: The core-floor check refuses what it claims to
+        run: python3 tools/core_floor.py --self-test
       - name: Check Packagist for a core matching composer.json
         run: |
           constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
           curl -fsS --retry 3 https://repo.packagist.org/p2/particle-academy/prism.json -o "${RUNNER_TEMP}/core.json"
-          python3 - "$constraint" "${RUNNER_TEMP}/core.json" <<'PY'
-          import json, re, sys
-          constraint, path = sys.argv[1], sys.argv[2]
-          # Alternatives joined by " || " pass only when EVERY one has a
-          # published release: each is a range this package claims to support.
-          versions = [v["version"] for v in json.load(open(path))["packages"]["particle-academy/prism"]]
-          # CI installs only the lowest and the highest admitted core, so a
-          # third, middle alternative would be claimed but never tested.
-          alternatives = re.split(r" *\|\| *", constraint)
-          if len(alternatives) > 2:
-              print(f"::error::Cannot check the core constraint {constraint!r}: at most two alternatives, because CI installs only the lowest and the highest.")
-              sys.exit(1)
-          found = []
-          for alternative in alternatives:
-              match = re.fullmatch(r"\^0\.(\d+)", alternative, re.ASCII)
-              if match is None:
-                  print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N, alone or joined by \" || \".")
-                  sys.exit(1)
-              minor = match.group(1)
-              matched = [v for v in versions if re.fullmatch(rf"v?0\.{minor}\.\d+", v, re.ASCII)]
-              if not matched:
-                  print(f"::error::particle-academy/prism {alternative} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
-                  sys.exit(1)
-              found += matched
-          print(f"particle-academy/prism {constraint}: {', '.join(found)}")
-          PY
+          python3 tools/core_floor.py "$constraint" "${RUNNER_TEMP}/core.json"
 
   test:
     runs-on: ${{ matrix.os }}
@@ -109,6 +88,26 @@ jobs:
 
       - name: List installed dependencies
         run: composer show -D
+
+      # Each leg must install the core it is meant to test: prefer-lowest the
+      # lowest admitted minor, prefer-stable the highest. Without this a leg
+      # that silently resolves another core still passes, and a test skipped on
+      # an older core reads as one that ran.
+      - name: The leg installed the core it is meant to test
+        env:
+          STABILITY: ${{ matrix.stability }}
+        run: |
+          constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
+          if [ "$STABILITY" = prefer-lowest ]; then
+            want="$(printf '%s' "$constraint" | sed -E 's/^\^(0\.[0-9]+).*/\1/')"
+          else
+            want="$(printf '%s' "$constraint" | sed -E 's/.*\^(0\.[0-9]+).*/\1/')"
+          fi
+          got="$(composer show particle-academy/prism --format=json | jq -r '.versions[0]')"
+          case "${got#v}" in
+            "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
+            *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;
+          esac
 
       # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
       # composer.lock is gitignored -- correct for a library, since consumers
