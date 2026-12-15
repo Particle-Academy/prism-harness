@@ -6,7 +6,7 @@ Used by the `core-floor` job in .github/workflows/tests.yml:
 
 exits 0 when a published stable release satisfies the constraint, and 1 when
 none does or when the constraint is not one this check can read. A constraint
-of alternatives (`^0.155.1 || ^0.156`) passes only when EVERY alternative has a
+of two alternatives (`^0.155.1 || ^0.156`) passes only when EVERY alternative has a
 published release: each one is a range this package claims to support, and a
 claimed range with nothing to install is one CI never tested. A check
 that cannot read the constraint FAILS: a skipped check must never read as a
@@ -28,6 +28,11 @@ def satisfying(constraint, versions):
     alternative has no published release the answer is empty, so the run fails
     rather than passing on the alternatives that do."""
     alternatives = re.split(r" *\|\| *", constraint)
+    # CI installs only the lowest (prefer-lowest) and the highest
+    # (prefer-stable) admitted core, so a third, middle alternative would be
+    # claimed but never tested. Refused until a matrix leg installs it.
+    if len(alternatives) > 2:
+        return None
     found = []
     for alternative in alternatives:
         matched = satisfying_one(alternative, versions)
@@ -70,7 +75,7 @@ def main(argv):
         versions = [v["version"] for v in json.load(handle)["packages"]["particle-academy/prism"]]
     found = satisfying(constraint, versions)
     if found is None:
-        print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N and ^0.N.M, alone or joined by \" || \".")
+        print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N and ^0.N.M, alone or two joined by \" || \".")
         return 1
     if not found:
         print(f"::error::particle-academy/prism {constraint} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
@@ -108,6 +113,9 @@ CASES = [
     ("^0.155.1 || ", ["v0.155.1"], None),
     (" || ^0.156", ["v0.156.0"], None),
     ("^0.155.1 ||| ^0.156", ["v0.155.1", "v0.156.0"], None),
+    ("^0.155.1\t||\t^0.156", ["v0.155.1", "v0.156.0"], None),
+    # At most two alternatives: CI installs only the lowest and the highest.
+    ("^0.154 || ^0.155 || ^0.156", ["v0.154.0", "v0.155.0", "v0.156.0"], None),
     ("", ["v0.155.0"], None),
     # ^0.0.M is exactly 0.0.M, as in Composer.
     ("^0.0.3", ["v0.0.3"], True),
