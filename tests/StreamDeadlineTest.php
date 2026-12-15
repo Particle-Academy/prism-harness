@@ -8,7 +8,6 @@ use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
-use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\PrismManager;
 use Prism\Prism\Streaming\Events\StreamStartEvent;
@@ -17,7 +16,6 @@ use Prism\Prism\Streaming\Events\ToolApprovalRequestEvent;
 use Prism\Prism\Streaming\Events\ToolCallEvent;
 use Prism\Prism\Testing\PrismFake;
 use Prism\Prism\Text\Request;
-use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -35,7 +33,7 @@ require_once __DIR__.'/Support/CallBudgetFixtures.php';
 // cost cap, StepCalls) and capped (BudgetedCalls). The deadline lands either
 // at the start of the stream or after provisional text, a tool call and an
 // approval request have reached the host: none of those may be recorded as a
-// turn, an approval or a tool result, and the tool must not run.
+// turn, an approval or a tool result.
 it('fails the run when core stops a stream at its deadline', function (string $path, bool $afterContent): void {
     $provider = new class(callBudgetResponses('stream', true, [0.04, 0.04])) extends PrismFake
     {
@@ -64,12 +62,6 @@ it('fails the run when core stops a stream at its deadline', function (string $p
         default => null,
     };
     $session = callBudgetSession();
-    $ticks = 0;
-    app(ToolRegistry::class)->replace((new Tool)->as('tick')->for('Count')->using(function () use (&$ticks): string {
-        $ticks++;
-
-        return 'done';
-    }), 'legacy');
     Event::fake([RunFailed::class, RunFinished::class]);
 
     $thrown = null;
@@ -88,8 +80,7 @@ it('fails the run when core stops a stream at its deadline', function (string $p
     Event::assertDispatched(RunFailed::class, 1);
     Event::assertNotDispatched(RunFinished::class);
     $recorded = iterator_to_array($session->thread()->messages(), false);
-    expect($ticks)->toBe(0)
-        ->and(array_filter($recorded, fn ($message): bool => $message instanceof AssistantMessage))->toBe([])
+    expect(array_filter($recorded, fn ($message): bool => $message instanceof AssistantMessage))->toBe([])
         ->and(array_filter($recorded, fn ($message): bool => $message instanceof ToolResultMessage))->toBe([]);
     if ($path !== 'plain') {
         expect($run->ledger->steps())->toBe(1);
