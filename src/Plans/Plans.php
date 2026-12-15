@@ -171,8 +171,11 @@ final class Plans
         $key = self::key($session->key());
         $store->withLock($key, function () use ($store, $key, $plan, $expectedRevision): void {
             $current = $store->get($key)['plan'] ?? null;
-            $revision = is_array($current) ? ($current['revision'] ?? null) : null;
-            if ($revision !== $expectedRevision && ! ($expectedRevision === null && is_array($current) && ! PlanMachine::isLive($current))) {
+            $current = is_array($current) ? $current : null;
+            $revision = $current['revision'] ?? null;
+            // A write that read no plan may replace one that is no longer live; any other write must match the revision it read.
+            $replacesFinished = $expectedRevision === null && $current !== null && ! PlanMachine::isLive($current);
+            if ($revision !== $expectedRevision && ! $replacesFinished) {
                 throw PlanRefused::because('plan.conflict');
             }
             $store->put($key, ['plan' => $plan]);
