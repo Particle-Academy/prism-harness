@@ -37,16 +37,27 @@ jobs:
           python3 - "$constraint" "${RUNNER_TEMP}/core.json" <<'PY'
           import json, re, sys
           constraint, path = sys.argv[1], sys.argv[2]
-          match = re.fullmatch(r"\^0\.(\d+)", constraint)
-          if match is None:
-              print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N.")
-              sys.exit(1)
-          minor = match.group(1)
+          # Alternatives joined by " || " pass only when EVERY one has a
+          # published release: each is a range this package claims to support.
           versions = [v["version"] for v in json.load(open(path))["packages"]["particle-academy/prism"]]
-          found = [v for v in versions if re.fullmatch(rf"v?0\.{minor}\.\d+", v)]
-          if not found:
-              print(f"::error::particle-academy/prism {constraint} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
+          # CI installs only the lowest and the highest admitted core, so a
+          # third, middle alternative would be claimed but never tested.
+          alternatives = re.split(r" *\|\| *", constraint)
+          if len(alternatives) > 2:
+              print(f"::error::Cannot check the core constraint {constraint!r}: at most two alternatives, because CI installs only the lowest and the highest.")
               sys.exit(1)
+          found = []
+          for alternative in alternatives:
+              match = re.fullmatch(r"\^0\.(\d+)", alternative, re.ASCII)
+              if match is None:
+                  print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N, alone or joined by \" || \".")
+                  sys.exit(1)
+              minor = match.group(1)
+              matched = [v for v in versions if re.fullmatch(rf"v?0\.{minor}\.\d+", v, re.ASCII)]
+              if not matched:
+                  print(f"::error::particle-academy/prism {alternative} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
+                  sys.exit(1)
+              found += matched
           print(f"particle-academy/prism {constraint}: {', '.join(found)}")
           PY
 
