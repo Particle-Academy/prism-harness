@@ -525,3 +525,30 @@ it('reads a copy of an in-flight call from a request body alone (invariant 9 ora
         // Another argument value is another call.
         ->and(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), ['role' => 'user', 'content' => 'x'], $call('c1', ['a' => 2])]]))->toBe([]);
 });
+
+// ---------------------------------------------------------------------------
+// A16 / A18: a newer step a host parked AND decided while the run worked is
+// never voided by the run's next model step.
+// ---------------------------------------------------------------------------
+
+it('takes no further model step over a newer step whose approval was decided meanwhile (A16, A18)', function (bool $approved): void {
+    G360::calls([['echo', ['text' => 'outer'], 'call_outer']]);
+    $this->during = function () use ($approved): void {
+        $thread = r18Session()->thread();
+        $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
+            [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
+        $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+    };
+    G360::text('Outer done.');
+
+    $response = r18Session()->send('Echo outer.');
+
+    // The run stopped before its next model step: the person's decision on
+    // the newer step stands, and the next resume acts on it.
+    expect($this->ran)->toBe(['outer'])
+        ->and(implode("\n", r18Session()->thread()->storedMessages()->pluck('payload')->map(fn ($p) => (string) ($p['content'] ?? ''))->all()))->not->toContain('Outer done.')
+        ->and($response->stoppedBecause)->toBe('parked_elsewhere');
+    G360::text('Done.');
+    r18Session()->send('');
+    expect($this->ran)->toBe($approved ? ['outer', 'Rome'] : ['outer']);
+})->with(['approved' => true, 'denied' => false]);
