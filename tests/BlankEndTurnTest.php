@@ -10,10 +10,12 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\RunContinued;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Steps\RunStep;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\RunOutcome;
@@ -379,6 +381,42 @@ it('recovers a blank streamed step after tool results', function (): void {
     expect(Http::recorded())->toHaveCount(3)
         ->and($finished->outcome)->toBe('completed')
         ->and($finished->blankContinuations)->toBe(1);
+});
+
+it('marks the blank step on RunStepped, and only that step', function (array $second, bool $blank): void {
+    config()->set('prism-harness.step_events', true);
+    $finishes = [];
+    Event::listen(RunStepped::class, function (RunStepped $event) use (&$finishes): void {
+        if ($event->step->type === RunStep::STEP_FINISH) {
+            $finishes[] = $event->blank;
+        }
+    });
+    g3913Queue([g3913Sse(g3913Tool()), g3913Sse($second), g3913Sse(g3913Text())]);
+
+    iterator_to_array(g3913Session()->stream('Weather in Paris?'), false);
+
+    expect($finishes)->toBe($blank ? [false, true, false] : [false, false]);
+})->with([
+    'nothing at all' => [g3913Blank(), true],
+    'thinking only' => [g3913ThinkingOnly(), true],
+    'zero-width text' => [g3913Text("\u{200B}\u{FEFF} "), true],
+    'ideographic space is content' => [g3913Text("\u{3000}"), false],
+    'a length stop is not blank' => [g3913Reply([], 'max_tokens'), false],
+]);
+
+it('keeps the blank flag off steps that are not a step finish', function (): void {
+    config()->set('prism-harness.step_events', true);
+    $flags = [];
+    Event::listen(RunStepped::class, function (RunStepped $event) use (&$flags): void {
+        if ($event->step->type !== RunStep::STEP_FINISH) {
+            $flags[] = $event->blank;
+        }
+    });
+    g3913Queue([g3913Sse(g3913Blank()), g3913Sse(g3913Blank())]);
+
+    iterator_to_array(g3913Session()->stream('Hello?'), false);
+
+    expect($flags)->not->toBeEmpty()->and(array_unique($flags))->toBe([false]);
 });
 
 function g3913Schema(): ObjectSchema
