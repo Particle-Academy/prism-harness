@@ -286,8 +286,53 @@ it('sends no marks at all when the policy is off, and none for a sensitive mode\
 })->with([
     'off' => [['cache' => ['system' => 'off', 'conversation' => 'off']], []],
     'sensitive' => [['sensitive' => true], [['system.0', '5m']]],
-    'sensitive, explicitly on' => [['sensitive' => true, 'cache' => ['conversation' => 'on']], [['auto', '5m'], ['system.0', '5m']]],
 ]);
+
+it('never puts a sensitive mode\'s context before a cache mark, even context a host declared Stable', function (): void {
+    cachingSetUp('anthropic', 'claude-sonnet-5-5', ['sensitive' => true]);
+    app(MemoryHooks::class)->provide(cachingContext(fn (): string => '<memory>Ada, diagnosis</memory>', stable: true));
+    Http::fakeSequence()->push(cachingFixture('anthropic'));
+
+    app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat')->send('Hello');
+
+    $body = cachingBodies()[0];
+    // The only mark is on the mode's own prompt; the context comes after it,
+    // unmarked, and nothing after the context is marked.
+    expect(cachingMarks($body))->toBe([['system.0', '5m']])
+        ->and($body['system'][0]['text'])->toBe('You are the support persona.')
+        ->and($body['system'][1])->toBe(['type' => 'text', 'text' => '<memory>Ada, diagnosis</memory>'])
+        ->and($body)->not->toHaveKey('cache_control');
+});
+
+it('refuses a sensitive run whose context would sit before a host cache mark, before anything is sent', function (array $options): void {
+    cachingSetUp('anthropic', 'claude-sonnet-5-5', ['sensitive' => true, 'provider_options' => $options]);
+    app(MemoryHooks::class)->provide(cachingContext(fn (): string => '<memory>Ada, diagnosis</memory>'));
+    Http::fakeSequence()->push(cachingFixture('anthropic'));
+
+    try {
+        app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat')->send('Hello');
+        $this->fail('A sensitive context before a host mark was sent.');
+    } catch (CachePolicyWidened $refused) {
+        expect($refused->code())->toBe('cache_policy_widened');
+    }
+    expect(Http::recorded())->toHaveCount(0);
+})->with([
+    'automatic' => [['cache_control' => ['type' => 'ephemeral']]],
+    'tool results' => [['tool_result_cache_type' => 'ephemeral']],
+]);
+
+it('keeps a sensitive mode\'s context out of the cache key and the cached prefix on OpenAI', function (): void {
+    $policy = CachePolicy::defaults(true);
+    $build = fn (string $text): PromptLayout => PromptLayout::build('openai', 'gpt-4o', 'persona', [['text' => $text, 'stable' => true]], $policy, ['t'], [], 'conversation', true, true);
+    $ada = $build('Ada, diagnosis');
+    $bob = $build('Bob, diagnosis');
+
+    expect($ada->promptCacheKey)->toBe($bob->promptCacheKey)
+        // Stable was declared, but a sensitive mode never puts context in the prefix.
+        ->and($ada->prefixDigest)->toBe($bob->prefixDigest)
+        ->and($ada->systemBlocks)->toBe([['text' => 'persona', 'stable' => true, 'cacheTtl' => null]])
+        ->and($ada->contextMessages)->toBe(['Ada, diagnosis']);
+});
 
 it('lets a run narrow the mode\'s policy and refuses one that widens it', function (): void {
     cachingSetUp('anthropic', 'claude-sonnet-5-5');
@@ -375,6 +420,7 @@ it('refuses a malformed cache declaration rather than caching anyway', function 
     'string sensitive' => [['sensitive' => 'false']],
     'unknown position' => [['context_position' => 'user']],
     'list' => [['cache' => ['5m']]],
+    'sensitive conversation on' => [['sensitive' => true, 'cache' => ['conversation' => 'on']]],
 ]);
 
 it('produces the reference layout for every corpus vector, the bytes the ports must match', function (): void {
@@ -382,8 +428,18 @@ it('produces the reference layout for every corpus vector, the bytes the ports m
     expect($corpus)->not->toBeEmpty();
     foreach ($corpus as $name => $case) {
         $in = $case['input'];
-        $layout = PromptLayout::build($in['provider'], $in['model'], $in['base'], $in['contexts'],
-            new CachePolicy(...$in['policy']), $in['toolNames'], $in['hostMarks'], $in['position'], $in['newUserTurn']);
-        expect(json_encode($layout->toArray()))->toBe(json_encode($case['layout']), $name);
+        $build = fn (): PromptLayout => PromptLayout::build($in['provider'], $in['model'], $in['base'], $in['contexts'],
+            new CachePolicy(...$in['policy']), $in['toolNames'], $in['hostMarks'], $in['position'], $in['newUserTurn'], $in['sensitive'] ?? false);
+        if (isset($case['error'])) {
+            try {
+                $build();
+                $this->fail($name.' built a layout the reference refuses.');
+            } catch (CachePolicyWidened $refused) {
+                expect($refused->code())->toBe($case['error'], $name);
+            }
+
+            continue;
+        }
+        expect(json_encode($build()->toArray()))->toBe(json_encode($case['layout']), $name);
     }
 });
