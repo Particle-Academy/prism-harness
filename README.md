@@ -1003,9 +1003,13 @@ $outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage 
   step's tool results and before its next provider request, after the `tool_result` blocks,
   the only place a provider accepts new user text there.
 - **Recorded as the person's words, first.** The thread gets a `user` row before the request
-  that carries it is sent, with `injected: {origin: person, injected_at, after_step}` beside
+  that carries it is sent, with `injected: {id, origin: person, injected_at, after_step}` beside
   the message. It is NEVER a harness-written row: no trust the harness gives its own rows
   reaches it. A worker that dies before the boundary loses nothing; the inbox still holds it.
+- **Effectively once.** Each queued message has a random id, carried on its row. A delivery
+  skips, and clears, any queued message the thread already holds under its id and text, so a
+  worker that dies between recording a message and clearing the inbox never delivers it twice.
+  A row a host writes with other words never suppresses a real message.
 - **When the turn ends first.** A message the turn finished before delivering is not lost.
   By default (`injection.on_turn_end` = `next_turn`) the session's next turn delivers it at
   its first request, after that turn's own input. With `continue`, the run takes one more
@@ -1018,7 +1022,8 @@ $outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage 
   the decision API is the only way past an approval, never chat.
 - **A host API, never a tool.** No tool, subagent or model output can reach it.
 - **The outcome.** `queued`. `not-running`: this session's run, but ended, cancelled or parked
-  on an approval. `refused`: the id is not one of this session's runs, or the message is not
+  on an approval. `refused`: the id is not one of this session's runs (also when the session has
+  no run at all, where `cancel()` says `no-turn`: an id the session never issued is refused), or the message is not
   plain text within the cap (attachments, attributes, provider options, cache hints, invalid
   UTF-8, blank, or over `injection.max_bytes`, default 16384, hard maximum 65536). `full`: the
   inbox already holds `injection.max_pending` messages (default 5, hard maximum 20).

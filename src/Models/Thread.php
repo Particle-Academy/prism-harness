@@ -672,6 +672,31 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The user rows that name one of these injection ids (G-391.4), as
+     * {@see InjectedInput::alreadyRecorded()} reads them.
+     *
+     * @internal
+     *
+     * @param  list<string>  $ids
+     * @return list<array{type: mixed, run_id: mixed, payload: mixed}>
+     */
+    public function injectedRows(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+
+        $rows = [];
+        $query = (new ThreadMessage)->setConnection($this->getConnectionName())->newQuery()->where('thread_id', $this->getKey())->where('type', 'user')
+            ->whereNotNull('run_id')->whereIn('payload->'.InjectedInput::ROW_KEY.'->id', $ids);
+        foreach ($query->get() as $row) {
+            $rows[] = ['type' => $row->type, 'run_id' => $row->run_id, 'payload' => $row->payload];
+        }
+
+        return $rows;
+    }
+
+    /**
      * Store one row. `$harness`: the runtime wrote it (the trust column no
      * public write sets, G-387 round 16).
      *

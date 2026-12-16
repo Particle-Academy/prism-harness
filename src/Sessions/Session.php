@@ -1513,27 +1513,47 @@ class Session
     }
 
     /**
-     * Remove delivered messages from the inbox, once they are recorded.
+     * Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel lock:
+     * entries a delivery already recorded in the thread (a worker died
+     * before clearing them) are removed, never delivered again; the rest are
+     * handed to `$deliver`, which records them, and removed once it returns
+     * true. False: not now (they stay queued).
      *
-     * @internal Called by the runtime after the thread holds them.
+     * @internal Called by the runtime at a step boundary.
      *
-     * @param  list<string>  $ids
+     * @param  Closure(list<array{id: string, run_id: string, text: string, injected_at: string}>): bool  $deliver
+     * @return list<array{id: string, run_id: string, text: string, injected_at: string}> what was delivered now
      */
-    public function acknowledgeInjections(array $ids): void
+    public function deliverInjections(Closure $deliver): array
+    {
+        return $this->underCancelLock(function () use ($deliver): array {
+            $entries = $this->injectionEntries();
+            if ($entries === []) {
+                return [];
+            }
+            $recorded = InjectedInput::alreadyRecorded($entries, $this->thread()->injectedRows(array_column($entries, 'id')));
+            $fresh = array_values(array_filter($entries, static fn (array $entry): bool => ! in_array($entry['id'], $recorded, true)));
+            $delivered = $fresh !== [] && $deliver($fresh);
+            $this->removeInjections([...$recorded, ...($delivered ? array_column($fresh, 'id') : [])]);
+
+            return $delivered ? $fresh : [];
+        });
+    }
+
+    /** @param list<string> $ids */
+    private function removeInjections(array $ids): void
     {
         if ($ids === []) {
             return;
         }
-        $this->underCancelLock(function () use ($ids): void {
-            $kept = array_values(array_filter($this->injectionEntries(),
-                static fn (array $entry): bool => ! in_array($entry['id'], $ids, true)));
-            if ($kept === []) {
-                $this->durable->forget($this->injectKey());
+        $kept = array_values(array_filter($this->injectionEntries(),
+            static fn (array $entry): bool => ! in_array($entry['id'], $ids, true)));
+        if ($kept === []) {
+            $this->durable->forget($this->injectKey());
 
-                return;
-            }
-            $this->durable->put($this->injectKey(), ['entries' => $kept]);
-        });
+            return;
+        }
+        $this->durable->put($this->injectKey(), ['entries' => $kept]);
     }
 
     /** @return list<array{id: string, run_id: string, text: string, injected_at: string}> */

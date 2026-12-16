@@ -2443,6 +2443,9 @@ final readonly class AgentRuntime
      * thread as the PERSON'S rows first, then appended after the step's tool
      * results to the request about to be sent, then removed from the inbox.
      * A crash before the record leaves them in the inbox; nothing is lost.
+     * EFFECTIVELY ONCE: each row carries its inbox entry's random id, and a
+     * delivery skips (and clears) an entry the thread already holds, so a
+     * crash between the record and the inbox write never delivers twice.
      *
      * Never while a step on the session waits on a person: a user row would
      * replace that step, and chat must never stand in for a decision.
@@ -2451,22 +2454,28 @@ final readonly class AgentRuntime
      */
     private function deliverInjections(Session $session, string $runId, RunContext $run, TextPending|StructuredPending $generation, Closure $record): void
     {
-        $entries = $session->pendingInjections();
-        if ($entries === [] || $session->thread()->pendingApprovalIds() !== []) {
+        // A cheap read first: no lock at a boundary with nothing queued.
+        if ($session->pendingInjections() === []) {
             return;
         }
         $step = $run->ledger->steps();
-        $person = [];
-        foreach ($entries as $entry) {
-            $person[] = ['message' => new UserMessage($entry['text']), 'meta' => [
-                'origin' => 'person', 'injected_at' => $entry['injected_at'], 'after_step' => $step,
-            ]];
-        }
-        $current = array_values($generation->toRequest()->messages());
-        $record($current, $person);
-        $generation->withMessages([...$current, ...array_column($person, 'message')]);
-        $session->acknowledgeInjections(array_column($entries, 'id'));
-        foreach ($entries as $entry) {
+        $delivered = $session->deliverInjections(function (array $entries) use ($session, $step, $generation, $record): bool {
+            if ($session->thread()->pendingApprovalIds() !== []) {
+                return false;
+            }
+            $person = [];
+            foreach ($entries as $entry) {
+                $person[] = ['message' => new UserMessage($entry['text']), 'meta' => [
+                    'id' => $entry['id'], 'origin' => 'person', 'injected_at' => $entry['injected_at'], 'after_step' => $step,
+                ]];
+            }
+            $current = array_values($generation->toRequest()->messages());
+            $record($current, $person);
+            $generation->withMessages([...$current, ...array_column($person, 'message')]);
+
+            return true;
+        });
+        foreach ($delivered as $entry) {
             event(new RunInputInjected($session->key(), $runId, $step, $run->parentRunId, $run->rootRunId(), $session->agent()));
         }
     }

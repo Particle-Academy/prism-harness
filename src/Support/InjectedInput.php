@@ -80,6 +80,43 @@ final class InjectedInput
         return true;
     }
 
+    /**
+     * Of the inbox `$entries`, the ids a delivery ALREADY recorded in the
+     * thread (effectively-once delivery): a worker that died between
+     * recording them and clearing the inbox must not deliver them again.
+     *
+     * A row counts only when it is a `user` row with a run id, its
+     * `injected.id` is the entry's id AND its `content` is the entry's text.
+     * The id is random and never published, and a row with other words never
+     * matches, so a row a host wrote cannot suppress a different message.
+     * Pure, so the cross-language corpus drives it.
+     *
+     * @param  list<array{id: string, run_id: string, text: string, injected_at: string}>  $entries
+     * @param  iterable<array{type: mixed, run_id: mixed, payload: mixed}>  $rows
+     * @return list<string> in inbox order
+     */
+    public static function alreadyRecorded(array $entries, iterable $rows): array
+    {
+        $seen = [];
+        foreach ($rows as $row) {
+            $payload = $row['payload'];
+            $injected = is_array($payload) ? ($payload[self::ROW_KEY] ?? null) : null;
+            if ($row['type'] !== 'user' || ! is_string($row['run_id']) || ! is_array($injected)
+                || ! is_string($injected['id'] ?? null) || ! is_string($payload['content'] ?? null)) {
+                continue;
+            }
+            $seen[$injected['id']][] = $payload['content'];
+        }
+        $recorded = [];
+        foreach ($entries as $entry) {
+            if (in_array($entry['text'], $seen[$entry['id']] ?? [], true)) {
+                $recorded[] = $entry['id'];
+            }
+        }
+
+        return $recorded;
+    }
+
     public static function maxPending(): int
     {
         return self::bounded(config('prism-harness.injection.max_pending'), self::DEFAULT_MAX_PENDING, self::HARD_MAX_PENDING);
