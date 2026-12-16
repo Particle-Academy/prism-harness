@@ -1312,10 +1312,21 @@ class Session
         ]);
         // A candidate for the reaper, only on an installation that reaps.
         if ($owners->enabled()) {
-            RunIndex::add(app(SessionStoreManager::class)->durable(), $this->key(), $id, $this->threadIdForIndex(), $this->agent());
+            RunIndex::add($this->runIndexStore(), $this->key(), $id, $this->threadIdForIndex(), $this->agent());
         }
 
         return $this;
+    }
+
+    /**
+     * Where this session's runs are indexed for the reaper (G-391.5): its OWN
+     * durable store, beside the state its runs live in, so a reaper over the
+     * same stores reaches every run, whichever stores the session was built
+     * on. Never through the address wrapper: the index belongs to no address.
+     */
+    private function runIndexStore(): SessionStore
+    {
+        return $this->durable instanceof IndexedSessionStore ? $this->durable->inner() : $this->durable;
     }
 
     /** The thread's id, for the reaper's parked check; null when it cannot be read. */
@@ -1994,7 +2005,7 @@ class Session
 
         // No longer a candidate for the reaper (G-391.5).
         if (app(RunOwners::class)->enabled()) {
-            RunIndex::remove(app(SessionStoreManager::class)->durable(), $this->key(), $id);
+            RunIndex::remove($this->runIndexStore(), $this->key(), $id);
         }
 
         // G-360: when the run is over, the plan reads the thread it left:

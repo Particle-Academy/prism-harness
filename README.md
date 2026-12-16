@@ -1039,9 +1039,19 @@ only: nothing in the harness signals or kills a process. The `Clock`, `RunProbe`
 `WorkerRegistry` it uses are container bindings, so a host supervisor that knows its workers
 can answer `gone` itself.
 
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state. A named agent's session is indexed like any other. A `Session` you build
+yourself, on stores of your own, is indexed in ITS durable store: reap it with a `RunReaper`
+built over those same stores.
+
+The index holds at most 5000 runs (`RunIndex::MAX`). Past that, the oldest entries are dropped,
+and a dropped run is never reaped. That is never silent: the next sweep fires
+`RunIndexOverflowed` once, with `dropped` (how many runs were dropped since the last
+announcement) and `max` (the cap).
+
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped` and `RunSuspect` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read

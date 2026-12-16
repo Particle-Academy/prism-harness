@@ -7,6 +7,7 @@ namespace Prism\Harness\Runs;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Events\RunCancelled;
+use Prism\Harness\Events\RunIndexOverflowed;
 use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -80,15 +81,27 @@ final class RunReaper
             return [];
         }
         $decisions = [];
+        $gone = [];
         foreach (RunIndex::all($this->durable) as $sessionKey => $entry) {
             try {
-                $decisions[] = $this->consider($sessionKey, $entry, $dryRun);
+                $decision = $this->consider($sessionKey, $entry, $dryRun);
+                $decisions[] = $decision;
+                if ($decision->verdict === 'gone') {
+                    $gone[$sessionKey] = $entry['run'];
+                }
             } catch (Throwable $failure) {
                 // One session's store error never stops the sweep.
                 report($failure);
             }
         }
         if (! $dryRun) {
+            // The runs that ended on their own leave the index in one write.
+            RunIndex::removeMany($this->durable, $gone);
+            // Never silent: runs the cap dropped are never reaped, so say how many, once.
+            $dropped = RunIndex::takeDropped($this->durable);
+            if ($dropped > 0) {
+                event(new RunIndexOverflowed($dropped, RunIndex::MAX));
+            }
             $this->durable->put(self::HEARTBEAT_KEY, ['at' => $this->clock->now()]);
         }
 
@@ -161,10 +174,7 @@ final class RunReaper
         [$verdict, $reason] = self::decide($run, $runId, $this->installationId, $this->localHost, $this->clock->now(),
             $this->skewMargin, $parked, $this->probe, $this->registry);
         if ($verdict === 'gone') {
-            if (! $dryRun) {
-                RunIndex::remove($this->durable, $sessionKey, $runId);
-            }
-
+            // Removed from the index by the sweep, in one write with the rest.
             return new ReapDecision($sessionKey, $runId, 'gone');
         }
         if ($verdict === 'suspect') {

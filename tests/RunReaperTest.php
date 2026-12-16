@@ -5,11 +5,13 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunIndexOverflowed;
 use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -90,7 +92,7 @@ beforeEach(function (): void {
 
     $this->events = [];
     $events = &$this->events;
-    Event::listen([RunReaped::class, RunSuspect::class, RunCancelled::class, RunFinished::class, RunFailed::class],
+    Event::listen([RunReaped::class, RunSuspect::class, RunCancelled::class, RunFinished::class, RunFailed::class, RunIndexOverflowed::class],
         function (object $event) use (&$events): void {
             $events[] = $event;
         });
@@ -517,6 +519,73 @@ it('lists without acting on a dry run, and writes its heartbeat only when it act
 
     $reaper->sweep();
     expect($reaper->heartbeat())->toBe(['at' => G391_LATE]);
+});
+
+it('reaps a named agent’s run through the same fence and the same rules', function (): void {
+    $session = app(PrismHarness::class)->forAgent('scout')->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    g391ExpireLease($session->key());
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('live'))->sweep()))->toBe(['suspect:host_live'])
+        ->and(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    $run = app(PrismHarness::class)->forAgent('scout')->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat')->run();
+    expect([$run['status'], $run['failure']])->toBe(['failed', 'reaped'])
+        ->and(g391Names($this->events))->toBe(['RunSuspect', 'RunReaped'])
+        ->and($this->events[1]->harnessAgent)->toBe('scout');
+});
+
+it('reaps a run on a session built over its own stores, with a reaper over those stores, and the default reaper never drops it', function (): void {
+    Schema::create('g391_other_state', function ($table): void {
+        $table->string('key')->primary();
+        $table->json('payload');
+        $table->timestamp('expires_at')->nullable()->index();
+        $table->timestamps();
+    });
+    $store = static fn (): DatabaseSessionStore => new DatabaseSessionStore(DB::connection(), 'g391_other_state');
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store(), $store(), runtime: app(AgentRuntime::class));
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('g391_other_state')->where('key', 'lock:'.$session->key())->update(['expires_at' => '2000-01-01 00:00:00']);
+
+    // The installation's default reaper does not hold this run's state: it neither ends nor forgets it.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe([]);
+    $theirs = new RunReaper($store(), $store(), new G391Clock(G391_LATE), g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+    expect(g391Verdicts($theirs->sweep()))->toBe(['reaped:host_expired'])
+        ->and((new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store(), $store()))->run()['status'])->toBe('failed');
+});
+
+it('never overflows the run index silently: a sweep announces once how many runs were dropped unreaped', function (): void {
+    $durable = app(SessionStoreManager::class)->durable();
+    $full = [];
+    for ($i = 0; $i < RunIndex::MAX; $i++) {
+        $full['filler:'.$i] = ['run' => 'run_filler_'.$i, 'thread' => null, 'agent' => null];
+    }
+    $durable->put(RunIndex::KEY, $full);
+    // One more run crosses the cap: the oldest entry is dropped, and counted.
+    $runId = g391Crashed();
+    $this->events = [];
+
+    $reaper = g391Reaper(G391_LATE, g391Registry('expired'));
+    $decisions = $reaper->sweep(dryRun: true);
+    expect($this->events)->toBe([]);
+
+    $decisions = $reaper->sweep();
+    $overflow = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed));
+    expect(count($overflow))->toBe(1)
+        ->and($overflow[0]->dropped)->toBe(1)
+        ->and($overflow[0]->max)->toBe(RunIndex::MAX)
+        // The newest run is the one kept, and it is still reaped.
+        ->and(in_array('reaped:host_expired', g391Verdicts($decisions), true))->toBeTrue()
+        ->and(g391Web()->run()['id'])->toBe($runId)
+        ->and(g391Web()->run()['status'])->toBe('failed');
+
+    // Announced once: the next sweep has nothing new to say.
+    $this->events = [];
+    $reaper->sweep();
+    expect(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed))->toBe([]);
 });
 
 it('reads a host as expired only once the store has let its heartbeat lapse', function (): void {
