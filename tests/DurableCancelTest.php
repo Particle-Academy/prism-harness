@@ -717,3 +717,37 @@ it('gives a grandchild the tree of its own parent when a host shares one context
 
     expect($child($bob, 'chat::sub::run_op::sub::dig')->childTree())->toBe($bobTree);
 });
+
+it('settles a run whose approval was decided but never acted on, and the approved call never runs', function (): void {
+    // A person approves, the resume that would act on it never runs (a
+    // stream dropped after it recorded the decision), then the person
+    // presses Stop. The run is still parked on that decision: the cancel
+    // must settle it, or the next empty-prompt turn runs the approved call.
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $pending = g285Worker()->send('go')->pendingApprovals()[0];
+    $runId = g285RunId();
+    $stream = g285Worker()->streamDecision([new ToolApprovalResponse($pending->approvalId, true)]);
+    expect($stream->current()->type)->toBe('decision_recorded');
+    unset($stream);
+    expect(g285Web()->approvalStatus($pending->approvalId))->toBe('approved');
+    $this->events = [];
+    $requests = count(Http::recorded());
+
+    expect(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled'])
+        ->and($this->events[0]->state)->toBe('parked')
+        // It never ran, and now never will: it reads cancelled, not approved.
+        ->and(g285Web()->approvalStatus($pending->approvalId))->toBe('cancelled')
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        // Idempotent: the second Stop changes nothing and announces nothing.
+        ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
+
+    G360::text('A resumed run must never be asked for.');
+    expect(fn () => g285Worker()->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled')
+        ->and(fn () => iterator_to_array(g285Worker()->streamSteps(''), false))->toThrow(RunNotPermitted::class, 'run_cancelled')
+        ->and(fn () => g285Worker()->deny($pending->approvalId))->toThrow(ApprovalNotPending::class)
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
