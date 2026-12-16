@@ -11,6 +11,8 @@ use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunResumed;
+use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\WorkflowBudgetExhausted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
@@ -801,7 +803,7 @@ it('keeps the running call\'s own result beside the refusal when a cancel races 
         ->and(g285Web()->state()['run']['status'])->toBe('cancelled');
 });
 
-it('records a turn refused for continuing a cancelled tree as a cancelled run, and announces it', function (): void {
+it('records a turn refused for continuing a cancelled tree as a cancelled run, and announces it', function (string $path): void {
     // One behaviour in every language (G-285 v2 ruling): a turn that would
     // continue a cancelled run tree begins, makes no provider call, and is
     // closed `cancelled` with its own RunCancelled, so the attempt is in the
@@ -823,13 +825,21 @@ it('records a turn refused for continuing a cancelled tree as a cancelled run, a
     $child = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
     $before = $child->run()['id'] ?? null;
     $this->events = [];
+    Event::listen([RunStarted::class, RunResumed::class], function (object $event): void {
+        $this->events[] = $event;
+    });
     $requests = count(Http::recorded());
 
-    expect(fn () => $child->send('Carry on'))->toThrow(RunNotPermitted::class, 'run_cancelled');
+    // Every path: send, and the two streams (which plan the run before they begin it).
+    expect(fn () => match ($path) {
+        'send' => $child->send('Carry on'),
+        'streamSteps' => iterator_to_array($child->streamSteps('Carry on'), false),
+        'stream' => iterator_to_array($child->stream('Carry on'), false),
+    })->toThrow(RunNotPermitted::class, 'run_cancelled');
     $run = $child->run();
     expect($run['id'])->not->toBe($before)
         ->and($run['status'])->toBe('cancelled')
         ->and(Http::recorded())->toHaveCount($requests)
         ->and(g285EventNames($this->events))->toBe(['RunCancelled'])
         ->and($this->events[0]->runId)->toBe($run['id']);
-});
+})->with(['send', 'streamSteps', 'stream']);
