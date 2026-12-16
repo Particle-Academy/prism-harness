@@ -859,8 +859,9 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   completes the same configuration, or resume the turn itself.
 - **Completion takes the session lock.** A job that finishes while its run is still in the
   model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
-- **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Not run:
-  the run was cancelled before this tool completed.`, records the step and never resumes. A
+- **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
+  was interrupted, it may have run`: its job had started, so the model is never told it did
+  not run. It records the step and never resumes. A
   later completion returns `already_done`. A run that failed after its step was held (for
   example, a listener of its end event threw) still blocks the session. Cancel it the same way:
   its pending calls are settled, and it keeps the status it ended with. While a call is pending, workflow model calls and

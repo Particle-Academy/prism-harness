@@ -8,6 +8,7 @@ use Closure;
 use Illuminate\Support\Carbon;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\StepRows;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -47,7 +48,13 @@ final class PendingTools
 
     public const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 
-    public const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
+    /**
+     * A cancelled pending call. Every held call STARTED (its start returned
+     * before the step was held), so it may have run: the standard
+     * interrupted text, never "Not run". A call a cancel reaches before its
+     * tool runs never starts, and reads {@see CancelGuardedTool::REFUSAL}.
+     */
+    public const CANCELLED_TEXT = StepRows::INTERRUPTED_RESULT;
 
     public const MIN_DEADLINE = 1;
 
