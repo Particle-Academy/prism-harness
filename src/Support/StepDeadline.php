@@ -189,6 +189,12 @@ final class StepDeadline
             if ($elapsed >= $this->seconds && (
                 ($cause instanceof PrismStreamDeadlineExceededException && abs($cause->deadlineSeconds - $this->seconds) < 0.000001)
                 || ($cause instanceof ConnectionException && self::timedOut($cause)))) {
+                // A transport failure further along the chain must be this
+                // step's too: core reports a nested step's failure, thrown into
+                // this step's transport, as this step's deadline.
+                if (! $this->chainFromThisStep($cause->getPrevious(), self::CAUSE_DEPTH - $depth - 1)) {
+                    return null;
+                }
                 $label = ClassLabel::of($failure);
                 Log::warning(sprintf('A model step was stopped by its %s deadline (%s).', $this->bound, $label));
 
@@ -236,11 +242,53 @@ final class StepDeadline
                 return false;
             }
             if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
-                return self::toolFrames(array_slice($trace, $index)) === $this->toolDepth;
+                return ! self::nestedStep(array_slice($trace, $index + 1))
+                    && self::toolFrames(array_slice($trace, $index)) === $this->toolDepth;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Whether the frames outside a step frame hold another step before any
+     * tool: the inner step then ran inside the outer one's own work (its
+     * transport, say, or a Fiber resumed there), not inside a tool, and its
+     * failure is not the outer step's. Step frames next to each other are one
+     * step calling itself.
+     *
+     * @param  array<int, array<string, mixed>>  $outer
+     */
+    private static function nestedStep(array $outer): bool
+    {
+        $between = false;
+        foreach ($outer as $frame) {
+            if (self::toolFrame($frame)) {
+                return false;
+            }
+            if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
+                if ($between) {
+                    return true;
+                }
+
+                continue;
+            }
+            $between = true;
+        }
+
+        return false;
+    }
+
+    /** Whether every transport failure along a chain was built by this step. */
+    private function chainFromThisStep(?Throwable $cause, int $depth): bool
+    {
+        for (; $cause instanceof Throwable && $depth > 0; $cause = $cause->getPrevious(), $depth--) {
+            if (self::transport($cause) && ! $this->thrownByThisStep($cause)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

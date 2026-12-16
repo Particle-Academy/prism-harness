@@ -1034,7 +1034,9 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   a streamed step Prism itself reports any transport failure after its deadline as the deadline.
   A failure counts only when it was built by this step's own request, judged by where it was
   built, never by its class: one built while a tool ran, one built before the step (or by
-  anything that is not a step), and a subagent's own step are never this step's. A subagent's
+  anything that is not a step), a subagent's own step, and another step run inside this step's
+  own work (its transport, or a Fiber resumed there) are never this step's. Prism's own deadline
+  is not taken either when what it replaced came from such a step. A subagent's
   step is judged against its own deadline, so a child stopped by it ends with the same outcome
   a top-level run does. When a failure is relabelled, its class
   (never its message) is logged as a warning and written on the run row as `deadline_failure`.

@@ -1115,3 +1115,55 @@ it('recognises a subagent child\'s own deadline, though the child runs inside it
 
     return $cases;
 });
+
+// -- G-430 review round 6: another step run inside this step's own work ----------
+
+it('never takes another step\'s failure, run inside this step\'s transport, as this step\'s deadline', function (bool $stream, bool $inFiber): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    $harness = app(PrismHarness::class);
+    $who = Participant::firstOrCreate(['name' => 'Deadline']);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    // A sibling session's step, with no deadline of its own, run while this
+    // step's request is in flight: directly, or in a Fiber resumed there.
+    $sibling = fn () => $harness->for($who)->session('sibling')->send('inner');
+    $fiber = $inFiber ? new Fiber(function () use ($sibling): void {
+        Fiber::suspend();
+        $sibling();
+    }) : null;
+    $fiber?->start();
+    $calls = 0;
+    Http::fake(['*' => function () use (&$calls, &$now, $sibling, $fiber) {
+        $calls++;
+        if ($calls === 1) {
+            $fiber === null ? $sibling() : $fiber->resume();
+        }
+        // The SIBLING's request: a timeout, long after this step's deadline.
+        $now = 1000.0;
+
+        throw new ConnectionException('cURL error 28: Operation timed out');
+    }]);
+    $session = $harness->for($who)->session('parent')->withStepDeadline(5);
+    $caught = null;
+    try {
+        $stream ? drainStream($session) : $session->send('go');
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($calls)->toBe(2)
+        ->and($caught)->not->toBeNull()
+        ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
+        ->and($session->run()['status'] ?? null)->toBe('failed')
+        ->and($session->run())->not->toHaveKey('deadline_failure');
+})->with([
+    'send' => [false, false],
+    'stream' => [true, false],
+    'send, the sibling in a Fiber resumed in the transport' => [false, true],
+    'stream, the sibling in a Fiber resumed in the transport' => [true, true],
+]);
