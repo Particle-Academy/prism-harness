@@ -409,3 +409,44 @@ it('journals nothing for a concurrent ungated call in a step a client-executed t
         ->and(i5RequestAnswersEveryCall())->toBeTrue()
         ->and($turn)->toBe('recorded');
 });
+
+// ---------------------------------------------------------------------------
+// G-455: the journal goes through core's pre-dispatch hook, so a tool the
+// harness cannot copy (a Tool subclass with state of its own, in-process or
+// concurrent) is journaled too.
+// ---------------------------------------------------------------------------
+
+it('journals an ungated tool the harness cannot copy, in-process or in a child process (G-455)', function (bool $concurrent): void {
+    $ran = &$this->together;
+    $stateful = new class extends Tool
+    {
+        public string $extra = 'mine';
+    };
+    $stateful->as('stateful')->for('Has state of its own.')->withStringParameter('text', 'Text')
+        ->using(function (string $text) use (&$ran): string {
+            $ran[] = $text;
+
+            return "stateful:{$text}";
+        })->concurrent($concurrent);
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'stateful']);
+    app()->forgetInstance(ModeRegistry::class);
+    app(ToolRegistry::class)->register($stateful);
+    G360::calls([['stateful', ['text' => 'hi'], 'call_stateful'], ['weather', ['city' => 'Paris'], 'call_paris']]);
+    ThreadMessage::creating(function (ThreadMessage $row): void {
+        foreach ($row->payload['tool_results'] ?? [] as $entry) {
+            if (($entry['result'] ?? null) === 'stateful:hi') {
+                throw new RuntimeException('store down');
+            }
+        }
+    });
+    $turn = i5Try(fn () => i5Session()->send('Stateful hi and the weather.'));
+    ThreadMessage::flushEventListeners();
+
+    G360::text('Next.');
+    i5Try(fn () => i5Session()->send('Go on.'));
+
+    expect($turn)->not->toBe('recorded')
+        ->and($this->together)->toBe(['hi'])
+        ->and(i5Told())->toContain(I5_INTERRUPTED)
+        ->and(i5RequestAnswersEveryCall())->toBeTrue();
+})->with(['in-process' => false, 'child process' => true]);
