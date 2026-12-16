@@ -217,13 +217,17 @@ final class ProviderItems
     /**
      * Arguments as they are keyed and replayed (round 18, coordinator ruling
      * on string arguments): a stored string that decodes to a JSON object or
-     * list IS that value; any other string or scalar is `{"$raw": value}`,
-     * never `{}`, so two different raw values are never one call.
+     * list IS that value; an empty string is `{}` (no arguments); any other
+     * string or scalar is `{"$raw": value}`, never `{}`, so two different
+     * raw values are never one call.
      */
     public static function canonicalArguments(mixed $arguments): mixed
     {
         if (is_array($arguments)) {
             return $arguments;
+        }
+        if ($arguments === '') {
+            return [];
         }
         if (is_object($arguments)) {
             // A JSON object read as an object (an empty `{}`, say).
@@ -241,8 +245,9 @@ final class ProviderItems
 
     /**
      * A row's tool calls with each stored string of arguments that decodes
-     * to a JSON object or list replayed as that value, so a provider is sent
-     * one shape however the row was stored. Other values are left as stored.
+     * to a JSON object or list replayed as that value, and an empty string
+     * as `{}`, so a provider is sent one shape however the row was stored.
+     * Other values are left as stored.
      *
      * @param  array<array-key, mixed>  $payload
      * @return array<array-key, mixed>
@@ -254,7 +259,7 @@ final class ProviderItems
         }
         foreach ($payload['tool_calls'] as $k => $call) {
             if (is_array($call) && is_string($call['arguments'] ?? null)) {
-                $decoded = json_decode($call['arguments'], true);
+                $decoded = $call['arguments'] === '' ? [] : json_decode($call['arguments'], true);
                 if (is_array($decoded)) {
                     $payload['tool_calls'][$k]['arguments'] = $decoded;
                 }
