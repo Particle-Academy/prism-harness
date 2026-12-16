@@ -333,11 +333,9 @@ it('gives a kept host call the result computed for its own arguments, never its 
     $harnessRow('assistant', ['content' => '', 'tool_calls' => [
         ['id' => 'h1', 'name' => 'echo', 'arguments' => ['text' => 'a'], 'result_id' => 'h1', 'reasoning_id' => null, 'reasoning_summary' => null],
     ], 'additional_content' => [], 'tool_approval_requests' => []]);
-    $harnessRow('tool_result', ['tool_results' => [
-        ['tool_call_id' => 'h1', 'tool_name' => 'echo', 'args' => ['text' => 'a'], 'result' => 'r0', 'tool_call_result_id' => 'h1'],
-    ]]);
-    // A host step: an exact copy of the harness call (dropped) and a call
-    // with other arguments (kept); its results list the copy's result first.
+    // A host step while the runtime call is still open: an exact copy of it
+    // (dropped) and a call with other arguments (kept); its results list
+    // the copy's result first.
     $thread->record([
         new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'a'], 'h1'), new ToolCall('h1', 'echo', ['text' => 'b'], 'h1')]),
         new ToolResultMessage([
@@ -348,6 +346,28 @@ it('gives a kept host call the result computed for its own arguments, never its 
     G360::text('Done.');
     r18Session()->send('Next?');
 
-    expect(r18SentOutputs())->toBe(['h1' => ['r0', 'r2']])
+    expect(r18SentOutputs())->toBe(['h1' => ['Tool call was not run because a later step replaced it', 'r2']])
         ->and($this->ran)->toBe([]);
+});
+
+it('keeps a host step that asks the same call again after its answer (a Gemini-style id), and runs it only with a person (G-418)', function (): void {
+    $thread = r18Session()->thread();
+    $ask = fn (string $approval): AssistantMessage => new AssistantMessage('', [new ToolCall('weather', 'weather', ['city' => 'Paris'])],
+        toolApprovalRequests: [new ToolApprovalRequest($approval, 'weather')]);
+    $thread->record([new UserMessage('Weather in Paris?'), $ask('apr_g1')]);
+    G360::text('Sunny.');
+    r18Session()->decide([new ToolApprovalResponse('apr_g1', true)]);
+    expect($this->ran)->toBe(['Paris']);
+
+    // The model asks the same thing again, under the same id: its own step.
+    $thread->record([new UserMessage('And now?'), $ask('apr_g2')]);
+    expect(r18Session()->thread()->pendingApprovalIds())->toBe(['apr_g2'])
+        ->and($this->ran)->toBe(['Paris']);
+    G360::text('Still sunny.');
+    r18Session()->decide([new ToolApprovalResponse('apr_g2', true)]);
+    expect($this->ran)->toBe(['Paris', 'Paris']);
+
+    // A copy of the answered step (its approval re-carried) is no step.
+    $thread->record([$ask('apr_g2')]);
+    expect(r18Session()->thread()->pendingApprovalIds())->toBe([]);
 });

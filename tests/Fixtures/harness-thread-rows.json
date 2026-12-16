@@ -4011,23 +4011,6 @@
             "harness": true
           },
           {
-            "type": "tool_result",
-            "harness": true,
-            "tool_results": [
-              {
-                "tool_call_id": "h1",
-                "tool_name": "echo",
-                "args": {
-                  "text": "a"
-                },
-                "result": "r0",
-                "tool_call_result_id": "h1",
-                "artifacts": []
-              }
-            ],
-            "tool_approval_responses": []
-          },
-          {
             "type": "assistant",
             "content": "",
             "tool_calls": [
@@ -4083,12 +4066,12 @@
           }
         ],
         "rows": {
-          "php": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"r0\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+          "php": "[{\"type\":\"user\",\"content\":\"Echo a.\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"a\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"h1\",\"name\":\"echo\",\"arguments\":{\"text\":\"b\"},\"result_id\":\"h1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"h1\",\"tool_name\":\"echo\",\"args\":{\"text\":\"b\"},\"result\":\"r2\",\"tool_call_result_id\":\"h1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
           "ts": null,
           "py": null
         },
         "agrees": false,
-        "notes": "G-387 round 18, coordinator ruling 6. The host step's first call is an exact copy of the runtime call and is no call (G-418); the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent."
+        "notes": "G-387 round 18, coordinator ruling 6. The host step's first call is an exact copy of the runtime call, which is still OPEN (no result), so it is a copy and no call (G-418); the second (other arguments) is kept. Within a row, every result carrying its call's arguments is assigned first, then id and tool, then id: r2 answers the kept call, and r1 (computed for the dropped copy) answers no call and is not sent."
       },
     {
         "id": "thr-0051",
@@ -4266,6 +4249,123 @@
         },
         "agrees": false,
         "notes": "G-387 round 18, G-418 (coordinator ruling 1). Only an EXACT copy is no call: a provider may reuse an id for another call (Gemini names a call by its function), so a host step reusing a runtime call's id with other arguments stays a step with its own request and result (G-392)."
+      },
+    {
+        "id": "thr-0053",
+        "title": "a host step that asks the SAME call again after it was answered (a Gemini-style id) is a real step",
+        "since": "0.8.0",
+        "place": [
+          {
+            "type": "user",
+            "content": "Weather in Paris?",
+            "additional_content": [],
+            "additional_attributes": []
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "weather",
+                "name": "weather",
+                "arguments": {
+                  "city": "Paris"
+                },
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [
+              {
+                "approval_id": "apr_1",
+                "tool_call_id": "weather"
+              }
+            ]
+          },
+          {
+            "type": "tool_result",
+            "tool_results": [],
+            "tool_approval_responses": [
+              {
+                "approval_id": "apr_1",
+                "approved": true,
+                "reason": null
+              }
+            ]
+          },
+          {
+            "type": "tool_result",
+            "harness": true,
+            "tool_results": [
+              {
+                "tool_call_id": "weather",
+                "tool_name": "weather",
+                "args": {
+                  "city": "Paris"
+                },
+                "result": "Sunny in Paris",
+                "tool_call_result_id": null,
+                "artifacts": []
+              }
+            ],
+            "tool_approval_responses": [
+              {
+                "approval_id": "apr_1",
+                "approved": true,
+                "reason": null
+              }
+            ],
+            "harness_answers_step": {
+              "position": 2
+            }
+          },
+          {
+            "type": "assistant",
+            "content": "Sunny.",
+            "tool_calls": [],
+            "additional_content": {},
+            "tool_approval_requests": [],
+            "harness": true
+          },
+          {
+            "type": "user",
+            "content": "And now?",
+            "additional_content": [],
+            "additional_attributes": []
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "weather",
+                "name": "weather",
+                "arguments": {
+                  "city": "Paris"
+                },
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [
+              {
+                "approval_id": "apr_2",
+                "tool_call_id": "weather"
+              }
+            ]
+          }
+        ],
+        "rows": {
+          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"weather\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"weather\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"weather\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Sunny.\",\"tool_calls\":[],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"user\",\"content\":\"And now?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"weather\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_2\",\"tool_call_id\":\"weather\"}]}]",
+          "ts": null,
+          "py": null
+        },
+        "agrees": false,
+        "notes": "G-387 round 18, G-418 as narrowed (coordinator, the legitimate host repeat). A host call with an earlier call's id, tool and arguments is a COPY only when the row shows it: the earlier call has no result yet (a replaced denial does not count: it is written because the later step arrived), or the row re-carries an approval id an earlier row asked, or provider content with an item id an earlier row carries. Here the earlier call was answered and the row brings its own request apr_2 and no provider content: the model asked again under an id it reuses (Gemini names a call by its function), so it is a step, parked on apr_2."
       }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."

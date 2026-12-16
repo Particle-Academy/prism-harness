@@ -20,6 +20,14 @@ use Prism\Prism\ValueObjects\ToolResult;
  * the row, {@see StepRows::isHarnessRow()}), so the cross-language corpora
  * drive it exactly as a stored thread is read.
  *
+ * The readers MUST stay synchronous (G-387 round 18, A12): a view, and the
+ * view {@see ThreadReads} keeps for a thread, is built and read in one go,
+ * with no I/O, callback into host code or suspension (a Fiber, a coroutine)
+ * between building its indexes and reading them. A reader that could yield
+ * part-way would read indexes built from rows another writer has since
+ * changed, and answer for a call from a different thread state than the one
+ * it read the call from.
+ *
  * @internal
  */
 final class ThreadView
