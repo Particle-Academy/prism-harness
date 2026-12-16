@@ -529,3 +529,38 @@ it('runs from the console: refuses with no installation id, beats, and reaps', f
     $this->artisan('harness:runs:reap')->assertFailed();
     $this->artisan('harness:workers:beat')->assertFailed();
 });
+
+it('decides the shared corpus rows exactly', function (array $row, array $expected): void {
+    $owner = ['installation_id' => 'inst-a', 'host' => 'host-a', 'pid' => 4242, 'process_started_at' => null,
+        'worker_id' => null, 'lease_id' => str_repeat('ab', 16), 'lease_until' => 1_800_000_300];
+    $run = ['id' => 'run_'.str_repeat('0', 24), 'status' => $row['status'] ?? 'running', 'owner' => [...$owner, ...($row['owner'] ?? [])]];
+    $probe = new class($row['probe'] ?? 'unknown') implements RunProbe
+    {
+        public function __construct(private string $answer) {}
+
+        public function status(RunOwner $owner): string
+        {
+            return $this->answer;
+        }
+    };
+
+    expect(RunReaper::decide($run, $row['indexed'] ?? $run['id'], array_key_exists('installation', $row) ? $row['installation'] : 'inst-a',
+        $row['host'] ?? 'host-b', $row['now'] ?? 1_800_000_331, 30, $row['parked'] ?? false, $probe,
+        g391Registry($row['registry'] ?? 'unknown')))->toBe($expected);
+})->with([
+    'R1' => [['registry' => 'expired'], ['dead', 'host_expired']],
+    'R2' => [['registry' => 'gone'], ['dead', 'worker_gone']],
+    'R3' => [['registry' => 'live'], ['suspect', 'host_live']],
+    'R4' => [['registry' => 'unknown'], ['suspect', 'host_unknown']],
+    'R5' => [['host' => 'host-a', 'probe' => 'gone'], ['dead', 'process_gone']],
+    'R6' => [['host' => 'host-a', 'probe' => 'alive'], ['suspect', 'process_alive']],
+    'R7' => [['host' => 'host-a', 'probe' => 'unknown'], ['suspect', 'process_unknown']],
+    'R8' => [['now' => 1_800_000_330, 'registry' => 'expired'], ['live', null]],
+    'R9' => [['now' => 1_799_996_400, 'registry' => 'expired'], ['live', null]],
+    'R10' => [['owner' => ['installation_id' => 'inst-other'], 'registry' => 'expired'], ['not_ours', null]],
+    'R11' => [['installation' => null, 'registry' => 'expired'], ['not_ours', null]],
+    'R12' => [['owner' => ['pid' => '4242'], 'registry' => 'expired'], ['not_ours', null]],
+    'R13' => [['parked' => true, 'registry' => 'expired'], ['parked', null]],
+    'R14' => [['status' => 'completed', 'registry' => 'expired'], ['gone', null]],
+    'R15' => [['indexed' => 'run_'.str_repeat('1', 24), 'registry' => 'expired'], ['gone', null]],
+]);
