@@ -800,3 +800,36 @@ it('keeps the running call\'s own result beside the refusal when a cancel races 
         ->and(g285Web()->thread()->decidedCallsAwaitingResult())->toBeFalse()
         ->and(g285Web()->state()['run']['status'])->toBe('cancelled');
 });
+
+it('records a turn refused for continuing a cancelled tree as a cancelled run, and announces it', function (): void {
+    // One behaviour in every language (G-285 v2 ruling): a turn that would
+    // continue a cancelled run tree begins, makes no provider call, and is
+    // closed `cancelled` with its own RunCancelled, so the attempt is in the
+    // record and a listener waiting on the run hears its end.
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', ['search']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::calls([['search', ['query' => 'billing']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $child = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+    $before = $child->run()['id'] ?? null;
+    $this->events = [];
+    $requests = count(Http::recorded());
+
+    expect(fn () => $child->send('Carry on'))->toThrow(RunNotPermitted::class, 'run_cancelled');
+    $run = $child->run();
+    expect($run['id'])->not->toBe($before)
+        ->and($run['status'])->toBe('cancelled')
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelled'])
+        ->and($this->events[0]->runId)->toBe($run['id']);
+});
