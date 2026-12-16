@@ -8,6 +8,7 @@ use Closure;
 use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\ToolCallArguments;
@@ -46,8 +47,10 @@ final readonly class BudgetedCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null): TextResponse
+    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): TextResponse
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $builder = new TextBuilder;
         $approved = new ApprovedTools;
         try {
@@ -90,12 +93,17 @@ final readonly class BudgetedCalls
                         }
                     }
                     $combined = $builder->toResponse();
-                    $generation->withMessages($combined->messages->all());
+                    // A blank end_turn (G-391.3): the blank turn is kept, flagged,
+                    // and the run asks again only within its bounds.
+                    $continuation = $blank->after(BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls,
+                        $response->additionalContent), BlankTurns::lastAssistant($combined->messages), $run);
+                    $generation->withMessages($continuation === null ? $combined->messages->all()
+                        : $blank->continueWith($combined->messages->all(), $continuation));
                 } finally {
                     $this->settle($run, $reservation, $call, $usage, $outcome, additionalContent: $billing);
                 }
-            } while ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
-                && $run->ledger->steps() < $run->budget->maxSteps);
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+                && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $combined;
         } finally {
@@ -103,7 +111,10 @@ final readonly class BudgetedCalls
             $approved->announce();
             // Includes completed calls when admission refuses the NEXT call.
             if ($builder->steps->isNotEmpty()) {
-                $record($builder->toResponse());
+                $final = $builder->toResponse();
+                // The run's last turn, rebuilt here: flagged when it ended blank.
+                $blank->flagFinal($final->messages);
+                $record($final);
             }
         }
     }
@@ -112,8 +123,10 @@ final readonly class BudgetedCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null): StructuredResponse
+    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): StructuredResponse
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $builder = new StructuredBuilder;
         $approved = new ApprovedTools;
         try {
@@ -174,13 +187,29 @@ final readonly class BudgetedCalls
                             }
                             $messages[] = new ToolResultMessage($last->toolResults);
                         }
+                        // A blank end_turn (G-391.3): the blank turn is kept (its own
+                        // assistant message, added when the step did not carry one),
+                        // flagged, and the run asks again only within its bounds.
+                        $continuation = null;
+                        if (BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls, $response->additionalContent,
+                            $response->structured ?? [])) {
+                            if (! end($messages) instanceof AssistantMessage) {
+                                $messages[] = new AssistantMessage($last->text, [], $last->additionalContent);
+                            }
+                            $continuation = $blank->after(true, BlankTurns::lastAssistant($messages), $run);
+                            if ($continuation !== null) {
+                                $messages = $blank->continueWith(array_values($messages), $continuation);
+                            }
+                        } else {
+                            $blank->after(false, null, $run);
+                        }
                         $generation->withMessages(array_values($messages));
                     }
                 } finally {
                     $this->settle($run, $reservation, $call, $usage, $outcome, additionalContent: $billing);
                 }
-            } while ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
-                && $run->ledger->steps() < $run->budget->maxSteps);
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+                && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $builder->steps->isEmpty() ? $response : $builder->toResponse();
         } finally {
@@ -200,8 +229,10 @@ final readonly class BudgetedCalls
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      * @return Generator<StreamEvent>
      */
-    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null): Generator
+    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): Generator
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $approved = new ApprovedTools;
         try {
             do {
@@ -305,8 +336,21 @@ final readonly class BudgetedCalls
                             }
                         }
                     }
-                    $record($messages, $response);
-                    $generation->withMessages([...$request->messages(), ...$messages]);
+                    // A blank end_turn (G-391.3): the blank turn is recorded, flagged,
+                    // with the continuation after it in the same write; the run asks
+                    // again only within its bounds.
+                    $isBlank = $final && ! $failed && $approvals === []
+                        && BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls, $response->additionalContent);
+                    if ($isBlank && ! end($messages) instanceof AssistantMessage) {
+                        // Core's collector keeps no message for a step with nothing
+                        // in it: the blank turn is kept, so it is added here.
+                        $messages[] = new AssistantMessage($response->text, [], $response->additionalContent);
+                    }
+                    $continuation = $blank->after($isBlank, $isBlank ? BlankTurns::lastAssistant($messages) : null, $run);
+                    $sent = $continuation === null ? [...$request->messages(), ...$messages]
+                        : $blank->continueWith([...$request->messages(), ...$messages], $continuation);
+                    $record($continuation === null ? $messages : [...$messages, $continuation], $response);
+                    $generation->withMessages($sent);
                 } catch (Throwable $failure) {
                     $outcome = 'failed';
                     throw $failure;
@@ -319,7 +363,7 @@ final readonly class BudgetedCalls
                     $this->settle($run, $reservation, $call, $usage, $outcome, trusted: $final && ! $failed && $billingComplete,
                         additionalContent: $billing);
                 }
-            } while ($final && ! $failed && $approvals === [] && $this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+            } while ($continuation !== null || $final && ! $failed && $approvals === [] && $this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } finally {
             // The resolution's reports, if its generation never took them

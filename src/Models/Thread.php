@@ -25,6 +25,7 @@ use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
@@ -541,8 +542,12 @@ class Thread extends Model implements ThreadContract
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
+        // The harness's own marks (G-391.3: a blank turn, a continuation it
+        // wrote): only the runtime's record call carries them, so no host
+        // write can make a row read as harness-authored.
+        $marks = ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null;
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal);
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, $marks);
     }
 
     /**
@@ -552,8 +557,9 @@ class Thread extends Model implements ThreadContract
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
+     * @param  BlankTurns|null  $marks  the run's blank-turn marks (G-391.3), runtime-only
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = []): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?BlankTurns $marks = null): self
     {
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
@@ -572,7 +578,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $marks): self {
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
             // cannot exercise this and why the guarantee lives in the database.
@@ -631,6 +637,13 @@ class Thread extends Model implements ThreadContract
                 if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
                     // Each request bound to the exact call it asks about (round 15).
                     $payload = StepRows::withBoundRequests($payload);
+                }
+                // G-391.3: a blank turn kept for audit (`harness_blank`), or
+                // a continuation the harness wrote (`harness_origin`,
+                // `harness_reason`), beside the message, never inside it.
+                $mark = $inRun === null ? null : $marks?->rowFor($message);
+                if ($mark !== null) {
+                    $payload = [...$payload, ...$mark];
                 }
                 if ($marked) {
                     // Harness metadata, beside the results: the step they

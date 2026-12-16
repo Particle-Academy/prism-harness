@@ -14,6 +14,7 @@ use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\RunCancelled;
+use Prism\Harness\Events\RunContinued;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunResumed;
@@ -54,11 +55,13 @@ use Prism\Harness\Subagents\RunStarts;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\RunOutcome;
 use Prism\Harness\Support\RunSettles;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
@@ -150,6 +153,15 @@ final readonly class AgentRuntime
     /** @var \ArrayObject<string, Closure(): void> by run id, what detaches its loop hooks ({@see RunHooks}) */
     private \ArrayObject $hooksOff;
 
+    /**
+     * Each run's blank end_turn state (G-391.3), by run id: how many
+     * continuations it took, and which messages it flagged or wrote, until
+     * the run ends.
+     *
+     * @var \ArrayObject<string, BlankTurns>
+     */
+    private \ArrayObject $blankTurns;
+
     /** @param array<string, mixed> $config */
     public function __construct(
         private ModeRegistry $modes,
@@ -186,6 +198,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, Closure(): void> $hooksOff */
         $hooksOff = new \ArrayObject;
         $this->hooksOff = $hooksOff;
+        /** @var \ArrayObject<string, BlankTurns> $blankTurns */
+        $blankTurns = new \ArrayObject;
+        $this->blankTurns = $blankTurns;
         $this->startSettles = new RunSettles;
         $this->enteredStarts = new WeakMap;
         foreach ($agents as $agent => $options) {
@@ -791,6 +806,7 @@ final readonly class AgentRuntime
         }
 
         try {
+            $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run);
             // The history is read HERE, once, and handed to Prism as
@@ -848,20 +864,26 @@ final readonly class AgentRuntime
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
-                    }, $this->starter($session, $runId))
+                    }, $this->starter($session, $runId), $blank)
                 : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
-                    }, $this->starter($session, $runId));
+                    }, $this->starter($session, $runId), $blank);
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
+            // A blank end_turn its continuations did not recover (G-391.3).
+            $empty = ! $failed && $blank->empty();
+            $legacyFinish = RunOutcome::legacyFinish($response->finishReason, $empty);
+            if ($empty) {
+                $response = self::emptyText($response);
+            }
             if ($failed) {
                 $this->settleStart($runId);
                 $session->failRun($runId, $response->finishReason->value);
             } else {
-                $session->completeRun($runId, $response->finishReason->value, $this->toolCallNames($response));
+                $session->completeRun($runId, $legacyFinish, $this->toolCallNames($response));
             }
 
             // Every step was charged before its provider call; an uncapped
@@ -875,6 +897,8 @@ final readonly class AgentRuntime
                 response: $response,
                 parentRunId: $run->parentRunId,
                 rootRunId: $run->rootRunId(),
+                blankContinuations: $blank->used(),
+                empty: $empty,
             );
 
             $cancelled = $this->announceEnd($session, $runId, $run, $failed
@@ -883,7 +907,7 @@ final readonly class AgentRuntime
                 : new RunFinished(
                     sessionKey: $session->key(),
                     runId: $runId,
-                    finishReason: $response->finishReason->value,
+                    finishReason: $legacyFinish,
                     steps: count($response->steps),
                     // Surfaced on the event, not left for a listener to infer
                     // from the finish reason: a paused run is what an
@@ -893,6 +917,10 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
+                    outcome: $agentResponse->outcome(),
+                    stopReason: $agentResponse->stopReason(),
+                    providerStopReason: $agentResponse->providerStopReason(),
+                    blankContinuations: $blank->used(),
                 ));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
@@ -929,7 +957,8 @@ final readonly class AgentRuntime
             return $agentResponse;
         }
         $still = $session->thread()->pendingApprovalIds();
-        $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still);
+        $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still,
+            blankContinuations: $agentResponse->blankContinuations);
 
         // Its step is no longer the paused one (decision 8, as amended by the
         // round-17 review): say why, never "awaiting approval" with nothing to
@@ -941,9 +970,10 @@ final readonly class AgentRuntime
 
         return self::stillPaused($session, $agentResponse->response)
             ? new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId,
-                $agentResponse->rootRunId, $still, decidedAwaitingResume: true)
+                $agentResponse->rootRunId, $still, decidedAwaitingResume: true, blankContinuations: $agentResponse->blankContinuations)
             : new AgentResponse($agentResponse->runId, $agentResponse->response,
-                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still));
+                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still),
+                blankContinuations: $agentResponse->blankContinuations);
     }
 
     /**
@@ -1078,6 +1108,7 @@ final readonly class AgentRuntime
         $this->refuseSpentRun($session, $runId, $run, $budget, $prompt);
 
         try {
+            $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run);
             // A new message supersedes the paused step (DECISION B): it is
@@ -1113,28 +1144,39 @@ final readonly class AgentRuntime
             // between steps (G-285); see send().
             $response = ! $run->capped()
                 ? (new StepCalls)->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools, $blank): void {
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, $blank), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
                         $userMessage = null;
-                    }, $this->starter($session, $runId))
+                    }, $this->starter($session, $runId), $blank)
                 : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools, $blank): void {
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, $blank), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
                         $userMessage = null;
-                    }, $this->starter($session, $runId));
+                    }, $this->starter($session, $runId), $blank);
+
+            // A blank end_turn its continuations did not recover (G-391.3):
+            // no document, and not a schema violation either. The run ends
+            // EMPTY, reported as such, never read as a clean stop.
+            $empty = ! in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true) && $blank->empty();
+            $legacyFinish = RunOutcome::legacyFinish($response->finishReason, $empty);
+            if ($empty) {
+                $response = new StructuredResponse($response->steps, $response->text, null, FinishReason::Other,
+                    $response->usage, $response->meta, $response->toolCalls, $response->providerToolCalls,
+                    $response->toolResults, $response->additionalContent, $response->raw);
+            }
 
             // A turn that stopped for a person has no document yet: it is
             // returned with its pending approvals, never checked against the
             // schema (round 13). Retrying a turn read as a failure would
             // discard what the person was asked about.
             $parked = (new StructuredAgentResponse($runId, $response))->awaitingApproval();
-            $violation = $parked ? null : $this->violationIn($schema, $response);
+            $violation = $parked || $empty ? null : $this->violationIn($schema, $response);
             if ($parked) {
                 // A parked turn has NO document (G-405): a provider may fill
                 // one on the step that stopped for a person, and it was never
@@ -1158,7 +1200,7 @@ final readonly class AgentRuntime
             if ($failed) {
                 $session->failRun($runId, $response->finishReason->value);
             } else {
-                $session->completeRun($runId, $response->finishReason->value, $this->structuredToolCallNames($response));
+                $session->completeRun($runId, $legacyFinish, $this->structuredToolCallNames($response));
             }
 
             if (! $run->capped()) {
@@ -1171,7 +1213,7 @@ final readonly class AgentRuntime
                 : new RunFinished(
                     sessionKey: $session->key(),
                     runId: $runId,
-                    finishReason: $response->finishReason->value,
+                    finishReason: $legacyFinish,
                     steps: count($response->steps),
                     // A structured run returns a document, raises, or stops
                     // for a person with no document yet.
@@ -1179,6 +1221,10 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
+                    outcome: RunOutcome::outcome($response->finishReason, $parked, $empty),
+                    stopReason: RunOutcome::stopReason($response->finishReason, $parked, $empty),
+                    providerStopReason: RunOutcome::providerStopReason($response->raw),
+                    blankContinuations: $blank->used(),
                 ));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
@@ -1208,6 +1254,8 @@ final readonly class AgentRuntime
             stillPending: $still,
             stoppedBecause: $still !== null && $settled && ! $paused ? self::stoppedBecause($still) : null,
             decidedAwaitingResume: $settled && $paused,
+            blankContinuations: $blank->used(),
+            empty: $empty,
         );
     }
 
@@ -1528,11 +1576,14 @@ final readonly class AgentRuntime
         }
         $recorded = false;
         $finish = FinishReason::Unknown;
+        $providerStop = null;
+        $blank = null;
         $steps = 0;
         $awaitingApproval = false;
         $reportedCost = null;
         $completedCall = false;
         try {
+            $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
             // A new message supersedes the paused step (DECISION B): it is
             // recorded now, with its open calls' denials, in one write.
@@ -1558,7 +1609,7 @@ final readonly class AgentRuntime
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
             yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
-                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
+                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$providerStop, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
                     ], $runId, $tools);
@@ -1568,6 +1619,7 @@ final readonly class AgentRuntime
                         $reportedCost = ($reportedCost ?? 0.0) + $cost;
                     }
                     $finish = $response->finishReason;
+                    $providerStop = RunOutcome::providerStopReason($response->raw);
                     $steps++;
                     foreach ($messages as $message) {
                         if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
@@ -1578,7 +1630,7 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId), $blank));
         } catch (Throwable $failure) {
             $this->failRunOn($session, $runId, $run, $failure);
 
@@ -1598,9 +1650,14 @@ final readonly class AgentRuntime
                     $session->failRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
                 } else {
-                    $session->completeRun($runId, $finish->value);
-                    $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
-                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                    // A blank end_turn its continuations did not recover (G-391.3).
+                    $empty = $blank?->empty() ?? false;
+                    $session->completeRun($runId, RunOutcome::legacyFinish($finish, $empty));
+                    $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, RunOutcome::legacyFinish($finish, $empty),
+                        $steps, $awaitingApproval, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent(),
+                        outcome: RunOutcome::outcome($finish, $awaitingApproval, $empty),
+                        stopReason: RunOutcome::stopReason($finish, $awaitingApproval, $empty),
+                        providerStopReason: $providerStop, blankContinuations: $blank?->used() ?? 0));
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
@@ -1667,9 +1724,12 @@ final readonly class AgentRuntime
         }
         $recorded = false;
         $finish = FinishReason::Unknown;
+        $providerStop = null;
+        $blank = null;
         $steps = 0;
         $awaitingApproval = false;
         try {
+            $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run);
             // A new message supersedes the paused step (DECISION B): it is
@@ -1693,12 +1753,13 @@ final readonly class AgentRuntime
                 $generation->withTools($tools);
             }
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
-                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
+                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$providerStop, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
                     ], $runId, $tools);
                     $recorded = true;
                     $finish = $response->finishReason;
+                    $providerStop = RunOutcome::providerStopReason($response->raw);
                     $steps++;
                     foreach ($messages as $message) {
                         if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
@@ -1709,7 +1770,7 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId), $blank));
         } catch (Throwable $failure) {
             $this->failRunOn($session, $runId, $run, $failure);
 
@@ -1726,9 +1787,14 @@ final readonly class AgentRuntime
                     $session->failRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
                 } else {
-                    $session->completeRun($runId, $finish->value);
-                    $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
-                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                    // A blank end_turn its continuations did not recover (G-391.3).
+                    $empty = $blank?->empty() ?? false;
+                    $session->completeRun($runId, RunOutcome::legacyFinish($finish, $empty));
+                    $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, RunOutcome::legacyFinish($finish, $empty),
+                        $steps, $awaitingApproval, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent(),
+                        outcome: RunOutcome::outcome($finish, $awaitingApproval, $empty),
+                        stopReason: RunOutcome::stopReason($finish, $awaitingApproval, $empty),
+                        providerStopReason: $providerStop, blankContinuations: $blank?->used() ?? 0));
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
@@ -2365,9 +2431,41 @@ final readonly class AgentRuntime
     }
 
     /** The run ended: forget what its reading kept. */
+    /**
+     * This run's blank end_turn state (G-391.3): the mode's limit, lowered
+     * (never raised) by what the session asked for, and the mode's text. A
+     * run asking for more than its mode allows is refused here, before
+     * anything is sent or recorded.
+     *
+     * @throws \InvalidArgumentException when the session asks for more than the mode allows
+     */
+    private function blankTurnsFor(Session $session, AgentMode $mode, string $runId, RunContext $run): BlankTurns
+    {
+        $limit = BlankTurns::limitFor($mode->blankContinuations, $session->blankContinuations());
+        $blank = new BlankTurns($limit, $mode->continuationText, function (int $attempt, int $max) use ($session, $runId, $run): void {
+            event(new RunContinued($session->key(), $runId, BlankTurns::REASON, $attempt, $max,
+                $run->parentRunId, $run->rootRunId(), $session->agent()));
+        });
+        $this->blankTurns[$runId] = $blank;
+
+        return $blank;
+    }
+
+    /**
+     * An empty run's response reads `other`, never `stop` (G-391.3): a host
+     * testing the legacy finish reason for a clean stop does not take a
+     * blank answer for success.
+     */
+    private static function emptyText(TextResponse $response): TextResponse
+    {
+        return new TextResponse($response->steps, $response->text, FinishReason::Other, $response->toolCalls,
+            $response->toolResults, $response->usage, $response->meta, $response->messages, $response->additionalContent,
+            $response->raw);
+    }
+
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->blankTurns[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
     }
@@ -2459,7 +2557,7 @@ final readonly class AgentRuntime
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $journal = $this->journalAnswered($runId, $messages);
         $removed = array_column($journal, 'id');
-        $context = ['answers' => $this->answering[$runId] ?? null, 'journal' => $removed];
+        $context = ['answers' => $this->answering[$runId] ?? null, 'journal' => $removed, 'marks' => $this->blankTurns[$runId] ?? null];
         self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         // The journal rows this write removed: their results are durable now.
         $this->journal[$runId] = array_values(array_filter($this->journal[$runId] ?? [],

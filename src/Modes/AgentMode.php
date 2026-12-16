@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Modes;
 
 use Prism\Harness\Subagents\Subagent;
+use Prism\Harness\Support\BlankTurns;
 
 final readonly class AgentMode
 {
@@ -32,6 +33,13 @@ final readonly class AgentMode
         public array $agents = [],
         /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
         public bool $plans = false,
+        /**
+         * How many times a run in this mode asks again after a blank end_turn
+         * (G-391.3): 0 (off) to BlankTurns::MAX. A run may lower it, never raise it.
+         */
+        public int $blankContinuations = BlankTurns::DEFAULT_LIMIT,
+        /** The continuation's text: a constant from config, never built from a turn. */
+        public string $continuationText = BlankTurns::DEFAULT_TEXT,
     ) {}
 
     /**
