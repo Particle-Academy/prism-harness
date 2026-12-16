@@ -133,6 +133,15 @@ final class RunHooks
         return $runId === null ? 0 : (self::$hooks[$runId]['started'] ?? 0);
     }
 
+    /**
+     * Whether run `$runId` is inside a model step right now (G-391.6 A):
+     * only an ungated call core runs inside one may go pending.
+     */
+    public static function generatingRun(string $runId): bool
+    {
+        return (self::$hooks[$runId]['generating'] ?? 0) > 0;
+    }
+
     /** Whether `$run` is a run the runtime attached hooks to (G-391.6). */
     public static function runIdOf(RunContext $run): ?string
     {

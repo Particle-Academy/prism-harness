@@ -14,6 +14,7 @@ use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunStepped;
@@ -37,12 +38,14 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolOutput;
 
 /**
  * One participant's live runtime, reconstructed per request.
@@ -831,6 +834,90 @@ class Session
         }
 
         return $this->runtime->send($this, $prompt, $toolNames, $context, $additionalContent);
+    }
+
+    /**
+     * Complete a tool that outlasted its turn (G-391.6 A), with the
+     * capability its `start` was handed and the job's output.
+     *
+     * `unknown` for a malformed, forged, guessed or another session's
+     * capability; `already_done` for one used before; `expired` when the
+     * call's deadline had passed (its result is then the deadline error);
+     * `ok` otherwise. Once every pending call of the step is settled the step
+     * is recorded and the turn resumes as a new run (an empty-prompt send);
+     * a resume that fails is reported, its own events say how it ended, and
+     * the result stays recorded. Waits for the session lock as a send does:
+     * a completion that arrives while the run is still in its step may meet
+     * `SessionLocked`, and is then sent again.
+     */
+    public function completeTool(string $capability, ToolOutput|string $output): CompleteOutcome
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime) {
+            throw new \LogicException('This Harness session has no agent runtime.');
+        }
+
+        return $this->runtime->completeTool($this, $capability, $output);
+    }
+
+    /**
+     * Settle every pending call whose deadline has passed with the deadline
+     * error (G-391.6 A), and resume the turn once none is left. How many it
+     * settled.
+     */
+    public function expirePendingTools(): int
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime) {
+            throw new \LogicException('This Harness session has no agent runtime.');
+        }
+
+        return $this->runtime->expirePendingTools($this);
+    }
+
+    /**
+     * The calls this session's turn is waiting on (G-391.6 A). Never a
+     * capability and never its hash.
+     *
+     * @return list<array{toolCallId: ?string, toolName: string, deadlineAt: int, handle: ?string, status: string}>
+     */
+    public function pendingTools(): array
+    {
+        return PendingTools::view($this->pendingToolRecord());
+    }
+
+    /**
+     * The durable pending-tool record (G-391.6 A), or null.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>|null
+     */
+    public function pendingToolRecord(): ?array
+    {
+        $record = $this->durable->get($this->pendingToolsKey());
+
+        return is_array($record) && $record !== [] ? $record : null;
+    }
+
+    /**
+     * @internal
+     *
+     * @param  array<string, mixed>|null  $record
+     */
+    public function putPendingToolRecord(?array $record): void
+    {
+        $this->assertWritableResolution();
+        if ($record === null) {
+            $this->durable->forget($this->pendingToolsKey());
+        } else {
+            $this->durable->put($this->pendingToolsKey(), $record);
+        }
+    }
+
+    private function pendingToolsKey(): string
+    {
+        return $this->key().':pending-tools';
     }
 
     /**
@@ -1719,6 +1806,17 @@ class Session
             'finish_reason' => $finishReason,
             'tool_calls' => $toolCalls,
         ]);
+    }
+
+    /**
+     * The run parked on tools that outlast its turn (G-391.6 A): status
+     * `awaiting_tool`. Not `running`, so no reaper takes it for a dead run.
+     *
+     * @param  list<string>  $toolCalls
+     */
+    public function awaitTool(string $id, array $toolCalls = []): self
+    {
+        return $this->finishRun($id, 'awaiting_tool', ['finish_reason' => 'tool-calls', 'tool_calls' => $toolCalls]);
     }
 
     public function failRun(string $id, string $failure): self

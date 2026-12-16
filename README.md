@@ -742,6 +742,110 @@ implemented.
 `SummarisingCompaction` and `VoiceExchange` take a provider name as well as the `Provider`
 enum, so a custom provider works there too.
 
+## Provider fallback
+
+A mode can name other bindings to try when its own provider is unavailable. Nothing falls back
+unless the mode lists it:
+
+```php
+'modes' => [
+    'chat' => [
+        'provider' => 'anthropic', 'model' => 'claude-sonnet-5-5',
+        'fallback' => [
+            ['provider' => 'openai', 'model' => 'gpt-5.2'],
+            ['provider' => 'mistral', 'model' => 'mistral-large-latest', 'account' => 'eu'],
+        ],
+    ],
+],
+```
+
+- **Only the list.** A run never goes to a provider or model the mode did not name. A run
+  context can narrow the list with `RunContext::withFallback([...])`. It cannot widen it: a
+  binding that is not in the mode's list is dropped. Entries are checked exactly: up to 8, no
+  duplicates, the keys `provider`, `model` and optional `account` only, each matching
+  `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`. A trailing space, a zero-width character or an extra
+  key fails the mode when it loads.
+- **Availability only.** A step falls back on 429, 529, 5xx or a connection failure. It does
+  not fall back on a refusal, any other 4xx, a stopped run, a lost lock, or a deadline or
+  transport timeout. The per-step stream deadline (`step_deadline_exceeded`) ends the step, as
+  it does without a list.
+- **Before anything ran.** A step falls back only when none of its tool calls has started and
+  the run was not cancelled. A stream falls back only before its first event reached you. A
+  call that already ran is never sent again.
+- **One budget.** Every attempt is reserved and settled on the run's own ledger and counts as a
+  step. `agent.step_retries` (default 2) caps the fallbacks per step, and
+  `agent.fallback_backoff_ms` (default 0) waits between them. Every binding in the list needs a
+  `pricing` entry, and so does the primary. A list with an unpriced binding is refused before
+  the first call with `budget_unpriced`.
+- **Own content stays home.** Content only one provider can read back (reasoning items,
+  signatures, provider file ids) is sent only to the binding that produced it. The thread
+  records which binding answered each step (`harness_answered_by`). A step whose history holds
+  provider file ids skips bindings on another provider or account (`RunFallbackSkipped`,
+  `non_portable_content`).
+- **Credentials stay with their provider.** Each binding is resolved with its own provider
+  config. The `account` key labels a rate-limit window and selects nothing else.
+- **Rate-limit windows.** A binding whose last response said it has no requests or tokens left
+  is skipped until its window resets (`limit_exhausted`). The windows are kept per process.
+- **Sticky.** Once a run has fallen back, its later steps stay on that binding.
+
+`RunFellBack {from, to, reason, primaryMayStillBill, cacheLost}` is emitted on every switch. A
+switch always loses the provider's prompt cache, so `cacheLost` is always true.
+
+## Tools that outlast their turn
+
+A tool whose work takes longer than a turn (a report writer, a build, a human sign-off in
+another system) can return a pending result instead of blocking the run:
+
+```php
+use Prism\Harness\Tools\PendingTool;
+
+$tool->using(fn (string $topic): PendingTool => PendingTool::start(
+    function (string $capability) use ($topic): void {
+        WriteReport::dispatch($topic, $capability); // your job keeps the capability
+    },
+    deadlineSeconds: 900,
+    handle: 'report-q3',
+));
+
+// Later, from the job:
+$session->completeTool($capability, $reportText); // CompleteOutcome::Ok
+```
+
+- **The harness calls `start` once, after the pending record is durable.** Start nothing
+  before. If `start` throws, the call is dropped and its result reads `Not run: the tool could
+  not start.` The error's text is never used.
+- **The capability is a bearer secret.** It is `phc_` plus 64 hex characters. It is passed only
+  to `start`, and the store keeps only its SHA-256, compared in constant time. It is never put
+  in an event, a log, the thread or a tool result. It completes one call in one session, once.
+  A wrong, malformed or other-session capability returns `unknown`.
+- **Only inside a model step.** A pending result from an approved call resolved on resume, a
+  flow tool or anything outside a run is refused, and `start` is never called.
+  `deadlineSeconds` must be 1 to 86400. `handle`, if given, is up to 128 characters from
+  `[A-Za-z0-9._:/@+-]`.
+- **The step is held.** The run takes no further model step. The step's other calls run as
+  usual, and the step is recorded once every pending call has settled. The run ends with status
+  `awaiting_tool` and `RunAwaitingTool` (not `RunFinished`), and
+  `AgentResponse::awaitingTool()` lists the calls. In a stream, the pending call's
+  `ToolResultEvent` reads `Pending: this tool is still running; its result will follow when it
+  completes.`
+- **The session waits.** Until every pending call settles, every send, stream, structured turn
+  and decision is refused with `RunNotPermitted` code `awaiting_tool`, before any run row is
+  written. A new message never replaces a running job.
+- **Completion.** `completeTool()` returns `ok`, `unknown`, `already_done` or `expired`. After
+  the deadline the result is `Error: the tool did not complete before its deadline.`. When the
+  last call settles, the held step is recorded under the run that went pending. The turn then
+  resumes as a new run (an empty-prompt send), unless the step also asked for approval, the
+  run was cancelled or it was a subagent run. `expirePendingTools()` settles every call past its
+  deadline, so schedule it. A request that arrives after every deadline has passed settles them
+  first and goes ahead.
+- **Completion takes the session lock.** A job that finishes while its run is still in the
+  model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
+- **Tasks are held too.** Every live claim on the session's task list becomes `held` until the
+  deadline. A held task is not claimed, does not expire on its worker's lease, and cannot be
+  released or extended. Once its calls settle it goes back to its worker with a fresh lease.
+  Past the deadline it reads as that claim again. `held` exists only on the harness's own task
+  list: a host model using `IsAgentTask` that stores `held` is refused.
+
 ## Voice
 
 Press-to-talk: one utterance in, one answer out, against an ordinary session.
@@ -1664,6 +1768,7 @@ per column.
 | `claimed` is written **before** the work begins | So "started and died" is distinguishable from "never started". |
 | An expired claim returns to `todo`, **never** `failed` | A worker dying is not the task failing; conflating them burns a retry that never ran. |
 | `done` and `failed` are terminal | Re-releasing one is an error, not a silent no-op. |
+| `held` waits for a tool that outlasts its turn | The harness holds a live claim until the tool settles; see [Tools that outlast their turn](#tools-that-outlast-their-turn). |
 | Order is **insertion order** | Nothing errors when ordering changes — the agent just does the work in a different sequence. |
 
 ### The agent cannot mark its own task complete

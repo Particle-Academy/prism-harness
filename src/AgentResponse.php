@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness;
 
 use Prism\Harness\Enums\Durability;
+use Prism\Harness\Sessions\Session;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Text\Response;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
@@ -59,7 +60,25 @@ final readonly class AgentResponse
          * {@see self::awaitingApproval()} is true with no pending approvals.
          */
         public bool $decidedAwaitingResume = false,
+        /**
+         * The calls this turn waits on, each a tool that outlasts the turn
+         * (G-391.6 A). Never a hash or a capability.
+         *
+         * @var list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
+         */
+        public array $awaitingTool = [],
     ) {}
+
+    /**
+     * The calls this turn waits on (G-391.6 A): empty unless the run ended
+     * `awaiting_tool`. Each completes through {@see Session::completeTool()}.
+     *
+     * @return list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
+     */
+    public function awaitingTool(): array
+    {
+        return $this->awaitingTool;
+    }
 
     public function text(): string
     {

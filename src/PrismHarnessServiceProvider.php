@@ -38,6 +38,7 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ContextRecallTool;
 use Prism\Harness\Tools\DoMathTool;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolPolicySlot;
 use Prism\Harness\Tools\ToolRegistry;
@@ -118,6 +119,7 @@ class PrismHarnessServiceProvider extends ServiceProvider
         // G-391.6: what this process has read about provider limit windows,
         // and the one place a failed step waits before its next attempt.
         $this->app->singleton(LimitWindows::class, fn (): LimitWindows => new LimitWindows);
+        $this->app->singleton(PendingTools::class, fn (): PendingTools => new PendingTools);
         $this->app->singletonIf(FallbackTimer::class, fn (): FallbackTimer => new SleepingTimer);
 
         $this->app->singleton(ToolPairGuard::class, fn ($app): ToolPairGuard => new ToolPairGuard);

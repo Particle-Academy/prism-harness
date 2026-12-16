@@ -88,7 +88,13 @@ final class CancelGuardedTool extends Tool
         // its result is durable, the thread says it ran, or may have.
         RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
 
-        return $this->inner->handle(...$args);
+        $output = $this->inner->handle(...$args);
+
+        // A tool whose work outlasts the turn (G-391.6 A): recorded, started
+        // and marked here, or refused with a fixed text if it may not.
+        return $output instanceof PendingTool
+            ? app(PendingTools::class)->open($this->runId, $this->name(), $output)
+            : $output;
     }
 
     private static function guardable(Tool $tool): bool

@@ -124,6 +124,21 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
      * closed, never a fallback to the run id. Its own code,
      * `schema_not_migrated`.
      */
+    /**
+     * The session's turn is waiting on a tool that outlasts it (G-391.6 A):
+     * no new message, decision or turn until each pending call completes or
+     * reaches its deadline. Its own code, `awaiting_tool`. Refused before any
+     * run exists.
+     */
+    public static function awaitingTool(): self
+    {
+        $failure = new self('This session may not start a turn (awaiting_tool): its last turn is waiting on a tool that has not completed.');
+        $failure->errorCode = 'awaiting_tool';
+        $failure->reason = 'awaiting_tool';
+
+        return $failure;
+    }
+
     public static function notMigrated(): self
     {
         $failure = new self('This run may not start (schema_not_migrated): the harness_thread_messages.harness_written column is missing. Run the prism-harness migrations.');

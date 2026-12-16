@@ -171,6 +171,48 @@ final class StoreTaskSource implements AgentTaskSource
         });
     }
 
+    /**
+     * Hold every live claim on this list for a tool of run `$run` that
+     * outlasts its turn (G-391.6 A). The number held.
+     *
+     * @internal The harness runtime.
+     */
+    public function holdClaimed(string $run, string $call, int $until): int
+    {
+        return $this->transact(function (array $records) use ($run, $call, $until): array {
+            $held = 0;
+            foreach ($records as $index => $record) {
+                if ($record->state === TaskState::Claimed) {
+                    $records[$index] = $record->heldFor($run, $call, $until);
+                    $held++;
+                }
+            }
+
+            return [$records, $held];
+        });
+    }
+
+    /**
+     * Return the tasks run `$run` held to their workers, each with a fresh
+     * lease. The number returned.
+     *
+     * @internal The harness runtime.
+     */
+    public function releaseHeld(string $run): int
+    {
+        return $this->transact(function (array $records) use ($run): array {
+            $back = 0;
+            foreach ($records as $index => $record) {
+                if ($record->state === TaskState::Held && $record->heldRun === $run && $record->claimedBy !== null) {
+                    $records[$index] = $record->heldBy($record->claimedBy, $this->now() + $this->leaseSeconds);
+                    $back++;
+                }
+            }
+
+            return [$records, $back];
+        });
+    }
+
     #[\Override]
     public function pending(): int
     {
@@ -327,6 +369,13 @@ final class StoreTaskSource implements AgentTaskSource
      */
     private function expire(TaskRecord $record): TaskRecord
     {
+        // A hold that outlived its tool's deadline (G-391.6 A) reads as the
+        // claim it was, with a fresh lease from the hold's end; never as a
+        // task in the queue while that lease runs.
+        if ($record->state === TaskState::Held && $record->claimedBy !== null && $record->heldUntil !== null
+            && $record->heldUntil <= $this->now()) {
+            $record = $record->heldBy($record->claimedBy, $record->heldUntil + $this->leaseSeconds);
+        }
         if ($record->state !== TaskState::Claimed) {
             return $record;
         }

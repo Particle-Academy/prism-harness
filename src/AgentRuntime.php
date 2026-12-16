@@ -11,8 +11,10 @@ use Prism\Harness\Context\MemoryHooks;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
+use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
@@ -63,6 +65,7 @@ use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\InRunRecording;
+use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunSettles;
@@ -70,6 +73,7 @@ use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolPolicySlot;
@@ -89,6 +93,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolOutput;
 use Prism\Prism\ValueObjects\ToolResult;
 use RuntimeException;
 use Throwable;
@@ -283,6 +288,9 @@ final readonly class AgentRuntime
     private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null): AgentResponse
     {
         return $session->fencedLock(function (Session $session) use ($prompt, $toolNames, $context, $attachments, &$runId, $beforeRun, $start): AgentResponse {
+            // A turn waiting on a tool that outlasts it takes nothing new
+            // (G-391.6 A): refused before any decision is written or any run exists.
+            $this->settleOrRefuse($session);
             // Inside the lock and before a run exists: decisions are checked
             // and written here, so a refusal leaves no run behind it.
             if ($beforeRun !== null) {
@@ -865,9 +873,12 @@ final readonly class AgentRuntime
                         $history = $messages;
                     }, $this->starter($session, $runId), $fallback);
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
+            $awaited = $failed ? [] : $this->awaitedBy($session, $runId);
             if ($failed) {
                 $this->settleStart($runId);
                 $session->failRun($runId, $response->finishReason->value);
+            } elseif ($awaited !== []) {
+                $session->awaitTool($runId, $this->toolCallNames($response));
             } else {
                 $session->completeRun($runId, $response->finishReason->value, $this->toolCallNames($response));
             }
@@ -883,12 +894,13 @@ final readonly class AgentRuntime
                 response: $response,
                 parentRunId: $run->parentRunId,
                 rootRunId: $run->rootRunId(),
+                awaitingTool: $awaited,
             );
 
             $cancelled = $this->announceEnd($session, $runId, $run, $failed
                 ? new RunFailed($session->key(), $runId, $response->finishReason->value,
                     $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent())
-                : new RunFinished(
+                : ($awaited !== [] ? $this->awaitingEvent($session, $runId, $run, $awaited) : new RunFinished(
                     sessionKey: $session->key(),
                     runId: $runId,
                     finishReason: $response->finishReason->value,
@@ -901,7 +913,7 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
-                ));
+                )));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
                 throw $failure;
@@ -932,8 +944,9 @@ final readonly class AgentRuntime
 
         // What it lists is what is STILL pending (G-387 round 17): read again
         // after the end events, since a listener or the host may have moved
-        // the conversation past the parked step.
-        if (! $agentResponse->awaitingApproval()) {
+        // the conversation past the parked step. A turn waiting on a tool is
+        // not yet waiting on anyone's approval (G-391.6 A).
+        if ($awaited !== [] || ! $agentResponse->awaitingApproval()) {
             return $agentResponse;
         }
         $still = $session->thread()->pendingApprovalIds();
@@ -1004,6 +1017,7 @@ final readonly class AgentRuntime
     private function sendStructuredLocked(Session $session, string $prompt, Schema $schema, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId): StructuredAgentResponse
     {
         return $session->fencedLock(function (Session $session) use ($prompt, $schema, $toolNames, $context, $attachments, &$runId): StructuredAgentResponse {
+            $this->settleOrRefuse($session);
             $runId = 'run_'.bin2hex(random_bytes(12));
 
             try {
@@ -1165,8 +1179,11 @@ final readonly class AgentRuntime
             }
 
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
+            $awaited = $failed ? [] : $this->awaitedBy($session, $runId);
             if ($failed) {
                 $session->failRun($runId, $response->finishReason->value);
+            } elseif ($awaited !== []) {
+                $session->awaitTool($runId, $this->structuredToolCallNames($response));
             } else {
                 $session->completeRun($runId, $response->finishReason->value, $this->structuredToolCallNames($response));
             }
@@ -1178,7 +1195,7 @@ final readonly class AgentRuntime
             $cancelled = $this->announceEnd($session, $runId, $run, $failed
                 ? new RunFailed($session->key(), $runId, $response->finishReason->value,
                     $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent())
-                : new RunFinished(
+                : ($awaited !== [] ? $this->awaitingEvent($session, $runId, $run, $awaited) : new RunFinished(
                     sessionKey: $session->key(),
                     runId: $runId,
                     finishReason: $response->finishReason->value,
@@ -1189,7 +1206,7 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
-                ));
+                )));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
                 throw $failure;
@@ -1204,6 +1221,7 @@ final readonly class AgentRuntime
         }
 
         // Read again after the end events (round 17), as for send().
+        $parked = $parked && $awaited === [];
         $still = $parked ? $session->thread()->pendingApprovalIds() : null;
         // Nothing it asked for is still undecided: its step was replaced, or
         // (still paused) every approval was decided meanwhile (decision 8).
@@ -1218,6 +1236,7 @@ final readonly class AgentRuntime
             stillPending: $still,
             stoppedBecause: $still !== null && $settled && ! $paused ? self::stoppedBecause($still) : null,
             decidedAwaitingResume: $settled && $paused,
+            awaitingTool: $awaited,
         );
     }
 
@@ -1350,6 +1369,7 @@ final readonly class AgentRuntime
         // called. A held session refuses here, having changed nothing.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
         try {
+            $this->settleOrRefuse($session);
             // Iterated rather than delegated with `yield from`, so an abandoned
             // stream destroys the run (closing it out under the fence) BEFORE
             // the lock is released.
@@ -1447,6 +1467,7 @@ final readonly class AgentRuntime
         // nothing else happens.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
         try {
+            $this->settleOrRefuse($session);
             // Iterated rather than delegated with `yield from`: when the
             // consumer abandons the stream, the loop's iterator is freed before
             // this `finally` runs, so the run is closed out — its state written
@@ -1609,6 +1630,10 @@ final readonly class AgentRuntime
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
                     $session->failRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                } elseif (($awaited = $this->awaitedBy($session, $runId)) !== []) {
+                    // Waiting on a tool that outlasts the turn (G-391.6 A): not finished.
+                    $session->awaitTool($runId);
+                    $this->announceEnd($session, $runId, $run, $this->awaitingEvent($session, $runId, $run, $awaited));
                 } else {
                     $session->completeRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
@@ -1739,6 +1764,10 @@ final readonly class AgentRuntime
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
                     $session->failRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                } elseif (($awaited = $this->awaitedBy($session, $runId)) !== []) {
+                    // Waiting on a tool that outlasts the turn (G-391.6 A): not finished.
+                    $session->awaitTool($runId);
+                    $this->announceEnd($session, $runId, $run, $this->awaitingEvent($session, $runId, $run, $awaited));
                 } else {
                     $session->completeRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
@@ -2407,6 +2436,8 @@ final readonly class AgentRuntime
         $this->answering[$runId] = $thread->pausedStepPosition();
         $readAt = $thread->lastPosition();
         $this->detachHooks($runId);
+        // A tool of this run may go pending (G-391.6 A) only while it reads.
+        app(PendingTools::class)->attach($runId, $session);
         $this->hooksOff[$runId] = RunHooks::attach($run, $runId,
             function (string $tool, array $arguments) use ($session, $runId): void {
                 // Resolved BEFORE the window: only the record call runs in it.
@@ -2432,6 +2463,8 @@ final readonly class AgentRuntime
         unset($this->answering[$runId], $this->journal[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
+        app(PendingTools::class)->detach($runId);
+        PendingTools::forgetRun($runId);
     }
 
     /**
@@ -2505,6 +2538,13 @@ final readonly class AgentRuntime
                 throw RunNotPermitted::parkedElsewhere();
             }
         }
+        // A step with a call that went pending (G-391.6 A) is HELD, not
+        // written: it is recorded, with its results, once every pending call
+        // has settled. What came before it is recorded now.
+        $messages = $this->holdPendingStep($session, $runId, $messages, $tools);
+        if ($messages === []) {
+            return;
+        }
         $ended = array_values(array_filter($messages, fn (Message $message): bool => $message instanceof ToolResultMessage && isset($this->endedByStart[$message])));
         // Recorded as the run's own rows (DECISION B): a row this run writes
         // supersedes a step only when it would from outside, or has tool calls.
@@ -2545,6 +2585,324 @@ final readonly class AgentRuntime
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
         if ($halted) {
             throw RunNotPermitted::parkedElsewhere();
+        }
+    }
+
+    /**
+     * Hold the run's last step when a call of it went pending (G-391.6 A):
+     * the step, with the results its other calls gave, goes into the
+     * session's pending record instead of the thread, and is recorded once
+     * every pending call has settled. What came before it is returned, to
+     * be recorded now. Every live claim on the session's task list is held
+     * for the same deadline.
+     *
+     * @param  list<Message>  $messages
+     * @param  list<Tool>  $tools
+     * @return list<Message>
+     */
+    private function holdPendingStep(Session $session, string $runId, array $messages, array $tools): array
+    {
+        $record = $session->pendingToolRecord();
+        if ($record === null || ($record['run_id'] ?? null) !== $runId) {
+            return $messages;
+        }
+        $at = null;
+        foreach ($messages as $index => $message) {
+            if ($message instanceof AssistantMessage) {
+                $at = $index;
+            }
+        }
+        if ($at === null) {
+            return $messages;
+        }
+        $marked = [];
+        foreach (array_slice($messages, $at + 1) as $message) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
+            }
+            foreach ($message->toolResults as $result) {
+                $nonce = PendingTools::markOf($result->result, $runId);
+                if ($nonce !== null) {
+                    $marked[$nonce] = $result->toolCallId;
+                }
+            }
+        }
+        if ($marked === []) {
+            return $messages;
+        }
+        $step = array_slice($messages, $at);
+        // The journal rows of every call the step ran, the pending ones too:
+        // removed when the held step is recorded, so each stays journaled
+        // until its result is durable.
+        $journal = array_column($this->journalAnswered($runId, $step), 'id');
+        $this->journal[$runId] = array_values(array_filter($this->journal[$runId] ?? [],
+            static fn (array $entry): bool => ! in_array($entry['id'], $journal, true)));
+        $calls = [];
+        $first = null;
+        $until = null;
+        foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
+            if (! is_array($call) || ! is_string($call['id'] ?? null) || ! isset($marked[$call['id']])) {
+                // A call that never reached the step started nothing the
+                // model will be told about: its capability finds nothing.
+                continue;
+            }
+            $call['tool_call_id'] = $marked[$call['id']];
+            $call['status'] = 'pending';
+            $calls[] = $call;
+            $first ??= $marked[$call['id']];
+            $deadline = is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0;
+            $until = $until === null ? $deadline : min($until, $deadline);
+        }
+        $record['calls'] = $calls;
+        $record['held'] = array_map(static fn (Message $message): array => [
+            'type' => MessageMapper::typeOf($message), 'payload' => MessageMapper::toArray($message),
+        ], $step);
+        $record['journal'] = $journal;
+        $record['tool_names'] = array_map(static fn (Tool $tool): string => $tool->name(), $tools);
+        $session->putPendingToolRecord($record);
+        if ($first !== null) {
+            $session->tasks()->holdClaimed($runId, $first, (int) $until);
+        }
+
+        return array_slice($messages, 0, $at);
+    }
+
+    /**
+     * The calls run `$runId` waits on (G-391.6 A): never a hash or a capability.
+     *
+     * @return list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
+     */
+    private function awaitedBy(Session $session, string $runId): array
+    {
+        $record = $session->pendingToolRecord();
+        if ($record === null || ($record['run_id'] ?? null) !== $runId) {
+            return [];
+        }
+        $awaited = [];
+        foreach (PendingTools::view($record) as $call) {
+            if ($call['status'] === 'pending' && $call['toolCallId'] !== null) {
+                $awaited[] = ['toolCallId' => $call['toolCallId'], 'toolName' => $call['toolName'],
+                    'deadlineAt' => $call['deadlineAt'], 'handle' => $call['handle']];
+            }
+        }
+
+        return $awaited;
+    }
+
+    /** @param list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}> $awaited */
+    private function awaitingEvent(Session $session, string $runId, RunContext $run, array $awaited): RunAwaitingTool
+    {
+        return new RunAwaitingTool($session->key(), $runId, array_column($awaited, 'toolCallId'),
+            min(array_column($awaited, 'deadlineAt')), $run->parentRunId, $run->rootRunId(), $session->agent());
+    }
+
+    /**
+     * Under the session lock, before anything is written (G-391.6 A): calls
+     * past their deadline settle as expired; a call still pending refuses the
+     * request with `awaiting_tool`. A record left by a run that never held a
+     * step (it died before) is dropped: no run holds the lock, so none is
+     * starting one.
+     */
+    private function settleOrRefuse(Session $session): void
+    {
+        $record = $session->pendingToolRecord();
+        if ($record === null) {
+            return;
+        }
+        if (($record['held'] ?? []) === []) {
+            $session->putPendingToolRecord(null);
+
+            return;
+        }
+        [$record] = $this->expireCalls($record);
+        if (! self::allSettled($record)) {
+            $session->putPendingToolRecord($record);
+
+            throw RunNotPermitted::awaitingTool();
+        }
+        // Settled here, by the request that found it so: it continues the
+        // conversation itself, so nothing resumes on its own.
+        $this->settleHeld($session, $record);
+    }
+
+    /**
+     * Complete a pending call with the capability its tool was given
+     * (G-391.6 A). See {@see Session::completeTool()}.
+     */
+    public function completeTool(Session $session, string $capability, ToolOutput|string $output): CompleteOutcome
+    {
+        // Shape first, before any read: anything else is unknown.
+        if (! PendingTools::wellFormed($capability)) {
+            return CompleteOutcome::Unknown;
+        }
+        $text = $output instanceof ToolOutput ? $output->result : $output;
+        $resume = false;
+        $outcome = $session->fencedLock(function (Session $session) use ($capability, $text, &$resume): CompleteOutcome {
+            $record = $session->pendingToolRecord();
+            if ($record === null || ($record['held'] ?? []) === []) {
+                return CompleteOutcome::Unknown;
+            }
+            $index = PendingTools::callFor($record, $capability);
+            if ($index === null) {
+                return CompleteOutcome::Unknown;
+            }
+            /** @var array<string, mixed> $call */
+            $call = $record['calls'][$index];
+            $status = $call['status'] ?? null;
+            if ($status === 'done' || $status === 'expired') {
+                return CompleteOutcome::AlreadyDone;
+            }
+            if ($status !== 'pending') {
+                return CompleteOutcome::Unknown;
+            }
+            $expired = (is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= app(PendingTools::class)->now();
+            $call['status'] = $expired ? 'expired' : 'done';
+            $call['output'] = $expired ? PendingTools::EXPIRED_TEXT : $text;
+            $record['calls'][$index] = $call;
+            [$record] = $this->expireCalls($record);
+            if (self::allSettled($record)) {
+                $resume = $this->settleHeld($session, $record);
+            } else {
+                $session->putPendingToolRecord($record);
+            }
+
+            return $expired ? CompleteOutcome::Expired : CompleteOutcome::Ok;
+        }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
+        if ($resume) {
+            $this->resumeAfterTools($session);
+        }
+
+        return $outcome;
+    }
+
+    /**
+     * Settle every pending call past its deadline as expired (G-391.6 A).
+     * The number settled; the turn resumes when that settles the last one.
+     */
+    public function expirePendingTools(Session $session): int
+    {
+        $resume = false;
+        $count = $session->fencedLock(function (Session $session) use (&$resume): int {
+            $record = $session->pendingToolRecord();
+            if ($record === null || ($record['held'] ?? []) === []) {
+                return 0;
+            }
+            [$record, $expired] = $this->expireCalls($record);
+            if ($expired === 0) {
+                return 0;
+            }
+            if (self::allSettled($record)) {
+                $resume = $this->settleHeld($session, $record);
+            } else {
+                $session->putPendingToolRecord($record);
+            }
+
+            return $expired;
+        }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
+        if ($resume) {
+            $this->resumeAfterTools($session);
+        }
+
+        return $count;
+    }
+
+    /**
+     * @param  array<string, mixed>  $record
+     * @return array{0: array<string, mixed>, 1: int}
+     */
+    private function expireCalls(array $record): array
+    {
+        $now = app(PendingTools::class)->now();
+        $expired = 0;
+        $calls = is_array($record['calls'] ?? null) ? $record['calls'] : [];
+        foreach ($calls as $index => $call) {
+            if (is_array($call) && ($call['status'] ?? null) === 'pending'
+                && (is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= $now) {
+                $call['status'] = 'expired';
+                $call['output'] = PendingTools::EXPIRED_TEXT;
+                $calls[$index] = $call;
+                $expired++;
+            }
+        }
+        $record['calls'] = $calls;
+
+        return [$record, $expired];
+    }
+
+    /** @param array<string, mixed> $record */
+    private static function allSettled(array $record): bool
+    {
+        foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
+            if (! is_array($call) || ! in_array($call['status'] ?? null, ['done', 'expired'], true)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Record the held step with each pending call's settled result,
+     * attributed to the run that went pending; return the held tasks to
+     * their workers; remove the record. Whether the turn should resume on
+     * its own: not when the step also asked for approval (the session now
+     * waits on that, as usual), nor when the run was cancelled, nor for a
+     * child run (its parent decides).
+     *
+     * @param  array<string, mixed>  $record
+     */
+    private function settleHeld(Session $session, array $record): bool
+    {
+        $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
+        $outputs = [];
+        foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
+            if (is_array($call) && is_string($call['id'] ?? null)) {
+                $outputs[PendingTools::MARKER.$call['id']] = is_string($call['output'] ?? null) ? $call['output'] : PendingTools::EXPIRED_TEXT;
+            }
+        }
+        $messages = [];
+        $approvals = false;
+        foreach (is_array($record['held'] ?? null) ? $record['held'] : [] as $row) {
+            if (! is_array($row) || ! is_string($row['type'] ?? null) || ! is_array($row['payload'] ?? null)) {
+                continue;
+            }
+            /** @var array<string, mixed> $payload */
+            $payload = $row['payload'];
+            $message = MessageMapper::fromArray($row['type'], $payload);
+            if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
+                $approvals = true;
+            }
+            if ($message instanceof ToolResultMessage) {
+                $message = new ToolResultMessage(array_map(static fn (ToolResult $result): ToolResult => is_string($result->result) && isset($outputs[$result->result])
+                    ? new ToolResult($result->toolCallId, $result->toolName, $result->args, $outputs[$result->result], $result->toolCallResultId)
+                    : $result, $message->toolResults), $message->toolApprovalResponses);
+            }
+            $messages[] = $message;
+        }
+        $names = array_values(array_filter(is_array($record['tool_names'] ?? null) ? $record['tool_names'] : [], 'is_string'));
+        $journal = array_values(array_filter(is_array($record['journal'] ?? null) ? $record['journal'] : [], 'is_int'));
+        $thread = $session->thread();
+        if ($messages !== []) {
+            self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names), ['answers' => null, 'journal' => $journal]);
+        }
+        $session->tasks()->releaseHeld($runId);
+        $session->putPendingToolRecord(null);
+        app(MemoryHooks::class)->recorded($session, $runId, $messages);
+        $run = $session->run();
+
+        return ! $approvals && ($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool'
+            && ($run['parent_run_id'] ?? null) === null;
+    }
+
+    /** The turn continues as a new run, outside the completion's lock. */
+    private function resumeAfterTools(Session $session): void
+    {
+        try {
+            $session->send('');
+        } catch (Throwable $failure) {
+            // The completion is durable either way; the run's own events
+            // say how the resume ended. Only the class is reported.
+            report(new RuntimeException('A turn could not resume after its tools completed: '.ClassLabel::of($failure).'.'));
         }
     }
 

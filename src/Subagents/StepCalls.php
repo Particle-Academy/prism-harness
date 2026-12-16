@@ -12,6 +12,7 @@ use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Streaming\Events\ErrorEvent;
@@ -289,7 +290,7 @@ final readonly class StepCalls
                                     $approvals[] = $event->approvalRequest();
                                 }
                                 $yielded = true;
-                                yield $event;
+                                yield PendingTools::shown($event);
                             }
                         } finally {
                             $generating();
@@ -399,6 +400,11 @@ final readonly class StepCalls
         // by id (G-387 round 13): a same-id sibling that ran does not answer
         // an approval-required or client-executed call, which waits for its owner.
         if (! CallPairing::allAnswered($calls, $results)) {
+            return false;
+        }
+        // A call that went pending (G-391.6 A) holds the step: the loop takes
+        // no further model step until it completes.
+        if (PendingTools::anyMarked($results)) {
             return false;
         }
 
