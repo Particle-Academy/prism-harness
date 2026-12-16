@@ -18,6 +18,8 @@ use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\CacheStability;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
@@ -304,19 +306,37 @@ it('never puts a sensitive mode\'s context before a cache mark, even context a h
         ->and($body)->not->toHaveKey('cache_control');
 });
 
-it('refuses a sensitive run whose context would sit before a host cache mark, before anything is sent', function (array $options): void {
+/** Nothing of a refused run was written: no thread row, no run, no run history. */
+function cachingNothingRecorded(Participant $participant): void
+{
+    // Read back through a new session object, never the one that was refused.
+    $session = app(PrismHarness::class)->for($participant)->session('chat');
+    $state = $session->state();
+    expect(iterator_to_array($session->thread()->messages(), false))->toBe([])
+        ->and($state['run'] ?? null)->toBeNull()
+        ->and($state['run_history'] ?? [])->toBe([]);
+}
+
+it('refuses a sensitive run whose context would sit before a host cache mark, before anything is sent or recorded', function (string $entry, array $options): void {
     cachingSetUp('anthropic', 'claude-sonnet-5-5', ['sensitive' => true, 'provider_options' => $options]);
     app(MemoryHooks::class)->provide(cachingContext(fn (): string => '<memory>Ada, diagnosis</memory>'));
     Http::fakeSequence()->push(cachingFixture('anthropic'));
+    $ada = Participant::create(['name' => 'Ada']);
+    $session = app(PrismHarness::class)->for($ada)->session('chat');
 
     try {
-        app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat')->send('Hello');
+        match ($entry) {
+            'send' => $session->send('Hello'),
+            'structured' => $session->sendStructured('Hello', new ObjectSchema('answer', 'The answer.', [new StringSchema('text', 'Text.')], ['text'])),
+            'stream' => iterator_to_array($session->stream('Hello'), false),
+        };
         $this->fail('A sensitive context before a host mark was sent.');
     } catch (CachePolicyWidened $refused) {
         expect($refused->code())->toBe('cache_policy_widened');
     }
     expect(Http::recorded())->toHaveCount(0);
-})->with([
+    cachingNothingRecorded($ada);
+})->with(['send', 'structured', 'stream'])->with([
     'automatic' => [['cache_control' => ['type' => 'ephemeral']]],
     'tool results' => [['tool_result_cache_type' => 'ephemeral']],
 ]);
@@ -342,9 +362,11 @@ it('lets a run narrow the mode\'s policy and refuses one that widens it', functi
     app(PrismHarness::class)->for($ada)->cache(new CachePolicy('off', 'off', 'off'))->session('chat')->send('Hello');
     expect(cachingMarks(cachingBodies()[0]))->toBe([]);
 
-    $wider = app(PrismHarness::class)->for($ada->fresh())->cache(new CachePolicy('1h', 'on', 'auto'))->session('chat');
+    $bob = Participant::create(['name' => 'Bob']);
+    $wider = app(PrismHarness::class)->for($bob)->cache(new CachePolicy('1h', 'on', 'auto'))->session('chat');
     expect(fn () => $wider->send('Again'))->toThrow(CachePolicyWidened::class);
     expect(Http::recorded())->toHaveCount(1);
+    cachingNothingRecorded($bob);
 });
 
 it('puts everything back in one unmarked system prompt for a mode that opts back', function (): void {
