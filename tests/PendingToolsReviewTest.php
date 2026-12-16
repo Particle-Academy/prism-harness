@@ -9,6 +9,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Enums\TaskState;
+use Prism\Harness\Events\HeldToolsCancelled;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
@@ -462,8 +463,12 @@ it('tells the model a cancelled call that never started was not run, and starts 
 function cancelEvents(): ArrayObject
 {
     $seen = new ArrayObject;
-    Event::listen([RunCancelRequested::class, RunCancelled::class], function (object $event) use ($seen): void {
-        $seen[] = $event instanceof RunCancelRequested ? 'requested:'.$event->state : 'cancelled';
+    Event::listen([RunCancelRequested::class, RunCancelled::class, HeldToolsCancelled::class], function (object $event) use ($seen): void {
+        $seen[] = match (true) {
+            $event instanceof RunCancelRequested => 'requested:'.$event->state,
+            $event instanceof HeldToolsCancelled => 'held-cancelled:'.implode(',', $event->toolCallIds),
+            default => 'cancelled',
+        };
     });
 
     return $seen;
@@ -526,8 +531,11 @@ it('writes no record and holds no claim when a mark is found outside the held st
         ->and($tasks->find($task->id)?->state)->toBe(TaskState::Claimed);
 });
 
-// R3-F3: an ended run holding a step: its own reason, and the pair closes.
-it('cancels an ended run that holds a step with ended_holding, then RunCancelled', function (string $ended): void {
+// R3-F3 (ruling): an ended run holding a step. What is cancelled is the held
+// tool, not the run: it keeps the status it ended with (its answer may have
+// reached the person; billing reads it), and the pair closes with
+// HeldToolsCancelled, never RunCancelled (G-285: that replaces a run's end).
+it('cancels the held tools of an ended run, which keeps its status', function (string $ended): void {
     pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
@@ -537,10 +545,12 @@ it('cancels an ended run that holds a step with ended_holding, then RunCancelled
 
     expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
 
-    expect($seen->getArrayCopy())->toBe(['requested:ended_holding', 'cancelled'])
-        // The pair closed: the run now reads cancelled, as RunCancelled says.
-        ->and($session->run()['status'])->toBe('cancelled')
+    expect($seen->getArrayCopy())->toBe(['requested:ended_holding', 'held-cancelled:fc_w'])
+        ->and($session->run()['status'])->toBe($ended)
+        ->and($session->run()['held_cancelled'] ?? null)->toBeTrue()
+        ->and($session->cancelRequestedFor($runId))->toBeFalse()
         ->and($session->pendingTools())->toBe([])
+        ->and($session->cancel($runId))->toBe(CancelOutcome::NotRunning)
         ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
         ->and(pwire()->models())->toBe(['gpt-a']);
 })->with(['failed', 'completed']);
