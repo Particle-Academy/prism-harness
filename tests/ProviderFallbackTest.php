@@ -1,0 +1,329 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Event;
+use Prism\Harness\Events\RunFallbackSkipped;
+use Prism\Harness\Events\RunFellBack;
+use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Fallback\AvailabilityFailure;
+use Prism\Harness\Fallback\FallbackBinding;
+use Prism\Harness\Fallback\FallbackTimer;
+use Prism\Harness\Fallback\LimitWindows;
+use Prism\Harness\Fallback\PortableHistory;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Subagents\RunContext;
+use Prism\Prism\Exceptions\PrismException;
+use Prism\Prism\Exceptions\PrismProviderOverloadedException;
+use Prism\Prism\Exceptions\PrismRateLimitedException;
+use Prism\Prism\Exceptions\PrismRefusalException;
+use Prism\Prism\Schema\BooleanSchema;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Streaming\Events\TextDeltaEvent;
+use Prism\Prism\ValueObjects\Media\Document;
+use Prism\Prism\ValueObjects\ProviderRateLimit;
+use Tests\Fixtures\CostObserver;
+
+require_once __DIR__.'/Support/FallbackFixtures.php';
+
+// G-391.6 B: sequential provider fallback. Every row enters where a host
+// enters (Session::send / sendStructured / stream) and is checked at the
+// HTTP seam, where a provider would see it.
+
+beforeEach(function (): void {
+    app()->instance(FallbackWire::class, new FallbackWire);
+    app()->instance(FallbackTimer::class, new FakeTimer);
+    app(LimitWindows::class)->flush();
+});
+
+function wire(): FallbackWire
+{
+    return app(FallbackWire::class);
+}
+
+it('falls back on a 529 to the listed secondary and settles both calls', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'from the secondary'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    $observer = new CostObserver;
+    $base = fallbackContext(cap: 1.0);
+    $run = new RunContext($base->ledger, $base->budget, pricing: $base->pricing, observer: $observer);
+    Event::fake([RunFellBack::class]);
+
+    $response = $session->send('go', context: $run);
+
+    expect($response->response->text)->toBe('from the secondary')
+        ->and(wire()->models())->toBe(['claude-a', 'gpt-a'])
+        // Both calls reserved and settled on the one ledger: the failed one
+        // at its reservation, the answering one at its reported usage.
+        ->and($observer->reservations)->toHaveCount(2)
+        ->and($observer->settlements)->toHaveCount(2)
+        ->and($observer->settlements[0]->outcome)->toBe('failed')
+        ->and($observer->settlements[1]->outcome)->toBe('completed')
+        ->and($run->ledger->steps())->toBe(2)
+        ->and($run->ledger->reservedCostUsd())->toBe(0.0);
+    Event::assertDispatched(RunFellBack::class, fn (RunFellBack $event): bool => $event->reason === 'overloaded'
+        && $event->from === ['provider' => 'anthropic', 'model' => 'claude-a', 'account' => null]
+        && $event->to === ['provider' => 'openai', 'model' => 'gpt-a', 'account' => null]
+        && $event->primaryMayStillBill === false && $event->cacheLost === true);
+    // The thread records which binding answered the step.
+    $assistant = Thread::query()->firstOrFail()->storedMessages()->where('type', 'assistant')->firstOrFail();
+    expect($assistant->payload['additional_content'][PortableHistory::ANSWERED_BY] ?? null)
+        ->toBe(['provider' => 'openai', 'model' => 'gpt-a', 'account' => null]);
+});
+
+it('never falls back on a refusal or a 4xx', function (int $status, array $body): void {
+    wire()->reply('claude-a', $status, $body)->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    Event::fake([RunFellBack::class]);
+
+    expect(fn () => $session->send('go', context: fallbackContext()))->toThrow(PrismException::class);
+    expect(wire()->models())->toBe(['claude-a']);
+    Event::assertNotDispatched(RunFellBack::class);
+})->with([
+    'invalid request' => [400, ['type' => 'error', 'error' => ['type' => 'invalid_request_error', 'message' => 'bad']]],
+    'permission' => [403, ['type' => 'error', 'error' => ['type' => 'permission_error', 'message' => 'no']]],
+]);
+
+it('classifies only availability failures as fallback triggers', function (): void {
+    expect(AvailabilityFailure::classify(PrismRateLimitedException::make()))->toBe('rate_limited')
+        ->and(AvailabilityFailure::classify(PrismProviderOverloadedException::make('x')))->toBe('overloaded')
+        ->and(AvailabilityFailure::classify(PrismException::providerResponseError('x', 503)))->toBe('server_error')
+        ->and(AvailabilityFailure::classify(PrismException::providerResponseError('x', 400)))->toBeNull()
+        ->and(AvailabilityFailure::classify(new PrismRefusalException('no')))->toBeNull()
+        // A refusal wrapped around a 5xx is still a refusal.
+        ->and(AvailabilityFailure::classify(new RuntimeException('w', 0, new PrismRefusalException('no'))))->toBeNull()
+        ->and(AvailabilityFailure::classify(RunNotPermitted::cancelled()))->toBeNull()
+        ->and(AvailabilityFailure::classify(RunNotPermitted::callBudget('budget_exceeded')))->toBeNull()
+        ->and(AvailabilityFailure::classify(new RuntimeException('plain')))->toBeNull();
+});
+
+it('never calls a provider the host did not list (hostile run narrowing)', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    // The run names a binding the mode does not list, and leaves out the one it does.
+    $context = fallbackContext()->withFallback([['provider' => 'openai', 'model' => 'gpt-c']]);
+
+    expect(fn () => $session->send('go', context: $context))->toThrow(PrismProviderOverloadedException::class);
+    expect(wire()->models())->toBe(['claude-a']);
+});
+
+it('refuses a near-miss binding name rather than normalising it', function (mixed $entry): void {
+    expect(fn () => fallbackContext()->withFallback([$entry]))->toThrow(InvalidArgumentException::class);
+})->with([
+    'trailing space' => [['provider' => 'openai ', 'model' => 'gpt-a']],
+    'zero-width' => [['provider' => "open\u{200B}ai", 'model' => 'gpt-a']],
+    'extra key' => [['provider' => 'openai', 'model' => 'gpt-a', 'api_key' => 'x']],
+    'not a map' => ['openai'],
+]);
+
+it('refuses a malformed mode fallback list at resolution', function (): void {
+    config()->set('prism-harness.agent.modes.chat.fallback', [['provider' => 'openai']]);
+    expect(fn () => app(ModeRegistry::class)->resolve('chat'))->toThrow(InvalidArgumentException::class);
+});
+
+it('ships with no fallback: the shipped chat mode lists none', function (): void {
+    $shipped = require dirname(__DIR__).'/config/prism-harness.php';
+
+    expect($shipped['agent']['modes']['chat']['fallback'])->toBe([])
+        ->and($shipped['agent']['step_retries'])->toBe(2)
+        ->and($shipped['agent']['fallback_backoff_ms'])->toBe(0);
+});
+
+it('refuses an unpriced binding at run start, before any call', function (bool $capped): void {
+    wire()->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-unpriced']]);
+
+    expect(fn () => $session->send('go', context: fallbackContext(cap: $capped ? 1.0 : null)))
+        ->toThrow(RunNotPermitted::class, 'prices');
+    expect(wire()->sent)->toBe([]);
+})->with(['capped' => true, 'uncapped' => false]);
+
+it('skips a binding that would need a provider file re-uploaded', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    Event::fake([RunFallbackSkipped::class, RunFellBack::class]);
+
+    expect(fn () => $session->send('read it', additionalContent: [Document::fromFileId('file_anthropic_1')], context: fallbackContext()))
+        ->toThrow(PrismProviderOverloadedException::class);
+    expect(wire()->models())->toBe(['claude-a']);
+    Event::assertDispatched(RunFallbackSkipped::class, fn (RunFallbackSkipped $event): bool => $event->reason === 'non_portable_content'
+        && $event->binding['provider'] === 'openai');
+    Event::assertNotDispatched(RunFellBack::class);
+});
+
+it('sends each binding only its own key (credential isolation at the seam)', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'ok'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+
+    $session->send('go', context: fallbackContext());
+
+    [$primary, $secondary] = wire()->sent;
+    $flat = fn (array $sent): string => json_encode($sent['headers']).$sent['body'];
+    expect($primary['host'])->toBe('api.anthropic.com')
+        ->and($flat($primary))->toContain('fake-anthropic-key-PRIMARY')
+        ->and($flat($primary))->not->toContain('fake-openai-key-SECONDARY')
+        ->and($secondary['host'])->toBe('api.openai.com')
+        ->and($flat($secondary))->toContain('fake-openai-key-SECONDARY')
+        ->and($flat($secondary))->not->toContain('fake-anthropic-key-PRIMARY');
+});
+
+it('passes over a binding whose tightest known window is empty, and treats an unread window as unknown', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-b', 200, openaiText('gpt-b', 'from b'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [
+        ['provider' => 'openai', 'model' => 'gpt-a', 'account' => 'team-a'],
+        ['provider' => 'openai', 'model' => 'gpt-b', 'account' => 'team-b'],
+    ]);
+    $windows = app(LimitWindows::class);
+    $windows->useClock(fn (): int => 1_000_000);
+    // team-a: one roomy window and one empty one; the tightest decides.
+    $windows->observe(new FallbackBinding('openai', 'gpt-a', 'team-a'), [
+        new ProviderRateLimit('requests', 100, 90, Carbon::createFromTimestamp(1_000_060)),
+        new ProviderRateLimit('tokens', 1000, 0, Carbon::createFromTimestamp(1_000_060)),
+    ]);
+    Event::fake([RunFallbackSkipped::class]);
+
+    expect($windows->state(new FallbackBinding('openai', 'gpt-b', 'team-b')))->toBe(LimitWindows::UNKNOWN)
+        ->and($session->send('go', context: fallbackContext())->response->text)->toBe('from b')
+        ->and(wire()->models())->toBe(['claude-a', 'gpt-b']);
+    Event::assertDispatched(RunFallbackSkipped::class, fn (RunFallbackSkipped $event): bool => $event->reason === 'limit_exhausted'
+        && $event->binding['account'] === 'team-a');
+    // Once the window resets it is unknown again, never still full.
+    $windows->useClock(fn (): int => 1_000_061);
+    expect($windows->state(new FallbackBinding('openai', 'gpt-a', 'team-a')))->toBe(LimitWindows::UNKNOWN);
+    $windows->useClock(null);
+});
+
+it('marks a 429 binding full until its retry-after, then unknown', function (): void {
+    $windows = new LimitWindows(fn (): int => 500);
+    $binding = new FallbackBinding('openai', 'gpt-a');
+    $windows->observe($binding, [], limited: true, retryAfter: 30);
+    expect($windows->state($binding))->toBe(LimitWindows::EXHAUSTED);
+    $windows->useClock(fn (): int => 530);
+    expect($windows->state($binding))->toBe(LimitWindows::UNKNOWN);
+});
+
+it('sends a fallback binding no other model\'s own content, and stores the original', function (): void {
+    wire()->reply('gpt-a', 200, openaiTick('gpt-a'))
+        ->reply('gpt-a', 500, ['error' => ['message' => 'boom', 'type' => 'server_error']])
+        ->reply('gpt-b', 200, openaiText('gpt-b', 'done'))->install();
+    $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']]);
+
+    $session->send('go', context: fallbackContext());
+
+    $bodies = array_column(wire()->sent, 'body');
+    expect(wire()->models())->toBe(['gpt-a', 'gpt-a', 'gpt-b'])
+        ->and(wire()->ran)->toBe(1)
+        // Positive control: the primary's own retry carried its reasoning item.
+        ->and($bodies[1])->toContain('ENC-OWN-gpt-a')
+        // The fallback binding never sees it, but keeps the call and its result.
+        ->and($bodies[2])->not->toContain('ENC-OWN-gpt-a')
+        ->and($bodies[2])->not->toContain('rs_OWN_gpt-a')
+        ->and($bodies[2])->toContain('function_call_output')
+        ->and($bodies[2])->toContain('ticked');
+    // The stored step is the original, its own content intact.
+    $stored = json_encode(Thread::query()->firstOrFail()->storedMessages()->where('type', 'assistant')->get()->pluck('payload'));
+    expect($stored)->toContain('ENC-OWN-gpt-a');
+});
+
+it('never runs a tool twice: a step whose tool ran is not asked again elsewhere', function (): void {
+    // Step 1 runs tick on the primary; step 2 fails over; tick has run once
+    // and its result reaches the fallback binding.
+    wire()->reply('claude-a', 200, anthropicTick())->reply('claude-a', 529, overloaded())
+        ->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+
+    $session->send('go', context: fallbackContext());
+
+    expect(wire()->ran)->toBe(1)
+        ->and(wire()->models())->toBe(['claude-a', 'claude-a', 'gpt-a'])
+        ->and(wire()->sent[2]['body'])->not->toContain('SIG-ANTHROPIC-OWN')
+        ->and(wire()->sent[2]['body'])->toContain('ticked');
+});
+
+it('keeps a parked approval through a fallback', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['tick']);
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiTick('gpt-a'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+
+    $response = $session->send('go', context: fallbackContext());
+
+    expect($response->awaitingApproval())->toBeTrue()
+        ->and($response->pendingApprovals())->toHaveCount(1)
+        ->and(wire()->ran)->toBe(0);
+});
+
+it('counts every attempt against the step budget: a fallback never resets it', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+
+    expect(fn () => $session->send('go', context: fallbackContext(steps: 1)))->toThrow(RunNotPermitted::class);
+    expect(wire()->models())->toBe(['claude-a']);
+});
+
+it('caps a step at one call plus step_retries attempts', function (): void {
+    config()->set('prism-harness.agent.step_retries', 1);
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 529, overloaded())->install();
+    $session = fallbackSession('anthropic', 'claude-a', [
+        ['provider' => 'openai', 'model' => 'gpt-a'], ['provider' => 'openai', 'model' => 'gpt-b'],
+    ]);
+
+    expect(fn () => $session->send('go', context: fallbackContext()))->toThrow(PrismException::class);
+    expect(wire()->models())->toBe(['claude-a', 'gpt-a']);
+});
+
+it('waits through the injected timer between attempts', function (): void {
+    config()->set('prism-harness.agent.fallback_backoff_ms', 250);
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'ok'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+
+    $session->send('go', context: fallbackContext());
+
+    expect(app(FallbackTimer::class)->waits)->toBe([250]);
+});
+
+it('falls back in a stream when nothing reached the host yet', function (bool $capped): void {
+    wire()->reply('claude-a', 529, overloaded())
+        ->reply('gpt-a', 200, implode('', array_map(fn (array $event): string => 'event: '.$event['type']."\ndata: ".json_encode($event)."\n\n", [
+            ['type' => 'response.created', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'created_at' => 1]],
+            ['type' => 'response.output_text.delta', 'item_id' => 'msg_s', 'output_index' => 0, 'content_index' => 0, 'delta' => 'streamed'],
+            ['type' => 'response.completed', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [
+                ['id' => 'msg_s', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => 'streamed', 'annotations' => []]]],
+            ]]],
+        ])), ['Content-Type' => 'text/event-stream'])->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    Event::fake([RunFellBack::class]);
+
+    $text = '';
+    foreach ($session->stream('go', context: fallbackContext(cap: $capped ? 1.0 : null)) as $event) {
+        if ($event instanceof TextDeltaEvent) {
+            $text .= $event->delta;
+        }
+    }
+
+    expect($text)->toBe('streamed')->and(wire()->models())->toBe(['claude-a', 'gpt-a']);
+    Event::assertDispatched(RunFellBack::class, 1);
+})->with(['uncapped' => false, 'capped' => true]);
+
+it('falls back in a structured turn', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', '{"ok":true}'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    $schema = new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']);
+
+    $response = $session->sendStructured('go', $schema, context: fallbackContext());
+
+    expect($response->structured())->toBe(['ok' => true])->and(wire()->models())->toBe(['claude-a', 'gpt-a']);
+});
+
+it('changes nothing for a mode with no fallback list', function (): void {
+    wire()->reply('claude-a', 529, overloaded())->install();
+    $session = fallbackSession('anthropic', 'claude-a', []);
+    Event::fake([RunFellBack::class]);
+
+    expect(fn () => $session->send('go'))->toThrow(PrismProviderOverloadedException::class);
+    expect(wire()->models())->toBe(['claude-a']);
+    $assistant = Thread::query()->first()?->storedMessages()->where('type', 'assistant')->first();
+    expect($assistant)->toBeNull();
+    Event::assertNotDispatched(RunFellBack::class);
+});
