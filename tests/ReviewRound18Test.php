@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Event;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -472,3 +474,36 @@ it('reads the trust column again until it is there: a missing column is never ca
         ThreadMessage::forgetSchema();
     }
 });
+
+// ---------------------------------------------------------------------------
+// F2 / A15 (release blocker): a newer step decided while the turn stopped is
+// never reported "replaced": a resume still has it to act on.
+// ---------------------------------------------------------------------------
+
+it('reports parked elsewhere, never replaced, when a newer step was decided while the turn stopped (F2, A15)', function (string $path, bool $approved): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $wrote = false;
+    Event::listen(RunFinished::class, function () use (&$wrote, $approved): void {
+        if (! $wrote) {
+            $wrote = true;
+            $thread = r18Session()->thread();
+            $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
+                [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
+            $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+        }
+    });
+
+    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
+        : r18Session()->sendStructured('Weather in Paris?', new Prism\Prism\Schema\ObjectSchema('doc', 'A document.', [new Prism\Prism\Schema\BooleanSchema('ok', 'Ok.')], ['ok']));
+    Event::forget(RunFinished::class);
+
+    expect($response->awaitingApproval())->toBeFalse()
+        ->and($response->pendingApprovals())->toBe([])
+        ->and($response->stoppedBecause)->toBe('parked_elsewhere')
+        ->and($this->ran)->toBe([]);
+
+    // The next resume acts on the newer step, as decided.
+    G360::text('Done.');
+    r18Session()->send('');
+    expect($this->ran)->toBe($approved ? ['Rome'] : []);
+})->with(['send', 'sendStructured'])->with(['approved' => true, 'denied' => false]);
