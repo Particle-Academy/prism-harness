@@ -537,17 +537,18 @@ it('takes no further model step over a newer step whose approval was decided mea
         $thread = r18Session()->thread();
         $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
             [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
-        $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+        $thread->record([new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
     };
     G360::text('Outer done.');
 
-    $response = r18Session()->send('Echo outer.');
+    $outcome = r18Try(fn () => r18Session()->send('Echo outer.'));
 
-    // The run stopped before its next model step: the person's decision on
-    // the newer step stands, and the next resume acts on it.
-    expect($this->ran)->toBe(['outer'])
-        ->and(implode("\n", r18Session()->thread()->storedMessages()->pluck('payload')->map(fn ($p) => (string) ($p['content'] ?? ''))->all()))->not->toContain('Outer done.')
-        ->and($response->stoppedBecause)->toBe('parked_elsewhere');
+    // The run stopped before its next model step, RAISING parked_elsewhere
+    // (found during the run; A7): the person's decision on the newer step
+    // stands, and the next resume acts on it.
+    expect($outcome)->toBe('run_not_permitted:parked_elsewhere')
+        ->and($this->ran)->toBe(['outer'])
+        ->and(r18Session()->thread()->storedMessages()->get()->map(fn (ThreadMessage $row): string => (string) ($row->payload['content'] ?? ''))->all())->not->toContain('Outer done.');
     G360::text('Done.');
     r18Session()->send('');
     expect($this->ran)->toBe($approved ? ['outer', 'Rome'] : ['outer']);

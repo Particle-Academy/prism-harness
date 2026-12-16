@@ -1012,8 +1012,9 @@ class Thread extends Model implements ThreadContract
      * Whether a step NEWER than `$position` that the run `$runId` did not
      * write is now the paused step and waits on approval: another run (a
      * tool's own nested send) or the host parked this session after the run
-     * read it (G-387 round 16). The run then takes no further model step: its
-     * answer would replace the step a caller was just told is waiting.
+     * read it (G-387 round 16) and anything of it is unresolved. The run then
+     * takes no further model step: its answer would replace the step a
+     * caller was just told is waiting, or one a person already decided.
      *
      * @internal Read by the runtime before each model step.
      */
@@ -1026,6 +1027,20 @@ class Thread extends Model implements ThreadContract
         $row = $view->rows[$view->paused];
         if ($row['position'] <= $position || (($row['harness'] ?? false) === true && ($row['run_id'] ?? null) === $runId)) {
             return false;
+        }
+
+        // Any approval of it still unresolved stops the run (round 18, A16 /
+        // A18): pending, or DECIDED but not yet acted on (an approved call
+        // awaiting its run, a denial awaiting its record: a request whose
+        // call has no outcome). Its next model step would otherwise replace
+        // the newer step and void a person's decision on it. An open call no
+        // person was asked about does not stop it: the run's next step
+        // replaces it, as for any superseded step (round 15).
+        $step = self::pairedStep($view->step($view->paused), $view->ownedPayloads($view->paused));
+        foreach ($step['requests'] as ['call' => $at]) {
+            if ($at !== null && ! $step['answered'][$at]) {
+                return true;
+            }
         }
 
         return $this->pendingApprovalIds() !== [];
