@@ -48,6 +48,7 @@ use Tests\Support\G360;
 // request leaves the process: G360 refuses stray requests and fakes each one.
 
 const I5_INTERRUPTED = 'Tool call was interrupted, it may have run';
+const I5_REPLACED = 'Tool call was not run because a later step replaced it';
 
 /** Run each task as a child process would: none of the parent's run hooks. */
 final class I5ChildMemoryDriver implements Driver
@@ -342,4 +343,41 @@ it('releases the lock when the callback throws, and rethrows the callback\'s exc
     expect($caught)->toBe($thrown)
         // Released: the next holder acquires at once, with no wait.
         ->and($store->withLock('s:1', fn (): string => 'again', 10, 0))->toBe('again');
+});
+
+// ---------------------------------------------------------------------------
+// Info 3c as first stated (run16 ZU1): a 0.26.x `harness_replaced` mark names
+// EVERY approval of its step, a call that already ran included. That call
+// reads by its decision, never superseded.
+// ---------------------------------------------------------------------------
+
+/** A row as a 0.26.x worker stored it; the migration marks only `harness_replaced` rows as the harness's own. */
+function i5WriteRaw(string $type, array $payload, ?string $runId = null): void
+{
+    $thread = i5Session()->thread();
+    $row = $thread->storedMessages()->make([
+        'position' => (int) $thread->storedMessages()->max('position') + 1, 'type' => $type, 'run_id' => $runId, 'payload' => $payload,
+    ]);
+    $row->forceFill(['harness_written' => array_key_exists('harness_replaced', $payload)])->save();
+}
+
+it('reads an approved call that ran as approved when a 0.26.x replaced mark names it (3c, ZU1)', function (): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris'], ['weather', ['city' => 'Rome'], 'call_rome']]);
+    $pending = i5Session()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $ids = array_map(fn ($p): string => $p->approvalId, $pending);
+    $session = i5Session();
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($ids[0], true)]))->call($session);
+    // 0.26.x ran the approved call, then a user row replaced the step: its
+    // denial row answers Rome only, but its mark names both approvals.
+    i5WriteRaw('tool_result', ['tool_results' => [
+        ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny in Paris', 'tool_call_result_id' => 'call_paris', 'artifacts' => []],
+    ], 'tool_approval_responses' => []]);
+    i5WriteRaw('tool_result', ['tool_results' => [
+        ['tool_call_id' => 'call_rome', 'tool_name' => 'weather', 'args' => ['city' => 'Rome'], 'result' => I5_REPLACED, 'tool_call_result_id' => 'call_rome', 'artifacts' => []],
+    ], 'tool_approval_responses' => [], 'harness_replaced' => ['approval_ids' => $ids]]);
+    i5WriteRaw('user', ['content' => 'Something else.', 'additional_content' => [], 'additional_attributes' => []]);
+
+    expect(i5Session()->approvalStatus($ids[0]))->toBe('approved')
+        ->and(i5Session()->approvalStatus($ids[1]))->toBe('superseded')
+        ->and($this->ran)->toBe([]);
 });
