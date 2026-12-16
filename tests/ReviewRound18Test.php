@@ -835,3 +835,31 @@ it('trusts at the column only the exact shapes a released version wrote (securit
     }
     expect($trusted)->toBe(['started', 'replaced']);
 });
+
+it('untrusts at migration a trusted row that carries any mark beside a released one, and keeps the runtime started row (security review, R1)', function (): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $thread = r18Session()->thread();
+    $run = (string) $thread->storedMessages()->where('type', 'assistant')->value('run_id');
+    $raw = function (array $payload, ?string $runId) use ($thread): int {
+        $position = (int) DB::table('harness_thread_messages')->where('thread_id', $thread->getKey())->max('position') + 1;
+
+        // As an unreleased build of the trust-column migration left it: trusted.
+        return (int) DB::table('harness_thread_messages')->insertGetId(['thread_id' => $thread->getKey(), 'position' => $position, 'type' => 'tool_result',
+            'run_id' => $runId, 'payload' => json_encode($payload), 'harness_written' => true, 'created_at' => now(), 'updated_at' => now()]);
+    };
+    $started = ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'approval_id' => $approval];
+    $ids = [
+        'runtime started' => $raw(['tool_results' => [], 'tool_approval_responses' => [], 'harness_started' => $started, 'harness_answers_step' => ['position' => 2]], $run),
+        'started + journal' => $raw(['tool_results' => [], 'tool_approval_responses' => [], 'harness_started' => $started,
+            'harness_answers_step' => ['position' => 2], 'harness_journal' => ['tool' => 'weather']], $run),
+        'replaced + ended' => $raw(['tool_results' => [], 'tool_approval_responses' => [], 'harness_replaced' => ['approval_ids' => [$approval]],
+            'harness_ended_by_start' => ['approval_ids' => [$approval]]], null),
+        'replaced' => $raw(['tool_results' => [], 'tool_approval_responses' => [], 'harness_replaced' => ['approval_ids' => [$approval]]], null),
+    ];
+
+    r18Migration('0001_01_01_000009_rederive_harness_written.php')->up();
+
+    $trusted = DB::table('harness_thread_messages')->whereIn('id', array_values($ids))->where('harness_written', true)->pluck('id')->all();
+    expect(array_keys(array_intersect($ids, $trusted)))->toBe(['runtime started', 'replaced']);
+});
