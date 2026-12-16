@@ -379,7 +379,8 @@ final readonly class BudgetedCalls
         $providerKey = $request->provider() ?? throw new \LogicException('A capped call needs a provider.');
         $model = $request->model();
         $estimate = $this->price->estimate($request, $provider, $kind);
-        $call = new CallReservation($callId, $providerKey, $model, $estimate->worstCaseUsd, $kind, $estimate->diagnostics);
+        $call = new CallReservation($callId, $providerKey, $model, $estimate->worstCaseUsd, $kind, $estimate->diagnostics,
+            $estimate->inputTokenBound, $estimate->media, $estimate->mediaUsd);
         $reservation = $run->ledger->reserveCost($run->budget, $call->worstCaseUsd, $run->agent, $run->agentCeilingUsd);
         try {
             $run->observer?->reserving($call, $run);
@@ -402,8 +403,23 @@ final readonly class BudgetedCalls
     public function settle(RunContext $run, int $reservation, CallReservation $call, ?Usage $usage, string $outcome, bool $trusted = true, array $additionalContent = []): void
     {
         $cost = $trusted ? $this->price->costOf($usage, $additionalContent) : null;
+        // Unit-billed media (per page, per minute) is not in token usage. It
+        // is charged at what was reserved, since its actual units are unknown.
+        if ($cost !== null) {
+            $cost += $call->mediaUsd;
+        }
+        // Actual spend above the reservation means a host inspector lied or a
+        // configured rate is wrong (G-391.1). Charge it in full, say so, and
+        // refuse the run's further calls rather than reserving low again.
+        $overrun = $cost !== null && ($cost > $call->worstCaseUsd * (1 + 1e-9) + 1e-12
+            || ($usage !== null && $call->inputTokenBound !== null
+                && $usage->promptTokens + ($usage->cacheWriteInputTokens ?? 0) + ($usage->cacheReadInputTokens ?? 0) > $call->inputTokenBound));
         $charged = $run->ledger->chargeReservation($reservation, $cost);
-        $run->observer?->settled(new CallSettlement($call->callId, $charged, $cost !== null, $usage, $outcome), $run);
+        if ($overrun) {
+            $run->ledger->recordOverrun();
+        }
+        $run->observer?->settled(new CallSettlement($call->callId, $charged, $cost !== null, $usage, $outcome,
+            $overrun ? [CallBudgetDiagnostic::BudgetOverrun] : []), $run);
     }
 
     /**

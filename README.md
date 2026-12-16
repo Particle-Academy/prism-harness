@@ -1401,8 +1401,8 @@ inline image base64 matched once, in order, to an image part is excluded from th
 text byte count. JSON framing and data-URI prefixes remain counted, as does identical
 base64 appearing as text. URL/file-id images, unmatched inline data and unknown
 projectors retain their complete byte count plus the image charge.
-Documents, audio and video are refused
-under a cap. Tools require `toolOverheadTokens` because their hidden provider system
+Documents, audio and video are bounded by structural units, never by their bytes
+(see [Documents, audio and video under a cap](#documents-audio-and-video-under-a-cap)). Tools require `toolOverheadTokens` because their hidden provider system
 prompt is absent from the request text. Provider toolsets require
 `serverToolOverheadTokens` keyed by their exact type; hosted MCP input is refused.
 These are trusted upper-bound assertions; prices and bounds must cover the selected
@@ -1460,7 +1460,9 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 | `call_budget_exceeded` | the next call's worst case cannot fit |
 | `budget_unpriced` | missing or invalid provider/model pricing |
 | `budget_unbounded_output` | no positive per-call output ceiling |
-| `budget_input_unbounded` | unsupported media or missing image/tool overhead bound |
+| `budget_input_unbounded` | media with no justified bound, an invalid media key, or a missing image/tool overhead bound |
+| `media_unsupported` | media the provider does not accept at all (Anthropic audio and video), before any request |
+| `budget_overrun` | an earlier call in the run spent more than it reserved; every further call is refused |
 | `budget_compaction_unmetered` | model-based summarising compaction is configured |
 | `budget_observer_uncapped` | a cost observer was supplied without a hard cap |
 | `call_refused_by_host` | an observer's admission callback threw without a valid host refusal code |
@@ -1469,6 +1471,69 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 reading the history. Free compaction remains supported; uncapped compaction is unchanged.
 Application-supplied compaction and tool callbacks are trusted extensions. Their own
 model calls or external billing outside the harness are not metered by this ledger.
+
+### Documents, audio and video under a cap
+
+Every provider bills a document by the page and audio or video by the second, never
+by the bytes it was sent as. Base64 over-counts wildly, and a file id or URL is a few
+local bytes the provider expands into a whole document. So each document, audio or
+video part (in the prompt, or as a PDF/audio/video tool artifact) is reserved at the
+**smallest upper bound the harness can justify**, and the call is then capped by the
+model's context window:
+
+```
+units(part)  = min(inspector units, ceil(bytes / minBytesPerSecond), provider cap)
+tokens(part) = units x per-unit tokens, else contextWindowTokens, else REFUSED
+input        = min(other input + sum(tokens), contextWindowTokens)
+```
+
+Every input to `min()` is an upper bound, never an estimate. The harness ships **no
+media parser**: page and duration truth comes from your inspector or from provider caps.
+These keys sit in the same trusted price entry as the rates; no defaults are shipped:
+
+```php
+$prices = ['anthropic' => [$model => [
+    // ...rates as above...
+    'documentPageTokenBound' => 4568,     // tokens per PDF page (text + page image)
+    'maxDocumentPagesPerRequest' => 100,  // the provider's page limit for this model
+    'contextWindowTokens' => 200000,      // a request over the window is rejected unbilled
+]]];
+```
+
+| key | meaning |
+|---|---|
+| `documentPageTokenBound`, `audioSecondTokenBound`, `videoSecondTokenBound` | tokens per page / second |
+| `maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`, `maxVideoSecondsPerRequest` | the provider's per-request limit |
+| `audioMinBytesPerSecond`, `videoMinBytesPerSecond` | opt-in: inline bytes bound the duration (no default; a hostile file can sit below any rate) |
+| `contextWindowTokens` | the backstop; not used when the request carries server tools, which loop inside one request |
+| `documentPerPageUsd`, `audioInputPerMinuteUsd` | unit-billed USD (per page, per started minute), reserved and charged in full |
+| `countPolicy`, `countMargin` | `'provider'` asks your `InputTokenCounter`; default `'structural'`, margin `0.25` |
+
+A part with no structural bound and no usable window is refused with
+`budget_input_unbounded`, as is any media key that is present but invalid (zero,
+negative, fractional, a string). A plain-text or chunked document is text, and is
+bounded by its bytes like any text. Inline media base64 is matched once, in order, in
+a user message's non-text block and charged by its units instead of its bytes.
+
+Two optional contracts tighten the bound. Bind them in the container:
+
+- `Prism\Harness\Contracts\MediaInspector::units(Media $part): ?MediaUnits` returns
+  pages or seconds. One that throws, or reports zero, a negative or a non-finite count,
+  is ignored (`media_inspector_failed`).
+- `Prism\Harness\Contracts\InputTokenCounter::count(Request $r): ?int` counts a request
+  holding one media part. Its count only ever **lowers** a safe bound:
+  `min(structural, ceil(count x (1 + countMargin)))`. A failure falls back to the
+  structural bound (`input_counter_failed`). Counts are cached per run by digest, never
+  globally, so a count cannot tell one tenant what another sent.
+
+Settlement still uses actual usage. When actual input exceeds the reservation, an
+inspector lied or a configured rate is wrong: the call is charged in full, its
+`CallSettlement` carries `budget_overrun`, and the run's further calls are refused.
+`CallReservation` reports `inputTokenBound`, `mediaUsd` and one `MediaPartBound` per part,
+whose `source` is `inspector`, `bytes`, `provider_cap`, `context_window` or `counted`.
+
+The same bound ships as a pure function in prism-harness-ts (`mediaInputBound`) and
+prism-harness-py (`media_input_bound`), pinned by the `harness-media-bound` corpus.
 
 ### Projected image formats and diagnostics
 
