@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
@@ -23,6 +24,8 @@ use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Steps\RunStep;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\PendingTool;
@@ -606,4 +609,98 @@ it('never resumes for an actor the run was not bound to', function (): void {
     expect($session->completeTool(probe()->capabilities[0], 'written'))->toBe(CompleteOutcome::Ok)
         ->and(pwire()->models())->toBe(['gpt-a'])
         ->and(json_encode(pendingRows()))->toContain('written');
+});
+
+// Review round 4 (PASS WITH WARNINGS, fixed to green).
+
+/**
+ * Run `$interleave` once, as another process would, right after the session's
+ * pending record is next read: inside cancel()'s first look at the run.
+ */
+function interleaveAfterPendingRead(Session $session, Closure $interleave): void
+{
+    $fired = false;
+    DB::listen(function ($query) use ($session, $interleave, &$fired): void {
+        if ($fired || ! in_array($session->key().':pending-tools', $query->bindings, true) || ! str_starts_with(strtolower(ltrim($query->sql)), 'select')) {
+            return;
+        }
+        $fired = true;
+        $interleave();
+    });
+}
+
+// R4-1: the held cancel never writes the whole state outside the session
+// lock, so a turn that began meanwhile is never overwritten with a stale row.
+it('never restores a stale run row when a new turn begins during an ended run\'s held cancel', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $x = $session->run()['id'];
+    $session->failRun($x, 'listener');
+    $y = 'run_'.str_repeat('b', 24);
+    interleaveAfterPendingRead($session, function () use ($y): void {
+        // Another process: the job completed and a new turn began.
+        $other = pendingSession();
+        $other->putPendingToolRecord(null);
+        $other->beginRun($y, 'chat', 'openai', 'gpt-a');
+    });
+
+    $session->cancel($x);
+
+    $fresh = pendingSession();
+    expect($fresh->run()['id'])->toBe($y)
+        ->and($fresh->run()['status'])->toBe('running')
+        ->and($fresh->cancel($y))->toBe(CancelOutcome::Ok);
+});
+
+// R4-2: a completion that settles the record while the cancel decides leaves
+// nothing half-open: no mark, no requested event, NotRunning.
+it('opens no cancel pair when a completion settles the held step during the cancel', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $x = $session->run()['id'];
+    $session->failRun($x, 'listener');
+    $capability = probe()->capabilities[0];
+    interleaveAfterPendingRead($session, function () use ($capability): void {
+        expect(pendingSession()->completeTool($capability, 'written'))->toBe(CompleteOutcome::Ok);
+    });
+    $seen = cancelEvents();
+
+    expect($session->cancel($x))->toBe(CancelOutcome::NotRunning);
+
+    $fresh = pendingSession();
+    expect($seen->getArrayCopy())->toBe([])
+        ->and($fresh->heldCancelRequestedFor($x))->toBeFalse()
+        ->and($fresh->run()['status'])->toBe('failed')
+        ->and(json_encode(pendingRows()))->toContain('written');
+});
+
+// R4 info: a pending tool refused at open reads as refused in the step stream.
+it('labels a pending tool refused at open as refused in the step stream', function (): void {
+    $sse = fn (array $events): string => implode('', array_map(fn (array $event): string => 'event: '.$event['type']."\ndata: ".json_encode($event)."\n\n", $events));
+    $call = ['id' => 'fc_w', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"topic":"q3"}', 'call_id' => 'call_w', 'name' => 'write_report'];
+    $answer = ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => 'ok', 'annotations' => []]]];
+    pwire()->reply('gpt-a', 200, $sse([
+        ['type' => 'response.created', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'created_at' => 1]],
+        ['type' => 'response.output_item.added', 'output_index' => 0, 'item' => [...$call, 'status' => 'in_progress', 'arguments' => '']],
+        ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc_w', 'output_index' => 0, 'arguments' => '{"topic":"q3"}'],
+        ['type' => 'response.output_item.done', 'output_index' => 0, 'item' => $call],
+        ['type' => 'response.completed', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [$call]]],
+    ]), ['Content-Type' => 'text/event-stream'])->reply('gpt-a', 200, $sse([
+        ['type' => 'response.created', 'response' => ['id' => 'resp_t', 'model' => 'gpt-a', 'created_at' => 2]],
+        ['type' => 'response.output_item.added', 'output_index' => 0, 'item' => [...$answer, 'status' => 'in_progress', 'content' => []]],
+        ['type' => 'response.output_text.delta', 'item_id' => 'msg_1', 'output_index' => 0, 'content_index' => 0, 'delta' => 'ok'],
+        ['type' => 'response.output_item.done', 'output_index' => 0, 'item' => $answer],
+        ['type' => 'response.completed', 'response' => ['id' => 'resp_t', 'model' => 'gpt-a', 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [$answer]]],
+    ]), ['Content-Type' => 'text/event-stream'])->install();
+    probe()->deadline = 0;
+    $session = pendingSession();
+
+    $results = array_values(array_filter(iterator_to_array($session->streamSteps('write'), false),
+        fn (RunStep $step): bool => $step->type === RunStep::TOOL_RESULT));
+
+    expect(probe()->starts)->toBe(0)
+        ->and($results)->toHaveCount(1)
+        ->and($results[0]->data['refused'])->toBeTrue();
 });
