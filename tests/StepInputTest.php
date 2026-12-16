@@ -536,3 +536,17 @@ it('parses declared tools by one exact rule', function (string $contents, array 
     'first key wins' => ["---\ntools: [a]\ntools: [b]\n---\n", ['a']],
     'indented key ignored' => ["---\n  tools: [a]\n---\n", []],
 ]);
+
+it('refuses an agentless read of a skill outside the mode, and it activates nothing', function (string $path): void {
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'booking']);
+    config()->set('prism-harness.agent.modes.chat.skills', ['research']);
+    // travel is a registered skill, but not this mode's.
+    G360::calls([['skill_read', ['skill' => 'travel', 'path' => 'NOTES.md']]]);
+    G360::text('Done.');
+
+    g3914Turn($path);
+
+    expect(implode("\n", G360::outputs()))->not->toContain("Booking needs a person's approval.")
+        ->and(G360::offered(1))->not->toContain('weather')
+        ->and(g3914EventNames($this->events))->not->toContain('ToolsActivated');
+})->with(['send', 'streamSteps', 'stream']);
