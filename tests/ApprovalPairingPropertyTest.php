@@ -514,6 +514,20 @@ function ppCopyCalls(array $c): array
     return ($c['copy']['both'] ?? false) ? [...$gated, ...$altered] : $altered;
 }
 
+/**
+ * The copy's calls as every reader sees them (G-418, round 18): a call that
+ * is an EXACT copy (a non-empty id, the same tool and the same arguments) of
+ * a call of the parked step, which the runtime wrote, is no call. With
+ * `both`, that is each original gated call with a non-empty id; the altered
+ * calls (other arguments) and a copy under the empty id stay.
+ *
+ * @return list<array{id: string, tool: string, token: int}>
+ */
+function ppCopyCallsRead(array $c): array
+{
+    return array_values(array_filter(ppCopyCalls($c), fn (array $call): bool => $call['token'] >= 500 || $call['id'] === ''));
+}
+
 /** Kinds that SUPERSEDE the parked step when a host records them (outside every run). */
 const PP_SUPERSEDES = ['assistant_text', 'assistant_call', 'user'];
 const PP_INSERT_KINDS = ['assistant_text', 'assistant_call', 'user', 'system', 'tool_empty', 'tool_result'];
@@ -565,7 +579,7 @@ function ppExpected(array $c): array
         // denial each). Its requests ask for nothing (each approval id is the
         // parked step's), so its calls are denied with no approval, never run.
         $old = ppReplaced($c['calls'], $c['prior'], []);
-        $copy = ppDecideStep(ppCopyCalls($c), [], [], []);
+        $copy = ppDecideStep(ppCopyCallsRead($c), [], [], []);
         // The copy's own copy of an original call is a call of the COPY: its
         // outcome is keyed apart (token + 1000).
         $rekeyed = [];
@@ -872,7 +886,7 @@ function ppOutcomes(array $c): array
 {
     $out = [];
     $c = ppNormalized($c);
-    $steps = ['first' => $c['calls'], 'later' => $c['later']['calls'] ?? [], 'copy' => ($c['copy'] ?? null) === null ? [] : ppCopyCalls($c), 'other' => []];
+    $steps = ['first' => $c['calls'], 'later' => $c['later']['calls'] ?? [], 'copy' => ($c['copy'] ?? null) === null ? [] : ppCopyCallsRead($c), 'other' => []];
     $answered = ['first' => [], 'later' => [], 'copy' => [], 'other' => []];
     $repeats = [];
     $rows = ppRows($c);
@@ -1262,6 +1276,36 @@ function ppRunCase(array $c): void
     }
     ppCheck(SentRequests::since(PpRan::$sentFrom, ids: false) === [], '8: every sent request answers every call in its own step',
         ['problems' => SentRequests::since(PpRan::$sentFrom, ids: false), 'requests' => array_map(fn (int $k): string => $k.': '.SentRequests::outline($k), SentRequests::invalid(PpRan::$sentFrom, ids: false))]);
+
+    // Invariant 9 (round 18, G-418): no call (a non-empty id, tool,
+    // arguments) is sent twice in one request unless the model issued it
+    // twice: every time a step the runtime wrote carries it, plus the most
+    // times ONE host step does (identical calls in one step are calls; a
+    // host's copy in another row is not). The empty id is no provider id.
+    $issued = [];
+    $host = [];
+    foreach (ppSession($c)->thread()->storedMessages()->where('type', 'assistant')->get() as $row) {
+        $calls = $row->payload['tool_calls'] ?? [];
+        $own = [];
+        foreach (is_array($calls) ? $calls : [] as $call) {
+            if (is_array($call)) {
+                $key = SentRequests::callKey($call['id'] ?? null, $call['name'] ?? null, $call['arguments'] ?? null);
+                $own[$key] = ($own[$key] ?? 0) + 1;
+            }
+        }
+        foreach ($own as $key => $count) {
+            if ($row->harness_written) {
+                $issued[$key] = ($issued[$key] ?? 0) + $count;
+            } else {
+                $host[$key] = max($host[$key] ?? 0, $count);
+            }
+        }
+    }
+    foreach ($host as $key => $count) {
+        $issued[$key] = ($issued[$key] ?? 0) + $count;
+    }
+    ppCheck(SentRequests::callsSentTwice($issued, PpRan::$sentFrom) === [], '9: no call is sent twice unless the model issued it twice (G-418)',
+        ['twice' => SentRequests::callsSentTwice($issued, PpRan::$sentFrom)]);
 }
 
 /**
@@ -1424,34 +1468,30 @@ function ppReplayOnce(array $c): void
 
         return (string) $count;
     });
-    // Each segment's stored results, the most any one row holds of a key, in
-    // first-seen order.
-    $entries = [];
-    $kept = [];
+    // Round 18 (A3): what the replay OWES is, per segment, the FIRST result
+    // each call of the segment's own step is assigned by the readers' rule
+    // (CallPairing::assignRow, row by row in stored order), sent with that
+    // call's ids and tool name; a result answering no call of its step, or
+    // a call already answered, is never sent.
+    $rowsOf = [];
     foreach ($rows as $index => $row) {
         $segment = $segments[$index] === null ? -1 : (int) $segments[$index];
-        if ($segment < 0 || $row['type'] !== 'tool_result') {
-            continue;
-        }
-        $inRow = [];
-        foreach ($row['tool_results'] ?? [] as $entry) {
-            $key = ppReplayKey($segment, (string) $entry['tool_call_id'], (string) $entry['tool_name'], $entry['args'] ?? []);
-            $inRow[$key] = ($inRow[$key] ?? 0) + 1;
-            if ($inRow[$key] > count(array_keys($entries[$segment] ?? [], $key, true))) {
-                $entries[$segment][] = $key;
-                $kept[$segment][] = $entry;
-            }
+        if ($segment >= 0 && $row['type'] === 'tool_result') {
+            $rowsOf[$segment][] = array_values(array_filter($row['tool_results'] ?? [], 'is_array'));
         }
     }
-    // Round 17: what the replay OWES is every stored result that answers a
-    // call of its segment's own step, each call once (the pairing the
-    // harness reads outcomes by); a result answering no call of its step is
-    // never sent, since no provider accepts it.
-    foreach ($entries as $segment => $keys) {
-        $calls = CallPairing::ofStored(array_values(array_filter($steps[$segment]['tool_calls'] ?? [], 'is_array')), 'id', 'name');
-        $takers = CallPairing::takers($calls, CallPairing::ofStored($kept[$segment], 'tool_call_id', 'tool_name'));
-        foreach ($keys as $k => $key) {
-            if ($takers[$k] !== null) {
+    foreach ($rowsOf as $segment => $segmentRows) {
+        $stepCalls = array_values(array_filter($steps[$segment]['tool_calls'] ?? [], 'is_array'));
+        $calls = CallPairing::ofStored($stepCalls, 'id', 'name');
+        $answered = array_fill(0, count($calls), false);
+        $given = [];
+        foreach ($segmentRows as $entries) {
+            foreach (CallPairing::assignRow($calls, CallPairing::ofStored($entries, 'tool_call_id', 'tool_name'), $answered) as $k => $at) {
+                if ($at === null || isset($given[$at])) {
+                    continue;
+                }
+                $given[$at] = true;
+                $key = ppReplayKey($segment, (string) $calls[$at][0], (string) $calls[$at][1], $entries[$k]['args'] ?? []);
                 $owed[$key] = ($owed[$key] ?? 0) + 1;
             }
         }
@@ -1493,7 +1533,7 @@ function ppSettledOutcomes(array $c, array $oracle, string $label): void
     }
     $normal = ppNormalized($c);
     $carriers = array_count_values([...array_column([...$normal['calls'], ...($normal['later']['calls'] ?? [])], 'token'),
-        ...array_map(fn (array $call): int => $call['token'] < 500 ? $call['token'] + 1000 : $call['token'], ($normal['copy'] ?? null) === null ? [] : ppCopyCalls($normal))]);
+        ...array_map(fn (array $call): int => $call['token'] < 500 ? $call['token'] + 1000 : $call['token'], ($normal['copy'] ?? null) === null ? [] : ppCopyCallsRead($normal))]);
     foreach ($oracle['outcome'] as $token => $want) {
         $got = $seen[$token] ?? [];
         ppCheck(count($got) === ($carriers[$token] ?? 1), "{$label}: every call gets exactly one recorded outcome", ['token' => $token, 'got' => $got]);

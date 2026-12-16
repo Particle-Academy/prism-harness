@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Support;
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Providers\Anthropic\Maps\MessageMap as AnthropicMap;
 use Prism\Prism\Providers\OpenAI\Maps\ChatCompletionsMessageMap;
@@ -74,16 +75,18 @@ final class SentRequests
     public static function duplicateIds(array $request): array
     {
         $ids = [];
-        $add = function (mixed $id) use (&$ids): void {
+        // Each kind of id is its own namespace: an item id may equal a
+        // call_id (a provider may use one value for both).
+        $add = function (mixed $id, string $kind = '') use (&$ids): void {
             if (is_string($id) && $id !== '') {
-                $ids[$id] = ($ids[$id] ?? 0) + 1;
+                $ids[$kind.$id] = ($ids[$kind.$id] ?? 0) + 1;
             }
         };
         if (is_array($request['input'] ?? null)) {
             foreach ($request['input'] as $item) {
                 $add($item['id'] ?? null);
                 if (($item['type'] ?? null) === 'function_call') {
-                    $add($item['call_id'] ?? null);
+                    $add($item['call_id'] ?? null, 'call_id:');
                 }
             }
         }
@@ -99,6 +102,73 @@ final class SentRequests
         }
 
         return array_filter($ids, fn (int $count): bool => $count > 1);
+    }
+
+    /**
+     * The tool calls one request carries, by call key (id, tool name and
+     * canonical arguments), with how many times each is carried (G-418's
+     * property form: no call is sent twice unless the model issued it twice).
+     *
+     * @param  array<array-key, mixed>  $request  a decoded request body
+     * @return array<string, int>
+     */
+    public static function callKeys(array $request): array
+    {
+        $keys = [];
+        $add = function (mixed $id, mixed $name, mixed $arguments) use (&$keys): void {
+            $key = self::callKey($id, $name, $arguments);
+            $keys[$key] = ($keys[$key] ?? 0) + 1;
+        };
+        foreach (is_array($request['input'] ?? null) ? $request['input'] : [] as $item) {
+            if (($item['type'] ?? null) === 'function_call') {
+                $add($item['call_id'] ?? null, $item['name'] ?? null, $item['arguments'] ?? null);
+            }
+        }
+        foreach (is_array($request['messages'] ?? null) ? $request['messages'] : [] as $message) {
+            foreach (is_array($message['tool_calls'] ?? null) ? $message['tool_calls'] : [] as $call) {
+                $add($call['id'] ?? null, $call['function']['name'] ?? null, $call['function']['arguments'] ?? null);
+            }
+            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
+                if (($block['type'] ?? null) === 'tool_use') {
+                    $add($block['id'] ?? null, $block['name'] ?? null, $block['input'] ?? null);
+                }
+            }
+        }
+
+        return $keys;
+    }
+
+    /** The key {@see self::callKeys()} counts by: id, tool name and canonical arguments (a JSON string decoded). */
+    public static function callKey(mixed $id, mixed $name, mixed $arguments): string
+    {
+        $arguments = is_string($arguments) ? json_decode($arguments, true) : $arguments;
+        $arguments = is_array($arguments) ? CanonicalJson::digest($arguments) : 'x';
+
+        return json_encode([is_scalar($id) ? (string) $id : '', is_string($name) ? $name : '', $arguments]);
+    }
+
+    /**
+     * Every call key carried more often in one request recorded from the
+     * `$from`-th on than `$issued` allows (the times the model issued it).
+     * A call under the empty id is skipped: the empty id is no provider id.
+     *
+     * @param  array<string, int>  $issued
+     * @return list<string>
+     */
+    public static function callsSentTwice(array $issued, int $from = 0): array
+    {
+        $out = [];
+        foreach (Http::recorded() as $k => [$request]) {
+            if ($k >= $from) {
+                foreach (self::callKeys((array) json_decode((string) $request->body(), true)) as $key => $count) {
+                    if (! str_starts_with($key, '[""') && $count > max(1, $issued[$key] ?? 0)) {
+                        $out[] = "request {$k}: {$key} x{$count}";
+                    }
+                }
+            }
+        }
+
+        return $out;
     }
 
     /** @return list<string> every duplicate provider item id of every request recorded from the `$from`-th on, each with its number */

@@ -20,10 +20,12 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Support\G360;
 use Tests\Support\SentRequests;
 
@@ -95,7 +97,7 @@ function r18Try(Closure $write): string
     } catch (RunNotPermitted $refused) {
         return 'run_not_permitted:'.$refused->code();
     } catch (Throwable $other) {
-        return $other::class.': '.$other->getMessage();
+        return $other::class.': '.$other->getMessage().(getenv('R18_TRACE') ? "\n".$other->getTraceAsString() : '');
     }
 }
 
@@ -308,13 +310,44 @@ it('sends only the first result the readers assign to each call (A3)', function 
         ['id' => 'x', 'name' => 'echo', 'arguments' => ['text' => 'one'], 'result_id' => 'x', 'reasoning_id' => null, 'reasoning_summary' => null],
         ['id' => 'x', 'name' => 'echo', 'arguments' => ['text' => 'two'], 'result_id' => 'x', 'reasoning_id' => null, 'reasoning_summary' => null],
     ], 'additional_content' => [], 'tool_approval_requests' => []]);
-    $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([new Prism\Prism\ValueObjects\ToolResult('x', 'echo', ['text' => 'nine'], 'r9', 'x')])]);
-    $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([new Prism\Prism\ValueObjects\ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]);
+    $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'nine'], 'r9', 'x')])]);
+    $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]);
     G360::text('Done.');
     r18Session()->send('Next?');
 
     // The readers: row 1 answers A, row 2 is A's again, B has no outcome
-    // (so it is answered interrupted). The model is sent exactly that.
-    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was interrupted, it may have run']])
+    // (the new message gives it its replaced denial). The model is sent
+    // exactly that: never row 2's result as B's.
+    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was not run because a later step replaced it']])
+        ->and($this->ran)->toBe([]);
+});
+
+it('gives a kept host call the result computed for its own arguments, never its dropped copy\'s (ruling 6)', function (): void {
+    $thread = r18Session()->thread();
+    $thread->record([new UserMessage('Echo a.')]);
+    $harnessRow = function (string $type, array $payload) use ($thread): void {
+        $position = (int) $thread->storedMessages()->max('position') + 1;
+        $row = $thread->storedMessages()->make(['position' => $position, 'type' => $type, 'run_id' => 'run_x', 'payload' => $payload]);
+        $row->forceFill(['harness_written' => true])->save();
+    };
+    $harnessRow('assistant', ['content' => '', 'tool_calls' => [
+        ['id' => 'h1', 'name' => 'echo', 'arguments' => ['text' => 'a'], 'result_id' => 'h1', 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => [], 'tool_approval_requests' => []]);
+    $harnessRow('tool_result', ['tool_results' => [
+        ['tool_call_id' => 'h1', 'tool_name' => 'echo', 'args' => ['text' => 'a'], 'result' => 'r0', 'tool_call_result_id' => 'h1'],
+    ]]);
+    // A host step: an exact copy of the harness call (dropped) and a call
+    // with other arguments (kept); its results list the copy's result first.
+    $thread->record([
+        new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'a'], 'h1'), new ToolCall('h1', 'echo', ['text' => 'b'], 'h1')]),
+        new ToolResultMessage([
+            new ToolResult('h1', 'echo', ['text' => 'a'], 'r1', 'h1'),
+            new ToolResult('h1', 'echo', ['text' => 'b'], 'r2', 'h1'),
+        ]),
+    ]);
+    G360::text('Done.');
+    r18Session()->send('Next?');
+
+    expect(r18SentOutputs())->toBe(['h1' => ['r0', 'r2']])
         ->and($this->ran)->toBe([]);
 });
