@@ -556,3 +556,32 @@ it('returns the replaced status, never awaiting approval with nothing pending, w
         ->and($response->stoppedBecause)->toBe($rows === 'a user row' ? 'replaced' : 'parked_elsewhere')
         ->and($this->ran)->toBe([]);
 })->with(['send', 'sendStructured'])->with(['a user row', 'a newer step']);
+
+it('stays awaiting approval with nothing left to decide when every approval was decided while the turn stopped (decision 8 as amended)', function (string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $decided = false;
+    Event::listen(RunFinished::class, function () use (&$decided): void {
+        if (! $decided) {
+            $decided = true;
+            foreach (r17Session()->thread()->pendingApprovalIds() as $id) {
+                r17Session()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($id, true)])]);
+            }
+        }
+    });
+
+    $response = $path === 'send' ? r17Session()->send('Weather in Paris?')
+        : r17Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+
+    // Its step is still the paused one: never "replaced" (round-17 review TS F1).
+    expect($decided)->toBeTrue()
+        ->and($response->stoppedBecause)->toBeNull()
+        ->and($response->decidedAwaitingResume)->toBeTrue()
+        ->and($response->awaitingApproval())->toBeTrue()
+        ->and($response->pendingApprovals())->toBe([])
+        ->and($this->ran)->toBe([]);
+
+    Event::forget(RunFinished::class);
+    G360::text('Done.');
+    r17Session()->send('');
+    expect($this->ran)->toBe(['Paris']);
+})->with(['send', 'sendStructured']);
