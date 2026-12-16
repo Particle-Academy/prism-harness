@@ -473,4 +473,81 @@ it('never sends harness text right after tool_result blocks', function (): void 
             $previousHadResults = $message['role'] === 'user' && $results;
         }
     }
-})->skip('RED today: the projection waits on the G-391.3 paid measurement.');
+});
+
+// The projection (G-391.3, measured 2026-12-16: sandbox/g387/g391-3-measure).
+// A blank turn is SENT as one fixed harness assistant turn, "(no reply)", and
+// STORED as what it was: empty, flagged. Live and replay send the same bytes.
+
+/** @return list<array<string, mixed>> the messages of request `$n` (1-based) */
+function g3913Messages(int $n): array
+{
+    return g3913Bodies()[$n - 1]['messages'];
+}
+
+it('sends a blank turn as the fixed placeholder between the tool results and the continuation', function (): void {
+    g3913Queue([g3913Tool(), g3913Blank(), g3913Text()]);
+
+    g3913Session()->send('Weather in Paris?');
+
+    $sent = g3913Messages(3);
+    expect(array_column($sent, 'role'))->toBe(['user', 'assistant', 'user', 'assistant', 'user'])
+        ->and($sent[3]['content'])->toBe([['type' => 'text', 'text' => BlankTurns::PLACEHOLDER]])
+        ->and($sent[4]['content'])->toBe([['type' => 'text', 'text' => 'Please continue.']])
+        ->and(BlankTurns::PLACEHOLDER)->toBe('(no reply)');
+    // Stored as what it was: the placeholder is never written to the thread.
+    $rows = g3913Rows();
+    expect($rows[3]['payload']['content'])->toBe('')
+        ->and(json_encode(array_column($rows, 'payload')))->not->toContain('(no reply)');
+});
+
+it('drops a blank turn\'s thinking from the wire: the placeholder is all that is sent', function (): void {
+    g3913Queue([g3913Tool(), g3913ThinkingOnly(), g3913Text()]);
+
+    g3913Session()->send('Weather in Paris?');
+
+    expect(g3913Messages(3)[3]['content'])->toBe([['type' => 'text', 'text' => BlankTurns::PLACEHOLDER]])
+        ->and(json_encode(g3913Messages(3)))->not->toContain('sig-blank-1');
+});
+
+it('replays the blank turn as the same bytes it sent live', function (string $path): void {
+    $sse = $path !== 'send';
+    $wrap = fn (array $reply): array|string => $sse ? g3913Sse($reply) : $reply;
+    g3913Queue([$wrap(g3913Tool()), $wrap(g3913Blank()), $wrap(g3913Text()), $wrap(g3913Text('You are welcome.'))]);
+
+    $send = fn (string $prompt) => $sse ? iterator_to_array(g3913Session()->stream($prompt), false) : g3913Session()->send($prompt);
+    $send('Weather in Paris?');
+    $send('Thanks');
+
+    $live = g3913Messages(3);
+    $replayed = array_slice(g3913Messages(4), 0, count($live));
+    expect(json_encode($replayed))->toBe(json_encode($live));
+})->with(['send', 'stream']);
+
+it('replays the blank last turn of an empty run as the placeholder, never as two user turns in a row', function (): void {
+    config()->set('prism-harness.agent.modes.chat.blank_continuations', 0);
+    g3913Queue([g3913Tool(), g3913Blank(), g3913Text()]);
+
+    expect(g3913Session()->send('Weather in Paris?')->isEmpty())->toBeTrue();
+    g3913Session()->send('Hello?');
+
+    $sent = g3913Messages(3);
+    expect(array_column($sent, 'role'))->toBe(['user', 'assistant', 'user', 'assistant', 'user'])
+        ->and($sent[3]['content'])->toBe([['type' => 'text', 'text' => BlankTurns::PLACEHOLDER]]);
+});
+
+it('never projects a row the runtime did not write, whatever marks it carries', function (): void {
+    $session = g3913Session();
+    $thread = $session->thread();
+    $thread->storedMessages()->create(['position' => 1, 'type' => 'user', 'payload' => ['content' => 'Hi', 'additional_content' => []]]);
+    $thread->storedMessages()->create(['position' => 2, 'type' => 'assistant', 'payload' => ['content' => 'my real words',
+        'tool_calls' => [], 'additional_content' => [], 'tool_approval_requests' => [],
+        BlankTurns::ROW_BLANK => true, BlankTurns::ROW_ORIGIN => 'harness', BlankTurns::ROW_REASON => BlankTurns::REASON]]);
+    g3913Queue([g3913Text()]);
+
+    $session->send('Again?');
+
+    $sent = g3913Messages(1);
+    expect($sent[1]['content'])->toBe([['type' => 'text', 'text' => 'my real words']])
+        ->and(json_encode($sent))->not->toContain('(no reply)');
+});
