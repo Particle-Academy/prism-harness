@@ -28,3 +28,9 @@ it('accepts or refuses injected text as the corpus pins', function (): void {
         expect(InjectedInput::textOf($case['text'], InjectedInput::DEFAULT_MAX_BYTES) !== null)->toBe($case['expected'], $case['name']);
     }
 });
+
+it('skips only the entries a delivery already recorded, as the corpus pins', function (): void {
+    foreach (g3914Corpus()['delivery_dedup'] as $case) {
+        expect(InjectedInput::alreadyRecorded($case['entries'], $case['rows']))->toBe($case['expected'], $case['name']);
+    }
+});

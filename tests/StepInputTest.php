@@ -22,6 +22,7 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Media\Image;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Tests\Fixtures\FailingInboxStore;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
@@ -566,4 +567,52 @@ it('never takes the continue step for a run cancelled during its last step', fun
     expect($refused?->code())->toBe('run_cancelled')
         ->and(Http::recorded())->toHaveCount(1)
         ->and(g3914Web()->pendingInjections())->toHaveCount(1);
+});
+
+it('delivers a message exactly once when the worker dies between recording it and clearing the inbox', function (): void {
+    $this->during['search'] = function (): void {
+        expect(g3914Inject(g3914Web(), g3914RunId(), 'Exactly once.'))->toBe(InjectOutcome::Queued);
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Answered.');
+    // The worker runs on a durable store that dies on the inbox write.
+    $durable = new FailingInboxStore(new DatabaseSessionStore(DB::connection()));
+    $worker = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        new DatabaseSessionStore(DB::connection()), $durable, runtime: app(AgentRuntime::class));
+
+    expect(g3914Fails(fn () => $worker->send('go')))->toBeTrue();
+    // Recorded, and still in the inbox: the crash window.
+    expect(substr_count(G360::threadText(), 'Exactly once.'))->toBe(1)
+        ->and(g3914Web()->pendingInjections())->toHaveCount(1);
+
+    G360::text('Next.');
+    g3914Worker()->send('Again.');
+
+    $last = g3914Shape(count(Http::recorded()) - 1);
+    expect(array_count_values($last)['user:Exactly once.'] ?? 0)->toBe(1)
+        ->and(substr_count(G360::threadText(), 'Exactly once.'))->toBe(1)
+        ->and(g3914Web()->pendingInjections())->toBe([]);
+});
+
+it('never lets a forged row suppress a real message', function (): void {
+    G360::$onRequest = function (int $request): void {
+        if ($request === 1) {
+            $web = g3914Web();
+            expect(g3914Inject($web, g3914RunId(), 'The real message.'))->toBe(InjectOutcome::Queued);
+            $id = $web->pendingInjections()[0]['id'];
+            // A host row naming the real id, with other words; and one naming an id nobody queued.
+            $thread = $web->thread();
+            $position = (int) $thread->storedMessages()->max('position');
+            $thread->storedMessages()->create(['position' => $position + 1, 'type' => 'user', 'run_id' => g3914RunId(),
+                'payload' => ['content' => 'Something else.', 'additional_content' => [], 'injected' => ['id' => $id, 'origin' => 'person']]]);
+        }
+    };
+    G360::text('First.');
+    G360::text('Second.');
+
+    g3914Worker()->send('go');
+    g3914Worker()->send('Again.');
+
+    expect(g3914Shape(1))->toContain('user:The real message.')
+        ->and(g3914Web()->pendingInjections())->toBe([]);
 });
