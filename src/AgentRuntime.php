@@ -1505,7 +1505,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1642,7 +1642,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1813,6 +1813,29 @@ final readonly class AgentRuntime
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+    }
+
+    /**
+     * Plan a streamed run, which plans BEFORE it begins (G-285 R2): a turn
+     * refused for continuing a cancelled run tree still begins its run,
+     * makes no provider call, and is closed cancelled with its own
+     * RunCancelled and no RunStarted, exactly as on send().
+     *
+     * @param  array{tree: array{session: string, run: string}|'host'|'none', spends: string|null, depth: int, route: string}  $membership
+     * @param  array<string, mixed>  $facts
+     */
+    private function planStreamRun(Session $session, string $runId, RunContext $run, ?RunContext $context, string $prompt, array $membership, array $facts, string $mode, string $provider, string $model, ?string $turnId): RunContext
+    {
+        try {
+            return $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        } catch (RunNotPermitted $refused) {
+            if ($refused->code() === 'run_cancelled') {
+                $session->beginRun($runId, $mode, $provider, $model, $run->parentRunId, $run->rootRunId(), $turnId, $membership);
+                $this->endRun($session, $runId, $run, 'cancelled');
+            }
+
+            throw $refused;
+        }
     }
 
     /**
