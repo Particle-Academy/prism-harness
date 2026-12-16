@@ -18,8 +18,9 @@ use Prism\Harness\Support\ReleasedTrustRows;
  * ran it trusts rows the released rule never would. Here:
  *
  *  1. every TRUSTED row that text match could have marked is untrusted,
- *     unless it is a `tool_result` row with `harness_replaced` or
- *     `harness_started` as a top-level key (those both builds trusted);
+ *     unless it is EXACTLY a released started or replaced row
+ *     ({@see ReleasedTrustRows}; the runtime's own started row has that same
+ *     shape in every build): a row with any other mark beside one is not;
  *  2. an UNTRUSTED row is trusted only when it is EXACTLY the write-ahead
  *     started row v0.26.10 / v0.26.11 stored ({@see ReleasedTrustRows}): an
  *     earlier build of the trust-column migration missed it, and without it
@@ -43,32 +44,26 @@ return new class extends Migration
     /** Every mark name the text match looked for. */
     private const TEXT_MATCHED = ['harness_answers_step', 'harness_started', 'harness_ended_by_start', 'harness_superseded', 'harness_replaced', 'harness_journal'];
 
-    /** The marks a released version wrote, each on a tool_result row. */
-    private const RELEASED_MARKS = ['harness_replaced', 'harness_started'];
-
     public function up(): void
     {
         $connection = DB::connection(Schema::getConnection()->getName());
-        $driver = $connection->getDriverName();
-        $text = $driver === 'pgsql' ? 'payload::text' : 'payload';
-        $released = function (Builder $query) use ($driver): void {
-            $query->where('type', 'tool_result')->where(function (Builder $any) use ($driver): void {
-                foreach (self::RELEASED_MARKS as $key) {
-                    $any->orWhereRaw(self::topLevel($driver, $key));
-                }
-            });
-        };
+        $text = $connection->getDriverName() === 'pgsql' ? 'payload::text' : 'payload';
+        // Kept: exactly a row a released version (or this line's runtime:
+        // its started row has the same shape) wrote, nothing beside it.
+        $keep = ReleasedTrustRows::ids($connection, 'harness_thread_messages', [ReleasedTrustRows::STARTED, ReleasedTrustRows::REPLACED], trusted: true);
 
-        // Untrust what only the text match trusted.
-        $connection->table('harness_thread_messages')
+        // Untrust every other row only the text match could have trusted.
+        $suspects = $connection->table('harness_thread_messages')
             ->where('harness_written', true)
             ->where(function (Builder $any) use ($text): void {
                 foreach (self::TEXT_MATCHED as $mark) {
                     $any->orWhereRaw("{$text} like ?", ['%"'.$mark.'"%']);
                 }
             })
-            ->whereNot($released)
-            ->update(['harness_written' => false]);
+            ->pluck('id')->map(static fn (mixed $id): int => (int) $id)->all();
+        foreach (array_chunk(array_values(array_diff($suspects, $keep)), 500) as $chunk) {
+            $connection->table('harness_thread_messages')->whereIn('id', $chunk)->update(['harness_written' => false]);
+        }
 
         // Trust exactly the released started rows an earlier build missed.
         $ids = ReleasedTrustRows::ids($connection, 'harness_thread_messages', [ReleasedTrustRows::STARTED], trusted: false);
@@ -80,16 +75,5 @@ return new class extends Migration
     public function down(): void
     {
         // A correction: nothing to undo.
-    }
-
-    /** SQL true when `$key` is a top-level key of the JSON payload, whatever its value. */
-    private static function topLevel(string $driver, string $key): string
-    {
-        return match ($driver) {
-            'sqlite' => "json_type(payload, '$.{$key}') is not null",
-            'pgsql' => "(payload::jsonb -> '{$key}') is not null",
-            'mysql', 'mariadb' => "json_contains_path(payload, 'one', '$.{$key}') = 1",
-            default => "json_extract(payload, '$.{$key}') is not null",
-        };
     }
 };

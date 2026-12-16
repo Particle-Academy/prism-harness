@@ -446,12 +446,14 @@ it('untrusts at migration every row only a text match over the payload trusted (
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $thread = r18Session()->thread();
-    $raw = function (string $type, array $payload) use ($thread): int {
+    // A released started row always carries its run's id.
+    $run = (string) $thread->storedMessages()->where('type', 'assistant')->value('run_id');
+    $raw = function (string $type, array $payload, ?string $runId = null) use ($thread): int {
         $position = (int) DB::table('harness_thread_messages')->where('thread_id', $thread->getKey())->max('position') + 1;
 
         // As the unreleased text-match backfill left it: trusted.
         return (int) DB::table('harness_thread_messages')->insertGetId(['thread_id' => $thread->getKey(), 'position' => $position, 'type' => $type,
-            'run_id' => null, 'payload' => json_encode($payload), 'harness_written' => true, 'created_at' => now(), 'updated_at' => now()]);
+            'run_id' => $runId, 'payload' => json_encode($payload), 'harness_written' => true, 'created_at' => now(), 'updated_at' => now()]);
     };
     $ids = [
         'superseded' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [], 'harness_superseded' => ['approval_ids' => [$approval]]]),
@@ -461,7 +463,7 @@ it('untrusts at migration every row only a text match over the payload trusted (
         'runtime user row' => $raw('user', ['content' => 'Hello', 'additional_content' => [], 'additional_attributes' => []]),
         'replaced' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [], 'harness_replaced' => ['approval_ids' => [$approval]]]),
         'started' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [],
-            'harness_started' => ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'approval_id' => $approval], 'harness_answers_step' => ['position' => 2]]),
+            'harness_started' => ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'approval_id' => $approval], 'harness_answers_step' => ['position' => 2]], $run),
     ];
 
     r18Migration('0001_01_01_000009_rederive_harness_written.php')->up();
