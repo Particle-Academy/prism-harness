@@ -61,6 +61,19 @@ final class BlankTurns
      */
     public const INVISIBLE = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF];
 
+    /**
+     * What a blank turn is SENT as (G-391.3 projection, measured 2026-12-16):
+     * one assistant turn holding this text and nothing else. A constant; it
+     * is never stored (the row keeps the turn as it was, flagged).
+     *
+     * Why: dropping the blank turn puts the continuation straight after the
+     * tool results (the documented cause); keeping it empty is the same thing
+     * on the wire, because an empty assistant turn is dropped there. A
+     * placeholder was accepted on every cell measured, kept the cache, and
+     * holds the continuation clear of the results on every provider.
+     */
+    public const PLACEHOLDER = '(no reply)';
+
     /** Row keys, beside (never inside) the message the mapper stores. */
     public const ROW_BLANK = 'harness_blank';
 
@@ -80,6 +93,9 @@ final class BlankTurns
     /** @var WeakMap<Message, array<string, mixed>> what each flagged message's row carries */
     private WeakMap $rows;
 
+    /** @var WeakMap<AssistantMessage, AssistantMessage> each placeholder sent, to the blank turn it stands for */
+    private WeakMap $projected;
+
     /**
      * @param  int  $limit  continuations this run may take: 0..{@see self::MAX}
      * @param  string  $text  the continuation's text, from config only
@@ -97,6 +113,7 @@ final class BlankTurns
             throw new InvalidArgumentException('continuation_text must hold visible text.');
         }
         $this->rows = new WeakMap;
+        $this->projected = new WeakMap;
     }
 
     /** No continuation, nothing flagged: a caller that did not opt in. */
@@ -123,16 +140,79 @@ final class BlankTurns
     }
 
     /**
-     * The messages the next request carries: the conversation so far, the
-     * blank turn included, then the continuation. THE PROJECTION POINT: what
-     * a blank turn is sent as is decided here, and only here.
+     * The messages the next request carries: the conversation so far with the
+     * blank turn SENT as {@see self::PLACEHOLDER}, then the continuation. THE
+     * PROJECTION POINT for a live run; {@see self::placeholderPayload()} is
+     * the same projection for a replay, so both send the same bytes.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     *
+     * @throws \LogicException when the request would still carry harness text after tool results
+     */
+    public function continueWith(array $messages, UserMessage $continuation): array
+    {
+        $blank = null;
+        foreach ($this->continued as [$assistant, $next]) {
+            if ($next === $continuation) {
+                $blank = $assistant;
+            }
+        }
+        $placeholder = self::placeholder();
+        $out = [];
+        $placed = false;
+        foreach ($messages as $message) {
+            if ($blank !== null && $message === $blank) {
+                $out[] = $placeholder;
+                $placed = true;
+
+                continue;
+            }
+            $out[] = $message;
+        }
+        if (! $placed) {
+            // The step left no assistant message in the list: the placeholder
+            // still stands between whatever came before and the continuation.
+            $out[] = $placeholder;
+        }
+        if ($blank !== null) {
+            $this->projected[$placeholder] = $blank;
+        }
+        $out[] = $continuation;
+        $this->assertNoTextAfterToolResults($out);
+
+        return $out;
+    }
+
+    /**
+     * The messages as they are STORED: each placeholder this run sent is the
+     * blank turn it stood for, so the thread keeps what the model returned.
      *
      * @param  list<Message>  $messages
      * @return list<Message>
      */
-    public function continueWith(array $messages, UserMessage $continuation): array
+    public function stored(array $messages): array
     {
-        return [...$messages, $continuation];
+        return array_map(fn (Message $message): Message => $message instanceof AssistantMessage
+            ? ($this->projected[$message] ?? $message) : $message, $messages);
+    }
+
+    /** A fresh placeholder turn: the projection of one blank turn. */
+    public static function placeholder(): AssistantMessage
+    {
+        return new AssistantMessage(self::PLACEHOLDER);
+    }
+
+    /**
+     * Whether a stored row is a blank turn the runtime flagged: only a row
+     * the runtime wrote is read (a host row's marks are read as absent
+     * before this is asked).
+     *
+     * @param  array<array-key, mixed>  $payload  an honoured payload
+     */
+    public static function isFlaggedBlank(string $type, array $payload): bool
+    {
+        return $type === MessageMapper::TYPE_ASSISTANT && ($payload[self::ROW_BLANK] ?? null) === true;
     }
 
     /**

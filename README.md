@@ -564,6 +564,12 @@ block. The run used to complete as `stop` with an empty answer. Now that step is
   `harness_origin: harness` and `harness_reason: blank_end_turn`, written by the
   runtime, so it is never mistaken for the person's words. Only the runtime's own write
   can set these keys.
+- **It sends the blank turn as `(no reply)`.** The request carries one assistant turn
+  holding exactly that text, then the continuation. The thread still stores the turn as
+  it was: empty, and flagged. A later turn sends that row as `(no reply)` again, so a
+  replay sends the same bytes as the live run. The placeholder keeps the harness's own
+  text from following tool results directly, which is the documented cause of a blank
+  turn. Only a row the runtime wrote is sent this way.
 
 ```php
 'modes' => [

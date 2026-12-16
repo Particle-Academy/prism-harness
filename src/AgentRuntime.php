@@ -2518,6 +2518,9 @@ final readonly class AgentRuntime
     {
         // Materialised once: the thread and the observers both read it.
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // Stored as returned (G-391.3): a placeholder this run sent for a
+        // blank turn is recorded as that blank turn, never as its own row.
+        $messages = ($this->blankTurns[$runId] ?? null)?->stored($messages) ?? $messages;
         // A NESTED PARK (G-387 round 17, item 3): a tool this run ran (an
         // ungated one inside the model step, or an approved one) parked a
         // newer step on the session, or the host did, after the run read it.
