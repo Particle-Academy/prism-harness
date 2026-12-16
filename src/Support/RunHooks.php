@@ -33,7 +33,7 @@ final class RunHooks
     /** @var WeakMap<RunContext, string>|null */
     private static ?WeakMap $runs = null;
 
-    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, generating: int}> */
+    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, generating: int, started: int}> */
     private static array $hooks = [];
 
     /**
@@ -45,7 +45,7 @@ final class RunHooks
     {
         self::$runs ??= new WeakMap;
         self::$runs[$run] = $runId;
-        self::$hooks[$runId] = ['journal' => $journal, 'halted' => $halted, 'generating' => 0];
+        self::$hooks[$runId] = ['journal' => $journal, 'halted' => $halted, 'generating' => 0, 'started' => 0];
 
         return static function () use ($runId): void {
             unset(self::$hooks[$runId]);
@@ -111,8 +111,33 @@ final class RunHooks
     public static function beforeUngatedCall(?string $runId, string $toolName, array $arguments): void
     {
         $hooks = $runId === null ? null : (self::$hooks[$runId] ?? null);
+        if ($hooks !== null) {
+            // Counted before it runs, whatever happens next (G-391.6): a step
+            // whose attempt started a tool is never asked again elsewhere.
+            self::$hooks[$runId]['started']++;
+        }
         if ($hooks !== null && $hooks['generating'] > 0) {
             ($hooks['journal'])($toolName, $arguments);
         }
+    }
+
+    /**
+     * How many guarded calls of `$run` have started so far (G-391.6). A
+     * step's attempt that moved this never falls back: what ran is not run
+     * again by asking another model for the same step.
+     */
+    public static function callsStarted(RunContext $run): int
+    {
+        $runId = self::$runs[$run] ?? null;
+
+        return $runId === null ? 0 : (self::$hooks[$runId]['started'] ?? 0);
+    }
+
+    /** Whether `$run` is a run the runtime attached hooks to (G-391.6). */
+    public static function runIdOf(RunContext $run): ?string
+    {
+        $runId = self::$runs[$run] ?? null;
+
+        return $runId !== null && isset(self::$hooks[$runId]) ? $runId : null;
     }
 }

@@ -30,6 +30,12 @@ use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
+use Prism\Harness\Fallback\FallbackBinding;
+use Prism\Harness\Fallback\FallbackChain;
+use Prism\Harness\Fallback\FallbackPlan;
+use Prism\Harness\Fallback\FallbackTimer;
+use Prism\Harness\Fallback\LimitWindows;
+use Prism\Harness\Fallback\PortableHistory;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -841,6 +847,8 @@ final readonly class AgentRuntime
             // a Stop from another process lands at the next step rather than
             // after the whole run. Core's own multi-step loop has no point
             // between steps where it could be read.
+            // Its sequential fallback, priced before the first call (G-391.6).
+            $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);
             $response = ! $run->capped()
                 ? (new StepCalls)->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
@@ -848,14 +856,14 @@ final readonly class AgentRuntime
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
-                    }, $this->starter($session, $runId))
+                    }, $this->starter($session, $runId), $fallback)
                 : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
-                    }, $this->starter($session, $runId));
+                    }, $this->starter($session, $runId), $fallback);
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
             if ($failed) {
                 $this->settleStart($runId);
@@ -1111,6 +1119,8 @@ final readonly class AgentRuntime
             }
             // One model step per provider request, so the cancel flag is read
             // between steps (G-285); see send().
+            // Its sequential fallback, priced before the first call (G-391.6).
+            $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);
             $response = ! $run->capped()
                 ? (new StepCalls)->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
@@ -1119,7 +1129,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
                         $userMessage = null;
-                    }, $this->starter($session, $runId))
+                    }, $this->starter($session, $runId), $fallback)
                 : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
@@ -1127,7 +1137,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
                         $userMessage = null;
-                    }, $this->starter($session, $runId));
+                    }, $this->starter($session, $runId), $fallback);
 
             // A turn that stopped for a person has no document yet: it is
             // returned with its pending approvals, never checked against the
@@ -1557,6 +1567,8 @@ final readonly class AgentRuntime
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
+            // Its sequential fallback, priced before the first call (G-391.6).
+            $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);
             yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
                     $this->recordTurn($session, [
@@ -1578,7 +1590,7 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId), $fallback));
         } catch (Throwable $failure) {
             $this->failRunOn($session, $runId, $run, $failure);
 
@@ -1692,6 +1704,8 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
+            // Its sequential fallback, priced before the first call (G-391.6).
+            $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
@@ -1709,7 +1723,7 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId), $fallback));
         } catch (Throwable $failure) {
             $this->failRunOn($session, $runId, $run, $failure);
 
@@ -1890,6 +1904,54 @@ final readonly class AgentRuntime
         } catch (Throwable $failure) {
             report($failure);
         }
+    }
+
+    /**
+     * The run's sequential provider fallback (G-391.6), or null when its mode
+     * lists none (or the run narrowed it to none): such a run is exactly the
+     * run it was before fallback existed.
+     *
+     * Every binding, the primary included, is priced HERE, before the first
+     * call: an unpriced one refuses the run with `budget_unpriced` now, never
+     * at failover.
+     */
+    private function fallbackPlan(Session $session, string $runId, AgentMode $mode, string $provider, string $model, RunContext $run): ?FallbackPlan
+    {
+        if ($mode->fallback === []) {
+            return null;
+        }
+        $primary = new FallbackBinding($provider, $model);
+        $chain = FallbackChain::narrowed($mode->fallback, $run->fallback, $primary);
+        if ($chain === []) {
+            return null;
+        }
+        $prices = [];
+        foreach ([$primary, ...$chain] as $binding) {
+            if ($run->capped()) {
+                $prices[FallbackPlan::key($binding)] = CallBudget::forRun($run, $binding->provider, $binding->model, $this->pricing);
+            } else {
+                CallBudget::assertPriced($run, $binding->provider, $binding->model, $this->pricing);
+            }
+        }
+
+        return new FallbackPlan(
+            primary: $primary,
+            chain: $chain,
+            primaryOptions: $mode->providerOptions,
+            retries: max(0, $this->integerConfig('step_retries', 2, $session)),
+            backoffMs: max(0, $this->integerConfig('fallback_backoff_ms', 0, $session)),
+            prices: $prices,
+            announce: static function (HarnessEvent $event): void {
+                event($event);
+            },
+            windows: app(LimitWindows::class),
+            timer: app(FallbackTimer::class),
+            sessionKey: $session->key(),
+            runId: $runId,
+            parentRunId: $run->parentRunId,
+            rootRunId: $run->rootRunId(),
+            harnessAgent: $session->agent(),
+        );
     }
 
     private function budgetedCalls(RunContext $run, string $provider, string $model): BudgetedCalls
@@ -2680,9 +2742,15 @@ final readonly class AgentRuntime
             $sent[spl_object_id($message)] = true;
         }
 
-        return array_values(array_filter(
-            $messages,
-            fn (Message $message): bool => ! isset($sent[spl_object_id($message)]),
+        // A request copy made for a fallback binding is the stored message it
+        // was made from (G-391.6): never recorded again, and never recorded
+        // stripped of the content its own provider gave it.
+        return array_values(array_map(
+            static fn (Message $message): Message => PortableHistory::original($message),
+            array_filter(
+                $messages,
+                fn (Message $message): bool => ! isset($sent[spl_object_id(PortableHistory::original($message))]),
+            ),
         ));
     }
 

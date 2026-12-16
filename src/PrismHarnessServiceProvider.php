@@ -20,6 +20,9 @@ use Prism\Harness\Contracts\ContextRecall;
 use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Contracts\SummaryBudget;
 use Prism\Harness\Contracts\WorkflowLedgerStore;
+use Prism\Harness\Fallback\FallbackTimer;
+use Prism\Harness\Fallback\LimitWindows;
+use Prism\Harness\Fallback\SleepingTimer;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Math\DoMathManager;
 use Prism\Harness\Modes\ModeRegistry;
@@ -112,6 +115,10 @@ class PrismHarnessServiceProvider extends ServiceProvider
             ->provide(new PlanContextProvider($app->make(Plans::class))));
         $this->app->singleton(Plans::class, fn ($app): Plans => new Plans);
         $this->app->singleton(RunTrees::class, fn (): RunTrees => new RunTrees);
+        // G-391.6: what this process has read about provider limit windows,
+        // and the one place a failed step waits before its next attempt.
+        $this->app->singleton(LimitWindows::class, fn (): LimitWindows => new LimitWindows);
+        $this->app->singletonIf(FallbackTimer::class, fn (): FallbackTimer => new SleepingTimer);
 
         $this->app->singleton(ToolPairGuard::class, fn ($app): ToolPairGuard => new ToolPairGuard);
 

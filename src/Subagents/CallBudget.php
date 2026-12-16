@@ -28,6 +28,35 @@ final readonly class CallBudget
     /** @param array<string, mixed> $configured */
     public static function forRun(RunContext $run, string $provider, string $model, array $configured): self
     {
+        [$price, $billing] = self::priced($run, $provider, $model, $configured);
+        $maxOutput = $run->budget->maxOutputTokensPerCall;
+        if ($maxOutput === null || $maxOutput < 1) {
+            throw RunNotPermitted::callBudget('budget_unbounded_output');
+        }
+
+        return new self($price, $maxOutput, $billing === 'reported-complete');
+    }
+
+    /**
+     * Refuse a binding with no valid price (G-391.6): every binding a run
+     * may fall back to is priced before the run's first call, capped or not,
+     * so an unpriced one refuses the run at start, never at failover.
+     *
+     * @param  array<string, mixed>  $configured
+     *
+     * @throws RunNotPermitted budget_unpriced
+     */
+    public static function assertPriced(RunContext $run, string $provider, string $model, array $configured): void
+    {
+        self::priced($run, $provider, $model, $configured);
+    }
+
+    /**
+     * @param  array<string, mixed>  $configured
+     * @return array{array<string, mixed>, string}
+     */
+    private static function priced(RunContext $run, string $provider, string $model, array $configured): array
+    {
         $price = $run->pricing[$provider][$model] ?? $configured[$provider][$model] ?? null;
         if (! is_array($price)) {
             throw RunNotPermitted::callBudget('budget_unpriced');
@@ -54,12 +83,9 @@ final readonly class CallBudget
             self::validateRates($tier);
             $previous = $tier['aboveInputTokens'];
         }
-        $maxOutput = $run->budget->maxOutputTokensPerCall;
-        if ($maxOutput === null || $maxOutput < 1) {
-            throw RunNotPermitted::callBudget('budget_unbounded_output');
-        }
 
-        return new self($price, $maxOutput, $billing === 'reported-complete');
+        /** @var array<string, mixed> $price */
+        return [$price, $billing];
     }
 
     /** @param 'text'|'structured'|'stream'|null $mode */
