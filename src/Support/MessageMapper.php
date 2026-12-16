@@ -68,7 +68,11 @@ final class MessageMapper
             ],
             $message instanceof AssistantMessage => [
                 'content' => $message->content,
-                'tool_calls' => array_map(fn (ToolCall $c): array => $c->toArray(), $message->toolCalls),
+                // A LIST, whatever keys core gave the calls: an OpenAI step
+                // whose call follows a reasoning item arrives keyed from 1,
+                // and a keyed array is stored as a JSON object, which no
+                // reader takes for a step's calls (G-387 round 18, N1).
+                'tool_calls' => array_values(array_map(fn (ToolCall $c): array => $c->toArray(), $message->toolCalls)),
                 // Encoded, not passed through: Anthropic wraps EVERY assistant
                 // reply in a MessagePartWithCitations object, and a raw array
                 // here comes back as an array and TypeErrors inside the
@@ -78,17 +82,17 @@ final class MessageMapper
                 // a list, where the TypeScript and Python harnesses store `{}`;
                 // prism-parity's harness-thread-rows corpus pins the shape.
                 'additional_content' => JsonMap::of(ValueObjectMapper::encode($message->additionalContent)),
-                'tool_approval_requests' => array_map(
+                'tool_approval_requests' => array_values(array_map(
                     fn (ToolApprovalRequest $r): array => $r->toArray(),
                     $message->toolApprovalRequests,
-                ),
+                )),
             ],
             $message instanceof ToolResultMessage => [
-                'tool_results' => array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults),
-                'tool_approval_responses' => array_map(
+                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
+                'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,
-                ),
+                )),
             ],
             default => throw UnmappableContent::unknownMessageType($message::class),
         };
