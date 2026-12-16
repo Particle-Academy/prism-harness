@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
 use Prism\Harness\Events\RunFallbackSkipped;
@@ -19,6 +20,7 @@ use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismProviderOverloadedException;
 use Prism\Prism\Exceptions\PrismRateLimitedException;
 use Prism\Prism\Exceptions\PrismRefusalException;
+use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
@@ -96,7 +98,13 @@ it('classifies only availability failures as fallback triggers', function (): vo
         ->and(AvailabilityFailure::classify(new RuntimeException('w', 0, new PrismRefusalException('no'))))->toBeNull()
         ->and(AvailabilityFailure::classify(RunNotPermitted::cancelled()))->toBeNull()
         ->and(AvailabilityFailure::classify(RunNotPermitted::callBudget('budget_exceeded')))->toBeNull()
-        ->and(AvailabilityFailure::classify(new RuntimeException('plain')))->toBeNull();
+        ->and(AvailabilityFailure::classify(new RuntimeException('plain')))->toBeNull()
+        ->and(AvailabilityFailure::classify(new ConnectionException('cURL error 7: Failed to connect')))->toBe('connection')
+        // A deadline is never a trigger (G-430 composes): not core's stream
+        // deadline, not a transport timeout, not a wrapper carrying either.
+        ->and(AvailabilityFailure::classify(new PrismStreamDeadlineExceededException(30.0, 30.1)))->toBeNull()
+        ->and(AvailabilityFailure::classify(new ConnectionException('cURL error 28: Operation timed out')))->toBeNull()
+        ->and(AvailabilityFailure::classify(new RuntimeException('step', 0, new ConnectionException('cURL error 28: Operation timed out'))))->toBeNull();
 });
 
 it('never calls a provider the host did not list (hostile run narrowing)', function (): void {

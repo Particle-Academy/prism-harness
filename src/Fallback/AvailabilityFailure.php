@@ -6,12 +6,14 @@ namespace Prism\Harness\Fallback;
 
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\RequestException;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismProviderOverloadedException;
 use Prism\Prism\Exceptions\PrismRateLimitedException;
 use Prism\Prism\Exceptions\PrismRefusalException;
+use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Throwable;
 
 /**
@@ -20,7 +22,7 @@ use Throwable;
  *
  * Failover happens on: a 429 or an overload (529), any 5xx, a connection
  * failure, or `stalled` (G-391.5). NEVER on a refusal, a 4xx content or
- * validation error, a budget refusal, a lock loss or a cancel: failing over
+ * validation error, a budget refusal, a lock loss, a cancel or a deadline: failing over
  * on a refusal would make fallback a way around a provider's safety
  * decision, and failing over on a budget refusal would make it a way around
  * the budget.
@@ -49,7 +51,8 @@ final class AvailabilityFailure
         for ($depth = 0; $at !== null && $depth < self::DEPTH; $depth++) {
             // A refusal, a budget or cancel refusal, or a lost lock anywhere in
             // the chain: never an availability failure, whatever wraps it.
-            if ($at instanceof PrismRefusalException || $at instanceof RunNotPermitted || $at instanceof SessionLockLost) {
+            if ($at instanceof PrismRefusalException || $at instanceof RunNotPermitted || $at instanceof SessionLockLost
+                || self::deadline($at)) {
                 return null;
             }
             $reason ??= self::own($at);
@@ -71,6 +74,25 @@ final class AvailabilityFailure
         }
 
         return null;
+    }
+
+    /**
+     * A deadline that ran out (core's stream deadline, G-430's step deadline,
+     * or a transport timeout) is never an availability failure: the call may
+     * have reached the provider and may still bill, and asking another model
+     * the same step would run it twice. Liveness is G-391.5's `stalled`.
+     */
+    private static function deadline(Throwable $failure): bool
+    {
+        if ($failure instanceof PrismStreamDeadlineExceededException) {
+            return true;
+        }
+        if ($failure instanceof HasErrorCode && in_array($failure->code(), ['step_deadline_exceeded', 'stream_deadline_exceeded'], true)) {
+            return true;
+        }
+
+        // cURL's own code for "operation timed out", as Laravel words it.
+        return $failure instanceof ConnectionException && preg_match('/\bcURL error 28\b|timed out/i', $failure->getMessage()) === 1;
     }
 
     private static function own(Throwable $failure): ?string
