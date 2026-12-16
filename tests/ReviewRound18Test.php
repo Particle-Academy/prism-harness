@@ -722,3 +722,20 @@ it('refuses a resume that arrives while a parking turn stops, and the turn still
     expect($this->ran)->toBe(['Paris'])
         ->and(r18Outcomes()['call_paris'])->toHaveCount(1);
 })->with(['send', 'sendStructured']);
+
+it('offers the continuation of a step with no trusted offer only the tools of its approved calls, never a denied or unanswered one (F3)', function (string $echo, string $path): void {
+    r18Session()->thread()->record([
+        new UserMessage('Say x, and the weather.'),
+        new AssistantMessage('', [new ToolCall('call_e', 'echo', ['text' => 'x'], 'call_e'), new ToolCall('call_w', 'weather', ['city' => 'Paris'], 'call_w')],
+            toolApprovalRequests: [new ToolApprovalRequest('apr_e', 'call_e'), new ToolApprovalRequest('apr_w', 'call_w')]),
+    ]);
+    G360::text('Done.');
+    $decisions = [new ToolApprovalResponse('apr_w', true), ...($echo === 'denied' ? [new ToolApprovalResponse('apr_e', false)] : [])];
+
+    $path === 'decide' ? r18Session()->decide($decisions) : iterator_to_array(r18Session()->streamDecision($decisions), false);
+
+    expect($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes())->toBe(['call_e' => [$echo === 'denied' ? 'User denied tool execution' : 'No approval response provided'], 'call_w' => ['Sunny in Paris']])
+        ->and(G360::offered(0))->toBe(['weather'])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['denied', 'unanswered'])->with(['decide', 'streamDecision']);
