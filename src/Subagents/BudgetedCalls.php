@@ -10,6 +10,7 @@ use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -18,6 +19,7 @@ use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
+use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\Events\ToolApprovalRequestEvent;
 use Prism\Prism\Streaming\StreamCollector;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
@@ -40,7 +42,8 @@ use Throwable;
 /** Only capped runs take this path; core still assembles each call's messages. */
 final readonly class BudgetedCalls
 {
-    public function __construct(private CallBudget $price) {}
+    /** @param ?float $stepDeadline the requested deadline of each model step (G-430), before the run's remaining time cuts it */
+    public function __construct(private CallBudget $price, private ?float $stepDeadline = null) {}
 
     /** @param Closure(TextResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
@@ -59,6 +62,7 @@ final readonly class BudgetedCalls
                 // No further model step once a newer step on the session waits on approval (round 16).
                 RunHooks::beforeModelStep($run);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'text', $generation->provider());
                 $usage = null;
@@ -72,6 +76,8 @@ final readonly class BudgetedCalls
                     $generating = RunHooks::generating($run);
                     try {
                         $response = $generation->asText();
+                    } catch (Throwable $failure) {
+                        throw $deadline->failure($failure, $run) ?? $failure;
                     } finally {
                         $generating();
                         $approved->announce();
@@ -125,6 +131,7 @@ final readonly class BudgetedCalls
                 // No further model step once a newer step on the session waits on approval (round 16).
                 RunHooks::beforeModelStep($run);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'structured', $generation->provider());
                 $usage = null;
@@ -138,6 +145,8 @@ final readonly class BudgetedCalls
                     $generating = RunHooks::generating($run);
                     try {
                         $response = $generation->asStructured();
+                    } catch (Throwable $failure) {
+                        throw $deadline->failure($failure, $run) ?? $failure;
                     } finally {
                         $generating();
                         $approved->announce();
@@ -213,6 +222,7 @@ final readonly class BudgetedCalls
                 }
                 RunHooks::beforeModelStep($run);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'stream', $generation->provider());
                 $usage = null;
@@ -238,9 +248,15 @@ final readonly class BudgetedCalls
                     // the first advance; they are sent before any event reaches the host.
                     $approved->arm();
                     $generating = RunHooks::generating($run);
+                    // What this step has delivered so far, for a refusal mid-stream (G-430).
+                    $partial = '';
+                    $polled = -INF;
                     try {
                         foreach ($collector->collect() as $event) {
                             $approved->announce();
+                            if ($event instanceof TextDeltaEvent) {
+                                $partial .= $event->delta;
+                            }
                             if ($event instanceof StepFinishEvent) {
                                 $billingSteps++;
                                 $billing = $event->additionalContent;
@@ -278,7 +294,13 @@ final readonly class BudgetedCalls
                                 $approvals[] = $event->approvalRequest();
                             }
                             yield $event;
+                            // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
+                            if (StepDeadline::cancelledMidStream($run, $polled)) {
+                                throw RunNotPermitted::cancelled()->withPartialText($partial);
+                            }
                         }
+                    } catch (Throwable $failure) {
+                        throw $deadline->failure($failure, $run, $partial) ?? $failure;
                     } finally {
                         $generating();
                     }

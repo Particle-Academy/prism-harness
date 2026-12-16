@@ -311,6 +311,20 @@ return [
          */
         'max_steps_ceiling' => (int) env('HARNESS_MAX_STEPS_CEILING', 40),
 
+        /*
+         * The longest one model step may take, in seconds (G-430): one
+         * provider request, from sending it to the last byte of its body.
+         * A mode's `step_deadline` outranks it, and $session->withStepDeadline()
+         * outranks both. A number (or the env) works on its own; neither needs
+         * the other. From 0.001 to 86400; zero and anything malformed are refused.
+         *
+         * Never longer than the run's remaining `max_seconds`: a step cut to it
+         * that runs out ends the run on its time budget, as between steps.
+         * Null, with no `max_seconds`, leaves core's PRISM_STREAM_DEADLINE
+         * (300 s) and PRISM_REQUEST_TIMEOUT in charge, as before.
+         */
+        'step_deadline' => env('HARNESS_STEP_DEADLINE'),
+
         'default' => 'chat',
         'modes' => [
             'chat' => [

@@ -12,7 +12,9 @@ use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\BudgetedCalls;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Prism\Facades\Prism;
+use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Throwable;
 
@@ -179,11 +181,21 @@ final class PrismLlmClient implements LlmClient
         }
 
         $pending->withPrompt($prompt);
+        // The app's step deadline, held to what the workflow has left (G-430).
+        // A graph's node options cannot set it.
+        $deadline = StepDeadline::start($this->runtime()->flowStepDeadline($this->session), $run, $pending);
+        $send = static function () use ($pending, $deadline, $run): TextResponse {
+            try {
+                return $pending->asText();
+            } catch (Throwable $failure) {
+                throw $deadline->failure($failure, $run) ?? $failure;
+            }
+        };
 
         if ($price === null) {
             // Admitted and charged in one decision, before the request.
             $run->ledger->takeStep($run->budget);
-            $response = $pending->asText();
+            $response = $send();
             $run->ledger->recordCost($response->usage->cost);
         } else {
             $calls = new BudgetedCalls($price);
@@ -199,7 +211,7 @@ final class PrismLlmClient implements LlmClient
             $billing = [];
             $outcome = 'failed';
             try {
-                $response = $pending->asText();
+                $response = $send();
                 $usage = $response->usage;
                 $billing = $response->additionalContent;
                 $outcome = 'completed';

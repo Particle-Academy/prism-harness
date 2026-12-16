@@ -60,6 +60,7 @@ use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunSettles;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
 use Prism\Harness\Tools\CancelGuardedTool;
@@ -188,11 +189,14 @@ final readonly class AgentRuntime
         $this->hooksOff = $hooksOff;
         $this->startSettles = new RunSettles;
         $this->enteredStarts = new WeakMap;
+        // A malformed step deadline is refused before anything runs (G-430).
+        StepDeadline::parse($config['step_deadline'] ?? null, 'prism-harness.agent');
         foreach ($agents as $agent => $options) {
             SessionAddress::validateAgent($agent);
             if (! is_array($options)) {
                 throw new \InvalidArgumentException('Agent settings must be a map.');
             }
+            StepDeadline::parse($options['step_deadline'] ?? null, sprintf('agent [%s]', $agent));
             foreach (['provider', 'model'] as $key) {
                 if (array_key_exists($key, $options) && $options[$key] !== null && (! is_string($options[$key]) || $options[$key] === '')) {
                     throw new \InvalidArgumentException('Agent provider/model defaults must be nonempty strings or null.');
@@ -842,14 +846,14 @@ final readonly class AgentRuntime
             // after the whole run. Core's own multi-step loop has no point
             // between steps where it could be read.
             $response = ! $run->capped()
-                ? (new StepCalls)->text($generation, $run,
+                ? (new StepCalls($this->stepDeadline($session, $mode)))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                         $history = $messages;
                     }, $this->starter($session, $runId))
-                : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
+                : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, $runId, $tools): void {
@@ -1112,7 +1116,7 @@ final readonly class AgentRuntime
             // One model step per provider request, so the cancel flag is read
             // between steps (G-285); see send().
             $response = ! $run->capped()
-                ? (new StepCalls)->structured($generation, $run,
+                ? (new StepCalls($this->stepDeadline($session, $mode)))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
@@ -1120,7 +1124,7 @@ final readonly class AgentRuntime
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId))
-                : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
+                : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
@@ -1557,7 +1561,7 @@ final readonly class AgentRuntime
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
-            yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
+            yield from $this->observed($tagger, (new StepCalls($this->stepDeadline($session, $mode)))->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
@@ -1692,7 +1696,7 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
-            yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
+            yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
@@ -1892,9 +1896,27 @@ final readonly class AgentRuntime
         }
     }
 
-    private function budgetedCalls(RunContext $run, string $provider, string $model): BudgetedCalls
+    private function budgetedCalls(RunContext $run, string $provider, string $model, ?float $stepDeadline = null): BudgetedCalls
     {
-        return new BudgetedCalls(CallBudget::forRun($run, $provider, $model, $this->pricing));
+        return new BudgetedCalls(CallBudget::forRun($run, $provider, $model, $this->pricing), $stepDeadline);
+    }
+
+    /**
+     * The deadline each model step of this run asks for (G-430): the
+     * session object's own, else the mode's, else the named agent's or the
+     * app's `step_deadline`. The run's remaining `max_seconds` cuts it per
+     * step ({@see StepDeadline::start()}). Validated before the run began.
+     */
+    private function stepDeadline(Session $session, AgentMode $mode): ?float
+    {
+        return $session->stepDeadline() ?? $mode->stepDeadline
+            ?? StepDeadline::parse($this->agentValue($session, 'step_deadline'), 'prism-harness.agent');
+    }
+
+    /** @internal The app's step deadline, for a workflow's model calls ({@see PrismLlmClient}). */
+    public function flowStepDeadline(?Session $session): ?float
+    {
+        return StepDeadline::parse($session === null ? ($this->config['step_deadline'] ?? null) : $this->agentValue($session, 'step_deadline'), 'prism-harness.agent');
     }
 
     private function observerFor(?RunContext $run): ?CallCostObserver

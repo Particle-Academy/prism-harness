@@ -48,6 +48,29 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $this->reason;
     }
 
+    /**
+     * The text a streamed model step had already delivered when its run ran
+     * out of time or was cancelled mid-step (G-430); null when there was none.
+     *
+     * It is NOT in the thread: the step never finished, so nothing of it is
+     * recorded or replayed as an answer. It is here so a caller can use it,
+     * for example in a closing no-tools call made with time it held back.
+     */
+    private ?string $partialText = null;
+
+    public function partialText(): ?string
+    {
+        return $this->partialText;
+    }
+
+    /** @internal Set by the step loop on the refusal it throws mid-stream. */
+    public function withPartialText(?string $text): self
+    {
+        $this->partialText = $text === '' ? null : $text;
+
+        return $this;
+    }
+
     public static function exhausted(string $reason): self
     {
         $failure = new self("This run may not proceed: {$reason}.");

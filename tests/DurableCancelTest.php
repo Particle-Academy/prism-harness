@@ -201,7 +201,10 @@ it('ends a run cancelled when the cancel races its last step', function (string 
     if ($path === 'send') {
         expect($refused?->code())->toBe('run_cancelled');
     }
-})->with(['send', 'streamSteps']);
+    // A STREAMED last step no longer runs to its end once cancelled: G-430
+    // reads the flag between chunks and stops it within one, with what it
+    // had delivered on the refusal (tests/StepDeadlineTest.php).
+})->with(['send']);
 
 it('refuses to cancel another session’s run, and that run is untouched', function (): void {
     // Bob has a session, and a run of his own, so an id that is not his

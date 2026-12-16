@@ -952,8 +952,11 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   that is already running is **not interrupted**: it finishes, its result is recorded, and the
   next tool or step is refused with `Not run: the run was cancelled.` The run then ends
   `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
-  `run_cancelled`. A cancel that lands during the run's last model call still ends the run
-  `cancelled`; the answer that call produced is kept in the thread. Three kinds of tool are
+  `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
+  250 ms, so a Stop ends it within a chunk of the next read; what it had delivered is on the
+  refusal as `partialText()` and is not recorded in the thread. A cancel that lands during the
+  run's last non-streamed model call still ends the run `cancelled`; the answer that call
+  produced is kept in the thread. Three kinds of tool are
   not checked one by one inside a step, and are stopped by the check before the next model
   step instead: tools marked `concurrent()` (they start together), Laravel MCP tools, and a
   `Tool` subclass that overrides any of `Tool`'s methods other than `handle()` or declares
@@ -985,6 +988,42 @@ question only your application can answer. Authorize before calling, as for `app
 **One model step per provider request.** So that the flag can be read between steps, every
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
+
+## Step deadlines
+
+How long one model step (one provider request, from sending it to the last byte of its body)
+may take:
+
+```php
+// config/prism-harness.php: for every run, or per mode
+'agent' => [
+    'step_deadline' => 120,
+    'modes' => ['documents' => [/* ... */ 'step_deadline' => 840]],
+],
+
+// For the calls made through this Session object only; never stored.
+$session->withStepDeadline(840)->sendStructured($prompt, $schema);
+$session->withStepDeadline(null);   // back to the mode's or the app's
+```
+
+- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
+  then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
+- **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
+  the run tree has left. With no deadline set, that remaining time IS the step's deadline.
+  With neither, nothing is set and Prism's own `PRISM_STREAM_DEADLINE` (300 s by default) and
+  `PRISM_REQUEST_TIMEOUT` apply.
+- **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
+  options, so a streamed step and a non-streamed one are both held to it.
+- **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
+  at most three decimals. Zero, negative, non-finite and malformed values are refused with an
+  `InvalidArgumentException` naming `step_deadline`, before anything is sent: by
+  `withStepDeadline()` itself, or when the mode or config is read.
+- **When it runs out.** A step's own deadline ends the run failed with `StepDeadlineExceeded`
+  (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
+  as a spent time budget does between steps: `RunNotPermitted`, reason
+  `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
+  step had delivered is on the exception (`partialText`) for a closing call of your own, and
+  none of it is recorded in the thread.
 
 ## Events
 

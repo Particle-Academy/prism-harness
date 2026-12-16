@@ -35,6 +35,7 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
@@ -77,6 +78,9 @@ class Session
      * views cloned from it.
      */
     private ?StartView $startView = null;
+
+    /** This object's step deadline (G-430); never stored. See {@see self::withStepDeadline()}. */
+    private ?float $stepDeadline = null;
 
     protected readonly SessionAddress $address;
 
@@ -659,6 +663,30 @@ class Session
     public function usingMaxSteps(int $steps): self
     {
         return $this->write('max_steps', max(1, $steps));
+    }
+
+    /**
+     * Hold every model step of the calls made through THIS object to
+     * $seconds (G-430): from 0.001 to 86400, or null to clear it. It outranks
+     * the mode's and the app's `step_deadline`, and never the run's remaining
+     * `max_seconds`, which still cuts it.
+     *
+     * Not written to the session's state: another worker, another Session
+     * object for the same conversation, and a subagent's child never see it.
+     * A value outside the bounds, zero included, is refused here, before
+     * anything is sent.
+     */
+    public function withStepDeadline(int|float|null $seconds): self
+    {
+        $this->stepDeadline = StepDeadline::requested($seconds);
+
+        return $this;
+    }
+
+    /** The step deadline set on this object, if one was. */
+    public function stepDeadline(): ?float
+    {
+        return $this->stepDeadline;
     }
 
     /** @return array<string, mixed>|null */
