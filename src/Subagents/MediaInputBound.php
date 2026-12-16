@@ -274,13 +274,14 @@ final class MediaInputBound
         return $units >= self::MAX_TOKENS ? self::MAX_TOKENS : (int) $units;
     }
 
+    /** A count for a request holding a part is never zero: zero is a broken counter, not a free part. */
     private static function count(mixed $value): ?int
     {
-        if (is_float($value) && is_finite($value) && floor($value) === $value && $value >= 0 && $value <= self::MAX_TOKENS) {
+        if (is_float($value) && is_finite($value) && floor($value) === $value && $value >= 1 && $value <= self::MAX_TOKENS) {
             return (int) $value;
         }
 
-        return is_int($value) && $value >= 0 && $value <= self::MAX_TOKENS ? $value : null;
+        return is_int($value) && $value >= 1 && $value <= self::MAX_TOKENS ? $value : null;
     }
 
     private static function multiply(int $units, int $perUnit): int

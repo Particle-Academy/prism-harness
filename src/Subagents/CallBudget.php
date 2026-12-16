@@ -239,8 +239,12 @@ final readonly class CallBudget
         if ($raw === null) {
             throw RunNotPermitted::callBudget('budget_input_unbounded');
         }
-        // Only a DECLARED plain-text document (Document::fromText), never a sniffed one.
-        $transport = $part instanceof Document && $part->mimeType === 'text/plain' ? 'text' : 'inline';
+        // Only a DECLARED plain-text document (Document::fromText), never a
+        // sniffed one, and only where the projection is known to send it as a
+        // text source (Anthropic). Elsewhere a caller-declared mime type is no
+        // proof the provider will not read the bytes as pages.
+        $transport = $part instanceof Document && $part->mimeType === 'text/plain'
+            && strtolower($this->provider) === 'anthropic' ? 'text' : 'inline';
 
         return new MediaPart($kind, $transport, strlen($raw), $part, $transport.':'.hash('sha256', $raw));
     }

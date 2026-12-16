@@ -334,3 +334,14 @@ it('keeps a pasted text copy of an inline PDF charged by the byte', function ():
     // Only the document block's copy is discounted; the prompt's copy is text.
     expect($observer->reservations[0]->inputTokenBound)->toBeGreaterThan(MEDIA_PAGES * MEDIA_PAGE + strlen($pdf));
 });
+
+it('bounds a declared text document by its bytes on Anthropic and by pages elsewhere', function (): void {
+    $text = Document::fromBase64(base64_encode('%PDF-1.7 claimed to be text'), 'text/plain');
+    $priced = fn (string $provider): CallBudget => CallBudget::forRun(RunContext::root('text-doc', new RunBudget(10, 5.0, maxOutputTokensPerCall: 100), [
+        $provider => ['m' => ['inputPerMTok' => 3, 'outputPerMTok' => 15, 'documentPageTokenBound' => MEDIA_PAGE, 'maxDocumentPagesPerRequest' => MEDIA_PAGES]],
+    ]), $provider, 'm', []);
+    $anthropic = Prism::text()->using('anthropic', 'm')->withPrompt('Read', [$text]);
+    $openai = Prism::text()->using('openai', 'm', ['api_key' => 'offline-only'])->withPrompt('Read', [$text]);
+    expect($priced('anthropic')->estimate($anthropic->toRequest(), $anthropic->provider())->media[0]->source)->toBe('bytes')
+        ->and($priced('openai')->estimate($openai->toRequest())->media[0]->source)->toBe('provider_cap');
+});
