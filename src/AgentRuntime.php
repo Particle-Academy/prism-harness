@@ -1184,15 +1184,17 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
 
+        // Read again after the end events (round 17), as for send().
+        $still = $parked ? $session->thread()->pendingApprovalIds() : null;
+
         return new StructuredAgentResponse(
             runId: $runId,
             response: $response,
             parentRunId: $run->parentRunId,
             rootRunId: $run->rootRunId(),
-            // Read again after the end events (round 17), as for send().
-            stillPending: $still = $parked ? $session->thread()->pendingApprovalIds() : null,
-            stoppedBecause: $parked && (new StructuredAgentResponse($runId, $response, stillPending: $still))->pendingApprovals() === []
-                ? self::stoppedBecause($still ?? []) : null,
+            stillPending: $still,
+            stoppedBecause: $still !== null && (new StructuredAgentResponse($runId, $response, stillPending: $still))->pendingApprovals() === []
+                ? self::stoppedBecause($still) : null,
         );
     }
 
