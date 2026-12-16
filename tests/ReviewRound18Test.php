@@ -573,3 +573,24 @@ it('runs its own next step whole when a host step with an ungated call was writt
             ->and($response->stoppedBecause)->toBeNull();
     }
 })->with(['ungated only' => false, 'with a gated call' => true]);
+
+it('never hides an ungated call that ran behind a result a host wrote while the step ran (A19, proof of absence)', function (string $path): void {
+    G360::calls([['echo', ['text' => 'one'], 'u1'], ['echo', ['text' => 'two'], 'u2']]);
+    $this->during = function (): void {
+        // While u1 runs, a host records u2's result.
+        r18Session()->thread()->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([
+            new Prism\Prism\ValueObjects\ToolResult('u2', 'echo', ['text' => 'two'], 'host says two', 'u2'),
+        ])]);
+    };
+    G360::text('Done.');
+
+    $path === 'send' ? r18Session()->send('Go.') : iterator_to_array(r18Session()->stream('Go.'), false);
+
+    // PHP stores a step after its ungated calls ran, so the host's row is
+    // stored BEFORE the step and is no outcome of it (it answers no call of
+    // the step before it either): u2 runs, once, and the model is sent its
+    // real result; never a result for a call that ran hidden behind another.
+    expect($this->ran)->toBe(['one', 'two'])
+        ->and(r18SentOutputs())->toBe(['u1' => ['echo:one'], 'u2' => ['echo:two']])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['send', 'stream']);
