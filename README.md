@@ -867,8 +867,11 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   not run. It records the step and never resumes. A
   later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
   step was held still blocks the session (for example, a listener of its end event threw).
-  Cancel it the same way: its pending calls are settled, `RunCancelRequested` (state
-  `ended_holding`) and then `RunCancelled` are emitted, and the run reads `cancelled`. While a call is pending, workflow model calls and
+  Cancel it the same way: its pending calls are settled with the same text. What is cancelled
+  is the held tools, not the run: it keeps the status it ended with, and `$session->run()`
+  adds `held_cancelled: true`. `RunCancelRequested` (state `ended_holding`) is emitted, then
+  `HeldToolsCancelled {toolCallIds}` once the calls are settled. `RunCancelled` is not, because
+  that event replaces a run's end, and this run's end was already announced. While a call is pending, workflow model calls and
   tools, and `newConversation()`, are refused with `awaiting_tool` too.
 - **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
   `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the

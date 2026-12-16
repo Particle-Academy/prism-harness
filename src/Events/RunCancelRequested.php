@@ -24,7 +24,7 @@ final readonly class RunCancelRequested extends HarnessEvent
         ?string $rootRunId = null,
         ?string $harnessAgent = null,
         public ?string $turnId = null,
-        /** `running`: the run stops at its next check. `parked`: it was waiting on a person and is now settled. `awaiting_tool`: it was waiting on tools that outlast its turn (G-391.6 A); they are settled as cancelled and it never resumes. `ended_holding`: it had already ended (failed or completed) while its step was held on such tools; they are settled, and it keeps the status it ended with. */
+        /** `running`: the run stops at its next check. `parked`: it was waiting on a person and is now settled. `awaiting_tool`: it was waiting on tools that outlast its turn (G-391.6 A); they are settled as cancelled and it never resumes. `ended_holding`: it had already ended (failed or completed) while its step was held on such tools; only they are cancelled, the run keeps the status it ended with, and {@see HeldToolsCancelled} (never RunCancelled) follows once they are settled. */
         public string $state = 'running',
     ) {
         parent::__construct($sessionKey, $runId, $parentRunId, $rootRunId, $harnessAgent);

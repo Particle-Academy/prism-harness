@@ -1466,7 +1466,8 @@ class Session
         /** @var list<RunCancelRequested|RunCancelled> $events */
         $events = [];
         $awaiting = false;
-        $outcome = $this->underCancelLock(function () use ($runId, &$events, &$awaiting): CancelOutcome {
+        $endedHolding = false;
+        $outcome = $this->underCancelLock(function () use ($runId, &$events, &$awaiting, &$endedHolding): CancelOutcome {
             // Read fresh: the run is written by whichever process executes it.
             $this->cachedState = null;
             $state = $this->state();
@@ -1520,15 +1521,23 @@ class Session
                 && ($pending['run_id'] ?? null) === $runId && ($pending['held'] ?? []) !== []) {
                 // A run that ENDED after its step was held (G-391.6 review
                 // rounds 2 and 3): its pending calls still block the session,
-                // and a cancel is the host's way out. They end with the fixed
-                // text; the run keeps the status it ended with. Its own state,
-                // and the pair closes as every other settled cancel does.
-                $this->recordCancel($runId);
+                // and a cancel is the host's way out. What is cancelled is the
+                // HELD TOOLS, not the run: the run keeps the status it ended
+                // with (its answer may have reached the person, and billing
+                // reads it), so no run cancel flag is written. The held cancel
+                // is its own mark on the run, and HeldToolsCancelled closes
+                // the pair once the calls are settled.
+                if ($this->heldCancelRequestedFor($runId)) {
+                    return CancelOutcome::NotRunning;
+                }
+                $stored = $this->storedRun();
+                if (is_array($stored) && ($stored['id'] ?? null) === $runId) {
+                    $this->write('run', [...$stored, 'held_cancelled' => true]);
+                }
                 $awaiting = true;
+                $endedHolding = true;
                 $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                     $this->agent(), $tag('turn_id'), 'ended_holding');
-                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
-                    $this->agent(), $tag('turn_id'));
 
                 return CancelOutcome::Ok;
             }
@@ -1546,6 +1555,14 @@ class Session
 
             return CancelOutcome::Ok;
         });
+        if ($endedHolding) {
+            // Requested first: the settle below closes the pair with
+            // HeldToolsCancelled (or a later request does, if it is busy).
+            foreach ($events as $event) {
+                event($event);
+            }
+            $events = [];
+        }
         if ($awaiting) {
             // Under the session lock. When another request holds it, the
             // flag is durable: the next completion, expiry or request
@@ -1869,6 +1886,19 @@ class Session
     public function failRun(string $id, string $failure): self
     {
         return $this->finishRun($id, 'failed', ['failure' => $failure]);
+    }
+
+    /**
+     * Whether the held tools of run `$runId`, which had already ended, were
+     * cancelled (G-391.6): the run itself was not, and keeps its status.
+     *
+     * @internal
+     */
+    public function heldCancelRequestedFor(string $runId): bool
+    {
+        $run = $this->storedRun();
+
+        return is_array($run) && ($run['id'] ?? null) === $runId && ($run['held_cancelled'] ?? null) === true;
     }
 
     /**

@@ -14,6 +14,7 @@ use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
+use Prism\Harness\Events\HeldToolsCancelled;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
@@ -2984,7 +2985,8 @@ final readonly class AgentRuntime
     {
         $now = app(PendingTools::class)->now();
         $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
-        $cancelled = $runId !== '' && $session->cancelRequestedFor($runId);
+        // The run, or only its held tools (an ended run's, G-391.6), was cancelled.
+        $cancelled = $runId !== '' && ($session->cancelRequestedFor($runId) || $session->heldCancelRequestedFor($runId));
         $expired = 0;
         $calls = is_array($record['calls'] ?? null) ? $record['calls'] : [];
         foreach ($calls as $index => $call) {
@@ -3075,7 +3077,8 @@ final readonly class AgentRuntime
             self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows), ['answers' => null, 'journal' => $journal]);
         }
         $session->tasks()->releaseHeld($runId);
-        $cancelled = $session->cancelRequestedFor($runId);
+        $heldCancelled = $session->heldCancelRequestedFor($runId);
+        $cancelled = $session->cancelRequestedFor($runId) || $heldCancelled;
         // Cancelled: only the hashes stay, so a late completion reads
         // already_done; the next request drops them (review F3).
         $session->putPendingToolRecord($cancelled ? ['run_id' => $runId, 'held' => [], 'cancelled' => true,
@@ -3085,6 +3088,16 @@ final readonly class AgentRuntime
         $resume = is_array($record['resume'] ?? null) ? $record['resume'] : null;
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
         $run = $session->run();
+        if ($heldCancelled) {
+            // The pair RunCancelRequested(ended_holding) opened closes here,
+            // once the calls are settled; the run's own end was announced.
+            $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
+            event(new HeldToolsCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
+                array_values(array_filter(array_map(static fn (mixed $call): mixed => is_array($call) && ($call['status'] ?? null) === 'cancelled' ? ($call['tool_call_id'] ?? null) : null,
+                    is_array($record['calls'] ?? null) ? $record['calls'] : []), 'is_string'))));
+
+            return null;
+        }
         if (($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
             // A run cancelled while it waited ends cancelled, and never resumes.
             $session->cancelRun($runId);
