@@ -971,6 +971,9 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   approvals a person already decided, but that no resume has acted on yet (a decision stream
   dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
   the approved call never runs, and its approval reads `cancelled`, because it never ran.
+- **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
+  handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
+  `cancelled` only when its durable flag, its tree's, or its own ledger says so.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to: its
   subagents' child runs, and the workflow it is a node of (every later node and worker is refused). A
   subagent child parked on an approval, in its own session, is cancelled with the tree: its
