@@ -677,7 +677,14 @@ final readonly class AgentRuntime
                 // Its holds are charged in full once they expire.
             }
         }
-        if (! $cancelled) {
+        if ($cancelled) {
+            // A run that began and was refused for a cancel (a turn that
+            // would continue a cancelled run tree) is announced like every
+            // other cancelled run: its RunCancelled, never nothing (G-285).
+            $turnId = $session->runStatus($runId) === 'cancelled' ? ($session->state()['run']['turn_id'] ?? null) : null;
+            event(new RunCancelled($session->key(), $runId, $context?->parentRunId, $context?->rootRunId() ?? $runId,
+                $session->agent(), is_string($turnId) ? $turnId : null));
+        } else {
             event(new RunFailed(
                 sessionKey: $session->key(),
                 runId: $runId,
@@ -2923,6 +2930,14 @@ final readonly class AgentRuntime
             }
             $refused = $failure instanceof RunNotPermitted || $failure instanceof PlanRefused;
             $this->settleStart($runId);
+            if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+                // A turn that would continue a cancelled run tree (G-285):
+                // begun, so it is recorded, and closed cancelled with its
+                // RunCancelled, as every cancelled run is.
+                $this->endRun($session, $runId, $run, 'cancelled');
+
+                throw $failure;
+            }
             $session->failRun($runId, $refused ? 'budget' : ClassLabel::of($failure));
             if (! $refused) {
                 event(new RunFailed(
