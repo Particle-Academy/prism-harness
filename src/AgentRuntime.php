@@ -2316,8 +2316,10 @@ final readonly class AgentRuntime
     {
         $ledger = $run->ledger;
 
-        return array_map(static fn (Tool $tool): Tool => CancelGuardedTool::guard($tool,
-            static fn (): bool => $ledger->cancelRequested(), $runId), $tools);
+        // A tool core runs in a child process is journaled by the parent
+        // instead (Info 5a): the child holds none of the runtime's hooks.
+        return array_map(static fn (Tool $tool): Tool => CancelGuardedTool::journaled(CancelGuardedTool::guard($tool,
+            static fn (): bool => $ledger->cancelRequested(), $runId), $runId), $tools);
     }
 
     /**

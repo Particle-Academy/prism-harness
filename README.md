@@ -160,6 +160,27 @@ sends another message is ordinary. `lock()` takes an exclusive lock and **throws
 only thing it is for. Locks carry an expiry, so a worker that dies mid-run does not hold the
 session shut forever.
 
+### Store lock contract
+
+`SessionStore::withLock($key, $callback, $ttlSeconds, $waitSeconds)` is what every "must not
+happen twice" in the harness stands on (the fenced variants add token ownership on top of it).
+What it promises, and what a custom store must keep:
+
+- **Inside the lock:** every read-decide-write that must not happen twice. Read the state
+  *after* the lock is acquired; a value read before it may already be stale.
+- **Not reentrant.** A `withLock()` on the same key from inside its own callback waits and then
+  throws `SessionLocked`; it never runs the inner callback without the lock. Nest only
+  different keys, always in the same order.
+- **Readers stay synchronous.** The thread-row readers work on rows already read under the lock
+  and never call the store partway through a read; the per-read row index (`ThreadReads`)
+  relies on it. Do not make a reader fetch lazily from the store.
+- **A custom store must:** be exclusive per key across every process that shares it; never run
+  the callback without the lock; bound the wait by `$waitSeconds` and then throw
+  `SessionLocked`; release the lock on every exit, including an exception; let a dead holder's
+  lock expire after `$ttlSeconds`; release only its own hold (a token), never a lock another
+  holder took after its own expired; and return the callback's value, or rethrow its exception,
+  unchanged.
+
 ## Threads
 
 The first piece, and the one everything else needs. Prism 0.113 added a `Thread` contract —
@@ -1195,7 +1216,10 @@ real result, which names its step the same way, stays that call's one outcome wh
 A call that was started and never got a result (the worker died, the tool threw past the
 runtime) reads `Tool call was interrupted, it may have run`, never "not run": it is never run
 again, `approvalStatus()` reads `interrupted`, and running it again needs a new call and a new
-approval. A decision counts only while its call has no outcome: one recorded after the call
+approval. An approval nobody decided whose call the host answered with a result of its own (a
+tool result row your application recorded, not one the harness wrote) reads `answered_by_host`:
+nothing replaced its step and the harness never ran it. A decided approval still reads the
+decision (`approved` or `denied`). A decision counts only while its call has no outcome: one recorded after the call
 started, ran or was answered (by any writer) never stands, on any reader or in what the model is
 sent, which always shows the decision that stood when the call was resolved (a denial over an
 approval). An approval whose call already has an outcome is never pending, and a decision on it
@@ -1209,7 +1233,12 @@ answers one call of its step and is sent with that call's ids; a second result f
 that answers no call of its step, stays stored but is not sent. Before core runs an
 ungated call inside a model step the harness records a write-ahead journal row for it, removed
 by the write that stores its result: if that write never happens, the call reads, and is
-replayed, as interrupted, under ids every provider accepts. A run takes no further model step,
+replayed, as interrupted, under ids every provider accepts. A tool marked `concurrent()` runs in a
+child process (core's `Concurrency::run`), which holds none of the runtime's hooks, so its journal
+row is written by the parent, when core asks whether the call needs approval, before anything in
+the step is dispatched. If that write fails, the step stops before any of its calls runs. A
+concurrent tool the harness cannot copy (a Laravel MCP tool, or a `Tool` subclass that overrides
+anything but `handle()` or declares properties of its own) is not journaled this way. A run takes no further model step,
 and writes nothing that would replace it, once a newer step on its session, written by anyone
 else (a tool's own work included, from an approved or an ungated call), is waiting on approval
 (it ends with `RunNotPermitted`, code `parked_elsewhere`): it never replaces the step a caller was

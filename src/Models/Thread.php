@@ -958,6 +958,42 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * Whether the call this approval was asked for has a result of its own
+     * that only a HOST row supplies (G-387 final review, Info 3c): no row the
+     * runtime wrote answers it, and it was never started. Nothing replaced
+     * the step and nothing ran: the host recorded the call's outcome itself.
+     * Read by the one trust signal (round 16): a host row that names the
+     * trust column, or forges a harness mark, is still a host row.
+     *
+     * @internal
+     */
+    public function answeredByHost(string $approvalId): bool
+    {
+        $view = $this->view();
+        $index = $view->askerOf($approvalId);
+        if ($index === null) {
+            return false;
+        }
+        $all = [];
+        $runtime = [];
+        foreach ($view->owned[$index] ?? [] as $i) {
+            $all[] = $view->honoured[$i];
+            if (StepRows::isHarnessRow($view->rows[$i])) {
+                $runtime[] = $view->honoured[$i];
+            }
+        }
+        $step = self::pairedStep($view->step($index), $all);
+        $own = self::pairedStep($view->step($index), $runtime);
+        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
+            if (($request['approval_id'] ?? null) === $approvalId) {
+                return $at !== null && $step['answered'][$at] && ! $step['interrupted'][$at] && ! ($own['answered'][$at] ?? false);
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Whether the call this approval was asked for can never get an outcome
      * of its own: its step is no longer the paused one (something replaced
      * it), and no result, started row or denial answers the call. A thread an
