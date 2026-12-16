@@ -597,6 +597,10 @@ attempt, max, and no text) fires before each continuation.
 | `providerStopReason` | the provider's own stop reason, raw |
 | `blankContinuations` | continuations the run took |
 
+With step events on, the `RunStepped` for a blank step's `step_finish` has
+`$event->blank === true`. Every other step has `false`. The flag is on the event, not in
+the step's data, so the step wire contract is unchanged.
+
 A blank **structured** step currently fails the run: core raises
 `PrismStructuredDecodingException` before the step reaches the harness. That failure
 is loud, never a clean stop.
