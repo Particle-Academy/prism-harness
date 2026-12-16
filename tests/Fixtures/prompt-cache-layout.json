@@ -432,5 +432,121 @@
             "prefixDigest": "29dcef8f36c684a6288178515126fcd13fb1d02eda487c22436f49ab22ce70b9",
             "dropped": []
         }
+    },
+    "provider-case-kelvin": {
+        "input": {
+            "provider": "KANTHROPIC",
+            "model": "claude-sonnet-5-5",
+            "base": "Persona",
+            "contexts": [
+                {
+                    "text": " ",
+                    "stable": false
+                },
+                {
+                    "text": " \t\n\r\u0000\u000b",
+                    "stable": false
+                },
+                {
+                    "text": "OpenAI ctx",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "b",
+                "a"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "system_block",
+            "systemBlocks": [
+                {
+                    "text": "Persona",
+                    "stable": true,
+                    "cacheTtl": null
+                },
+                {
+                    "text": " \n\nOpenAI ctx",
+                    "stable": false,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [],
+            "conversationMark": false,
+            "promptCacheKey": null,
+            "prefixDigest": "ecbf36886e4094fa6935789641e750e2e04e7e865595c927fa09d9ea286d6d83",
+            "dropped": []
+        }
+    },
+    "provider-case-openai": {
+        "input": {
+            "provider": "OpenAI",
+            "model": "claude-sonnet-5-5",
+            "base": "Persona",
+            "contexts": [
+                {
+                    "text": " ",
+                    "stable": false
+                },
+                {
+                    "text": " \t\n\r\u0000\u000b",
+                    "stable": false
+                },
+                {
+                    "text": "OpenAI ctx",
+                    "stable": false
+                }
+            ],
+            "policy": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "toolNames": [
+                "b",
+                "a"
+            ],
+            "hostMarks": [],
+            "position": "conversation",
+            "newUserTurn": true
+        },
+        "layout": {
+            "cache": {
+                "system": "5m",
+                "conversation": "on",
+                "key": "auto"
+            },
+            "contextPosition": "conversation",
+            "systemBlocks": [
+                {
+                    "text": "Persona",
+                    "stable": true,
+                    "cacheTtl": null
+                }
+            ],
+            "contextMessages": [
+                {
+                    "role": "system",
+                    "content": " \n\nOpenAI ctx"
+                }
+            ],
+            "conversationMark": false,
+            "promptCacheKey": "phk1_c63cc0ffd0431d4b60d65b11ad0f0eec",
+            "prefixDigest": "d61ac704934180334eda01ee7a32e2e856a4d22e49da83906e6a558569e5eeb2",
+            "dropped": []
+        }
     }
 }
