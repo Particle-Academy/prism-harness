@@ -28,6 +28,7 @@ use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
+use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
@@ -38,6 +39,7 @@ use Prism\Prism\Contracts\Thread as ThreadContract;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Throwable;
 
@@ -1503,6 +1505,9 @@ class Thread extends Model implements ThreadContract
     public const ENDED_BY_START = 'harness_ended_by_start';
 
     /** The payload key marking the row that denied a superseded step's calls (DECISION B, G-387 round 13). */
+    /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
+    public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
+
     public const SUPERSEDED = 'harness_superseded';
 
     /** The mark 0.26.x writes on the same row (release/0.26.x Thread::REPLACED_MARK), read for upgraded threads. */
@@ -1585,6 +1590,11 @@ class Thread extends Model implements ThreadContract
         $outside = $inRun === null || ! in_array($inRun, $owners, true);
         $at = null;
         foreach ($messages as $index => $message) {
+            // A host's exact copy of a step is no row (G-418, round 18): it
+            // supersedes nothing, as every reader reads it.
+            if ($inRun === null && $message instanceof AssistantMessage && $this->isOnlyACopy($message)) {
+                continue;
+            }
             if (($message instanceof AssistantMessage && $message->toolCalls !== [])
                 || ($outside && ($message instanceof UserMessage || $message instanceof AssistantMessage))) {
                 $at = $index;
@@ -1598,6 +1608,26 @@ class Thread extends Model implements ThreadContract
         $denials = $this->supersededDenials(array_values(array_filter(array_slice($messages, 0, $at), static fn (Message $m): bool => $m instanceof ToolResultMessage)));
 
         return $denials === null ? null : ['at' => $at, 'denials' => $denials];
+    }
+
+    /**
+     * Whether `$message`, stored now as a host row, would be read as no row
+     * at all ({@see ProviderItems::withoutCopiedCalls()}).
+     */
+    private function isOnlyACopy(AssistantMessage $message): bool
+    {
+        if ($message->toolCalls === []) {
+            return false;
+        }
+        $rows = $this->view()->rows;
+        $position = $rows === [] ? 1 : (int) $rows[array_key_last($rows)]['position'] + 1;
+        $candidate = ['position' => $position, 'type' => MessageMapper::TYPE_ASSISTANT, 'run_id' => null, 'harness' => false,
+            // As it would be stored and read back: plain arrays, never the
+            // JSON-object wrappers the mapper writes with.
+            'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
+        $read = ProviderItems::withoutCopiedCalls([...$rows, $candidate]);
+
+        return ($read[array_key_last($read)]['position'] ?? null) !== $position;
     }
 
     /** @var \WeakMap<ToolResultMessage, list<string>>|null */
@@ -1787,6 +1817,41 @@ class Thread extends Model implements ThreadContract
         return count($callIds) !== count(array_unique($callIds, SORT_STRING))
             || count($requestCallIds) !== count(array_unique($requestCallIds, SORT_STRING))
             || count($approvalIds) !== count(array_unique($approvalIds, SORT_STRING));
+    }
+
+    /**
+     * The calls of the paused step that have no outcome, each with whether
+     * a request was issued for it (round 18, A21 and E2): what a resume's
+     * resolution may leave unanswered, so the runtime answers it before the
+     * model is asked.
+     *
+     * @internal
+     *
+     * @return list<array{call: ToolCall, asked: bool}>
+     */
+    public function pausedOpenCalls(): array
+    {
+        $paused = $this->pausedStep();
+        if ($paused === null) {
+            return [];
+        }
+        $step = self::pairedStep($paused['assistant'], $paused['results']);
+        $asked = [];
+        foreach ($step['requests'] as ['call' => $at]) {
+            if ($at !== null) {
+                $asked[$at] = true;
+            }
+        }
+        $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
+        $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
+        $open = [];
+        foreach ($calls as $at => $call) {
+            if (! ($step['answered'][$at] ?? true)) {
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at])];
+            }
+        }
+
+        return $open;
     }
 
     /**

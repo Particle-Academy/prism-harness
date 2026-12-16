@@ -198,9 +198,10 @@ it('never sends one provider item id twice when a host records an exact copy of 
         ->and(SentRequests::since())->toBe([])
         ->and(SentRequests::duplicatesOfReplay(r18Session()->thread()->messages()))->toBe([])
         ->and(SentRequests::ofReplay(r18Session()->thread()->messages()))->toBe([]);
+    // Either way the copy is no row: the decision applies to the parked step.
+    expect($decided)->toBe('recorded')->and($this->ran)->toBe(['Paris']);
     if ($when === 'after the decision') {
-        expect($decided)->toBe('recorded')->and($this->ran)->toBe(['Paris'])
-            ->and(r18SentOutputs())->toBe(['call_p' => ['Sunny in Paris']]);
+        expect(r18SentOutputs())->toBe(['call_p' => ['Sunny in Paris']]);
     }
 })->with(['after the decision', 'before the decision']);
 
@@ -578,8 +579,8 @@ it('never hides an ungated call that ran behind a result a host wrote while the 
     G360::calls([['echo', ['text' => 'one'], 'u1'], ['echo', ['text' => 'two'], 'u2']]);
     $this->during = function (): void {
         // While u1 runs, a host records u2's result.
-        r18Session()->thread()->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([
-            new Prism\Prism\ValueObjects\ToolResult('u2', 'echo', ['text' => 'two'], 'host says two', 'u2'),
+        r18Session()->thread()->record([new ToolResultMessage([
+            new ToolResult('u2', 'echo', ['text' => 'two'], 'host says two', 'u2'),
         ])]);
     };
     G360::text('Done.');
@@ -608,5 +609,56 @@ it('reads an ungated call of a released step with no started row as interrupted,
     r18Session()->decide([new ToolApprovalResponse('apr_old', true)]);
 
     expect($this->ran)->toBe(['Paris'])
-        ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run']);
+        ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run'])
+        ->and(SentRequests::since())->toBe([]);
+
+    // A9, decided: the resume stores that answer as the call's ONE outcome
+    // (decision 7, the first result stands). A host that has the call's real
+    // result records it BEFORE any resume (README); one recorded after is
+    // not sent.
+    expect(r18Outcomes()['u1'] ?? [])->toBe(['Tool call was interrupted, it may have run']);
+    r18Session()->thread()->record([new ToolResultMessage([
+        new ToolResult('u1', 'echo', ['text' => 'one'], 'echo:one (host)', 'u1'),
+    ])]);
+    G360::text('Again.');
+    r18Session()->send('And now?');
+    expect(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run'])
+        ->and(SentRequests::since())->toBe([]);
 });
+
+it('sends the result a host recorded for an ungated call of its step before the resume (A9)', function (): void {
+    r18Session()->thread()->record([
+        new UserMessage('Echo and weather.'),
+        new AssistantMessage('', [new ToolCall('u1', 'echo', ['text' => 'one'], 'u1'), new ToolCall('c2', 'weather', ['city' => 'Paris'], 'c2')],
+            toolApprovalRequests: [new ToolApprovalRequest('apr_h', 'c2')]),
+        new ToolResultMessage([new ToolResult('u1', 'echo', ['text' => 'one'], 'echo:one (host)', 'u1')]),
+    ]);
+    G360::text('Done.');
+
+    r18Session()->decide([new ToolApprovalResponse('apr_h', true)]);
+
+    expect($this->ran)->toBe(['Paris'])
+        ->and(r18SentOutputs())->toBe(['u1' => ['echo:one (host)'], 'c2' => ['Sunny in Paris']])
+        ->and(SentRequests::since())->toBe([]);
+});
+
+it('writes nothing when a resume arrives while a live turn runs its calls: the session lock is held for the whole turn (A10)', function (string $path): void {
+    G360::calls([['echo', ['text' => 'one'], 'u1'], ['weather', ['city' => 'Paris'], 'c2']]);
+    $concurrent = null;
+    $rows = null;
+    $this->during = function () use (&$concurrent, &$rows, $path): void {
+        $rows = r18Session()->thread()->storedMessages()->count();
+        $concurrent = r18Try(fn () => $path === 'send' ? r18Session()->send('') : r18Session()->decide([new ToolApprovalResponse('apr_x', true)]));
+        $rows = [$rows, r18Session()->thread()->storedMessages()->count()];
+    };
+
+    $parked = r18Session()->send('Echo and weather.');
+
+    // The live turn holds the session's lock from its start to its end, so
+    // a concurrent resume is refused with SessionLocked and writes no row;
+    // a lock that LAPSES mid-turn is fenced (G-414, section 3).
+    expect($concurrent)->toBe('locked')
+        ->and($rows[1])->toBe($rows[0])
+        ->and($parked->pendingApprovals())->toHaveCount(1)
+        ->and($this->ran)->toBe(['one']);
+})->with(['send', 'decide']);

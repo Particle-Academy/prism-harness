@@ -75,8 +75,12 @@ final class ProviderItems
      *
      * Each request issued for a copied call goes with it, and so does the
      * row's provider content (it is no longer the row's own). A row left
-     * with no call is not a step; its results then belong to the step
-     * before it, where the fold answers each call once.
+     * with no call is no row at all when it has no text or re-carries an
+     * earlier row's approval or provider item ids (a copy of the whole row:
+     * it neither ends a paused step nor is sent); one left with its own
+     * text only is a text row, not a step. Results
+     * after it belong to the step before it, where the fold answers each
+     * call once.
      *
      * @template TRow of array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}
      *
@@ -91,6 +95,7 @@ final class ProviderItems
         $open = [];
         $askedIds = [];
         $itemIds = [];
+        $removed = [];
         foreach ($rows as $k => $row) {
             $payload = $row['payload'];
             if ($row['type'] === MessageMapper::TYPE_TOOL_RESULT) {
@@ -153,10 +158,19 @@ final class ProviderItems
             if (is_array($payload['additional_content'] ?? null)) {
                 unset($payload['additional_content']['output_items'], $payload['additional_content']['content_blocks']);
             }
+            // A row that was nothing but a copy (no call and no text left) is
+            // no row at all: it neither ends a paused step nor is sent.
+            // Text too, when the row re-carries an earlier row's approval or
+            // provider item ids: it is a copy of that whole row.
+            if ($kept === [] && ($copiesState || trim(is_string($payload['content'] ?? null) ? $payload['content'] : '') === '')) {
+                $removed[$k] = true;
+
+                continue;
+            }
             $rows[$k]['payload'] = $payload;
         }
 
-        return $rows;
+        return array_values(array_filter($rows, static fn (int $k): bool => ! isset($removed[$k]), ARRAY_FILTER_USE_KEY));
     }
 
     /**

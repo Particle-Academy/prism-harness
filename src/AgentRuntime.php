@@ -60,6 +60,7 @@ use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunSettles;
+use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
 use Prism\Harness\Tools\CancelGuardedTool;
@@ -2377,6 +2378,7 @@ final readonly class AgentRuntime
     {
         $thread = $session->thread();
         $this->answering[$runId] = $thread->pausedStepPosition();
+        $this->answerUnservedCalls($session, $runId);
         $readAt = $thread->lastPosition();
         $this->detachHooks($runId);
         $this->hooksOff[$runId] = RunHooks::attach($run, $runId,
@@ -2387,6 +2389,54 @@ final readonly class AgentRuntime
                 $this->journal[$runId] = [...($this->journal[$runId] ?? []), ['id' => (int) $id, 'key' => self::journalKey($tool, $arguments)]];
             },
             static fn (): bool => $session->thread()->parkedAfter($readAt, $runId));
+    }
+
+    /**
+     * Answer, before the model is asked, the paused step's open calls a
+     * resume's resolution never answers (round 18), so no request goes out
+     * with a call left unanswered:
+     *
+     *  - a call no person was asked about, not gated in the session's mode
+     *    (A21): it was not gated, so it ran, or may have, when the step was
+     *    taken (a host's step, or one a released version stored with no
+     *    started row for it): INTERRUPTED, never "not run";
+     *  - a call whose tool is not offered here at all (the mode does not
+     *    list it; E2, carried from the release line): NOT OFFERED, never
+     *    run, whatever was decided.
+     *
+     * Stored as the call's ONE outcome (A9: decision 7, the first result
+     * stands; a host records its own result before any resume). Any other
+     * call is left to the resolution, which answers it as its approval says.
+     */
+    private function answerUnservedCalls(Session $session, string $runId): void
+    {
+        $position = $this->answering[$runId] ?? null;
+        if ($position === null) {
+            return;
+        }
+        $thread = $session->thread();
+        $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
+        $answers = [];
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked]) {
+            // Offered here at all: listed by the mode by name, or under `*`
+            // a tool a source could supply. (A listed tool no source turns
+            // out to supply is known only when the offer is built: left to
+            // the resolution.)
+            $offered = in_array($call->name, $mode->tools, true) || (in_array('*', $mode->tools, true) && $this->tools->mayProvide($call->name));
+            $text = match (true) {
+                ! $offered => Thread::NOT_OFFERED_RESULT,
+                ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
+                default => null,
+            };
+            if ($text !== null) {
+                $answers[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId);
+            }
+        }
+        if ($answers === []) {
+            return;
+        }
+        $message = new ToolResultMessage($answers);
+        self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId), ['answers' => $position]);
     }
 
     /** Detach the run's loop hooks, if it has any. */

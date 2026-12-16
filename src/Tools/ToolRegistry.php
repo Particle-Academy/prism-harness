@@ -197,6 +197,18 @@ final class ToolRegistry
         return $declared;
     }
 
+    /**
+     * Whether a tool of this name could be offered: registered by name, or
+     * any provider is registered (a provider's names are known only when it
+     * runs). False only when no source could supply it.
+     *
+     * @internal
+     */
+    public function mayProvide(string $name): bool
+    {
+        return isset($this->metadata[$name]) || $this->providers !== [] || ($this->root?->mayProvide($name) ?? false);
+    }
+
     /** @return list<string> */
     public function names(): array
     {
