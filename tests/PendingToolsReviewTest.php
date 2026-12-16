@@ -156,7 +156,7 @@ it('settles every pending call when the waiting run is cancelled, and never resu
 
     $results = array_values(array_filter(pendingRows(), fn (array $row): bool => $row['type'] === 'tool_result'));
     expect($results)->toHaveCount(1)
-        ->and($results[0]['payload']['tool_results'][0]['result'])->toBe(PendingTools::CANCELLED_TEXT)
+        ->and($results[0]['payload']['tool_results'][0]['result'])->toBe('Tool call was interrupted, it may have run')
         ->and($session->pendingTools())->toBe([])
         ->and($session->run()['status'])->toBe('cancelled')
         ->and($tasks->find($task->id)?->state)->toBe(TaskState::Claimed)
@@ -364,7 +364,7 @@ it('lets a cancel unblock a session whose run failed after its step was held', f
 
     $results = array_values(array_filter(pendingRows(), fn (array $row): bool => $row['type'] === 'tool_result'));
     expect($results)->toHaveCount(1)
-        ->and($results[0]['payload']['tool_results'][0]['result'])->toBe(PendingTools::CANCELLED_TEXT)
+        ->and($results[0]['payload']['tool_results'][0]['result'])->toBe('Tool call was interrupted, it may have run')
         ->and($session->pendingTools())->toBe([])
         ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
         // Nothing resumed it.
@@ -414,4 +414,36 @@ it('never lets a forged resume record lift the configured cost cap', function ()
     }
 
     expect(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
+});
+
+// A cancelled pending call had STARTED (its start returned before the step
+// was held), so it may have run: never "Not run". A call the cancel reached
+// before its tool ran never starts, and says so.
+it('tells the model a cancelled call that never started was not run, and starts nothing', function (): void {
+    $session = pendingSession('pending', ['stopper', 'write_report']);
+    app(ToolRegistry::class)->register((new Tool)->as('stopper')->for('Stop')->using(function () use ($session): string {
+        $session->cancel($session->run()['id']);
+
+        return 'stopped';
+    }));
+    pwire()->reply('gpt-a', 200, ['id' => 'resp_two', 'object' => 'response', 'status' => 'completed', 'model' => 'gpt-a', 'usage' => openaiUsage(), 'output' => [
+        ['id' => 'fc_s', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{}', 'call_id' => 'call_s', 'name' => 'stopper'],
+        ['id' => 'fc_w', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"topic":"q3"}', 'call_id' => 'call_w', 'name' => 'write_report'],
+    ]])->install();
+
+    try {
+        $session->send('write');
+    } catch (RunNotPermitted) {
+    }
+
+    $results = [];
+    foreach (pendingRows() as $row) {
+        foreach ($row['type'] === 'tool_result' ? $row['payload']['tool_results'] : [] as $result) {
+            $results[$result['tool_name']] = $result['result'];
+        }
+    }
+    expect(probe()->starts)->toBe(0)
+        ->and($results['write_report'] ?? null)->toStartWith('Not run: the run was cancelled')
+        ->and($session->pendingTools())->toBe([])
+        ->and($session->run()['status'])->toBe('cancelled');
 });
