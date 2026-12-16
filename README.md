@@ -761,7 +761,9 @@ unless the mode lists it:
 
 - **Only the list.** A run never goes to a provider or model the mode did not name. A run
   context can narrow the list with `RunContext::withFallback([...])`. It cannot widen it: a
-  binding that is not in the mode's list is dropped. Entries are checked exactly: up to 8, no
+  binding that is not in the mode's list is dropped. The narrowing applies to that run only: a
+  subagent it starts uses its own mode's list. To keep a subagent's data with one provider,
+  narrow that mode's list. Entries are checked exactly: up to 8, no
   duplicates, the keys `provider`, `model` and optional `account` only, each matching
   `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`. A trailing space, a zero-width character or an extra
   key fails the mode when it loads.
@@ -783,7 +785,9 @@ unless the mode lists it:
   provider file ids skips bindings on another provider or account (`RunFallbackSkipped`,
   `non_portable_content`).
 - **Credentials stay with their provider.** Each binding is resolved with its own provider
-  config. The `account` key labels a rate-limit window and selects nothing else.
+  config. The `account` key labels a rate-limit window and selects nothing else. A fallback
+  binding on another provider is sent no provider options: options your mode sets (for example
+  OpenAI `store`) do not follow it there. List only bindings whose defaults you accept.
 - **Rate-limit windows.** A binding whose last response said it has no requests or tokens left
   is skipped until its window resets (`limit_exhausted`). A window read empty with no reset holds
   for 60 seconds. Windows are kept per process, keyed by `account`, provider and the provider's
@@ -840,7 +844,9 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   and decision is refused with `RunNotPermitted` code `awaiting_tool`, before any run row is
   written. A new message never replaces a running job.
 - **Completion.** `completeTool()` returns `ok`, `unknown`, `already_done` or `expired`. After
-  the deadline the result is `Error: the tool did not complete before its deadline.`. When the
+  the deadline the result is `Error: the tool did not complete before its deadline.`. A
+  structured turn waits the same way: `StructuredAgentResponse::awaitingTool()` lists the
+  calls, the turn has no document yet, and nothing is checked against the schema. When the
   last call settles, the held step is recorded under the run that went pending. The turn then
   resumes as a new run with the same tool offer and what its step and cost budget had left.
   It does not resume when the step also asked for approval, when the run was cancelled, or
@@ -848,11 +854,16 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   host then resumes with `send('', context: ...)`. `expirePendingTools()` settles every call past its
   deadline, so schedule it. A request that arrives after every deadline has passed settles them
   first and goes ahead.
+- **The resume runs in the process that completes.** It is a model turn under that process's
+  configuration. A host that sets provider configuration per request must give the job that
+  completes the same configuration, or resume the turn itself.
 - **Completion takes the session lock.** A job that finishes while its run is still in the
   model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
 - **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Not run:
   the run was cancelled before this tool completed.`, records the step and never resumes. A
-  later completion returns `already_done`. While a call is pending, workflow model calls and
+  later completion returns `already_done`. A run that failed after its step was held (for
+  example, a listener of its end event threw) still blocks the session. Cancel it the same way:
+  its pending calls are settled, and it keeps the status it ended with. While a call is pending, workflow model calls and
   tools, and `newConversation()`, are refused with `awaiting_tool` too.
 - **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
   `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the

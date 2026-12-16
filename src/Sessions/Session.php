@@ -1515,6 +1515,20 @@ class Session
 
                 return CancelOutcome::Ok;
             }
+            $pending = $this->pendingToolRecord();
+            if (! $requested && $status !== 'cancelled' && $pending !== null
+                && ($pending['run_id'] ?? null) === $runId && ($pending['held'] ?? []) !== []) {
+                // A run that ENDED (it failed) after its step was held
+                // (G-391.6 review round 2): its pending calls still block the
+                // session, and a cancel is the host's way out. They end with
+                // the fixed text; the run keeps the status it ended with.
+                $this->recordCancel($runId);
+                $awaiting = true;
+                $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'), 'awaiting_tool');
+
+                return CancelOutcome::Ok;
+            }
             if ($requested || $status === 'cancelled' || ! $this->parkedOn($runId)) {
                 return CancelOutcome::NotRunning;
             }

@@ -434,7 +434,7 @@ final readonly class AgentRuntime
                 // spends what its run had left, never a fresh budget.
                 $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
                     maxSteps: $resumeBudget === null ? $this->ceilingFor($session, $mode) : min($this->ceilingFor($session, $mode), $resumeBudget['steps_left']),
-                    maxCostUsd: $resumeBudget !== null && $resumeBudget['cost_left'] !== null ? $resumeBudget['cost_left'] : $this->floatConfig('max_cost_usd'),
+                    maxCostUsd: $this->resumeCost($resumeBudget),
                     maxSeconds: $this->nullableIntConfig('max_seconds'),
                     maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
                 ))->withActor($actor));
@@ -1174,8 +1174,12 @@ final readonly class AgentRuntime
             // schema (round 13). Retrying a turn read as a failure would
             // discard what the person was asked about.
             $parked = (new StructuredAgentResponse($runId, $response))->awaitingApproval();
-            $violation = $parked ? null : $this->violationIn($schema, $response);
-            if ($parked) {
+            // A turn holding a pending call (G-391.6 review round 2) has no
+            // document yet either: never checked, never returned.
+            $holding = ! in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true)
+                && $this->awaitedBy($session, $runId) !== [];
+            $violation = $parked || $holding ? null : $this->violationIn($schema, $response);
+            if ($parked || $holding) {
                 // A parked turn has NO document (G-405): a provider may fill
                 // one on the step that stopped for a person, and it was never
                 // checked against the schema. Nothing unchecked is returned.
@@ -1311,8 +1315,10 @@ final readonly class AgentRuntime
      */
     public function stream(Session $session, string $prompt, ?array $toolNames = null, array $additionalContent = [], ?RunContext $context = null): Generator
     {
+        // The actor a metadata-only context names is the run's actor (review
+        // round 2): as send() keeps it, for the claims a pending tool holds.
         yield from $this->taggedStream($session, $prompt, $toolNames, $additionalContent, $this->executionContext($context),
-            new RunStepTagger($context?->turnId, buffered: false));
+            new RunStepTagger($context?->turnId, buffered: false), $context?->metadataOnly === true ? $context->actor : null);
     }
 
     /**
@@ -1332,7 +1338,8 @@ final readonly class AgentRuntime
         $tagger = new RunStepTagger($context?->turnId, buffered: true);
         $unwatch = $this->watchPlan($session, $tagger);
         try {
-            foreach ($this->taggedStream($session, $prompt, $toolNames, $additionalContent, $this->executionContext($context), $tagger) as $event) {
+            foreach ($this->taggedStream($session, $prompt, $toolNames, $additionalContent, $this->executionContext($context), $tagger,
+                $context?->metadataOnly === true ? $context->actor : null) as $event) {
                 foreach ($tagger->drain() as $step) {
                     yield $step;
                 }
@@ -1472,7 +1479,7 @@ final readonly class AgentRuntime
      * @param  array<array-key, mixed>  $additionalContent
      * @return Generator<int, StreamEvent>
      */
-    private function taggedStream(Session $session, string $prompt, ?array $toolNames, array $additionalContent, ?RunContext $context, RunStepTagger $tagger): Generator
+    private function taggedStream(Session $session, string $prompt, ?array $toolNames, array $additionalContent, ?RunContext $context, RunStepTagger $tagger, ?string $actor = null): Generator
     {
         // First, before a run begins. A generator runs nothing until it is
         // iterated, so this refuses on the first iteration rather than at the
@@ -1491,7 +1498,7 @@ final readonly class AgentRuntime
             // consumer abandons the stream, the loop's iterator is freed before
             // this `finally` runs, so the run is closed out — its state written
             // under the fence — BEFORE the lock is released. Keys pass through.
-            foreach ($this->lockedStream($session, $prompt, $toolNames, $context, $attachments, $tagger) as $key => $event) {
+            foreach ($this->lockedStream($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor) as $key => $event) {
                 yield $key => $event;
             }
         } finally {
@@ -1504,11 +1511,11 @@ final readonly class AgentRuntime
      * @param  array<array-key, mixed>  $attachments
      * @return Generator<int, StreamEvent>
      */
-    private function lockedStream(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger): Generator
+    private function lockedStream(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
 
         if ($this->takesPricedPath($session, $context, $prompt)) {
-            yield from $this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger);
+            yield from $this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
 
             return;
         }
@@ -1520,7 +1527,7 @@ final readonly class AgentRuntime
         // The step path, always (G-285): it reads the run's cancel flag before
         // every model step and every tool call, which core's own multi-step
         // stream has no point to do.
-        yield from $this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger);
+        yield from $this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
     }
 
     /**
@@ -1528,7 +1535,7 @@ final readonly class AgentRuntime
      * @param  array<array-key, mixed>  $attachments
      * @return Generator<StreamEvent>
      */
-    private function streamStepTree(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger): Generator
+    private function streamStepTree(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $runId = $tagger->claimRunId();
@@ -1541,7 +1548,7 @@ final readonly class AgentRuntime
             maxSteps: $this->ceilingFor($session, $mode),
             maxSeconds: $this->nullableIntConfig('max_seconds'),
             maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-        )));
+        ))->withActor($actor));
         $run = $this->boundedAgentRun($session, $run);
         // A cancelled run never resumes (G-285): refused before it begins.
         if ($session->resumesCancelledRun($prompt)) {
@@ -1671,7 +1678,7 @@ final readonly class AgentRuntime
      * @param  array<array-key, mixed>  $attachments
      * @return Generator<int, StreamEvent>
      */
-    private function streamCapped(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger): Generator
+    private function streamCapped(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $runId = $tagger->claimRunId();
@@ -1685,7 +1692,7 @@ final readonly class AgentRuntime
             maxCostUsd: $this->floatConfig('max_cost_usd'),
             maxSeconds: $this->nullableIntConfig('max_seconds'),
             maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-        )));
+        ))->withActor($actor));
         $run = $this->boundedAgentRun($session, $run);
         // A cancelled run never resumes (G-285): refused before it begins.
         if ($session->resumesCancelledRun($prompt)) {
@@ -2633,17 +2640,11 @@ final readonly class AgentRuntime
         if ($record === null || ($record['run_id'] ?? null) !== $runId) {
             return $messages;
         }
-        $at = null;
-        foreach ($messages as $index => $message) {
-            if ($message instanceof AssistantMessage) {
-                $at = $index;
-            }
-        }
-        if ($at === null) {
-            return $messages;
-        }
+        // The step is found by its MARKED results, never by position (review
+        // round 2): a structured turn appends an answer row after them.
         $marked = [];
-        foreach (array_slice($messages, $at + 1) as $message) {
+        $resultsAt = null;
+        foreach ($messages as $index => $message) {
             if (! $message instanceof ToolResultMessage) {
                 continue;
             }
@@ -2651,13 +2652,39 @@ final readonly class AgentRuntime
                 $nonce = PendingTools::markOf($result->result, $runId);
                 if ($nonce !== null) {
                     $marked[$nonce] = $result->toolCallId;
+                    $resultsAt = $index;
                 }
             }
         }
-        if ($marked === []) {
+        if ($resultsAt === null) {
             return $messages;
         }
-        $step = array_slice($messages, $at);
+        $at = null;
+        for ($index = $resultsAt - 1; $index >= 0; $index--) {
+            if ($messages[$index] instanceof AssistantMessage) {
+                $at = $index;
+                break;
+            }
+        }
+        if ($at === null) {
+            // A marked result with no call before it: never written as if real.
+            throw new \LogicException('A pending tool result has no step to hold.');
+        }
+        $step = array_slice($messages, $at, $resultsAt - $at + 1);
+        foreach (array_slice($messages, $resultsAt + 1) as $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls === [] && $message->toolApprovalRequests === []) {
+                // A structured turn's answer row: there is no answer yet, so
+                // no row and no document (as for a parked step, G-405). The
+                // step's text, if any, stays with its calls.
+                $call = $step[0];
+                if ($call instanceof AssistantMessage && $call->content === '' && $message->content !== '') {
+                    $step[0] = new AssistantMessage($message->content, $call->toolCalls, $call->additionalContent, $call->toolApprovalRequests);
+                }
+
+                continue;
+            }
+            $step[] = $message;
+        }
         // The journal rows of every call the step ran, the pending ones too:
         // removed when the held step is recorded, so each stays journaled
         // until its result is durable.
@@ -2706,8 +2733,35 @@ final readonly class AgentRuntime
         if ($first !== null && $actor !== null && $actor !== '') {
             $session->tasks()->holdClaimed($runId, $first, (int) $until, $actor);
         }
+        $before = array_slice($messages, 0, $at);
+        // A mark is never recorded as a tool's result: only the held step
+        // carries one, and settling it replaces each (review round 2).
+        foreach ($before as $message) {
+            if ($message instanceof ToolResultMessage && PendingTools::anyMarked($message->toolResults)) {
+                throw new \LogicException('A pending tool result outside its held step.');
+            }
+        }
 
-        return array_slice($messages, 0, $at);
+        return $before;
+    }
+
+    /**
+     * The cost cap of a turn: the configured one, and for a turn resumed
+     * after its pending tools settled, what its run had left of it. The
+     * stored remainder only ever narrows the configured cap (review round
+     * 2): a record edited in the store cannot lift it.
+     *
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resume
+     */
+    private function resumeCost(?array $resume): ?float
+    {
+        $cap = $this->floatConfig('max_cost_usd');
+        $left = $resume['cost_left'] ?? null;
+        if ($left === null) {
+            return $cap;
+        }
+
+        return $cap === null ? $left : min($cap, $left);
     }
 
     /**
