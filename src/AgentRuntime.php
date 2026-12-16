@@ -401,7 +401,7 @@ final readonly class AgentRuntime
                     $undo = $this->linkStart($session, $start, $undo);
                 }
                 $session->beginRun($runId, $mode->name, $provider, $model, $context?->parentRunId, $context?->rootRunId() ?? $runId,
-                    tree: $membership, provisional: $undo !== null);
+                    tree: $membership, provisional: $undo !== null, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
                 $begun = true;
 
                 // A root run opens the tree's account; a child inherits it. Either
@@ -1026,7 +1026,7 @@ final readonly class AgentRuntime
             }
             $resumedFrom = $this->resumedFrom($session, $prompt);
             $session->beginRun($runId, $mode->name, $provider, $model, $context?->parentRunId, $context?->rootRunId() ?? $runId,
-                tree: $membership);
+                tree: $membership, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
 
             // From here the run exists: ANY throw (a RunStarted listener's
             // included, an Error as much as an Exception) fails it, by class
@@ -1503,7 +1503,7 @@ final readonly class AgentRuntime
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
         $session->beginRun($runId, $mode->name, $provider, $model, $run->parentRunId, $run->rootRunId(), $tagger->turnId(),
-            $membership);
+            $membership, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
         $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
         // A parked run continued under its own id has already STARTED once;
         // a second RunStarted for it would read as a new run.
@@ -1640,7 +1640,7 @@ final readonly class AgentRuntime
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
         $session->beginRun($runId, $mode->name, $provider, $model, $run->parentRunId, $run->rootRunId(), $tagger->turnId(),
-            $membership);
+            $membership, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
         $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
         // A parked run continued under its own id has already STARTED once;
         // a second RunStarted for it would read as a new run.

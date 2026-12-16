@@ -986,9 +986,61 @@ question only your application can answer. Authorize before calling, as for `app
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
 
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. `harness:runs:reap` ends such runs. It is off until you name this
+deployment:
+
+```
+HARNESS_INSTALLATION_ID=billing-prod   # stable, and different from every other deployment sharing the store
+```
+
+```php
+// On one host, as often as you like:
+Schedule::command('harness:runs:reap')->everyMinute();
+
+// On EVERY worker host, as its own scheduled process (never inside a worker):
+Schedule::command('harness:workers:beat')->everyMinute();
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's
+start identity, a lease id, and when its lease ends (the run's `lock_ttl`). The reaper ends a
+run only when **all** of these hold:
+
+1. it is still `running`, and it is **this installation's**. Another installation's run, or a
+   run with no owner, is never touched;
+2. it is **not parked** on a person's decision;
+3. its lease has ended, on the reaper's clock, by more than `skew_margin` seconds (30);
+4. there is a **positive death signal**. On the reaper's own host: the `{pid, process start}`
+   pair the run recorded no longer exists, so a pid the OS has reused for another process
+   never counts as the owner. On another host: that host's `harness:workers:beat` heartbeat
+   has lapsed (`host_beat_ttl`, 90 s, expired by the store's own clock), or your supervisor
+   says the worker is gone;
+5. the reaper can take the session's lock **without waiting**. The store decides that by its
+   own clock, so a run (or a resume) still holding its lease is never ended, whatever any
+   clock or heartbeat says.
+
+A run whose lease has ended with no death signal is **suspect**: reported and announced with
+`RunSuspect`, never ended. A tool that blocks for twenty minutes on a live host is suspect, not
+dead.
+
+Ending a run writes through the session lock's fence: status `failed`, failure `reaped`, and
+`RunReaped` (instead of `RunFailed`) with the death signal as its `reason`. A run whose cancel
+was already requested ends `cancelled` with `RunCancelled`. A worker that wakes after its run
+was reaped can no longer write the run's state: its next write throws `SessionLockLost`.
+Approvals are never changed by the reaper, and spend is never settled by it: a run tree hold
+the dead run held is charged in full when it expires, never as zero.
+
+`--dry-run` lists every decision and changes nothing. `harness:doctor` fails when an
+installation id is set and the reaper has not run in 15 minutes. The reaper settles records
+only: nothing in the harness signals or kills a process. The `Clock`, `RunProbe` and
+`WorkerRegistry` it uses are container bindings, so a host supervisor that knows its workers
+can answer `gone` itself.
+
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested` and `RunCancelled` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped` and `RunSuspect` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read
