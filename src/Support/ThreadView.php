@@ -98,7 +98,9 @@ final class ThreadView
      */
     public static function of(array $rows): self
     {
-        return new self($rows);
+        // A host step's copied calls are no calls of it, for every reader
+        // and the replay alike (G-418, round 18).
+        return new self(ProviderItems::withoutCopiedCalls($rows));
     }
 
     /**
@@ -371,16 +373,18 @@ final class ThreadView
             $skip = $row['type'] === MessageMapper::TYPE_TOOL_RESULT
                 && (StepRows::isStarted($payload) || self::isJournal($payload) || ($owner !== null && $owner >= 0));
             if (! $skip) {
-                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy)];
+                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
             }
             foreach ($extras[$index] ?? [] as $extra) {
                 foreach ($extra as $placed) {
-                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy)];
+                    // Only the journal's synthesised call is an assistant row
+                    // here: the harness's own (round 17, item 4).
+                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy), 'harness' => true];
                 }
             }
         }
 
-        return $out;
+        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => $row['payload']], ProviderItems::ofHostRows($out));
     }
 
     /**
