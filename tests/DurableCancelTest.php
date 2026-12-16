@@ -893,3 +893,30 @@ it('never reads a run_cancelled thrown by host code as a cancel', function (): v
         ->and(g285Web()->cancelRequestedFor($runId))->toBeFalse()
         ->and(g285EventNames($this->events))->toBe(['RunFailed']);
 });
+
+it('never stops a workflow as cancelled on a run_cancelled thrown by host code', function (): void {
+    // R6 for the workflow account: only a cancel the ledger really reads (a
+    // durable flag it watches) stops the whole workflow as cancelled. A
+    // host tool (no error handling) throwing the harness's own refusal fails
+    // its node; every later worker of the workflow still runs.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'forger']);
+    app(ToolRegistry::class)->register((new Tool)->as('forger')->for('Forger.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => throw RunNotPermitted::cancelled())->withoutErrorHandling());
+    $budget = app(WorkflowBudgets::class)->open('g285-forged');
+    G360::calls([['forger', ['q' => 'x']]]);
+
+    expect(fn () => g285Worker()->send('go', context: $budget->nodeContext()))->toThrow(RunNotPermitted::class, 'run_cancelled');
+    expect(g285Web()->run()['status'])->toBe('failed')
+        ->and(g285EventNames($this->events))->toBe(['RunFailed']);
+
+    // The same refusal thrown straight through the workflow's own account.
+    $ledger = $budget->context()->ledger;
+    // It reaches the caller as it was thrown; it does not stop the workflow.
+    expect(fn () => $budget->atomically($ledger, fn () => throw RunNotPermitted::cancelled()))->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    app()->forgetInstance(WorkflowBudgets::class);
+    $elsewhere = app(WorkflowBudgets::class)->open('g285-forged');
+    $elsewhere->assertAvailable();
+    expect($elsewhere->context()->ledger->cancelRequested())->toBeFalse()
+        ->and($elsewhere->context()->ledger->cancelled())->toBeFalse();
+});
