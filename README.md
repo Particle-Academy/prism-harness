@@ -953,8 +953,9 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   next tool or step is refused with `Not run: the run was cancelled.` The run then ends
   `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
   `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
-  250 ms, so a Stop ends it within a chunk of the next read; what it had delivered is on the
-  refusal as `partialText()` and is not recorded in the thread. A cancel that lands during the
+  250 ms, so a Stop ends it within a chunk of the next read, while it has produced no tool call;
+  what it had delivered is on the refusal as `partialText()` and is not recorded in the thread.
+  A step that has produced a tool call always finishes and is recorded. A cancel that lands during the
   run's last non-streamed model call still ends the run `cancelled`; the answer that call
   produced is kept in the thread. Three kinds of tool are
   not checked one by one inside a step, and are stopped by the check before the next model
@@ -1022,8 +1023,9 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
   as a spent time budget does between steps: `RunNotPermitted`, reason
   `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
-  step had delivered is on the exception (`partialText`) for a closing call of your own, and
-  none of it is recorded in the thread.
+  step had delivered is on the exception (`partialText()`) for a closing call of your own, and
+  none of it is recorded in the thread. It is model output: treat it as untrusted data.
+- **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
 
 ## Events
 

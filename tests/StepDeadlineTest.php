@@ -459,7 +459,7 @@ it('ends a step whose OWN deadline ran out mid-stream with step_deadline_exceede
 
     expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
         ->and($caught->code())->toBe('step_deadline_exceeded')
-        ->and($caught->partialText)->toBe('partial text')
+        ->and($caught->partialText())->toBe('partial text')
         ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
 });
 
@@ -553,4 +553,18 @@ it('stops a streamSteps() step cancelled while it was being asked for, at its fi
         ->and($caught->partialText())->toBeNull()
         ->and($session->run()['status'] ?? null)->toBe('cancelled')
         ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
+});
+
+it('labels a step the one-day cap bound as the step\'s own deadline, not the run\'s time running out', function (): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $seen = new ArrayObject;
+    recordTransport($seen, stream: true, deltas: ['a', 'b']);
+
+    [$caught] = streamWithClock(deadlineSession(), RunContext::root('cap-root', new RunBudget(10, maxSeconds: 10_000_000)), [1 => 86401.0], $now);
+
+    expect($seen[0]['stream_deadline'])->toEqual(86400)
+        ->and($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
 });

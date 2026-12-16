@@ -55,6 +55,7 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
      * It is NOT in the thread: the step never finished, so nothing of it is
      * recorded or replayed as an answer. It is here so a caller can use it,
      * for example in a closing no-tools call made with time it held back.
+     * It is model output: treat it as untrusted data.
      */
     private ?string $partialText = null;
 

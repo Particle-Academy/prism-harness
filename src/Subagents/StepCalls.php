@@ -222,6 +222,7 @@ final readonly class StepCalls
                 // What this step has delivered so far, for a refusal mid-stream (G-430).
                 $partial = '';
                 $polled = -INF;
+                $stoppable = true;
                 try {
                     foreach ($collector->collect() as $event) {
                         $approved->announce();
@@ -245,12 +246,13 @@ final readonly class StepCalls
                         }
                         yield $event;
                         // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
-                        if (StepDeadline::cancelledMidStream($run, $polled)) {
+                        $stoppable = $stoppable && StepDeadline::stoppable($event);
+                        if ($stoppable && StepDeadline::cancelledMidStream($run, $polled)) {
                             throw RunNotPermitted::cancelled()->withPartialText($partial);
                         }
                     }
                 } catch (Throwable $failure) {
-                    throw $deadline->failure($failure, $run, $partial) ?? $failure;
+                    $deadline->rethrow($failure, $run, $partial);
                 } finally {
                     $generating();
                 }

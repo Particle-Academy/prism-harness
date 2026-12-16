@@ -12,6 +12,11 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunLedger;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
+use Prism\Prism\Streaming\Events\StepFinishEvent;
+use Prism\Prism\Streaming\Events\StreamEndEvent;
+use Prism\Prism\Streaming\Events\ToolApprovalRequestEvent;
+use Prism\Prism\Streaming\Events\ToolCallEvent;
+use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Text\PendingRequest as TextPending;
@@ -97,8 +102,10 @@ final class StepDeadline
         $seconds = $requested === null ? $remaining : ($remaining === null ? $requested : min($requested, $remaining));
         $bound = null;
         if ($seconds !== null) {
-            $bound = $remaining !== null && $seconds === $remaining ? self::BOUND_RUN : self::BOUND_STEP;
-            $seconds = min($seconds, (float) self::MAXIMUM_SECONDS);
+            // Decided after the one-day cap: a step the cap bound is the step's own limit, not the run's.
+            $capped = min($seconds, (float) self::MAXIMUM_SECONDS);
+            $bound = $remaining !== null && $capped === $remaining ? self::BOUND_RUN : self::BOUND_STEP;
+            $seconds = $capped;
             // The harness sets no other client option, so this replaces nothing a caller chose.
             $generation?->withClientOptions([StreamDeadline::OPTION => $seconds, 'timeout' => $seconds]);
         }
@@ -114,7 +121,7 @@ final class StepDeadline
      * deadline ends it with {@see StepDeadlineExceeded}. Null for any other
      * failure, which is the transport's own and is rethrown as it was.
      */
-    public function failure(Throwable $failure, RunContext $run, string $partialText = ''): ?Throwable
+    public function failure(Throwable $failure, RunContext $run): RunNotPermitted|StepDeadlineExceeded|null
     {
         if ($this->seconds === null || $failure instanceof StepDeadlineExceeded || $failure instanceof RunNotPermitted) {
             return null;
@@ -124,8 +131,8 @@ final class StepDeadline
             if ($cause instanceof PrismStreamDeadlineExceededException
                 || ($cause instanceof ConnectionException && $elapsed >= $this->seconds)) {
                 return $this->bound === self::BOUND_RUN
-                    ? self::timeExhausted($run)->withPartialText($partialText)
-                    : new StepDeadlineExceeded($this->seconds, $elapsed, $failure, $partialText === '' ? null : $partialText);
+                    ? self::timeExhausted($run)
+                    : new StepDeadlineExceeded($this->seconds, $elapsed, $failure);
             }
         }
 
@@ -147,6 +154,31 @@ final class StepDeadline
      * through the ledger), at most once per CANCEL_POLL_SECONDS so a fast
      * stream does not read the durable store on every chunk.
      */
+    /**
+     * Rethrow a mid-stream failure: as the deadline refusal it maps to, with
+     * the text the step had delivered set AFTER construction, so it is never
+     * an argument in the exception's trace (and so never in a logged trace).
+     */
+    public function rethrow(Throwable $failure, RunContext $run, string $partialText): never
+    {
+        $mapped = $this->failure($failure, $run);
+
+        throw $mapped === null ? $failure : $mapped->withPartialText($partialText);
+    }
+
+    /**
+     * Whether a streamed step may still be stopped by a cancel: only while it
+     * has yielded no tool call, tool result or step end. Past that point core
+     * may have run a tool, and a step that ran a tool always finishes and is
+     * recorded (G-285); CancelGuardedTool and the next step check stop the run.
+     */
+    public static function stoppable(object $event): bool
+    {
+        return ! ($event instanceof ToolCallEvent || $event instanceof ToolResultEvent
+            || $event instanceof ToolApprovalRequestEvent || $event instanceof StepFinishEvent
+            || $event instanceof StreamEndEvent);
+    }
+
     public static function cancelledMidStream(RunContext $run, float &$lastPoll): bool
     {
         $now = StreamDeadline::now();

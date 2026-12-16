@@ -24,6 +24,7 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -188,23 +189,55 @@ it('ends a run cancelled when the cancel races its last step', function (string 
 
     $refused = g285Turn($path);
 
-    // The last step had already been asked for, so its answer is kept; but a
-    // cancel that returned ok is never followed by a run that reads completed.
+    // A cancel that returned ok is never followed by a run that reads completed.
     expect($outcome)->toBe(CancelOutcome::Ok)
         ->and(g285Web()->run()['status'])->toBe('cancelled')
         // The STORED record says so, not only the read of it.
         ->and(g285Web()->state()['run']['status'])->toBe('cancelled')
-        ->and(g285Web()->state()['run']['ended_as'])->toBe('completed')
-        ->and(G360::threadText())->toContain('All done.')
         ->and(Http::recorded())->toHaveCount(2)
         ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
     if ($path === 'send') {
-        expect($refused?->code())->toBe('run_cancelled');
+        // The non-streamed last step had already been asked for, so its answer is kept.
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(g285Web()->state()['run']['ended_as'])->toBe('completed')
+            ->and(G360::threadText())->toContain('All done.');
+    } else {
+        // A streamed last step reads the flag between chunks (G-430) and stops
+        // before its text is complete: none of it is recorded, the run ends
+        // cancelled, and what it had delivered is on the refusal.
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(G360::threadText())->not->toContain('All done.');
     }
-    // A STREAMED last step no longer runs to its end once cancelled: G-430
-    // reads the flag between chunks and stops it within one, with what it
-    // had delivered on the refusal (tests/StepDeadlineTest.php).
-})->with(['send']);
+})->with(['send', 'streamSteps', 'stream']);
+
+it('keeps the executed tool call when a streamed step is cancelled during a tool slower than the cancel poll', function (string $path): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $outcome = null;
+    $this->during['search'] = function () use (&$outcome, &$now): void {
+        $outcome = g285Cancel(g285Web(), g285RunId());
+        // The tool took a second: well past the 250 ms poll (G-430).
+        $now += 1.0;
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('This step must never be asked for.');
+
+    try {
+        $refused = g285Turn($path);
+    } finally {
+        StreamDeadline::useClock(null);
+    }
+
+    expect($outcome)->toBe(CancelOutcome::Ok)
+        ->and($refused?->code())->toBe('run_cancelled')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and(G360::threadText())->toContain('Found it')
+        ->and(G360::threadText())->toContain('Not run: the run was cancelled.')
+        ->and(Http::recorded())->toHaveCount(1);
+})->with(['send', 'streamSteps', 'stream']);
 
 it('refuses to cancel another session’s run, and that run is untouched', function (): void {
     // Bob has a session, and a run of his own, so an id that is not his

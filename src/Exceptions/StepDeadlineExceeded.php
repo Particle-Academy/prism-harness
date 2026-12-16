@@ -24,10 +24,24 @@ final class StepDeadlineExceeded extends RuntimeException implements HasErrorCod
         public readonly float $seconds,
         public readonly float $elapsed,
         ?Throwable $previous = null,
-        /** What a streamed step had delivered before its deadline; never recorded in the thread. */
-        public readonly ?string $partialText = null,
     ) {
         parent::__construct(sprintf('A model step did not finish within its %s-second step deadline.', rtrim(rtrim(number_format($seconds, 3, '.', ''), '0'), '.')), 0, $previous);
+    }
+
+    /** What a streamed step had delivered before its deadline; never recorded in the thread. Model output: untrusted. */
+    private ?string $partialText = null;
+
+    public function partialText(): ?string
+    {
+        return $this->partialText;
+    }
+
+    /** @internal Set by the step loop after the exception is built. */
+    public function withPartialText(?string $text): self
+    {
+        $this->partialText = $text === '' ? null : $text;
+
+        return $this;
     }
 
     public function code(): string
