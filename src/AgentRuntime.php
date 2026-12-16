@@ -662,7 +662,7 @@ final readonly class AgentRuntime
         } catch (Throwable) {
             // Unknown: ended here, which an ended run refuses harmlessly.
         }
-        $cancelled = $failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled';
+        $cancelled = $this->cancelledBy($session, $runId, $context, $failure);
         try {
             if ($cancelled) {
                 $session->cancelRun($runId);
@@ -1806,7 +1806,7 @@ final readonly class AgentRuntime
     {
         // A runner start is settled before its end is written or announced.
         $this->settleStart($runId);
-        if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+        if ($this->cancelledBy($session, $runId, $run, $failure)) {
             $session->cancelRun($runId);
         } else {
             $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
@@ -1835,6 +1835,26 @@ final readonly class AgentRuntime
             }
 
             throw $refused;
+        }
+    }
+
+    /**
+     * Whether a run that threw was stopped by a cancel (G-285): the
+     * harness's own `run_cancelled` refusal AND a cancel this run really
+     * reads, its durable flag (or its tree's) or its own ledger. The code
+     * alone is no cancel: host code (a tool without error handling, a
+     * provider client) can throw the same refusal, and is never read as a
+     * person's cancel. Such a run fails, with RunFailed.
+     */
+    private function cancelledBy(Session $session, string $runId, ?RunContext $run, Throwable $failure): bool
+    {
+        if (! $failure instanceof RunNotPermitted || $failure->code() !== 'run_cancelled') {
+            return false;
+        }
+        try {
+            return $session->cancelRequestedFor($runId) || ($run !== null && $run->ledger->cancelRequested());
+        } catch (Throwable) {
+            return false;
         }
     }
 
