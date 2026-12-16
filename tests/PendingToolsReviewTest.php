@@ -704,3 +704,28 @@ it('labels a pending tool refused at open as refused in the step stream', functi
         ->and($results)->toHaveCount(1)
         ->and($results[0]->data['refused'])->toBeTrue();
 });
+
+// R5: cancelling an ended run's held tools takes the session lock. Busy:
+// SessionLocked, nothing written, nothing announced; calling again works.
+it('throws SessionLocked having written nothing when the session lock is held', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $x = $session->run()['id'];
+    $session->failRun($x, 'listener');
+    $seen = cancelEvents();
+    $release = pendingSession()->holdFencedLock(30, 0);
+
+    try {
+        expect(fn () => $session->cancel($x))->toThrow(SessionLocked::class);
+    } finally {
+        $release();
+    }
+
+    expect($seen->getArrayCopy())->toBe([])
+        ->and(pendingSession()->heldCancelRequestedFor($x))->toBeFalse()
+        ->and(pendingSession()->run())->not->toHaveKey('held_cancelled');
+    // Called again once the lock is free, it goes through.
+    expect($session->cancel($x))->toBe(CancelOutcome::Ok)
+        ->and($seen->getArrayCopy())->toBe(['requested:ended_holding', 'held-cancelled:fc_w']);
+});

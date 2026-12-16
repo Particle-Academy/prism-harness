@@ -1453,6 +1453,12 @@ class Session
      * waiting on reads as settled-cancelled ({@see self::approvalStatus()}),
      * and deciding one is refused.
      *
+     * A run that ENDED (failed or completed) while its step was held on
+     * tools that outlast their turn (G-391.6) keeps its status: only its held
+     * tools are cancelled. Cancelling an ended run's held tools takes the
+     * session lock: while another request holds it, cancel() throws
+     * {@see SessionLocked} having written nothing; call it again.
+     *
      * The run id must be this session's run. An id this session never issued
      * is `refused`, whatever session it belongs to.
      *
