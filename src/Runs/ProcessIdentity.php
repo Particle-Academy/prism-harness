@@ -74,6 +74,46 @@ final readonly class ProcessIdentity
         return is_string($ticks) && preg_match('/\A[0-9]{1,20}\z/D', $ticks) === 1 ? $ticks : null;
     }
 
+    /** Whether this process's /proc hides other users' processes (G-391.5); true when that cannot be read. */
+    public static function pidsHidden(): bool
+    {
+        $mounts = @file_get_contents('/proc/self/mountinfo');
+
+        return self::hidesPids(is_string($mounts) ? $mounts : '');
+    }
+
+    /**
+     * Whether a /proc/self/mountinfo text mounts /proc with `hidepid` set to
+     * anything but `0` or `off`. The LAST proc mount on exactly `/proc` is
+     * the one a read sees. No such mount, or an unreadable text, reads as
+     * hidden: what cannot be confirmed visible never yields a death signal.
+     */
+    public static function hidesPids(string $mountinfo): bool
+    {
+        $options = null;
+        foreach (explode("\n", $mountinfo) as $line) {
+            $split = strpos($line, ' - ');
+            if ($split === false) {
+                continue;
+            }
+            $before = explode(' ', substr($line, 0, $split));
+            $after = explode(' ', substr($line, $split + 3));
+            if (($before[4] ?? null) === '/proc' && $after[0] === 'proc' && isset($after[2])) {
+                $options = $after[2];
+            }
+        }
+        if ($options === null) {
+            return true;
+        }
+        foreach (explode(',', $options) as $option) {
+            if (str_starts_with($option, 'hidepid=') && ! in_array(substr($option, 8), ['0', 'off'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static function read(string $path): ?string
     {
         $content = @file_get_contents($path);

@@ -10,19 +10,27 @@ use Closure;
  * The default {@see RunProbe}: reads /proc on Linux. Anywhere else, or for a
  * run whose start identity was not recorded, it answers `unknown`.
  *
- * The two reads are injectable so the identity rules are tested without a
- * real process table: `$startTicks(pid)` (null when no such process is
- * visible) and `$identity()` (this process's own start identity).
+ * The reads are injectable so the identity rules are tested without a real
+ * process table: `$startTicks(pid)` (null when no such process is visible),
+ * `$identity()` (this process's own start identity) and `$pidsHidden()`
+ * (whether /proc hides other users' processes from this one).
+ *
+ * A pid this process cannot see is a death signal ONLY when /proc shows it
+ * every process. Under `hidepid`, another user's live worker is invisible,
+ * so its absence answers `unknown`, never `gone`. With an injected
+ * `$startTicks` and no `$pidsHidden`, the table is taken to show everything.
  */
 final class ProcRunProbe implements RunProbe
 {
     /**
      * @param  (Closure(int): ?string)|null  $startTicks
      * @param  (Closure(): ?string)|null  $identity
+     * @param  (Closure(): bool)|null  $pidsHidden
      */
     public function __construct(
         private readonly ?Closure $startTicks = null,
         private readonly ?Closure $identity = null,
+        private readonly ?Closure $pidsHidden = null,
     ) {}
 
     public function status(RunOwner $owner): string
@@ -47,6 +55,13 @@ final class ProcRunProbe implements RunProbe
             return 'gone';
         }
         $ticks = $this->startTicks !== null ? ($this->startTicks)($owner->pid) : ProcessIdentity::startTicks($owner->pid);
+        if ($ticks === null) {
+            $hidden = $this->pidsHidden !== null ? (bool) ($this->pidsHidden)() : ($this->startTicks === null && ProcessIdentity::pidsHidden());
+            if ($hidden) {
+                // Invisible is not gone: /proc hides other users' processes.
+                return 'unknown';
+            }
+        }
 
         // No such PID, or the PID now names a process that started at
         // another time: the owner is gone either way.

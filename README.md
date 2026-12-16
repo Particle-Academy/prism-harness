@@ -1014,7 +1014,8 @@ run only when **all** of these hold:
 3. its lease has ended, on the reaper's clock, by more than `skew_margin` seconds (30);
 4. there is a **positive death signal**. On the reaper's own host: the `{pid, process start}`
    pair the run recorded no longer exists, so a pid the OS has reused for another process
-   never counts as the owner. On another host: that host's `harness:workers:beat` heartbeat
+   never counts as the owner. A pid that is merely invisible (`/proc` mounted with `hidepid`,
+   which hides other users' processes) is never read as gone. On another host: that host's `harness:workers:beat` heartbeat
    has lapsed (`host_beat_ttl`, 90 s, expired by the store's own clock), or your supervisor
    says the worker is gone;
 5. the reaper can take the session's lock **without waiting**. The store decides that by its

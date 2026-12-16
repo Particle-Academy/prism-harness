@@ -274,6 +274,31 @@ it('answers the identity questions of the process probe exactly', function (): v
         ->and(g391Probe([])->status($owner('darwin:something')))->toBe('unknown');
 });
 
+it('never reads a pid hidden from it as a dead one: a /proc mounted with hidepid answers unknown', function (): void {
+    $owner = new RunOwner('inst-a', 'host-a', 4242, G391_WORKER_START, null, str_repeat('a', 32), G391_T0);
+    $hidden = new ProcRunProbe(static fn (int $pid): ?string => null, static fn (): string => G391_WORKER_START, static fn (): bool => true);
+
+    // Another user's live worker is invisible under hidepid: that is not a death signal.
+    expect($hidden->status($owner))->toBe('unknown')
+        // A reboot is still read from the boot id, which hidepid does not hide.
+        ->and((new ProcRunProbe(static fn (int $pid): ?string => null, static fn (): string => 'linux:00000000-0000-4000-8000-000000000000:pid:[4026531836]:1', static fn (): bool => true))->status($owner))->toBe('gone');
+
+    $line = static fn (string $point, string $type, string $options): string => "22 26 0:21 / $point rw,nosuid,nodev,noexec,relatime shared:12 - $type $type $options";
+    expect(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=0')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=off')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=2')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=invisible')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=1')))->toBeTrue()
+        // The last mount on /proc is the one a read sees.
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')."\n".$line('/proc', 'proc', 'rw,hidepid=2')))->toBeTrue()
+        // Another file system, or another mount point, never decides it; no /proc mount at all is unknown, so hidden.
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')."\n".$line('/proc/sys', 'proc', 'rw,hidepid=2')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/srv/proc', 'proc', 'rw')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids(''))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids("garbage\n- proc proc"))->toBeTrue();
+});
+
 it('never touches another installation’s run, or a run with no owner', function (): void {
     g391WorkerOwners('inst-other');
     g391Crashed();
