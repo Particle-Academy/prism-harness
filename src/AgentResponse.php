@@ -51,6 +51,14 @@ final readonly class AgentResponse
          * {@see self::pendingApprovals()} is empty.
          */
         public ?string $stoppedBecause = null,
+        /**
+         * True when the step this turn parked on is still the paused step but
+         * every approval it asked for was decided before the turn returned
+         * (decision 8 as amended): nothing is left to decide, and a resume
+         * (a send with an empty prompt) acts on the decisions. Then
+         * {@see self::awaitingApproval()} is true with no pending approvals.
+         */
+        public bool $decidedAwaitingResume = false,
     ) {}
 
     public function text(): string
@@ -93,7 +101,7 @@ final readonly class AgentResponse
         // Pause, so this read false for every real run with a pending approval
         // and the documented `if ($response->awaitingApproval())` never fired.
         return in_array($this->response->finishReason, [FinishReason::Pause, FinishReason::ToolCalls], true)
-            && $this->pendingApprovals() !== [];
+            && ($this->pendingApprovals() !== [] || $this->decidedAwaitingResume);
     }
 
     /**

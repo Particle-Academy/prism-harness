@@ -931,10 +931,19 @@ final readonly class AgentRuntime
         $still = $session->thread()->pendingApprovalIds();
         $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still);
 
-        // Nothing it asked for is pending any more (decision 8): say why,
-        // never "awaiting approval" with nothing to approve.
-        return $open->pendingApprovals() !== [] ? $open : new AgentResponse($agentResponse->runId, $agentResponse->response,
-            $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still));
+        // Its step is no longer the paused one (decision 8, as amended by the
+        // round-17 review): say why, never "awaiting approval" with nothing to
+        // approve. While its own step is still paused (a decision recorded
+        // meanwhile only decided it), it is never reported replaced.
+        if ($open->pendingApprovals() !== []) {
+            return $open;
+        }
+
+        return self::stillPaused($session, $agentResponse->response)
+            ? new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId,
+                $agentResponse->rootRunId, $still, decidedAwaitingResume: true)
+            : new AgentResponse($agentResponse->runId, $agentResponse->response,
+                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still));
     }
 
     /**
@@ -1186,6 +1195,10 @@ final readonly class AgentRuntime
 
         // Read again after the end events (round 17), as for send().
         $still = $parked ? $session->thread()->pendingApprovalIds() : null;
+        // Nothing it asked for is still undecided: its step was replaced, or
+        // (still paused) every approval was decided meanwhile (decision 8).
+        $settled = $still !== null && (new StructuredAgentResponse($runId, $response, stillPending: $still))->pendingApprovals() === [];
+        $paused = $settled && self::stillPaused($session, $response);
 
         return new StructuredAgentResponse(
             runId: $runId,
@@ -1193,8 +1206,8 @@ final readonly class AgentRuntime
             parentRunId: $run->parentRunId,
             rootRunId: $run->rootRunId(),
             stillPending: $still,
-            stoppedBecause: $still !== null && (new StructuredAgentResponse($runId, $response, stillPending: $still))->pendingApprovals() === []
-                ? self::stoppedBecause($still) : null,
+            stoppedBecause: $still !== null && $settled && ! $paused ? self::stoppedBecause($still) : null,
+            decidedAwaitingResume: $settled && $paused,
         );
     }
 
@@ -2471,6 +2484,24 @@ final readonly class AgentRuntime
         if ($halted) {
             throw RunNotPermitted::parkedElsewhere();
         }
+    }
+
+    /**
+     * Whether a step this turn parked on is still the session's paused step
+     * (decision 8 as amended, round-17 review TS F1): a decision recorded
+     * while the turn stopped leaves it paused, its call waiting for the next
+     * resume, so the turn is not "replaced".
+     */
+    private static function stillPaused(Session $session, TextResponse|StructuredResponse $response): bool
+    {
+        $asked = [];
+        foreach ($response->steps as $step) {
+            foreach ($step->toolApprovalRequests as $request) {
+                $asked[] = $request->approvalId;
+            }
+        }
+
+        return array_intersect($asked, $session->thread()->pausedApprovalIds()) !== [];
     }
 
     /**
