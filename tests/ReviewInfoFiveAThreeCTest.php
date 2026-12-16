@@ -381,3 +381,31 @@ it('reads an approved call that ran as approved when a 0.26.x replaced mark name
         ->and(i5Session()->approvalStatus($ids[1]))->toBe('superseded')
         ->and($this->ran)->toBe([]);
 });
+
+// ---------------------------------------------------------------------------
+// Info (coordinator ruling): a step a client-executed tool holds back runs
+// nothing. A concurrent ungated call in it was never dispatched, so it must
+// never read "interrupted" (it may have run), and no journal row (a call the
+// replay would invent as "interrupted") may stand for it: the harness writes
+// one only when core is about to dispatch the call. Its one outcome is the
+// honest "not run" the step's replacement gives it.
+// ---------------------------------------------------------------------------
+
+it('journals nothing for a concurrent ungated call in a step a client-executed tool held back: it never reads interrupted', function (): void {
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'echo', 'together', 'ask']);
+    app()->forgetInstance(ModeRegistry::class);
+    app(ToolRegistry::class)->register((new Tool)->as('ask')->for('Asks the person.')->withStringParameter('q', 'Q')
+        ->clientExecuted()->withholdOtherCalls());
+    G360::calls([['together', ['text' => 'hi'], 'call_together'], ['ask', ['q' => 'ok?'], 'call_ask']]);
+
+    $turn = i5Try(fn () => i5Session()->send('Together hi, and ask.'));
+    G360::text('Next.');
+    i5Try(fn () => i5Session()->send('Go on.'));
+
+    expect($this->together)->toBe([])
+        ->and(i5StandingJournal())->toBe(0)
+        ->and(i5Told())->not->toContain(I5_INTERRUPTED)
+        ->and(G360::outputs()['call_together'] ?? null)->toBe(I5_REPLACED)
+        ->and(i5RequestAnswersEveryCall())->toBeTrue()
+        ->and($turn)->toBe('recorded');
+});
