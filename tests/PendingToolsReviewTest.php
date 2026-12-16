@@ -157,7 +157,7 @@ it('settles every pending call when the waiting run is cancelled, and never resu
         ->and($session->pendingTools())->toBe([])
         ->and($session->run()['status'])->toBe('cancelled')
         ->and($tasks->find($task->id)?->state)->toBe(TaskState::Claimed)
-        ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::Unknown)
+        ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
         ->and(pwire()->models())->toBe(['gpt-a']);
     expect(json_encode(pendingRows()))->not->toContain('late');
     Event::assertDispatched(RunCancelled::class, 1);
@@ -205,7 +205,10 @@ it('strips another binding\'s own content from history when the turn has no fall
     expect(pwire()->models())->toBe(['gpt-a', 'gpt-a', 'gpt-b', 'gpt-c'])
         ->and($body)->not->toContain('ENC-OWN-gpt-a')
         ->and($body)->not->toContain('rs_OWN_gpt-a')
-        ->and($body)->not->toContain('"fc_1"')
+        // The pairing id stays, or the output names no call (F7 as ruled
+        // would send call_id null, which a provider refuses).
+        ->and($body)->toContain('"call_id":"call_1"')
+        ->and($body)->not->toContain('"call_id":null')
         ->and($body)->toContain('function_call_output')
         ->and($body)->toContain('ticked');
 });

@@ -10,6 +10,7 @@ use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\RunFallbackSkipped;
 use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Subagents\CallBudget;
+use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Exceptions\PrismRateLimitedException;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
@@ -49,7 +50,35 @@ use Throwable;
  */
 final class FallbackPlan
 {
+    /** The longest wait between attempts, in milliseconds: it is taken holding the session lock. */
+    public const MAX_BACKOFF_MS = 5000;
+
     private FallbackBinding $current;
+
+    /**
+     * Whether a failed attempt may have dispatched a tool this package does
+     * not count (G-391.6 review F4): one core runs without passing through
+     * {@see CancelGuardedTool} (a subclass it cannot wrap) or in a child
+     * process (a concurrent tool), offered with a failure core did not map
+     * from a provider response. A raw transport error may then be that
+     * tool's own, so the attempt is never retried elsewhere. Core 0.157's
+     * pre-dispatch hook counts every dispatch in the parent, and closes this.
+     *
+     * @param  array<array-key, mixed>  $tools
+     */
+    public static function uncountedDispatch(array $tools, Throwable $failure): bool
+    {
+        if (AvailabilityFailure::providerMapped($failure)) {
+            return false;
+        }
+        foreach ($tools as $tool) {
+            if (! $tool instanceof CancelGuardedTool || $tool->isConcurrent()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /**
      * @param  list<FallbackBinding>  $chain  the bindings after the primary, in the order listed

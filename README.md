@@ -785,8 +785,16 @@ unless the mode lists it:
 - **Credentials stay with their provider.** Each binding is resolved with its own provider
   config. The `account` key labels a rate-limit window and selects nothing else.
 - **Rate-limit windows.** A binding whose last response said it has no requests or tokens left
-  is skipped until its window resets (`limit_exhausted`). The windows are kept per process.
-- **Sticky.** Once a run has fallen back, its later steps stay on that binding.
+  is skipped until its window resets (`limit_exhausted`). A window read empty with no reset holds
+  for 60 seconds. Windows are kept per process, keyed by `account`, provider and the provider's
+  configured base URL. A multi-tenant host whose tenants share one endpoint must set `account`
+  per tenant, or one tenant's exhausted window skips the binding for all of them.
+- **Sticky.** Once a run has fallen back, its later steps stay on that binding. A later turn on
+  any binding, with or without a fallback list, never receives another binding's own content.
+- **Tools the harness cannot count.** A tool it cannot wrap (a `Tool` subclass with its own
+  state) or a concurrent tool may run without the harness seeing it. With one offered, a raw
+  transport error is never treated as the provider's, so the step does not fall back.
+- `fallback_backoff_ms` is capped at 5000, because the wait holds the session lock.
 
 `RunFellBack {from, to, reason, primaryMayStillBill, cacheLost}` is emitted on every switch. A
 switch always loses the provider's prompt cache, so `cacheLost` is always true.
@@ -800,7 +808,7 @@ another system) can return a pending result instead of blocking the run:
 use Prism\Harness\Tools\PendingTool;
 
 $tool->using(fn (string $topic): PendingTool => PendingTool::start(
-    function (string $capability) use ($topic): void {
+    function (#[\SensitiveParameter] string $capability) use ($topic): void {
         WriteReport::dispatch($topic, $capability); // your job keeps the capability
     },
     deadlineSeconds: 900,
@@ -834,15 +842,22 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
 - **Completion.** `completeTool()` returns `ok`, `unknown`, `already_done` or `expired`. After
   the deadline the result is `Error: the tool did not complete before its deadline.`. When the
   last call settles, the held step is recorded under the run that went pending. The turn then
-  resumes as a new run (an empty-prompt send), unless the step also asked for approval, the
-  run was cancelled or it was a subagent run. `expirePendingTools()` settles every call past its
+  resumes as a new run with the same tool offer and what its step and cost budget had left.
+  It does not resume when the step also asked for approval, when the run was cancelled, or
+  when the run had a host `RunContext` (a cap, a tree, a subagent, a fallback narrowing). The
+  host then resumes with `send('', context: ...)`. `expirePendingTools()` settles every call past its
   deadline, so schedule it. A request that arrives after every deadline has passed settles them
   first and goes ahead.
 - **Completion takes the session lock.** A job that finishes while its run is still in the
   model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
-- **Tasks are held too.** Every live claim on the session's task list becomes `held` until the
-  deadline. A held task is not claimed, does not expire on its worker's lease, and cannot be
-  released or extended. Once its calls settle it goes back to its worker with a fresh lease.
+- **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Not run:
+  the run was cancelled before this tool completed.`, records the step and never resumes. A
+  later completion returns `already_done`. While a call is pending, workflow model calls and
+  tools, and `newConversation()`, are refused with `awaiting_tool` too.
+- **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
+  `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the
+  step's last deadline. A run that names no worker holds nothing. A held task is not claimed,
+  does not expire on its worker's lease, and cannot be released or extended. Once its calls settle it goes back to its worker with a fresh lease.
   Past the deadline it reads as that claim again. `held` exists only on the harness's own task
   list: a host model using `IsAgentTask` that stores `held` is refused.
 

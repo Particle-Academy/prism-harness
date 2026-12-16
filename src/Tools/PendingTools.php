@@ -47,6 +47,8 @@ final class PendingTools
 
     public const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 
+    public const CANCELLED_TEXT = 'Not run: the run was cancelled before this tool completed.';
+
     public const MIN_DEADLINE = 1;
 
     public const MAX_DEADLINE = 86400;
@@ -66,6 +68,9 @@ final class PendingTools
 
     public function __construct(?Closure $clock = null)
     {
+        // Built once per request or job (scoped): marks live only while a
+        // run reads, so none an earlier unit of work left can survive it.
+        self::$marks = [];
         $this->clock = $clock ?? static fn (): int => Carbon::now()->getTimestamp();
     }
 
@@ -197,7 +202,7 @@ final class PendingTools
      * Whether `$capability` is shaped like one this package issues. Anything
      * else is `unknown` before any read.
      */
-    public static function wellFormed(string $capability): bool
+    public static function wellFormed(#[\SensitiveParameter] string $capability): bool
     {
         return preg_match(self::CAPABILITY, $capability) === 1;
     }
@@ -208,7 +213,7 @@ final class PendingTools
      *
      * @param  array<string, mixed>  $record
      */
-    public static function callFor(array $record, string $capability): ?int
+    public static function callFor(array $record, #[\SensitiveParameter] string $capability): ?int
     {
         $hash = hash('sha256', $capability);
         $found = null;
@@ -231,6 +236,9 @@ final class PendingTools
      */
     public static function view(?array $record): array
     {
+        if (($record['cancelled'] ?? false) === true) {
+            return [];
+        }
         $view = [];
         foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
             if (! is_array($call)) {

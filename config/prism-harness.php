@@ -316,7 +316,8 @@ return [
          * fallbacks share this one cap (default 2, so at most three calls per
          * step), and every attempt counts against the run's step and cost
          * budgets. `fallback_backoff_ms` is waited between attempts through
-         * the bound FallbackTimer. A mode falls back only to bindings its
+         * the bound FallbackTimer, capped at 5000 ms because it is taken
+         * holding the session lock. A mode falls back only to bindings its
          * `fallback` list names; see the README.
          */
         'step_retries' => (int) env('HARNESS_STEP_RETRIES', 2),

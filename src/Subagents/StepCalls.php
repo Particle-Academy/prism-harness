@@ -83,7 +83,7 @@ final readonly class StepCalls
                         }
                     } catch (Throwable $failure) {
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                            RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                            RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                             throw $failure;
                         }
 
@@ -165,7 +165,7 @@ final readonly class StepCalls
                         }
                     } catch (Throwable $failure) {
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                            RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                            RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                             throw $failure;
                         }
 
@@ -297,7 +297,7 @@ final readonly class StepCalls
                         }
                     } catch (Throwable $failure) {
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                            $yielded || RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                            $yielded || RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                             throw $failure;
                         }
 

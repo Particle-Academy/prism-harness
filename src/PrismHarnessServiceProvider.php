@@ -119,7 +119,9 @@ class PrismHarnessServiceProvider extends ServiceProvider
         // G-391.6: what this process has read about provider limit windows,
         // and the one place a failed step waits before its next attempt.
         $this->app->singleton(LimitWindows::class, fn (): LimitWindows => new LimitWindows);
-        $this->app->singleton(PendingTools::class, fn (): PendingTools => new PendingTools);
+        // SCOPED: a new request or job starts with no run attached and no
+        // marks (G-391.6 review), whatever an earlier unit of work left.
+        $this->app->scoped(PendingTools::class, fn (): PendingTools => new PendingTools);
         $this->app->singletonIf(FallbackTimer::class, fn (): FallbackTimer => new SleepingTimer);
 
         $this->app->singleton(ToolPairGuard::class, fn ($app): ToolPairGuard => new ToolPairGuard);

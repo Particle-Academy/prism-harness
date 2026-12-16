@@ -38,7 +38,9 @@ final readonly class PendingTool extends ToolOutput
     }
 
     /**
-     * @param  Closure(string): void  $start  starts the outside job and hands it the capability
+     * @param  Closure(string): void  $start  starts the outside job and hands it the capability.
+     *                                        Declare its parameter `#[\SensitiveParameter] string $capability`, so a
+     *                                        stack trace taken inside it never carries the value.
      * @param  int  $deadlineSeconds  1..86400; an expired call becomes an error result
      * @param  string|null  $handle  the host's own label for the job, shown in pendingTools()
      */

@@ -121,6 +121,9 @@ final readonly class AgentRuntime
      */
     private WeakMap $endedByStart;
 
+    /** @var \ArrayObject<string, RunContext> the context each run reads under, by run id (G-391.6 A) */
+    private \ArrayObject $readingRuns;
+
     /**
      * The step each run resolves, by run id: the paused step when the run
      * read its history (G-387 round 15). Its started rows and result rows
@@ -194,6 +197,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, list<array{id: int, key: string}>> $journal */
         $journal = new \ArrayObject;
         $this->journal = $journal;
+        /** @var \ArrayObject<string, RunContext> $readingRuns */
+        $readingRuns = new \ArrayObject;
+        $this->readingRuns = $readingRuns;
         /** @var \ArrayObject<string, Closure(): void> $hooksOff */
         $hooksOff = new \ArrayObject;
         $this->hooksOff = $hooksOff;
@@ -236,11 +242,14 @@ final readonly class AgentRuntime
         // Refused BEFORE the lock and before a run exists: a bad attachment is a
         // mistake in the call, and it should not cost a run row, events or budget.
         $attachments = TurnAttachments::admit($prompt, $additionalContent);
+        // The actor a metadata-only context names stays the run's actor: it is
+        // whose task claims a pending tool may hold (G-391.6 review F11).
+        $actor = $context?->metadataOnly === true ? $context->actor : null;
         $context = $this->executionContext($context);
         $runId = null;
 
         try {
-            return $this->sendLocked($session, $prompt, $toolNames, $context, $attachments, $runId);
+            return $this->sendLocked($session, $prompt, $toolNames, $context, $attachments, $runId, actor: $actor);
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);
@@ -284,10 +293,11 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
      * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}|null  $start  a runner start the start gate let through (G-387)
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resumeBudget  what a turn resumed after its pending tools had left (G-391.6 A)
      */
-    private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null): AgentResponse
+    private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null, ?array $resumeBudget = null, ?string $actor = null): AgentResponse
     {
-        return $session->fencedLock(function (Session $session) use ($prompt, $toolNames, $context, $attachments, &$runId, $beforeRun, $start): AgentResponse {
+        return $session->fencedLock(function (Session $session) use ($prompt, $toolNames, $context, $attachments, &$runId, $beforeRun, $start, $resumeBudget, $actor): AgentResponse {
             // A turn waiting on a tool that outlasts it takes nothing new
             // (G-391.6 A): refused before any decision is written or any run exists.
             $this->settleOrRefuse($session);
@@ -420,12 +430,14 @@ final readonly class AgentRuntime
 
                 // A root run opens the tree's account; a child inherits it. Either
                 // way there is exactly one ledger per tree from here down.
+                // A turn resumed after its pending tools settled (G-391.6 A)
+                // spends what its run had left, never a fresh budget.
                 $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
-                    maxSteps: $this->ceilingFor($session, $mode),
-                    maxCostUsd: $this->floatConfig('max_cost_usd'),
+                    maxSteps: $resumeBudget === null ? $this->ceilingFor($session, $mode) : min($this->ceilingFor($session, $mode), $resumeBudget['steps_left']),
+                    maxCostUsd: $resumeBudget !== null && $resumeBudget['cost_left'] !== null ? $resumeBudget['cost_left'] : $this->floatConfig('max_cost_usd'),
                     maxSeconds: $this->nullableIntConfig('max_seconds'),
                     maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-                )));
+                ))->withActor($actor));
                 $run = $this->boundedAgentRun($session, $this->workflowNodeRun($session, $mode, $run));
                 $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
                 $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: true, facts: $facts,
@@ -831,7 +843,7 @@ final readonly class AgentRuntime
 
             $generation = Prism::text()
                 ->using($provider, $model)
-                ->withMessages([...$history, ...$turn])
+                ->withMessages([...PortableHistory::forCurrent($history, $provider, $model), ...$turn])
                 ->withTelemetryMetadata(sessionId: $session->key());
 
             if ($mode->providerOptions !== []) {
@@ -887,6 +899,9 @@ final readonly class AgentRuntime
             // run's reported cost is recorded once after the run.
             if (! $run->capped()) {
                 $run->ledger->recordCost($this->costOf($response));
+            }
+            if ($awaited !== []) {
+                $this->noteResume($session, $runId, $run);
             }
 
             $agentResponse = new AgentResponse(
@@ -997,11 +1012,12 @@ final readonly class AgentRuntime
     public function sendStructured(Session $session, string $prompt, Schema $schema, ?array $toolNames = null, ?RunContext $context = null, array $additionalContent = []): StructuredAgentResponse
     {
         $attachments = TurnAttachments::admit($prompt, $additionalContent);
+        $actor = $context?->metadataOnly === true ? $context->actor : null;
         $context = $this->executionContext($context);
         $runId = null;
 
         try {
-            return $this->sendStructuredLocked($session, $prompt, $schema, $toolNames, $context, $attachments, $runId);
+            return $this->sendStructuredLocked($session, $prompt, $schema, $toolNames, $context, $attachments, $runId, $actor);
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);
@@ -1014,9 +1030,9 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
      */
-    private function sendStructuredLocked(Session $session, string $prompt, Schema $schema, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId): StructuredAgentResponse
+    private function sendStructuredLocked(Session $session, string $prompt, Schema $schema, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?string $actor = null): StructuredAgentResponse
     {
-        return $session->fencedLock(function (Session $session) use ($prompt, $schema, $toolNames, $context, $attachments, &$runId): StructuredAgentResponse {
+        return $session->fencedLock(function (Session $session) use ($prompt, $schema, $toolNames, $context, $attachments, &$runId, $actor): StructuredAgentResponse {
             $this->settleOrRefuse($session);
             $runId = 'run_'.bin2hex(random_bytes(12));
 
@@ -1060,7 +1076,7 @@ final readonly class AgentRuntime
                     maxCostUsd: $this->floatConfig('max_cost_usd'),
                     maxSeconds: $this->nullableIntConfig('max_seconds'),
                     maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-                )));
+                ))->withActor($actor));
                 $run = $this->boundedAgentRun($session, $this->workflowNodeRun($session, $mode, $run));
                 $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
                 $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: true, facts: $facts);
@@ -1112,7 +1128,7 @@ final readonly class AgentRuntime
             $generation = Prism::structured()
                 ->using($provider, $model)
                 ->withSchema($schema)
-                ->withMessages($userMessage instanceof UserMessage ? [...$history, $userMessage] : $history)
+                ->withMessages($userMessage instanceof UserMessage ? [...PortableHistory::forCurrent($history, $provider, $model), $userMessage] : PortableHistory::forCurrent($history, $provider, $model))
                 ->withTelemetryMetadata(sessionId: $session->key());
 
             if ($mode->providerOptions !== []) {
@@ -1190,6 +1206,9 @@ final readonly class AgentRuntime
 
             if (! $run->capped()) {
                 $run->ledger->recordCost($response->usage->cost);
+            }
+            if ($awaited !== []) {
+                $this->noteResume($session, $runId, $run);
             }
 
             $cancelled = $this->announceEnd($session, $runId, $run, $failed
@@ -1571,7 +1590,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))])
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
@@ -1632,6 +1651,7 @@ final readonly class AgentRuntime
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
                 } elseif (($awaited = $this->awaitedBy($session, $runId)) !== []) {
                     // Waiting on a tool that outlasts the turn (G-391.6 A): not finished.
+                    $this->noteResume($session, $runId, $run);
                     $session->awaitTool($runId);
                     $this->announceEnd($session, $runId, $run, $this->awaitingEvent($session, $runId, $run, $awaited));
                 } else {
@@ -1715,7 +1735,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))])
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
@@ -1766,6 +1786,7 @@ final readonly class AgentRuntime
                     $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
                 } elseif (($awaited = $this->awaitedBy($session, $runId)) !== []) {
                     // Waiting on a tool that outlasts the turn (G-391.6 A): not finished.
+                    $this->noteResume($session, $runId, $run);
                     $session->awaitTool($runId);
                     $this->announceEnd($session, $runId, $run, $this->awaitingEvent($session, $runId, $run, $awaited));
                 } else {
@@ -1968,7 +1989,8 @@ final readonly class AgentRuntime
             chain: $chain,
             primaryOptions: $mode->providerOptions,
             retries: max(0, $this->integerConfig('step_retries', 2, $session)),
-            backoffMs: max(0, $this->integerConfig('fallback_backoff_ms', 0, $session)),
+            // Capped: the wait is taken holding the session lock.
+            backoffMs: min(FallbackPlan::MAX_BACKOFF_MS, max(0, $this->integerConfig('fallback_backoff_ms', 0, $session))),
             prices: $prices,
             announce: static function (HarnessEvent $event): void {
                 event($event);
@@ -2147,6 +2169,9 @@ final readonly class AgentRuntime
         try {
             return $session->fencedLock(function (Session $session) use ($callback, &$entered): mixed {
                 $entered = true;
+                // A workflow's model call or tool takes nothing from a turn
+                // waiting on a tool that outlasts it (G-391.6 A, F8).
+                $this->settleOrRefuse($session);
 
                 return $callback($session);
             }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
@@ -2438,6 +2463,7 @@ final readonly class AgentRuntime
         $this->detachHooks($runId);
         // A tool of this run may go pending (G-391.6 A) only while it reads.
         app(PendingTools::class)->attach($runId, $session);
+        $this->readingRuns[$runId] = $run;
         $this->hooksOff[$runId] = RunHooks::attach($run, $runId,
             function (string $tool, array $arguments) use ($session, $runId): void {
                 // Resolved BEFORE the window: only the record call runs in it.
@@ -2465,6 +2491,7 @@ final readonly class AgentRuntime
         unset($this->hooksOff[$runId]);
         app(PendingTools::class)->detach($runId);
         PendingTools::forgetRun($runId);
+        unset($this->readingRuns[$runId]);
     }
 
     /**
@@ -2651,7 +2678,7 @@ final readonly class AgentRuntime
             $calls[] = $call;
             $first ??= $marked[$call['id']];
             $deadline = is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0;
-            $until = $until === null ? $deadline : min($until, $deadline);
+            $until = $until === null ? $deadline : max($until, $deadline);
         }
         $record['calls'] = $calls;
         $record['held'] = array_map(static fn (Message $message): array => [
@@ -2659,9 +2686,25 @@ final readonly class AgentRuntime
         ], $step);
         $record['journal'] = $journal;
         $record['tool_names'] = array_map(static fn (Tool $tool): string => $tool->name(), $tools);
+        // What the record of this step needs (review F5), computed now, while
+        // the run's tree membership and ledger are this run's: written with it.
+        $record['parked'] = app(RunTrees::class)->parkFacts($runId);
+        $ended = [];
+        foreach ($step as $index => $message) {
+            if ($message instanceof ToolResultMessage && isset($this->endedByStart[$message])) {
+                $ended[] = ['index' => $index, 'approvals' => $this->endedByStart[$message]];
+            }
+        }
+        $record['ended'] = $ended;
+        // Resumable unless proven otherwise at the run's end (review F1).
+        $record['resume'] = null;
         $session->putPendingToolRecord($record);
-        if ($first !== null) {
-            $session->tasks()->holdClaimed($runId, $first, (int) $until);
+        // Only claims this run can be held to account for (review F11): the
+        // worker the host named as the run's actor. None without one. The
+        // hold lasts until the LAST deadline of the step.
+        $actor = ($this->readingRuns[$runId] ?? null)?->actor;
+        if ($first !== null && $actor !== null && $actor !== '') {
+            $session->tasks()->holdClaimed($runId, $first, (int) $until, $actor);
         }
 
         return array_slice($messages, 0, $at);
@@ -2697,6 +2740,34 @@ final readonly class AgentRuntime
     }
 
     /**
+     * Whether, and with what, the turn may resume on its own once its tools
+     * settle (review F1). Only a run whose whole context the runtime built
+     * itself (a root run with no host context, no tree, no fallback
+     * narrowing) is resumed: its tool offer and what its budget has left are
+     * persisted, and the resumed run spends from that. Anything else is
+     * settled and left for the host to resume with its own context.
+     */
+    private function noteResume(Session $session, string $runId, RunContext $run): void
+    {
+        $record = $session->pendingToolRecord();
+        if ($record === null || ($record['run_id'] ?? null) !== $runId) {
+            return;
+        }
+        $stored = $session->run();
+        // The root of its own tree (or of none), never a member of another's.
+        $tree = $stored['tree'] ?? 'none';
+        $own = $run->rootRunId() === $runId && $run->parentRunId === null && $run->depth === 0 && $run->fallback === null
+            && ($tree === 'none' || (is_array($tree) && ($tree['run'] ?? null) === $runId)) && ($stored['provisional'] ?? null) !== true;
+        $record['resume'] = $own ? [
+            'actor' => $run->actor,
+            'steps_left' => max(0, $run->budget->maxSteps - $run->ledger->steps()),
+            'cost_left' => $run->budget->maxCostUsd === null ? null
+                : max(0.0, $run->budget->maxCostUsd - $run->ledger->costUsd() - $run->ledger->reservedCostUsd()),
+        ] : null;
+        $session->putPendingToolRecord($record);
+    }
+
+    /**
      * Under the session lock, before anything is written (G-391.6 A): calls
      * past their deadline settle as expired; a call still pending refuses the
      * request with `awaiting_tool`. A record left by a run that never held a
@@ -2714,7 +2785,7 @@ final readonly class AgentRuntime
 
             return;
         }
-        [$record] = $this->expireCalls($record);
+        [$record] = $this->dueCalls($session, $record);
         if (! self::allSettled($record)) {
             $session->putPendingToolRecord($record);
 
@@ -2726,21 +2797,48 @@ final readonly class AgentRuntime
     }
 
     /**
+     * The run waiting on tools was cancelled (G-391.6 A, F3): under the
+     * session lock, settle every pending call with the cancelled text,
+     * record the step, return held tasks. Never resumes.
+     *
+     * @internal Called by {@see Session::cancel()}.
+     */
+    public function settleCancelledTools(Session $session, string $runId): void
+    {
+        $session->fencedLock(function (Session $session) use ($runId): void {
+            $record = $session->pendingToolRecord();
+            if ($record === null || ($record['run_id'] ?? null) !== $runId || ($record['held'] ?? []) === []) {
+                return;
+            }
+            [$record] = $this->dueCalls($session, $record);
+            if (self::allSettled($record)) {
+                $this->settleHeld($session, $record);
+            }
+        }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
+    }
+
+    /**
      * Complete a pending call with the capability its tool was given
      * (G-391.6 A). See {@see Session::completeTool()}.
      */
-    public function completeTool(Session $session, string $capability, ToolOutput|string $output): CompleteOutcome
+    public function completeTool(Session $session, #[\SensitiveParameter] string $capability, ToolOutput|string $output): CompleteOutcome
     {
         // Shape first, before any read: anything else is unknown.
         if (! PendingTools::wellFormed($capability)) {
             return CompleteOutcome::Unknown;
         }
         $text = $output instanceof ToolOutput ? $output->result : $output;
-        $resume = false;
+        $resume = null;
         $outcome = $session->fencedLock(function (Session $session) use ($capability, $text, &$resume): CompleteOutcome {
             $record = $session->pendingToolRecord();
-            if ($record === null || ($record['held'] ?? []) === []) {
+            if ($record === null) {
                 return CompleteOutcome::Unknown;
+            }
+            if (($record['held'] ?? []) === []) {
+                // A cancelled run's hashes stay until the next request
+                // (review F3): its capabilities read as already used.
+                return ($record['cancelled'] ?? false) === true && PendingTools::callFor($record, $capability) !== null
+                    ? CompleteOutcome::AlreadyDone : CompleteOutcome::Unknown;
             }
             $index = PendingTools::callFor($record, $capability);
             if ($index === null) {
@@ -2749,7 +2847,15 @@ final readonly class AgentRuntime
             /** @var array<string, mixed> $call */
             $call = $record['calls'][$index];
             $status = $call['status'] ?? null;
-            if ($status === 'done' || $status === 'expired') {
+            if (in_array($status, ['done', 'expired', 'cancelled'], true)) {
+                return CompleteOutcome::AlreadyDone;
+            }
+            // A cancelled run's calls end cancelled (G-391.6 A, F3): the
+            // output a late completion brings is never recorded.
+            [$record] = $this->dueCalls($session, $record);
+            if (($record['calls'][$index]['status'] ?? null) === 'cancelled') {
+                $this->settleHeld($session, $record);
+
                 return CompleteOutcome::AlreadyDone;
             }
             if ($status !== 'pending') {
@@ -2759,7 +2865,7 @@ final readonly class AgentRuntime
             $call['status'] = $expired ? 'expired' : 'done';
             $call['output'] = $expired ? PendingTools::EXPIRED_TEXT : $text;
             $record['calls'][$index] = $call;
-            [$record] = $this->expireCalls($record);
+            [$record] = $this->dueCalls($session, $record);
             if (self::allSettled($record)) {
                 $resume = $this->settleHeld($session, $record);
             } else {
@@ -2768,8 +2874,8 @@ final readonly class AgentRuntime
 
             return $expired ? CompleteOutcome::Expired : CompleteOutcome::Ok;
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
-        if ($resume) {
-            $this->resumeAfterTools($session);
+        if ($resume !== null) {
+            $this->resumeAfterTools($session, $resume);
         }
 
         return $outcome;
@@ -2781,13 +2887,13 @@ final readonly class AgentRuntime
      */
     public function expirePendingTools(Session $session): int
     {
-        $resume = false;
+        $resume = null;
         $count = $session->fencedLock(function (Session $session) use (&$resume): int {
             $record = $session->pendingToolRecord();
             if ($record === null || ($record['held'] ?? []) === []) {
                 return 0;
             }
-            [$record, $expired] = $this->expireCalls($record);
+            [$record, $expired] = $this->dueCalls($session, $record);
             if ($expired === 0) {
                 return 0;
             }
@@ -2799,30 +2905,43 @@ final readonly class AgentRuntime
 
             return $expired;
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
-        if ($resume) {
-            $this->resumeAfterTools($session);
+        if ($resume !== null) {
+            $this->resumeAfterTools($session, $resume);
         }
 
         return $count;
     }
 
     /**
+     * Settle what is due: every pending call of a cancelled run as
+     * cancelled, otherwise every pending call past its deadline as expired.
+     * The record, and how many it settled.
+     *
      * @param  array<string, mixed>  $record
      * @return array{0: array<string, mixed>, 1: int}
      */
-    private function expireCalls(array $record): array
+    private function dueCalls(Session $session, array $record): array
     {
         $now = app(PendingTools::class)->now();
+        $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
+        $cancelled = $runId !== '' && $session->cancelRequestedFor($runId);
         $expired = 0;
         $calls = is_array($record['calls'] ?? null) ? $record['calls'] : [];
         foreach ($calls as $index => $call) {
-            if (is_array($call) && ($call['status'] ?? null) === 'pending'
-                && (is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= $now) {
+            if (! is_array($call) || ($call['status'] ?? null) !== 'pending') {
+                continue;
+            }
+            if ($cancelled) {
+                $call['status'] = 'cancelled';
+                $call['output'] = PendingTools::CANCELLED_TEXT;
+            } elseif ((is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= $now) {
                 $call['status'] = 'expired';
                 $call['output'] = PendingTools::EXPIRED_TEXT;
-                $calls[$index] = $call;
-                $expired++;
+            } else {
+                continue;
             }
+            $calls[$index] = $call;
+            $expired++;
         }
         $record['calls'] = $calls;
 
@@ -2833,7 +2952,7 @@ final readonly class AgentRuntime
     private static function allSettled(array $record): bool
     {
         foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
-            if (! is_array($call) || ! in_array($call['status'] ?? null, ['done', 'expired'], true)) {
+            if (! is_array($call) || ! in_array($call['status'] ?? null, ['done', 'expired', 'cancelled'], true)) {
                 return false;
             }
         }
@@ -2850,8 +2969,9 @@ final readonly class AgentRuntime
      * child run (its parent decides).
      *
      * @param  array<string, mixed>  $record
+     * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null what the turn resumes with; null: it does not
      */
-    private function settleHeld(Session $session, array $record): bool
+    private function settleHeld(Session $session, array $record): ?array
     {
         $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
         $outputs = [];
@@ -2881,28 +3001,72 @@ final readonly class AgentRuntime
         }
         $names = array_values(array_filter(is_array($record['tool_names'] ?? null) ? $record['tool_names'] : [], 'is_string'));
         $journal = array_values(array_filter(is_array($record['journal'] ?? null) ? $record['journal'] : [], 'is_int'));
+        $parked = is_array($record['parked'] ?? null) && is_int($record['parked']['harness_steps_used'] ?? null) && is_int($record['parked']['harness_steps_left'] ?? null)
+            ? ['harness_steps_used' => $record['parked']['harness_steps_used'], 'harness_steps_left' => $record['parked']['harness_steps_left']] : null;
+        $endedRows = [];
+        foreach (is_array($record['ended'] ?? null) ? $record['ended'] : [] as $row) {
+            $at = is_array($row) && is_int($row['index'] ?? null) ? $row['index'] : null;
+            if ($at !== null && isset($messages[$at]) && is_array($row['approvals'] ?? null)) {
+                $endedRows[] = ['message' => $messages[$at], 'approvals' => array_values(array_filter($row['approvals'], 'is_string'))];
+            }
+        }
         $thread = $session->thread();
         if ($messages !== []) {
-            self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names), ['answers' => null, 'journal' => $journal]);
+            self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows), ['answers' => null, 'journal' => $journal]);
         }
         $session->tasks()->releaseHeld($runId);
-        $session->putPendingToolRecord(null);
+        $cancelled = $session->cancelRequestedFor($runId);
+        // Cancelled: only the hashes stay, so a late completion reads
+        // already_done; the next request drops them (review F3).
+        $session->putPendingToolRecord($cancelled ? ['run_id' => $runId, 'held' => [], 'cancelled' => true,
+            'calls' => array_values(array_map(static fn (mixed $call): array => ['id' => is_array($call) ? ($call['id'] ?? null) : null,
+                'hash' => is_array($call) ? ($call['hash'] ?? null) : null, 'status' => 'cancelled'],
+                is_array($record['calls'] ?? null) ? $record['calls'] : []))] : null);
+        $resume = is_array($record['resume'] ?? null) ? $record['resume'] : null;
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
         $run = $session->run();
+        if (($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
+            // A run cancelled while it waited ends cancelled, and never resumes.
+            $session->cancelRun($runId);
 
-        return ! $approvals && ($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool'
-            && ($run['parent_run_id'] ?? null) === null;
+            return null;
+        }
+        if ($approvals || $resume === null || ($run['id'] ?? null) !== $runId || ($run['status'] ?? null) !== 'awaiting_tool'
+            || ($run['parent_run_id'] ?? null) !== null) {
+            return null;
+        }
+        $steps = is_int($resume['steps_left'] ?? null) ? $resume['steps_left'] : 0;
+        $cost = $resume['cost_left'] ?? null;
+        $cost = is_int($cost) || is_float($cost) ? (float) $cost : null;
+        // Nothing left to spend: settled, and left for the host.
+        if ($steps < 1 || ($cost !== null && $cost <= 0.0)) {
+            return null;
+        }
+
+        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost,
+            'actor' => is_string($resume['actor'] ?? null) ? $resume['actor'] : null];
     }
 
-    /** The turn continues as a new run, outside the completion's lock. */
-    private function resumeAfterTools(Session $session): void
+    /**
+     * The turn continues as a new run, outside the completion's lock, with
+     * the run's own tool offer and what its budget had left (review F1).
+     *
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}  $resume
+     */
+    private function resumeAfterTools(Session $session, array $resume): void
     {
+        $runId = null;
         try {
-            $session->send('');
+            $this->sendLocked($session, '', $resume['tool_names'], null, [], $runId, resumeBudget: $resume, actor: $resume['actor']);
         } catch (Throwable $failure) {
             // The completion is durable either way; the run's own events
             // say how the resume ended. Only the class is reported.
             report(new RuntimeException('A turn could not resume after its tools completed: '.ClassLabel::of($failure).'.'));
+        } finally {
+            if ($runId !== null) {
+                ToolRefusals::forget($runId);
+                $this->endReading($runId);
+            }
         }
     }
 

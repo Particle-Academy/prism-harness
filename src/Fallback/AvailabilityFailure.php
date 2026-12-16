@@ -62,6 +62,25 @@ final class AvailabilityFailure
         return $reason;
     }
 
+    /**
+     * Whether the failure came from core mapping a PROVIDER response (a
+     * rate limit, an overload, a status it read): never from a tool, which
+     * throws the raw transport exception of its own request.
+     */
+    public static function providerMapped(Throwable $failure): bool
+    {
+        $at = $failure;
+        for ($depth = 0; $at !== null && $depth < self::DEPTH; $depth++) {
+            if ($at instanceof PrismRateLimitedException || $at instanceof PrismProviderOverloadedException
+                || ($at instanceof PrismException && $at->httpStatus !== null)) {
+                return true;
+            }
+            $at = $at->getPrevious();
+        }
+
+        return false;
+    }
+
     /** The retry-after a failure carries, in seconds, when it has one. */
     public static function retryAfter(Throwable $failure): ?int
     {

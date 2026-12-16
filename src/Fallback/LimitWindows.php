@@ -65,7 +65,7 @@ final class LimitWindows
      */
     public function observe(FallbackBinding $binding, array $limits, bool $limited = false, ?int $retryAfter = null): void
     {
-        $key = $binding->windowKey();
+        $key = self::keyOf($binding);
         $now = $this->now();
         $empty = false;
         foreach ($limits as $limit) {
@@ -73,6 +73,11 @@ final class LimitWindows
                 continue;
             }
             $resets = $limit->resetsAt?->getTimestamp();
+            // A window read EMPTY that never says when it resets holds for
+            // the default retry time, then is read again: never forever.
+            if ($resets === null && $limit->remaining !== null && $limit->remaining <= 0) {
+                $resets = $now + self::DEFAULT_RETRY_SECONDS;
+            }
             $this->windows[$key][$limit->name] = [
                 'limit' => $limit->limit,
                 'remaining' => $limit->remaining === null ? null : max(0, $limit->remaining),
@@ -92,7 +97,7 @@ final class LimitWindows
     /** {@see self::UNKNOWN}, {@see self::AVAILABLE} or {@see self::EXHAUSTED}. */
     public function state(FallbackBinding $binding): string
     {
-        $key = $binding->windowKey();
+        $key = self::keyOf($binding);
         $now = $this->now();
         $known = false;
         foreach ($this->windows[$key] ?? [] as $name => $window) {
@@ -114,6 +119,21 @@ final class LimitWindows
         }
 
         return $known ? self::AVAILABLE : self::UNKNOWN;
+    }
+
+    /**
+     * Whose windows these are: the binding's account label, its provider,
+     * and the base URL that provider is configured with. Two tenants on one
+     * provider name with different endpoints never share a window; two
+     * tenants on one endpoint share one unless the host sets `account`.
+     */
+    private static function keyOf(FallbackBinding $binding): string
+    {
+        $providers = config('prism.providers');
+        $url = is_array($providers) && is_array($providers[$binding->provider] ?? null) && is_string($providers[$binding->provider]['url'] ?? null)
+            ? $providers[$binding->provider]['url'] : '';
+
+        return $binding->windowKey()."\n".$url;
     }
 
     /** Forget everything read (tests). */

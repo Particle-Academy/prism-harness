@@ -94,7 +94,7 @@ final readonly class BudgetedCalls
                             }
                         } catch (Throwable $failure) {
                             if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                                RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                                RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                                 throw $failure;
                             }
                             $retry = true;
@@ -191,7 +191,7 @@ final readonly class BudgetedCalls
                             }
                         } catch (Throwable $failure) {
                             if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                                RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                                RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                                 throw $failure;
                             }
                             $retry = true;
@@ -325,7 +325,7 @@ final readonly class BudgetedCalls
                                 if ($event instanceof StreamEndEvent) {
                                     $billingEnds++;
                                 }
-                                if (($event instanceof StreamEndEvent || ($event instanceof StepFinishEvent && ! $this->price->requiresCompleteBilling)) && $event->usage !== null) {
+                                if (($event instanceof StreamEndEvent || ($event instanceof StepFinishEvent && ! $price->requiresCompleteBilling)) && $event->usage !== null) {
                                     $usage = $event->usage;
                                 }
                                 // Older cores mark a provider error recoverable and still end
@@ -392,7 +392,7 @@ final readonly class BudgetedCalls
                     } catch (Throwable $failure) {
                         $outcome = 'failed';
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,
-                            $yielded || RunHooks::callsStarted($run) !== $before || $run->ledger->cancelRequested()) === null) {
+                            $yielded || RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
                             throw $failure;
                         }
                         $retry = true;

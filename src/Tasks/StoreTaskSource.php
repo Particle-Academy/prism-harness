@@ -172,17 +172,19 @@ final class StoreTaskSource implements AgentTaskSource
     }
 
     /**
-     * Hold every live claim on this list for a tool of run `$run` that
-     * outlasts its turn (G-391.6 A). The number held.
+     * Hold every live claim `$worker` has on this list for a tool of run
+     * `$run` that outlasts its turn (G-391.6 A), until `$until`. The number
+     * held.
      *
      * @internal The harness runtime.
      */
-    public function holdClaimed(string $run, string $call, int $until): int
+    public function holdClaimed(string $run, string $call, int $until, string $worker): int
     {
-        return $this->transact(function (array $records) use ($run, $call, $until): array {
+        return $this->transact(function (array $records) use ($run, $call, $until, $worker): array {
             $held = 0;
             foreach ($records as $index => $record) {
-                if ($record->state === TaskState::Claimed) {
+                // Only the worker's own live claims: never a neighbour's.
+                if ($record->state === TaskState::Claimed && $record->claimedBy === $worker) {
                     $records[$index] = $record->heldFor($run, $call, $until);
                     $held++;
                 }

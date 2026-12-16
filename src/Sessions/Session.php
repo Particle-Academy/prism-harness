@@ -733,6 +733,12 @@ class Session
     public function newConversation(): Thread
     {
         $this->assertWritableResolution();
+        // Never while a turn waits on a tool that outlasts it (G-391.6 A, F8):
+        // its held step belongs to this thread. Settle it first (complete,
+        // expirePendingTools() past the deadline, or cancel()).
+        if (($this->pendingToolRecord()['held'] ?? []) !== []) {
+            throw RunNotPermitted::awaitingTool();
+        }
         $this->thread()->retire();
 
         return $this->thread();
@@ -850,7 +856,7 @@ class Session
      * a completion that arrives while the run is still in its step may meet
      * `SessionLocked`, and is then sent again.
      */
-    public function completeTool(string $capability, ToolOutput|string $output): CompleteOutcome
+    public function completeTool(#[\SensitiveParameter] string $capability, ToolOutput|string $output): CompleteOutcome
     {
         $this->assertWritableResolution();
         if (! $this->runtime instanceof AgentRuntime) {
@@ -1459,7 +1465,8 @@ class Session
 
         /** @var list<RunCancelRequested|RunCancelled> $events */
         $events = [];
-        $outcome = $this->underCancelLock(function () use ($runId, &$events): CancelOutcome {
+        $awaiting = false;
+        $outcome = $this->underCancelLock(function () use ($runId, &$events, &$awaiting): CancelOutcome {
             // Read fresh: the run is written by whichever process executes it.
             $this->cachedState = null;
             $state = $this->state();
@@ -1494,6 +1501,20 @@ class Session
 
                 return CancelOutcome::Ok;
             }
+            if ($status === 'awaiting_tool' && ! $requested) {
+                // Waiting on tools that outlast its turn (G-391.6 A): no
+                // process runs it, so it is settled here. Its pending calls
+                // end with a fixed text, and it never resumes.
+                $this->recordCancel($runId);
+                $this->cancelTreeOf($runId);
+                $awaiting = true;
+                $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'), 'awaiting_tool');
+                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'));
+
+                return CancelOutcome::Ok;
+            }
             if ($requested || $status === 'cancelled' || ! $this->parkedOn($runId)) {
                 return CancelOutcome::NotRunning;
             }
@@ -1508,6 +1529,15 @@ class Session
 
             return CancelOutcome::Ok;
         });
+        if ($awaiting) {
+            // Under the session lock. When another request holds it, the
+            // flag is durable: the next completion, expiry or request
+            // settles the calls as cancelled before anything else.
+            try {
+                $this->runtime->settleCancelledTools($this, $runId);
+            } catch (SessionLocked) {
+            }
+        }
         foreach ($events as $event) {
             event($event);
         }

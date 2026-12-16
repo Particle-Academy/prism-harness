@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Fallback;
 
+use Closure;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Media\Media;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -49,11 +50,38 @@ final class PortableHistory
      */
     public static function forBinding(array $messages, FallbackBinding $target, FallbackBinding $primary): array
     {
+        return self::portable($messages, fn (AssistantMessage $message): bool => self::belongsTo($message, $target, $primary));
+    }
+
+    /**
+     * The history as the binding a run with NO fallback plan is on may
+     * receive it (review F6): a step another binding answered (a turn that
+     * fell back earlier) is stripped of that binding's own content, plan or
+     * no plan. Unmarked steps are this binding's.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     */
+    public static function forCurrent(array $messages, string $provider, string $model): array
+    {
+        return self::portable($messages, static function (AssistantMessage $message) use ($provider, $model): bool {
+            $answered = self::answeredBy($message);
+
+            return $answered === null || ($answered->provider === $provider && $answered->model === $model && $answered->account === null);
+        });
+    }
+
+    /**
+     * @param  list<Message>  $messages
+     * @param  Closure(AssistantMessage): bool  $belongs
+     * @return list<Message>
+     */
+    private static function portable(array $messages, Closure $belongs): array
+    {
         $portable = [];
         foreach ($messages as $message) {
             $original = self::original($message);
-            $portable[] = $original instanceof AssistantMessage && ! self::belongsTo($original, $target, $primary)
-                ? self::stripped($original) : $original;
+            $portable[] = $original instanceof AssistantMessage && ! $belongs($original) ? self::stripped($original) : $original;
         }
 
         return $portable;
@@ -110,6 +138,9 @@ final class PortableHistory
 
     private static function stripped(AssistantMessage $message): AssistantMessage
     {
+        // The result id STAYS: core pairs a call with its result by it (an
+        // OpenAI call_id). Dropped, the next request carries a call whose
+        // output names no call, and is refused (review F7, not applied).
         $calls = array_map(static fn (ToolCall $call): ToolCall => new ToolCall(
             $call->id, $call->name, $call->arguments, $call->resultId), $message->toolCalls);
         $own = array_intersect_key($message->additionalContent, array_flip(self::OWN_KEYS));
