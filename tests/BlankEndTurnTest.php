@@ -411,3 +411,28 @@ it('passes on only a short token as the provider stop reason', function (mixed $
     ["end_turn\n", null],
     [42, null],
 ]);
+
+// THE PREVENTION GUARD, at the seam: no request the harness builds carries its
+// own text right after tool_result blocks (Anthropic's documented first cause
+// of a blank end_turn; consecutive user turns are merged). Today a blank turn
+// with nothing to replay is dropped on the wire, so the continuation lands
+// right after the tool results: this is RED until the projection the paid
+// measurement chooses is built, and then the guard is wired into the loop.
+it('never sends harness text right after tool_result blocks', function (): void {
+    g3913Queue([g3913Tool(), g3913Blank(), g3913Text()]);
+
+    g3913Session()->send('Weather in Paris?');
+
+    foreach (g3913Bodies() as $body) {
+        $previousHadResults = false;
+        foreach ($body['messages'] as $message) {
+            $blocks = is_array($message['content']) ? $message['content'] : [['type' => 'text', 'text' => $message['content']]];
+            $texts = array_column(array_filter($blocks, fn (array $b): bool => ($b['type'] ?? '') === 'text'), 'text');
+            $results = array_filter($blocks, fn (array $b): bool => ($b['type'] ?? '') === 'tool_result') !== [];
+            if ($message['role'] === 'user' && in_array('Please continue.', $texts, true)) {
+                expect($previousHadResults || $results)->toBeFalse('the continuation follows tool results');
+            }
+            $previousHadResults = $message['role'] === 'user' && $results;
+        }
+    }
+})->skip('RED today: the projection waits on the G-391.3 paid measurement.');
