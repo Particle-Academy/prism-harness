@@ -952,7 +952,7 @@ final readonly class AgentRuntime
             ? new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId,
                 $agentResponse->rootRunId, $still, decidedAwaitingResume: true)
             : new AgentResponse($agentResponse->runId, $agentResponse->response,
-                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still));
+                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($session, $still));
     }
 
     /**
@@ -1215,7 +1215,7 @@ final readonly class AgentRuntime
             parentRunId: $run->parentRunId,
             rootRunId: $run->rootRunId(),
             stillPending: $still,
-            stoppedBecause: $still !== null && $settled && ! $paused ? self::stoppedBecause($still) : null,
+            stoppedBecause: $still !== null && $settled && ! $paused ? self::stoppedBecause($session, $still) : null,
             decidedAwaitingResume: $settled && $paused,
         );
     }
@@ -2540,13 +2540,21 @@ final readonly class AgentRuntime
 
     /**
      * Why a parked turn no longer waits on what it asked for (G-387 round
-     * 17, decision 8): another step's approvals are pending, or none are.
+     * 17, decision 8): another step waits, or nothing does. "replaced" only
+     * when NOTHING is left for a resume (round 18, F2 / A15): no approval
+     * pending, and no paused step whose approvals were decided but not yet
+     * acted on (an approved call awaiting its run, a denial awaiting its
+     * record). A newer step decided meanwhile is still a step a resume acts
+     * on, so the turn is parked elsewhere.
      *
      * @param  list<string>  $stillPending  the session's pending approval ids now
      */
-    private static function stoppedBecause(array $stillPending): string
+    private static function stoppedBecause(Session $session, array $stillPending): string
     {
-        return $stillPending === [] ? 'replaced' : 'parked_elsewhere';
+        $thread = $session->thread();
+
+        return $stillPending === [] && $thread->pausedApprovalIds() === [] && $thread->approvedIdsAwaitingRun() === []
+            ? 'replaced' : 'parked_elsewhere';
     }
 
     /**
