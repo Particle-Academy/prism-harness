@@ -250,17 +250,12 @@ final class BlankTurns
         if ($text === '') {
             return true;
         }
-        if (preg_match('//u', $text) !== 1) {
-            return false;
-        }
-        $codepoints = mb_str_split($text, 1, 'UTF-8');
-        foreach ($codepoints as $character) {
-            if (! in_array(mb_ord($character, 'UTF-8'), self::INVISIBLE, true)) {
-                return false;
-            }
-        }
+        // Built from INVISIBLE, so the set is spelled once. With /u, text
+        // that is not UTF-8 fails to match (false), so it is read as content.
+        static $pattern = null;
+        $pattern ??= '/\A['.implode('', array_map(static fn (int $codepoint): string => sprintf('\x{%04X}', $codepoint), self::INVISIBLE)).']*\z/u';
 
-        return true;
+        return preg_match($pattern, $text) === 1;
     }
 
     /**
