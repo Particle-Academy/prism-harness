@@ -16,32 +16,16 @@ use Prism\Harness\Fallback\FallbackTimer;
 use Prism\Harness\Fallback\LimitWindows;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Sessions\Session;
-use Prism\Harness\Support\StepRows;
+use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\PendingTool;
 use Prism\Harness\Tools\PendingTools;
-use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
-use Prism\Prism\Tool;
 
-require_once __DIR__.'/Support/FallbackFixtures.php';
+require_once __DIR__.'/Support/PendingFixtures.php';
 
 // G-391.6 A: tools that outlast their turn. Every row enters where a host
 // enters (Session::send / stream / completeTool) and providers are faked at
 // the HTTP seam; nothing leaves the process.
-
-final class PendingProbe
-{
-    public int $starts = 0;
-
-    /** @var list<string> */
-    public array $capabilities = [];
-
-    public int $deadline = 900;
-
-    public ?string $handle = 'job-1';
-
-    public bool $throwOnStart = false;
-}
 
 beforeEach(function (): void {
     app()->instance(FallbackWire::class, new FallbackWire);
@@ -54,55 +38,6 @@ beforeEach(function (): void {
 afterEach(function (): void {
     Carbon::setTestNow();
 });
-
-function pwire(): FallbackWire
-{
-    return app(FallbackWire::class);
-}
-
-function probe(): PendingProbe
-{
-    return app(PendingProbe::class);
-}
-
-/** @return array<string, mixed> */
-function openaiCall(string $name, string $call = 'call_w', string $arguments = '{"topic":"q3"}'): array
-{
-    return ['id' => 'resp_w', 'object' => 'response', 'status' => 'completed', 'model' => 'gpt-a', 'usage' => openaiUsage(), 'output' => [
-        ['id' => 'fc_w', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => $call, 'name' => $name],
-    ]];
-}
-
-function pendingSession(string $scope = 'pending'): Session
-{
-    $session = fallbackSession('openai', 'gpt-a', [], ['write_report'], $scope);
-    $registry = app(ToolRegistry::class);
-    if (! in_array('write_report', $registry->names(), true)) {
-        $registry->register((new Tool)->as('write_report')->for('Write a long report')
-            ->withStringParameter('topic', 'Topic')
-            ->using(function (string $topic): PendingTool {
-                return PendingTool::start(function (string $capability): void {
-                    $probe = app(PendingProbe::class);
-                    $probe->starts++;
-                    if ($probe->throwOnStart) {
-                        throw new RuntimeException('could not start, token '.$capability);
-                    }
-                    $probe->capabilities[] = $capability;
-                }, app(PendingProbe::class)->deadline, app(PendingProbe::class)->handle);
-            }));
-    }
-
-    return $session;
-}
-
-/** @return list<array{type: string, payload: mixed}> */
-function pendingRows(): array
-{
-    return Thread::query()->firstOrFail()->storedMessages()->orderBy('position')->get()
-        // A journal row (G-387 round 16) names itself: it stands for a call
-        // that ran until its result is durable.
-        ->map(fn ($row): array => ['type' => isset($row->payload[StepRows::JOURNAL]) ? 'journal' : $row->type, 'payload' => $row->payload])->all();
-}
 
 it('holds the step of a 15-minute writer and completes it exactly once', function (): void {
     pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'all done'))->install();
@@ -299,7 +234,8 @@ it('holds a claimed task: never reclaimed, never lease-expired, never released b
     $task = $tasks->add('write q3');
     $claimed = $tasks->claim('worker-1', 60);
 
-    $session->send('write');
+    // The run acts for worker-1 (review F11): only its claims are held.
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $held = $tasks->find($task->id);
     expect($held?->state)->toBe(TaskState::Held)
         ->and($held?->heldCall)->toBe('fc_w')
@@ -327,7 +263,7 @@ it('reads a held task past its hold as the claim it was', function (): void {
     $tasks = $session->tasks();
     $task = $tasks->add('write q3');
     $tasks->claim('worker-1', 60);
-    $session->send('write');
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
 
     Carbon::setTestNow(Carbon::createFromTimestamp(1_800_000_900));
     $read = $tasks->find($task->id);
