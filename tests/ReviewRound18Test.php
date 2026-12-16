@@ -662,3 +662,35 @@ it('writes nothing when a resume arrives while a live turn runs its calls: the s
         ->and($parked->pendingApprovals())->toHaveCount(1)
         ->and($this->ran)->toBe(['one']);
 })->with(['send', 'decide']);
+
+it('lists a request as still pending only while its own step is the paused one, never by approval id alone (A6)', function (string $path, bool $decided): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $wrote = false;
+    Event::listen(RunFinished::class, function () use (&$wrote, $decided): void {
+        if (! $wrote) {
+            $wrote = true;
+            $thread = r18Session()->thread();
+            $reused = $thread->pendingApprovalIds()[0];
+            if ($decided) {
+                $thread->record([new ToolResultMessage([], [new ToolApprovalResponse($reused, false)])]);
+            }
+            // A host step (not a copy: another call) that reuses the approval
+            // id the turn's own step asked under.
+            $thread->record([new AssistantMessage('', [new ToolCall('call_other', 'weather', ['city' => 'Rome'], 'call_other')], [],
+                [new ToolApprovalRequest($reused, 'call_other')])]);
+        }
+    });
+
+    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
+        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    Event::forget(RunFinished::class);
+
+    // Its own step is no longer the paused one: nothing it asked for is
+    // listed as waiting, and it is never reported as still awaiting.
+    expect($wrote)->toBeTrue()
+        ->and($response->pendingApprovals())->toBe([])
+        ->and($response->awaitingApproval())->toBeFalse()
+        ->and($response->decidedAwaitingResume)->toBeFalse()
+        ->and($response->stoppedBecause)->not->toBeNull()
+        ->and($this->ran)->toBe([]);
+})->with(['send', 'sendStructured'])->with(['undecided' => false, 'decided meanwhile' => true]);
