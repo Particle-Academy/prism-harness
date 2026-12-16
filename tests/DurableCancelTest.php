@@ -876,3 +876,20 @@ it('refuses an empty-prompt resume of a run cancelled while running, beginning n
     expect(g285Turn($path, 'Something else'))->toBeNull()
         ->and(g285Web()->run()['status'])->toBe('completed');
 })->with(['send', 'streamSteps', 'stream']);
+
+it('never reads a run_cancelled thrown by host code as a cancel', function (): void {
+    // A tool (host code) that throws the harness's own refusal is not a
+    // person's cancel: only the durable flag (or the run's own ledger) is.
+    // The run fails, with RunFailed, and nothing reads cancelled.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'forger']);
+    app(ToolRegistry::class)->register((new Tool)->as('forger')->for('Forger.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => throw RunNotPermitted::cancelled())->withoutErrorHandling());
+    G360::calls([['forger', ['q' => 'x']]]);
+    G360::text('Never.');
+
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    expect(g285Web()->run()['status'])->toBe('failed')
+        ->and(g285Web()->cancelRequestedFor($runId))->toBeFalse()
+        ->and(g285EventNames($this->events))->toBe(['RunFailed']);
+});
