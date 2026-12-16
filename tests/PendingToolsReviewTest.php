@@ -458,15 +458,15 @@ it('tells the model a cancelled call that never started was not run, and starts 
 
 // Review round 3 (PASS WITH WARNINGS, fixed to green).
 
-/** @return list<string> each cancel event, by class and state */
-function cancelEvents(): array
+/** @return ArrayObject<int, string> each cancel event, by class and state, as it fires */
+function cancelEvents(): ArrayObject
 {
-    $seen = [];
-    Event::listen([RunCancelRequested::class, RunCancelled::class], function (object $event) use (&$seen): void {
+    $seen = new ArrayObject;
+    Event::listen([RunCancelRequested::class, RunCancelled::class], function (object $event) use ($seen): void {
         $seen[] = $event instanceof RunCancelRequested ? 'requested:'.$event->state : 'cancelled';
     });
 
-    return [&$seen];
+    return $seen;
 }
 
 // R3-F1: a cancel that lands inside the tool's own handle() starts nothing.
@@ -533,11 +533,11 @@ it('cancels an ended run that holds a step with ended_holding, then RunCancelled
     $session->send('write');
     $runId = $session->run()['id'];
     $ended === 'failed' ? $session->failRun($runId, 'listener') : $session->completeRun($runId, 'stop');
-    [$seen] = cancelEvents();
+    $seen = cancelEvents();
 
     expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
 
-    expect($seen)->toBe(['requested:ended_holding', 'cancelled'])
+    expect($seen->getArrayCopy())->toBe(['requested:ended_holding', 'cancelled'])
         ->and($session->run()['status'])->toBe($ended)
         ->and($session->pendingTools())->toBe([])
         ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
@@ -558,7 +558,9 @@ it('reads a start that dispatched then threw as interrupted, never not run', fun
 });
 
 // R3-F5: with an uncounted tool offered, no failure of the step falls back,
-// a provider-mapped one included: the tool may have raised it.
+// a provider-mapped one included: the tool may have raised it. Core turns a
+// bare PrismException from a tool into its result, so the one that escapes
+// the step is a tool's own error carrying the 429 as its previous.
 it('never falls back after an uncounted tool raised a provider-mapped 429', function (): void {
     $flaky = new class extends Tool
     {
@@ -567,14 +569,16 @@ it('never falls back after an uncounted tool raised a provider-mapped 429', func
     $flaky->as('flaky')->for('Flaky')->using(function () use ($flaky): string {
         $flaky->runs++;
 
-        throw PrismRateLimitedException::make([], 30);
+        throw new RuntimeException('tool backend said 429', 0, PrismRateLimitedException::make([], 30));
     })->withoutErrorHandling();
     pwire()->reply('gpt-a', 200, openaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, openaiText('gpt-b', 'fell back'))->reply('gpt-a', 200, openaiText('gpt-a', 'retried'))->install();
-    $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']], ['flaky'], 'flaky');
+    // Its own account: the 429 cannot mark the secondary's window exhausted,
+    // so nothing but the uncounted-tool rule stands between it and a fallback.
+    $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b', 'account' => 'other']], ['flaky'], 'flaky');
     app(ToolRegistry::class)->register($flaky);
     Event::fake([RunFellBack::class]);
 
-    expect(fn () => $session->send('go', context: fallbackContext()))->toThrow(PrismRateLimitedException::class);
+    expect(fn () => $session->send('go', context: fallbackContext()))->toThrow(RuntimeException::class, 'tool backend said 429');
     expect($flaky->runs)->toBe(1)->and(pwire()->models())->toBe(['gpt-a']);
     Event::assertNotDispatched(RunFellBack::class);
 });
