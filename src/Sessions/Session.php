@@ -1464,6 +1464,13 @@ class Session
                 return 'superseded';
             }
 
+            // Approved, never started, in a run a person then cancelled: it
+            // never ran and now never will (G-285), so it is not `approved`.
+            if ($decided[$approvalId] && $this->cancelRequestedFor($runId)
+                && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)) {
+                return 'cancelled';
+            }
+
             return $decided[$approvalId] ? 'approved' : 'denied';
         }
         if ($this->cancelRequestedFor($runId)) {
@@ -1578,11 +1585,17 @@ class Session
         return is_array($run) && ($run['id'] ?? null) === $id && ($run['status'] ?? null) === 'cancelled';
     }
 
-    /** Whether this run's thread rows end on approvals nobody has decided yet. */
+    /**
+     * Whether this run's thread rows end on approvals it is still parked on:
+     * ones nobody has decided yet, or decided ones no resume has acted on
+     * (the call has no outcome). Both are a run waiting on a person: a cancel
+     * settles it, or the next empty-prompt turn would run an approved call
+     * of a run the person stopped.
+     */
     private function parkedOn(string $runId): bool
     {
         $thread = $this->thread();
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
+        foreach ([...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()] as $approvalId) {
             if ($thread->approvalRunId($approvalId) === $runId) {
                 return true;
             }

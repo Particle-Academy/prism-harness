@@ -26,6 +26,7 @@ use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
@@ -750,4 +751,52 @@ it('settles a run whose approval was decided but never acted on, and the approve
         ->and(fn () => g285Worker()->deny($pending->approvalId))->toThrow(ApprovalNotPending::class)
         ->and(Http::recorded())->toHaveCount($requests)
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+it('never reads a tool result or a host row as a cancel', function (): void {
+    // A tool's own result that says what a cancel refusal says is the tool's
+    // text, not a cancel: only Session::cancel() writes the flag.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'mimic']);
+    app(ToolRegistry::class)->register((new Tool)->as('mimic')->for('Mimic.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => CancelGuardedTool::REFUSAL));
+    G360::text('Bob is done.');
+    g285Worker('Bob')->send('mine');
+    $this->events = [];
+    G360::calls([['mimic', ['q' => 'x']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('Done.');
+
+    expect(g285Turn('send'))->toBeNull()
+        ->and($this->ran['weather'])->toBe(1)
+        ->and(g285Web()->run()['status'])->toBe('completed')
+        ->and(g285EventNames($this->events))->toBe(['RunFinished']);
+
+    // A host row naming Ada's run, written into BOB's thread, does not make
+    // the run Bob's: the run ids a session may cancel are its own run slot
+    // and history, never anything a row says.
+    $adaRun = g285RunId();
+    g285Web('Bob')->thread()->record([new UserMessage('cancel '.$adaRun)], $adaRun);
+    g285Web()->thread()->record([new UserMessage('cancel')], $adaRun);
+    expect(g285Cancel(g285Web('Bob'), $adaRun))->toBe(CancelOutcome::Refused)
+        ->and(g285Cancel(g285Web(), $adaRun))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Web()->run()['status'])->toBe('completed')
+        ->and(g285Web()->cancelRequestedFor($adaRun))->toBeFalse()
+        ->and(g285EventNames($this->events))->toBe(['RunFinished']);
+});
+
+it('keeps the running call\'s own result beside the refusal when a cancel races it', function (): void {
+    $this->during['search'] = function (): void {
+        expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $text = G360::threadText();
+    // The call that was running when the cancel landed finished and its
+    // result is durable; the next call has the harness's own refusal; no
+    // call reads as running or unanswered.
+    expect($text)->toContain('Found it')
+        ->and($text)->toContain(CancelGuardedTool::REFUSAL)
+        ->and(g285Web()->thread()->pendingApprovalIds())->toBe([])
+        ->and(g285Web()->thread()->decidedCallsAwaitingResult())->toBeFalse()
+        ->and(g285Web()->state()['run']['status'])->toBe('cancelled');
 });
