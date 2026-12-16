@@ -28,6 +28,7 @@ use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Exceptions\StepDeadlineExceeded;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Flow\FlowToolset;
@@ -671,7 +672,7 @@ final readonly class AgentRuntime
             if ($cancelled) {
                 $session->cancelRun($runId);
             } else {
-                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
+                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
             }
         } catch (Throwable $unwritten) {
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
@@ -1799,6 +1800,12 @@ final readonly class AgentRuntime
      * End a run that threw: cancelled when a cancel stopped it, failed
      * otherwise, and announced either way.
      */
+    /** The class label a step deadline recorded on the failure it raised (G-430), if any. */
+    private static function deadlineFailure(Throwable $failure): ?string
+    {
+        return $failure instanceof StepDeadlineExceeded || $failure instanceof RunNotPermitted ? $failure->deadlineFailure() : null;
+    }
+
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
     {
         // A runner start is settled before its end is written or announced.
@@ -1806,7 +1813,7 @@ final readonly class AgentRuntime
         if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
             $session->cancelRun($runId);
         } else {
-            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
+            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
@@ -2945,7 +2952,7 @@ final readonly class AgentRuntime
             }
             $refused = $failure instanceof RunNotPermitted || $failure instanceof PlanRefused;
             $this->settleStart($runId);
-            $session->failRun($runId, $refused ? 'budget' : ClassLabel::of($failure));
+            $session->failRun($runId, $refused ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
             if (! $refused) {
                 event(new RunFailed(
                     sessionKey: $session->key(),

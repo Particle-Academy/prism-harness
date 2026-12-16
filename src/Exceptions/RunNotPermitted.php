@@ -64,6 +64,22 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $this->partialText;
     }
 
+    /** The class label of the transport failure a step deadline replaced (G-430), never its message. */
+    private ?string $deadlineFailure = null;
+
+    public function deadlineFailure(): ?string
+    {
+        return $this->deadlineFailure;
+    }
+
+    /** @internal Set by StepDeadline::failure(). */
+    public function withDeadlineFailure(?string $label): self
+    {
+        $this->deadlineFailure = $label;
+
+        return $this;
+    }
+
     /** @internal Set by the step loop on the refusal it throws mid-stream. */
     public function withPartialText(?string $text): self
     {

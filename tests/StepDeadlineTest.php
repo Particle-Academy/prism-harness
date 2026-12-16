@@ -6,6 +6,7 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunStarted;
@@ -623,4 +624,159 @@ it('never discards a completed streamed step: a cancel read after its stream end
     expect($session->run()['status'] ?? null)->toBe('cancelled')
         ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(1)
         ->and($caught?->getMessage() ?? '')->not->toContain('kept answer');
+});
+
+// -- G-430 review: only a deadline is relabelled -------------------------------
+
+/** @return array{0: ?Throwable, 1: list<object>} */
+function sendFailingLate(Session $session, ?RunContext $context, Closure $failure, float $at): array
+{
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    Http::fake(['*' => function () use (&$now, $failure, $at) {
+        $now = $at;
+
+        return $failure();
+    }]);
+    $failed = [];
+    Event::listen(RunFailed::class, function ($event) use (&$failed): void {
+        $failed[] = $event;
+    });
+    $caught = null;
+    try {
+        $session->send('go', context: $context);
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    return [$caught, $failed];
+}
+
+it('fails the run on a late transport failure that is not a timeout', function (int $requested, ?int $maxSeconds, Closure $failure): void {
+    $session = deadlineSession()->withStepDeadline($requested);
+    $context = $maxSeconds === null ? null : RunContext::root('late-'.$requested, new RunBudget(10, maxSeconds: $maxSeconds));
+
+    [$caught, $failed] = sendFailingLate($session, $context, $failure, 1000.0);
+
+    expect($caught)->not->toBeNull()
+        ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
+        ->and($failed)->toHaveCount(1)
+        ->and($session->run()['status'] ?? null)->toBe('failed')
+        ->and($session->run()['failure'] ?? null)->not->toBe('budget')
+        ->and($session->run())->not->toHaveKey('deadline_failure');
+})->with([
+    'step-bound, refused connection' => [120, null, fn () => throw new ConnectionException('Connection refused')],
+    'run-bound, refused connection' => [840, 60, fn () => throw new ConnectionException('Connection refused')],
+    'step-bound, 401' => [120, null, fn () => Http::response(['type' => 'error', 'error' => ['type' => 'authentication_error', 'message' => 'invalid x-api-key']], 401)],
+    'run-bound, 401' => [840, 60, fn () => Http::response(['type' => 'error', 'error' => ['type' => 'authentication_error', 'message' => 'invalid x-api-key']], 401)],
+]);
+
+it('records the replaced failure\'s class on the run row and in a warning, never its message', function (int $requested, ?int $maxSeconds, string $status, string $failure): void {
+    Log::spy();
+    $secret = 'cURL error 28: Operation timed out talking to secret-host.internal';
+    $session = deadlineSession()->withStepDeadline($requested);
+    $context = $maxSeconds === null ? null : RunContext::root('label-'.$requested, new RunBudget(10, maxSeconds: $maxSeconds));
+
+    [$caught] = sendFailingLate($session, $context, fn () => throw new ConnectionException($secret), 1000.0);
+
+    expect($caught)->toBeInstanceOf($requested === 120 ? StepDeadlineExceeded::class : RunNotPermitted::class)
+        ->and($session->run()['status'] ?? null)->toBe($status)
+        ->and($session->run()['failure'] ?? null)->toBe($failure)
+        ->and($session->run()['deadline_failure'] ?? null)->toBe('Illuminate\Http\Client\ConnectionException')
+        ->and(json_encode($session->run()))->not->toContain('secret-host');
+    Log::shouldHaveReceived('warning')->withArgs(fn (string $message): bool => str_contains($message, 'ConnectionException')
+        && ! str_contains($message, 'secret-host'))->once();
+})->with([
+    'step-bound' => [120, null, 'failed', 'Prism\Harness\Exceptions\StepDeadlineExceeded'],
+    'run-bound' => [840, 60, 'failed', 'budget'],
+]);
+
+it('refuses a per-call deadline past a float\'s range', function (mixed $value): void {
+    expect(fn () => deadlineSession()->withStepDeadline($value))->toThrow(InvalidArgumentException::class);
+})->with([
+    '1e400' => [1e400],
+    '10 ** 400' => [10 ** 400],
+    'PHP_INT_MAX' => [PHP_INT_MAX],
+]);
+
+it('refuses a mode or app deadline past a float\'s range as malformed, before anything is sent', function (string $key, mixed $value): void {
+    config()->set($key, $value);
+    $started = 0;
+    Event::listen(RunStarted::class, function () use (&$started): void {
+        $started++;
+    });
+    Http::fake();
+
+    expect(fn () => deadlineSession()->send('go'))->toThrow(InvalidArgumentException::class, 'step_deadline')
+        ->and($started)->toBe(0);
+    Http::assertNothingSent();
+})->with(function (): array {
+    $cases = [];
+    foreach (['mode' => 'prism-harness.agent.modes.chat.step_deadline', 'app' => 'prism-harness.agent.step_deadline'] as $where => $key) {
+        foreach (['1e400' => 1e400, '10 ** 400' => 10 ** 400, 'PHP_INT_MAX' => PHP_INT_MAX, 'string 1e400' => '1e400',
+            'long digits' => '99999999999999999999999'] as $label => $value) {
+            $cases[$where.' '.$label] = [$key, $value];
+        }
+    }
+
+    return $cases;
+});
+
+it('charges a child step stopped by its deadline in full, so the parent\'s cost cap fails closed, and hands the parent no partial text', function (): void {
+    require_once __DIR__.'/Support/CallBudgetFixtures.php';
+    config()->set('prism.providers.anthropic.api_key', 'synthetic-test-key');
+    config()->set('prism-harness.agent.provider', 'anthropic');
+    config()->set('prism-harness.agent.model', 'budget-model');
+    config()->set('prism-harness.agent.modes.chat.tools', []);
+    config()->set('prism-harness.agent.modes.chat.skills', []);
+    config()->set('prism-harness.agent.modes.chat.max_steps', 8);
+    config()->set('prism-harness.agent.modes.child', [
+        'system_prompt' => 'A synthetic child.', 'tools' => [], 'skills' => [], 'max_steps' => 2, 'step_deadline' => 30,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_child' => ['description' => 'Run a synthetic child.', 'mode' => 'child', 'max_steps' => 2],
+    ]);
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $requests = [];
+    // Each call reserves $0.10 and reports $0.02. The cap fits the parent's
+    // first call and the child's together ($0.20), and a second parent call
+    // only if the child is charged what a finished call reports ($0.02 + $0.02
+    // + $0.10 <= $0.21), never if it is charged its full reservation (fail closed).
+    $context = callBudgetContext(0.21);
+    Http::fake(function (HttpRequest $wire) use (&$requests, &$now) {
+        $requests[] = $wire->data();
+        if (count($requests) === 2) {
+            $now += 31;
+
+            throw new ConnectionException('cURL error 28: Operation timed out PARTIAL-CHILD-TEXT');
+        }
+
+        return Http::response(['id' => 'p'.count($requests), 'type' => 'message', 'role' => 'assistant', 'model' => 'budget-model',
+            'content' => [['type' => 'tool_use', 'id' => 'delegate-'.count($requests), 'name' => 'run_child', 'input' => ['task' => 'dig']]],
+            'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]], 200);
+    });
+    $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Deadline']))->session('deadline-tree');
+
+    $caught = null;
+    try {
+        $session->send('go', context: $context);
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    // The child's stopped step is charged its full reservation, never what
+    // it reported (nothing): the parent's next call no longer fits the cap.
+    expect($requests)->toHaveCount(2)
+        ->and($requests[1]['system'][0]['text'] ?? null)->toBe('A synthetic child.')
+        ->and($context->ledger->costUsd())->toEqualWithDelta(0.12, 0.0001)
+        ->and($caught)->toBeInstanceOf(RunNotPermitted::class)
+        ->and($caught->getMessage())->toContain('cost')
+        ->and(json_encode($session->thread()->storedMessages()->pluck('payload')))->not->toContain('PARTIAL-CHILD-TEXT')
+        ->and($session->thread()->storedMessages()->where('type', 'tool_result')->count())->toBeGreaterThan(0);
 });

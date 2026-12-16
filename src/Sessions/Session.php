@@ -1735,7 +1735,7 @@ class Session
     /**
      * @param  list<string>  $toolCalls  the NAMES of the tools this run invoked, in order
      */
-    public function completeRun(string $id, string $finishReason, array $toolCalls = []): self
+    public function completeRun(string $id, string $finishReason, array $toolCalls = [], ?string $deadlineFailure = null): self
     {
         // NAMES ONLY, and that boundary is deliberate. "Which tools did this
         // run reach for" is what an operator needs to audit a guardrail, and a
@@ -1746,12 +1746,17 @@ class Session
         return $this->finishRun($id, 'completed', [
             'finish_reason' => $finishReason,
             'tool_calls' => $toolCalls,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
     }
 
-    public function failRun(string $id, string $failure): self
+    /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
+    public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        return $this->finishRun($id, 'failed', ['failure' => $failure]);
+        return $this->finishRun($id, 'failed', [
+            'failure' => $failure,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
+        ]);
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\StepDeadlineExceeded;
@@ -127,16 +128,49 @@ final class StepDeadline
             return null;
         }
         $elapsed = max(0.0, StreamDeadline::now() - $this->startedAt);
-        for ($cause = $failure; $cause instanceof Throwable; $cause = $cause->getPrevious()) {
+        $depth = 0;
+        for ($cause = $failure; $cause instanceof Throwable && $depth < self::CAUSE_DEPTH; $cause = $cause->getPrevious(), $depth++) {
+            // Only a failure that SAYS it was the deadline: core's stream
+            // deadline, or a transport TIMEOUT once the deadline has passed. A
+            // refused connection or a 401 that happened to arrive late is the
+            // transport's own failure, and fails the run as it always did.
             if ($cause instanceof PrismStreamDeadlineExceededException
-                || ($cause instanceof ConnectionException && $elapsed >= $this->seconds)) {
+                || ($cause instanceof ConnectionException && $elapsed >= $this->seconds && self::timedOut($cause))) {
+                $label = ClassLabel::of($failure);
+                Log::warning(sprintf('A model step was stopped by its %s deadline (%s).', $this->bound, $label));
+
                 return $this->bound === self::BOUND_RUN
-                    ? self::timeExhausted($run)
-                    : new StepDeadlineExceeded($this->seconds, $elapsed, $failure);
+                    ? self::timeExhausted($run)->withDeadlineFailure($label)
+                    : (new StepDeadlineExceeded($this->seconds, $elapsed, $failure))->withDeadlineFailure($label);
             }
         }
 
         return null;
+    }
+
+    /** How far along getPrevious() a deadline failure is looked for (the ports' CAUSE_DEPTH). */
+    private const CAUSE_DEPTH = 8;
+
+    /**
+     * Whether a transport failure is a timeout: cURL's CURLE_OPERATION_TIMEDOUT
+     * (28), from the handler context when the exception carries one, else as
+     * the message Laravel's client passes on from Guzzle ("cURL error 28: ...").
+     */
+    private static function timedOut(ConnectionException $failure): bool
+    {
+        for ($cause = $failure, $depth = 0; $cause instanceof Throwable && $depth < self::CAUSE_DEPTH; $cause = $cause->getPrevious(), $depth++) {
+            if (method_exists($cause, 'getHandlerContext')) {
+                $context = $cause->getHandlerContext();
+                if (is_array($context) && ($context['errno'] ?? null) === 28) {
+                    return true;
+                }
+            }
+            if (str_starts_with($cause->getMessage(), 'cURL error 28:')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
