@@ -574,8 +574,11 @@ it('lets a committed start that is then cancelled take no model step and record 
             return;
         }
         $armed = true;
-        // The person stops the root right after the child's run began.
-        sgAfterQuery('"status":"running"', function () use (&$root): void {
+        // The person stops the root right after the child's run began: the
+        // CHILD's running state (it names a parent run). Since round 18 the
+        // root's own row writes also store its state (the lease fence), so
+        // "running" alone would fire on the root, before the child starts.
+        sgAfterQuery('/"status":"running".*"parent_run_id":"run_|"parent_run_id":"run_.*"status":"running"/', function () use (&$root): void {
             sgRoot()->cancel((string) $root);
         });
     };
