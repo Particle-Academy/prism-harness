@@ -88,7 +88,9 @@ final class RunOutcome
 
     /**
      * The provider's own stop reason, read from its raw response, or null.
-     * Only a string is read; nothing else of the response is.
+     * Only a short token is read (letters, digits, `_ . : -`, at most 64):
+     * it reaches events and screens, so anything else a provider or a proxy
+     * put there (prose, a URL) is not passed on.
      *
      * @param  array<array-key, mixed>|null  $raw
      */
@@ -105,7 +107,7 @@ final class RunOutcome
             $raw['status'] ?? null,                                       // OpenAI responses
         ];
         foreach ($candidates as $candidate) {
-            if (is_string($candidate) && $candidate !== '') {
+            if (is_string($candidate) && preg_match('/\A[A-Za-z0-9_.:-]{1,64}\z/', $candidate) === 1) {
                 return $candidate;
             }
         }
