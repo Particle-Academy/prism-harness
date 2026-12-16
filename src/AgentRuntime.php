@@ -558,7 +558,7 @@ final readonly class AgentRuntime
             $name = $call->name;
             $arguments = $call->argumentsForResult();
 
-            if ((bool) self::recordInRun($runId, static fn (): bool => $thread->recordStarted($runId, $position, $id, $name, $arguments))) {
+            if ((bool) self::recordInRun($session, $runId, static fn (): bool => $thread->recordStarted($runId, $position, $id, $name, $arguments))) {
                 return true;
             }
 
@@ -579,8 +579,17 @@ final readonly class AgentRuntime
      * @param  array<string, mixed>  $context  what the one record call is handed (the step its result rows answer)
      * @return T
      */
-    private static function recordInRun(string $runId, Closure $record, array $context = []): mixed
+    private static function recordInRun(Session $session, string $runId, Closure $record, array $context = []): mixed
     {
+        // FENCED BY THE LEASE (G-414, round 18 A1): a run that lost its
+        // session lease (a call outlived lock_ttl and another worker took the
+        // session) writes no row of its turn, before the write and never
+        // after another worker's rows. It fails with session_lock_lost and
+        // no failure cleanup; a call it started keeps its started row, read
+        // and replayed as interrupted, its one outcome.
+        if (! $session->holdsLease()) {
+            throw SessionLockLost::afterRejectedWrite($session->key());
+        }
         /** @var Closure(): T $during */
         $during = Closure::bind(static fn (): mixed => InRunRecording::during($runId, $record, $context), null, InRunRecording::class);
 
@@ -613,7 +622,7 @@ final readonly class AgentRuntime
             return false;
         }
         $message = new UserMessage($prompt, $attachments);
-        self::recordInRun($runId, static fn () => $thread->record([$message], $runId));
+        self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId));
 
         return true;
     }
@@ -1592,7 +1601,7 @@ final readonly class AgentRuntime
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
-                    self::recordInRun($runId, static fn () => $thread->record([$message], $runId));
+                    self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId));
                 }
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
                     $session->failRun($runId, $finish->value);
@@ -1720,7 +1729,7 @@ final readonly class AgentRuntime
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
-                    self::recordInRun($runId, static fn () => $thread->record([$message], $runId));
+                    self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId));
                 }
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
                     $session->failRun($runId, $finish->value);
@@ -1799,6 +1808,11 @@ final readonly class AgentRuntime
     {
         // A runner start is settled before its end is written or announced.
         $this->settleStart($runId);
+        if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
+            // The lease is lost (G-414): the session is another worker's, so
+            // this run writes nothing more, not even its end (as closeRun).
+            return;
+        }
         if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
             $session->cancelRun($runId);
         } else {
@@ -2270,7 +2284,7 @@ final readonly class AgentRuntime
     private function authorizedTools(AgentMode $mode, Session $session, ?array $toolNames, RunContext $run, string $runId): array
     {
         if ($session->agent() !== null) {
-            return $this->cancelGuarded($this->approvalScopedOffer($session, $this->ownedOffer($mode, $session, $toolNames, $run, $runId)['tools']), $run, $runId);
+            return $this->cancelGuarded($this->approvalScopedOffer($session, $this->ownedOffer($mode, $session, $toolNames, $run, $runId)['tools'], $runId), $run, $runId);
         }
         $names = $this->toolNamesFor($mode, $toolNames);
         if ($mode->skills !== []) {
@@ -2301,7 +2315,7 @@ final readonly class AgentRuntime
             $resolved[$name] = $tool;
         }
 
-        return $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved)), $run, $runId);
+        return $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved), $runId), $run, $runId);
     }
 
     /**
@@ -2324,14 +2338,34 @@ final readonly class AgentRuntime
      * @param  list<Tool>  $tools
      * @return list<Tool>
      */
-    private function approvalScopedOffer(Session $session, array $tools): array
+    private function approvalScopedOffer(Session $session, array $tools, ?string $runId = null): array
     {
-        $scope = $session->thread()->approvalToolNames();
+        $scope = $session->thread()->approvalToolScope();
+        if ($scope === null) {
+            return $tools;
+        }
 
         // Intersect AFTER resolving and authorizing the current mode, including
         // builtins. A changed mode or registry cannot expand the stored offer.
-        return $scope === null ? $tools : array_values(array_filter($tools,
-            static fn (Tool $tool): bool => in_array($tool->name(), $scope, true)));
+        $offered = array_values(array_filter($tools, static fn (Tool $tool): bool => in_array($tool->name(), $scope['names'], true)));
+        if ($runId === null) {
+            return $offered;
+        }
+        if ($scope['trusted']) {
+            // A tool the resumed step asked a person about is gated for the
+            // run that resolves it, whatever the mode now says: a step the
+            // runtime parked on for a tool it gated then (a person-gated one,
+            // say) is resolved by its approvals, never run ungated (A2).
+            return array_map(fn (Tool $tool): Tool => in_array($tool->name(), $scope['requested'], true) && ! $tool->hasApprovalConfigured()
+                ? $this->gated($session, $tool, $runId) : $tool, $offered);
+        }
+
+        // A step with no trusted offer (round 18, A2): the tools it asked a
+        // person about are offered so its resolution can answer each request,
+        // and each needs a person for the WHOLE resumed run, whatever the mode
+        // or the host policy says: a tool the mode does not gate, denied by a
+        // person, never becomes callable by the model without one.
+        return array_map(fn (Tool $tool): Tool => $this->gated($session, $tool, $runId, person: true), $offered);
     }
 
     /**
@@ -2349,7 +2383,7 @@ final readonly class AgentRuntime
             function (string $tool, array $arguments) use ($session, $runId): void {
                 // Resolved BEFORE the window: only the record call runs in it.
                 $thread = $session->thread();
-                $id = self::recordInRun($runId, static fn (): int => $thread->recordJournal($runId, $tool, $arguments));
+                $id = self::recordInRun($session, $runId, static fn (): int => $thread->recordJournal($runId, $tool, $arguments));
                 $this->journal[$runId] = [...($this->journal[$runId] ?? []), ['id' => (int) $id, 'key' => self::journalKey($tool, $arguments)]];
             },
             static fn (): bool => $session->thread()->parkedAfter($readAt, $runId));
@@ -2460,7 +2494,7 @@ final readonly class AgentRuntime
         $journal = $this->journalAnswered($runId, $messages);
         $removed = array_column($journal, 'id');
         $context = ['answers' => $this->answering[$runId] ?? null, 'journal' => $removed];
-        self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
+        self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         // The journal rows this write removed: their results are durable now.
         $this->journal[$runId] = array_values(array_filter($this->journal[$runId] ?? [],
             static fn (array $entry): bool => ! in_array($entry['id'], $removed, true)));
@@ -3035,7 +3069,7 @@ final readonly class AgentRuntime
      *
      * A call that is neither marked nor approved in the thread does not run.
      */
-    private function gated(Session $session, Tool $tool, string $runId): Tool
+    private function gated(Session $session, Tool $tool, string $runId, bool $person = false): Tool
     {
         /** @var list<string> $marked */
         $marked = [];
@@ -3044,8 +3078,9 @@ final readonly class AgentRuntime
         // What the policy decides on: the server as the REGISTRY knows it, so
         // a provider's tool is scoped to its provider whatever it claims.
         $declared = $this->tools->declarationOf($tool);
-        $gate = (clone $tool)->requiresApproval(function (array $arguments) use ($session, $tool, $declared, $runId, &$marked): bool {
-            if ($this->toolPolicy()->allows($declared) && ! $tool->needsApproval($arguments)) {
+        $gate = (clone $tool)->requiresApproval(function (array $arguments) use ($session, $tool, $declared, $runId, &$marked, $person): bool {
+            // `$person`: no policy waives the person (round 18, A2).
+            if (! $person && $this->toolPolicy()->allows($declared) && ! $tool->needsApproval($arguments)) {
                 $marked[] = CanonicalJson::digest($arguments);
 
                 return false;

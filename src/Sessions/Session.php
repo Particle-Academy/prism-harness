@@ -1822,6 +1822,30 @@ class Session
     }
 
     /**
+     * Whether the run that holds this session's fenced lock still holds it
+     * (G-414, round 18 A1): the state as stored is written back under the
+     * lock's token, which only the lease holder can do (and which renews the
+     * lease). True when no fenced lock is held here (nothing to fence).
+     *
+     * @internal Called by the runtime before each of its own thread writes.
+     */
+    public function holdsLease(): bool
+    {
+        if ($this->writeFence === null) {
+            return true;
+        }
+        $this->cachedState = null;
+        $state = $this->state();
+        if (! ($this->writeFence)($state)) {
+            $this->cachedState = null;
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Run something that must not happen twice.
      *
      * Two workers can hold the same session at the same moment: a queued job

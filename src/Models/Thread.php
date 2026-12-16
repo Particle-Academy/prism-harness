@@ -1040,6 +1040,22 @@ class Thread extends Model implements ThreadContract
      */
     public function approvalToolNames(): ?array
     {
+        return $this->approvalToolScope()['names'] ?? null;
+    }
+
+    /**
+     * The tool scope of the approval a resume would act on, and whether it
+     * is TRUSTED (the offer the runtime stored with its own step) or the
+     * requested-tools fallback of a step with no trusted offer (a host step,
+     * an older worker's). Round 18 (A2): every tool of an untrusted scope
+     * needs a person for the whole resumed run.
+     *
+     * @internal
+     *
+     * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
+     */
+    public function approvalToolScope(): ?array
+    {
         $paused = $this->pausedStep();
         if ($paused === null) {
             return null;
@@ -1049,10 +1065,21 @@ class Thread extends Model implements ThreadContract
         if (! is_array($requests) || $requests === []) {
             return null;
         }
+        // The tools this step asked a person about: each request's own call.
+        $requested = [];
+        $step = self::pairedStep($payload, $paused['results']);
+        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
+            $call = $at === null ? null : ($step['calls'][$at] ?? null);
+            if (is_string($request['approval_id'] ?? null)
+                && is_array($call) && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
+                $requested[] = $call['name'];
+            }
+        }
+        $requested = array_values(array_unique($requested));
         $scope = $payload['harness_tool_names'] ?? null;
         if (is_array($scope) && array_is_list($scope) && array_filter($scope, static fn (mixed $name): bool => ! is_string($name) || $name === '' || $name === '*') === []) {
             /** @var list<string> $scope */
-            return array_values(array_unique($scope));
+            return ['names' => array_values(array_unique($scope)), 'trusted' => true, 'requested' => $requested];
         }
 
         // No offer the runtime stored: an older worker did not persist it,
@@ -1061,21 +1088,13 @@ class Thread extends Model implements ThreadContract
         // reconstruct the whole mode: only the calls this step asked a
         // person about are knowable. Every one of them, approved or not, so
         // the resolution can answer each (a denial, or no response) as it
-        // answers a step the runtime wrote; a call runs only on its own
-        // approval, so offering a denied one runs nothing.
+        // answers a step the runtime wrote; each needs a person for the
+        // whole resumed run (round 18, A2).
         // Constant diagnostic: no arguments, tool names or participant ids.
         Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        $names = [];
-        $step = self::pairedStep($payload, $paused['results']);
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (is_string($request['approval_id'] ?? null)
-                && is_array($call) && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
-                $names[] = $call['name'];
-            }
-        }
+        $names = $requested;
 
-        return array_values(array_unique($names));
+        return ['names' => $names, 'trusted' => false, 'requested' => $requested];
     }
 
     /**

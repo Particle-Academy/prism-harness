@@ -9,6 +9,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -288,11 +289,16 @@ it('gives a call running when another run sends a new message exactly one outcom
     G360::text('Answer to the new message.');
     G360::text('Done.');
 
-    r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
+    $decided = r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
 
+    // Round 18 (G-414): the run that lost its lease writes no row of its
+    // turn, so its real result is not appended after the other worker's
+    // rows. The call's one outcome is its started row (read and replayed as
+    // interrupted); it was a stored "Sunny in Paris" before the fence.
     expect($sent)->toBe('recorded')
+        ->and($decided)->toBe(SessionLockLost::class)
         ->and($this->ran)->toBe(['Paris'])
-        ->and(r15Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and(r15Outcomes())->toBe([])
         ->and(r15Rows())->not->toContain('replaced');
 });
 
