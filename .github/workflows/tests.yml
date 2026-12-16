@@ -30,25 +30,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The parser is tested before it is trusted: a check that reads a
+      # constraint wrongly passes a run whose tests never ran.
+      - name: The core-floor check refuses what it claims to
+        run: python3 tools/core_floor.py --self-test
       - name: Check Packagist for a core matching composer.json
         run: |
           constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
           curl -fsS --retry 3 https://repo.packagist.org/p2/particle-academy/prism.json -o "${RUNNER_TEMP}/core.json"
-          python3 - "$constraint" "${RUNNER_TEMP}/core.json" <<'PY'
-          import json, re, sys
-          constraint, path = sys.argv[1], sys.argv[2]
-          match = re.fullmatch(r"\^0\.(\d+)", constraint)
-          if match is None:
-              print(f"::error::Cannot check the core constraint {constraint!r}: this job only reads ^0.N.")
-              sys.exit(1)
-          minor = match.group(1)
-          versions = [v["version"] for v in json.load(open(path))["packages"]["particle-academy/prism"]]
-          found = [v for v in versions if re.fullmatch(rf"v?0\.{minor}\.\d+", v)]
-          if not found:
-              print(f"::error::particle-academy/prism {constraint} is not on Packagist yet, so the tests did NOT run (skipped, not passed). Re-run this workflow once it is published.")
-              sys.exit(1)
-          print(f"particle-academy/prism {constraint}: {', '.join(found)}")
-          PY
+          python3 tools/core_floor.py "$constraint" "${RUNNER_TEMP}/core.json"
 
   test:
     runs-on: ${{ matrix.os }}
@@ -98,6 +88,24 @@ jobs:
 
       - name: List installed dependencies
         run: composer show -D
+
+      # Each leg must install the core it is meant to test: prefer-lowest the
+      # lowest admitted minor, prefer-stable the highest. Without this a leg
+      # that silently resolves another core still passes, and a test skipped on
+      # an older core reads as one that ran.
+      - name: The leg installed the core it is meant to test
+        env:
+          STABILITY: ${{ matrix.stability }}
+        run: |
+          python3 tools/core_floor.py --self-test
+          constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
+          want="$(python3 tools/core_floor.py --leg "$STABILITY" "$constraint")" || exit 1
+          [ -n "$want" ] || exit 1
+          got="$(composer show particle-academy/prism --format=json | jq -er '.versions | if length == 1 then .[0] else error("expected exactly one installed version") end')" || exit 1
+          case "${got#v}" in
+            "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
+            *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;
+          esac
 
       # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
       # composer.lock is gitignored -- correct for a library, since consumers
@@ -215,7 +223,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Particle-Academy/.github
-          ref: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          ref: 09aba09b34de02ee2f86510cbfe8fbbb079c5002
           path: .third-party-allowlist
           persist-credentials: false
 
@@ -242,11 +250,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .third-party-allowlist
           PIN_DIR: .third-party-allowlist/third-party
-          PIN_SHA: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          PIN_SHA: 09aba09b34de02ee2f86510cbfe8fbbb079c5002
           PIN_SHA256: |
             1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            b89b1ac2b19857cac2319a83410958067dfda7621bf5821af440732b87982e8a  allowlist.json
+            ac4289ffceb5bacb327dadf17dc6128b8b5e9ab7ed03c815cd6bd08eb9ed533b  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");
@@ -318,7 +326,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Particle-Academy/.github
-          ref: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          ref: 09aba09b34de02ee2f86510cbfe8fbbb079c5002
           path: .canonical
           persist-credentials: false
 
@@ -345,11 +353,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .canonical
           PIN_DIR: .canonical/third-party
-          PIN_SHA: d368b8173bc81562e0af4035b1cf6fcb207817f9
+          PIN_SHA: 09aba09b34de02ee2f86510cbfe8fbbb079c5002
           PIN_SHA256: |
             1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            b89b1ac2b19857cac2319a83410958067dfda7621bf5821af440732b87982e8a  allowlist.json
+            ac4289ffceb5bacb327dadf17dc6128b8b5e9ab7ed03c815cd6bd08eb9ed533b  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");
