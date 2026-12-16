@@ -77,6 +77,11 @@ final readonly class CachePolicy
         if (! is_string($system) || ! is_string($conversation) || ! is_string($key)) {
             throw new InvalidArgumentException('A cache policy is system off|5m|1h, conversation off|on, key off|auto.');
         }
+        // A sensitive conversation is never written to the provider's cache:
+        // declaring it on is refused, not quietly honoured.
+        if ($sensitive && $conversation !== 'off') {
+            throw new InvalidArgumentException('A sensitive mode may not cache its conversation.');
+        }
 
         return new self($system, $conversation, $key);
     }

@@ -1892,6 +1892,7 @@ final readonly class AgentRuntime
             CacheBreakpoints::hostMarks($generation->toRequest()),
             $mode->contextPosition,
             $newUserTurn,
+            $mode->sensitive,
         );
         $this->applyLayout($generation, $mode, $layout, $messages);
 

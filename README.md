@@ -618,13 +618,13 @@ Each mode has a cache policy. You state what may be cached; the harness places t
             'conversation' => 'on',  // off | on: a moving mark on the newest message of each step
             'key' => 'auto',         // off | auto: a prompt-cache key for providers that take one
         ],
-        'sensitive' => false,                // true: conversation caching defaults to off
+        'sensitive' => false,                // true: context and conversation are never cached
         'context_position' => 'conversation', // or 'system_prompt' for the pre-0.27 layout
     ],
 ],
 ```
 
-The default is `5m` / `on` / `auto`. A mode marked `sensitive` defaults `conversation` to `off`. A
+The default is `5m` / `on` / `auto`. A mode marked `sensitive` never caches its context or conversation (below). A
 malformed `cache`, `context_position` or `sensitive` value is refused when the mode is resolved.
 
 A request is laid out as follows:
@@ -689,6 +689,22 @@ A wider policy is refused with `cache_policy_widened` when the run starts.
 **Cost caps.** A capped run that writes a one-hour cache needs a `cacheWrite1hPerMTok` price on
 the model, and on every tier. Without it the run is refused with `budget_unpriced`, because the
 five-minute rate would under-reserve it.
+
+
+**Stable context and sensitive modes.** Context is Volatile unless its source
+explicitly declares it Stable (`DeclaresStability::stability()` returning `Stable`); nothing is Stable by default. Stable text
+joins the cached system block, so it is shared with every later request that
+hits that cache: never declare per-user or per-tenant text Stable. A mode
+flagged `sensitive` goes further, whatever its sources declare:
+
+- every context is Volatile, so none of it sits in the cached block;
+- conversation caching is off (declaring it on is refused with
+  `mode_malformed`);
+- a host cache mark after the system prompt (`provider_options.cache_control`,
+  `tool_result_cache_type`, or a marked message) is refused with
+  `cache_policy_widened` before anything is sent, because it would cache the
+  context and the conversation;
+- context never feeds the prompt-cache key, sensitive or not.
 
 ## Provider and model per mode, subagent and agent
 

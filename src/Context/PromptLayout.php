@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Context;
 
+use Prism\Harness\Exceptions\CachePolicyWidened;
+
 /**
  * How one run's request is laid out for the provider's prompt cache (G-391.2).
  *
@@ -57,6 +59,10 @@ final readonly class PromptLayout
      * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $hostMarks
      * @param  'conversation'|'system_prompt'  $position  the mode's context_position
      * @param  bool  $newUserTurn  the request ends with this turn's new user message
+     * @param  bool  $sensitive  the mode is sensitive: every context is Volatile whatever it
+     *                           declared, and none may sit before a host's cache mark
+     *
+     * @throws CachePolicyWidened when a sensitive mode's context would sit before a host mark
      */
     public static function build(
         string $provider,
@@ -68,8 +74,14 @@ final readonly class PromptLayout
         array $hostMarks,
         string $position,
         bool $newUserTurn,
+        bool $sensitive = false,
     ): self {
         $provider = strtolower($provider);
+        // A sensitive conversation is never cached, however the policy was
+        // built (a mode constructed directly skips the declaration check).
+        if ($sensitive && $policy->conversation !== 'off') {
+            $policy = new CachePolicy($policy->system, 'off', $policy->key);
+        }
         $stable = [];
         $volatile = [];
         $all = $base === '' ? [] : [$base];
@@ -78,7 +90,23 @@ final readonly class PromptLayout
                 continue;
             }
             $all[] = $context['text'];
-            $context['stable'] ? $stable[] = $context['text'] : $volatile[] = $context['text'];
+            // Stable only by an explicit declaration, and never in a sensitive
+            // mode: Stable text joins block #1, under the system mark.
+            if ($context['stable'] === true && ! $sensitive) {
+                $stable[] = $context['text'];
+            } else {
+                $volatile[] = $context['text'];
+            }
+        }
+        // A sensitive mode's context and conversation never sit before a cache
+        // mark. The harness places none after the mode prompt (its conversation
+        // mark is off), so a host's mark after it would cache them: refused.
+        if ($sensitive && in_array($provider, CacheBreakpoints::MARK_PROVIDERS, true)) {
+            foreach ($hostMarks as $mark) {
+                if ($mark['at'] !== 'tools') {
+                    throw CachePolicyWidened::sensitiveContext();
+                }
+            }
         }
 
         if ($position === 'system_prompt') {
