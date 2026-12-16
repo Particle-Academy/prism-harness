@@ -1,0 +1,320 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Plans\Plans;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Subagents\SubagentRunner;
+use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
+use Tests\Support\G360;
+use Tests\Support\SentRequests;
+
+// G-387 round 18 (PHP, the reference): G-418 (no sent request carries one
+// provider item id twice), A1 / G-414 (a run that lost its session lease
+// writes no row of its turn), A2 (a tool a host step asked about needs a
+// person for the whole resumed run) and A3 (what is sent uses the readers'
+// assignment of results to calls). Every interleaving is forced by a hook,
+// never by timing; G360 fakes every request and refuses stray ones.
+
+beforeEach(function (): void {
+    Http::preventStrayRequests();
+    G360::reset();
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'echo']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    foreach ([ModeRegistry::class, PrismHarness::class, AgentRuntime::class, SubagentRunner::class, RunTrees::class, Plans::class] as $class) {
+        app()->forgetInstance($class);
+    }
+    $this->ran = [];
+    $this->during = null;
+    $ran = &$this->ran;
+    $during = &$this->during;
+    $hook = function () use (&$during): void {
+        if ($during !== null) {
+            $run = $during;
+            $during = null;
+            $run();
+        }
+    };
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, $hook): string {
+                $ran[] = $city;
+                $hook();
+
+                return "Sunny in {$city}";
+            }),
+        (new Tool)->as('echo')->for('Echo.')->withStringParameter('text', 'Text')
+            ->using(function (string $text) use (&$ran, $hook): string {
+                $ran[] = $text;
+                $hook();
+
+                return "echo:{$text}";
+            }),
+    ]);
+});
+
+function r18Session(): Session
+{
+    return G360::session('Ada');
+}
+
+/** What a write did: `recorded`, `locked`, `lock_lost`, a refusal code, or the exception's class. */
+function r18Try(Closure $write): string
+{
+    try {
+        $write();
+
+        return 'recorded';
+    } catch (SessionLocked) {
+        return 'locked';
+    } catch (SessionLockLost) {
+        return 'lock_lost';
+    } catch (ApprovalNotPending $refused) {
+        return $refused->code();
+    } catch (RunNotPermitted $refused) {
+        return 'run_not_permitted:'.$refused->code();
+    } catch (Throwable $other) {
+        return $other::class.': '.$other->getMessage();
+    }
+}
+
+/** @return array<string, list<string>> every stored result, by call id, oldest first */
+function r18Outcomes(): array
+{
+    $out = [];
+    foreach (r18Session()->thread()->storedMessages()->where('type', 'tool_result')->orderBy('position')->get() as $row) {
+        foreach ($row->payload['tool_results'] ?? [] as $entry) {
+            $out[$entry['tool_call_id']][] = is_string($entry['result']) ? $entry['result'] : (string) json_encode($entry['result']);
+        }
+    }
+
+    return $out;
+}
+
+/** @return array<string, list<string>> by call id, every output the LAST request sent */
+function r18SentOutputs(): array
+{
+    $out = [];
+    foreach (G360::lastRequest()['input'] ?? [] as $item) {
+        if (($item['type'] ?? null) === 'function_call_output') {
+            $out[$item['call_id']][] = (string) $item['output'];
+        }
+    }
+
+    return $out;
+}
+
+/** The step the run parked on, re-recorded by a host exactly as stored (provider content included). */
+function r18HostCopiesTheStep(): void
+{
+    $thread = r18Session()->thread();
+    $step = $thread->storedMessages()->where('type', 'assistant')->orderBy('position')->get()
+        ->first(fn (ThreadMessage $row): bool => ($row->payload['tool_calls'] ?? []) !== []);
+    $payload = $step->payload;
+    unset($payload['harness_tool_names'], $payload['harness_steps_used'], $payload['harness_steps_left']);
+    $thread->record([MessageMapper::fromArray('assistant', $payload)]);
+}
+
+/** A step with a reasoning item before its call: every provider item id is the test's own. */
+function r18ReasoningStep(): void
+{
+    G360::raw([
+        ['id' => 'rs_p', 'type' => 'reasoning', 'summary' => []],
+        ['id' => 'fc_p', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'call_p', 'name' => 'weather'],
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// N1 (found this round): a step whose calls follow a reasoning item.
+// ---------------------------------------------------------------------------
+
+it('parks on a gated call a reasoning model makes after its reasoning item, and stores the calls as a list', function (): void {
+    r18ReasoningStep();
+    $parked = r18Session()->send('Weather in Paris?');
+
+    $step = r18Session()->thread()->storedMessages()->where('type', 'assistant')->orderBy('position')->firstOrFail();
+    expect($parked->pendingApprovals())->toHaveCount(1)
+        ->and(array_is_list($step->payload['tool_calls']))->toBeTrue()
+        ->and($this->ran)->toBe([]);
+
+    G360::text('Done.');
+    r18Session()->decide([new ToolApprovalResponse($parked->pendingApprovals()[0]->approvalId, true)]);
+    expect($this->ran)->toBe(['Paris'])
+        ->and(SentRequests::since())->toBe([]);
+});
+
+// ---------------------------------------------------------------------------
+// G-418: an exact host copy of a step never sends an item id twice.
+// ---------------------------------------------------------------------------
+
+it('never sends one provider item id twice when a host records an exact copy of a step (G-418)', function (string $when): void {
+    r18ReasoningStep();
+    $parked = r18Session()->send('Weather in Paris?');
+    expect($parked->pendingApprovals())->toHaveCount(1);
+    $approval = $parked->pendingApprovals()[0]->approvalId;
+    if ($when === 'before the decision') {
+        r18HostCopiesTheStep();
+    }
+    G360::text('Done.');
+    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)]));
+    if ($when === 'after the decision') {
+        r18HostCopiesTheStep();
+    }
+    G360::text('Again.');
+    $next = r18Try(fn () => r18Session()->send('And now?'));
+
+    expect($next)->toBe('recorded')
+        ->and(count($this->ran))->toBeLessThanOrEqual(1)
+        ->and(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([])
+        ->and(SentRequests::duplicatesOfReplay(r18Session()->thread()->messages()))->toBe([])
+        ->and(SentRequests::ofReplay(r18Session()->thread()->messages()))->toBe([]);
+    if ($when === 'after the decision') {
+        expect($decided)->toBe('recorded')->and($this->ran)->toBe(['Paris'])
+            ->and(r18SentOutputs())->toBe(['call_p' => ['Sunny in Paris']]);
+    }
+})->with(['after the decision', 'before the decision']);
+
+it('sends a host copy of a text row without the item ids it copied (G-418)', function (): void {
+    G360::text('Hello.');
+    r18Session()->send('Hi');
+    $thread = r18Session()->thread();
+    $row = $thread->storedMessages()->where('type', 'assistant')->orderBy('position')->firstOrFail();
+    $thread->record([MessageMapper::fromArray('assistant', $row->payload)]);
+    G360::text('Again.');
+    r18Session()->send('And now?');
+
+    expect(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
+});
+
+// ---------------------------------------------------------------------------
+// A1 / G-414: a run that lost its lease writes no row of its turn.
+// ---------------------------------------------------------------------------
+
+it('writes no row of a turn whose run lost its session lease, and the call keeps one outcome (G-414)', function (string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $other = null;
+    $this->during = function () use (&$other): void {
+        // The lease lapsed (the call outlived lock_ttl): the expiry leaves no
+        // lease row, and another worker takes the session and sends.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $other = r18Try(fn () => r18Session()->send('A new message.'));
+    };
+    G360::text('Answer to the new message.');
+    G360::text('Done.');
+
+    $decided = r18Try(fn () => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+
+    $kinds = r18Session()->thread()->storedMessages()->orderBy('position')->get()
+        ->map(fn (ThreadMessage $row): string => $row->type.':'.($row->payload['content'] ?? json_encode(array_column($row->payload['tool_results'] ?? [], 'result'))))->all();
+    expect($other)->toBe('recorded')
+        ->and($decided)->toBe('lock_lost')
+        ->and($this->ran)->toBe(['Paris'])
+        // A's real result and its "Done." are never written after the other
+        // worker's rows: the call's one outcome is its started row, read as
+        // interrupted.
+        ->and(r18Outcomes())->toBe([])
+        ->and(implode("\n", $kinds))->not->toContain('Done.')
+        ->and(SentRequests::since())->toBe([]);
+
+    G360::text('Later.');
+    r18Session()->send('Later?');
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['decide', 'streamDecision']);
+
+// ---------------------------------------------------------------------------
+// A2: a tool a host step asked about needs a person for the whole run.
+// ---------------------------------------------------------------------------
+
+function r18HostAsksAboutEcho(): void
+{
+    r18Session()->thread()->record([
+        new UserMessage('Say x.'),
+        new AssistantMessage('', [new ToolCall('call_e', 'echo', ['text' => 'x'], 'call_e')],
+            toolApprovalRequests: [new ToolApprovalRequest('apr_e', 'call_e')]),
+    ]);
+}
+
+it('never runs a tool a host step asked about without a person, in the resolution or the continuation (A2)', function (bool $approved, string $path): void {
+    r18HostAsksAboutEcho();
+    // The model, resumed, calls the tool again.
+    G360::calls([['echo', ['text' => 'again'], 'call_again']]);
+    G360::text('Done.');
+
+    $run = fn () => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse('apr_e', $approved)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_e', $approved)]), false);
+    $result = r18Try($run);
+
+    // The resolution answers the request as the person decided; the
+    // continuation's call parks on a new approval and does not run.
+    expect($result)->toBe('recorded')
+        ->and($this->ran)->toBe($approved ? ['x'] : [])
+        ->and(r18Session()->thread()->pendingApprovalCalls())->toHaveCount(1)
+        ->and(SentRequests::since())->toBe([]);
+    if (! $approved) {
+        expect(r18Outcomes()['call_e'] ?? [])->toBe(['User denied tool execution']);
+    }
+
+    // A person approves the new call: it runs, once.
+    $pending = r18Session()->thread()->pendingApprovalIds();
+    G360::text('Finished.');
+    r18Session()->decide([new ToolApprovalResponse($pending[0], true)]);
+    expect($this->ran)->toBe($approved ? ['x', 'again'] : ['again']);
+})->with([true, false])->with(['decide', 'streamDecision']);
+
+// ---------------------------------------------------------------------------
+// A3: what is sent uses the readers' assignment.
+// ---------------------------------------------------------------------------
+
+it('sends only the first result the readers assign to each call (A3)', function (): void {
+    $thread = r18Session()->thread();
+    $thread->record([new UserMessage('Two echoes.')]);
+    $harnessRow = function (string $type, array $payload) use ($thread): void {
+        $position = (int) $thread->storedMessages()->max('position') + 1;
+        $row = $thread->storedMessages()->make(['position' => $position, 'type' => $type, 'run_id' => 'run_x', 'payload' => $payload]);
+        $row->forceFill(['harness_written' => true])->save();
+    };
+    // The model gave both calls one id (as some providers do); the rows that
+    // answer them: one with other arguments, then A's own.
+    $harnessRow('assistant', ['content' => '', 'tool_calls' => [
+        ['id' => 'x', 'name' => 'echo', 'arguments' => ['text' => 'one'], 'result_id' => 'x', 'reasoning_id' => null, 'reasoning_summary' => null],
+        ['id' => 'x', 'name' => 'echo', 'arguments' => ['text' => 'two'], 'result_id' => 'x', 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => [], 'tool_approval_requests' => []]);
+    $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([new Prism\Prism\ValueObjects\ToolResult('x', 'echo', ['text' => 'nine'], 'r9', 'x')])]);
+    $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([new Prism\Prism\ValueObjects\ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]);
+    G360::text('Done.');
+    r18Session()->send('Next?');
+
+    // The readers: row 1 answers A, row 2 is A's again, B has no outcome
+    // (so it is answered interrupted). The model is sent exactly that.
+    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was interrupted, it may have run']])
+        ->and($this->ran)->toBe([]);
+});

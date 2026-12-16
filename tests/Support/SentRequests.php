@@ -62,6 +62,78 @@ final class SentRequests
         return [];
     }
 
+    /**
+     * The provider item ids a request carries more than once (G-418): OpenAI
+     * Responses input item ids and function_call call_ids, Chat Completions
+     * tool call ids, Anthropic tool_use ids. Empty and missing ids are not
+     * ids. Each value with how many times it was carried.
+     *
+     * @param  array<array-key, mixed>  $request  a decoded request body
+     * @return array<string, int>
+     */
+    public static function duplicateIds(array $request): array
+    {
+        $ids = [];
+        $add = function (mixed $id) use (&$ids): void {
+            if (is_string($id) && $id !== '') {
+                $ids[$id] = ($ids[$id] ?? 0) + 1;
+            }
+        };
+        if (is_array($request['input'] ?? null)) {
+            foreach ($request['input'] as $item) {
+                $add($item['id'] ?? null);
+                if (($item['type'] ?? null) === 'function_call') {
+                    $add($item['call_id'] ?? null);
+                }
+            }
+        }
+        foreach (is_array($request['messages'] ?? null) ? $request['messages'] : [] as $message) {
+            foreach (is_array($message['tool_calls'] ?? null) ? $message['tool_calls'] : [] as $call) {
+                $add($call['id'] ?? null);
+            }
+            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
+                if (($block['type'] ?? null) === 'tool_use') {
+                    $add($block['id'] ?? null);
+                }
+            }
+        }
+
+        return array_filter($ids, fn (int $count): bool => $count > 1);
+    }
+
+    /** @return list<string> every duplicate provider item id of every request recorded from the `$from`-th on, each with its number */
+    public static function duplicatesSince(int $from = 0): array
+    {
+        $out = [];
+        foreach (Http::recorded() as $k => [$request]) {
+            if ($k >= $from) {
+                foreach (self::duplicateIds((array) json_decode((string) $request->body(), true)) as $id => $count) {
+                    $out[] = "request {$k}: {$id} x{$count}";
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The duplicate provider item ids of a replay under every provider map.
+     *
+     * @param  iterable<Message>  $messages
+     * @return list<string>
+     */
+    public static function duplicatesOfReplay(iterable $messages): array
+    {
+        $out = [];
+        foreach (self::mapped($messages) as $map => $request) {
+            foreach (self::duplicateIds($request) as $id => $count) {
+                $out[] = "{$map}: {$id} x{$count}";
+            }
+        }
+
+        return $out;
+    }
+
     /** @return list<string> the problems of every request recorded from the `$from`-th (0-based) on, each with its number */
     public static function since(int $from = 0, bool $ids = true): array
     {
