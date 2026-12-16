@@ -999,6 +999,19 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The run that wrote the paused step, when the runtime wrote it (null for
+     * a host step, or when nothing is paused). A turn lists its requests as
+     * still pending only while this is its own run (round 18, A6): an
+     * approval id alone never ties a later step to the turn.
+     *
+     * @internal Read by the runtime after a parked turn's end events.
+     */
+    public function pausedStepRunId(): ?string
+    {
+        return self::pausedOf($this->view())['run_id'] ?? null;
+    }
+
+    /**
      * The highest stored position (0 for an empty thread).
      *
      * @internal Read by the runtime when a run reads its history (round 16).

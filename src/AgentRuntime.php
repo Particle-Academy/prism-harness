@@ -938,7 +938,7 @@ final readonly class AgentRuntime
         if (! $agentResponse->awaitingApproval()) {
             return $agentResponse;
         }
-        $still = $session->thread()->pendingApprovalIds();
+        $still = self::stillPendingOwn($session, $agentResponse->runId);
         $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still);
 
         // Its step is no longer the paused one (decision 8, as amended by the
@@ -949,7 +949,7 @@ final readonly class AgentRuntime
             return $open;
         }
 
-        return self::stillPaused($session, $agentResponse->response)
+        return self::stillPaused($session, $agentResponse->runId, $agentResponse->response)
             ? new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId,
                 $agentResponse->rootRunId, $still, decidedAwaitingResume: true)
             : new AgentResponse($agentResponse->runId, $agentResponse->response,
@@ -1204,11 +1204,11 @@ final readonly class AgentRuntime
         }
 
         // Read again after the end events (round 17), as for send().
-        $still = $parked ? $session->thread()->pendingApprovalIds() : null;
+        $still = $parked ? self::stillPendingOwn($session, $runId) : null;
         // Nothing it asked for is still undecided: its step was replaced, or
         // (still paused) every approval was decided meanwhile (decision 8).
         $settled = $still !== null && (new StructuredAgentResponse($runId, $response, stillPending: $still))->pendingApprovals() === [];
-        $paused = $settled && self::stillPaused($session, $response);
+        $paused = $settled && self::stillPaused($session, $runId, $response);
 
         return new StructuredAgentResponse(
             runId: $runId,
@@ -2576,8 +2576,11 @@ final readonly class AgentRuntime
      * while the turn stopped leaves it paused, its call waiting for the next
      * resume, so the turn is not "replaced".
      */
-    private static function stillPaused(Session $session, TextResponse|StructuredResponse $response): bool
+    private static function stillPaused(Session $session, string $runId, TextResponse|StructuredResponse $response): bool
     {
+        if ($session->thread()->pausedStepRunId() !== $runId) {
+            return false;
+        }
         $asked = [];
         foreach ($response->steps as $step) {
             foreach ($step->toolApprovalRequests as $request) {
@@ -2586,6 +2589,21 @@ final readonly class AgentRuntime
         }
 
         return array_intersect($asked, $session->thread()->pausedApprovalIds()) !== [];
+    }
+
+    /**
+     * The approval ids still pending for a parked turn, read after its end
+     * events: only while the paused step is the one this run wrote (round
+     * 18, A6). A later step that reuses an approval id is not the turn's
+     * step, so the turn lists nothing of it.
+     *
+     * @return list<string>
+     */
+    private static function stillPendingOwn(Session $session, string $runId): array
+    {
+        $thread = $session->thread();
+
+        return $thread->pausedStepRunId() === $runId ? $thread->pendingApprovalIds() : [];
     }
 
     /**
