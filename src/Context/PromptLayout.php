@@ -98,16 +98,9 @@ final readonly class PromptLayout
                 $volatile[] = $context['text'];
             }
         }
-        // A sensitive mode's context and conversation never sit before a cache
-        // mark. The harness places none after the mode prompt (its conversation
-        // mark is off), so a host's mark after it would cache them: refused.
-        if ($sensitive && in_array($provider, CacheBreakpoints::MARK_PROVIDERS, true)) {
-            foreach ($hostMarks as $mark) {
-                if ($mark['at'] !== 'tools') {
-                    throw CachePolicyWidened::sensitiveContext();
-                }
-            }
-        }
+        // The runtime refuses this before the run begins; checked again here
+        // against every mark the built request carries.
+        CacheBreakpoints::refuseSensitive($provider, $sensitive, $hostMarks);
 
         if ($position === 'system_prompt') {
             $text = implode("\n\n", $all);

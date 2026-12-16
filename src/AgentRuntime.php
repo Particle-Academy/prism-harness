@@ -316,6 +316,7 @@ final readonly class AgentRuntime
                     $facts['context_left'] = $start['context_left'];
                 }
                 [$provider, $model, $child, $save] = $this->resolveBinding($session, $mode, $context);
+                $this->refuseCacheRequest($session, $mode, $provider);
                 if ($save) {
                     // A runner start the start gate let through (G-387): its
                     // tree hold, then the child's records in one locked write.
@@ -1009,6 +1010,7 @@ final readonly class AgentRuntime
                 // And how many steps it may take, from facts this runtime holds (G-387).
                 [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
                 [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+                $this->refuseCacheRequest($session, $mode, $provider);
             } catch (Throwable $failure) {
                 // As in send(): no run exists yet, so there is no run state to
                 // fail — only an event to fire.
@@ -1488,6 +1490,7 @@ final readonly class AgentRuntime
         // And how many steps it may take, from facts this runtime holds (G-387).
         [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
         [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+        $this->refuseCacheRequest($session, $mode, $provider);
         $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
             maxSteps: $this->ceilingFor($session, $mode),
             maxSeconds: $this->nullableIntConfig('max_seconds'),
@@ -1622,6 +1625,7 @@ final readonly class AgentRuntime
         // And how many steps it may take, from facts this runtime holds (G-387).
         [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
         [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+        $this->refuseCacheRequest($session, $mode, $provider);
         $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
             maxSteps: $this->ceilingFor($session, $mode),
             maxCostUsd: $this->floatConfig('max_cost_usd'),
@@ -1860,6 +1864,19 @@ final readonly class AgentRuntime
             $tagger->observe($event);
             yield $key => $event;
         }
+    }
+
+    /**
+     * A run's cache request, refused BEFORE the run begins (G-391.2): a
+     * session that asks for more caching than its mode allows, or a sensitive
+     * mode whose provider options would mark after its system prompt. Nothing
+     * of the run, no thread row and no run row, is written first. The layout
+     * checks again against the marks the built request carries.
+     */
+    private function refuseCacheRequest(Session $session, AgentMode $mode, string $provider): void
+    {
+        $mode->cachePolicy()->narrowedBy($session->cachePolicy());
+        CacheBreakpoints::refuseSensitive($provider, $mode->sensitive, CacheBreakpoints::optionMarks($mode->providerOptions));
     }
 
     /**

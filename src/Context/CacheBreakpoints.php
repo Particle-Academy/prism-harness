@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Context;
 
 use BackedEnum;
+use Prism\Harness\Exceptions\CachePolicyWidened;
 use Prism\Prism\Contracts\DeclaresCacheStability;
 use Prism\Prism\Enums\CacheStability;
 use Prism\Prism\Structured\Request as StructuredRequest;
@@ -95,6 +96,49 @@ final class CacheBreakpoints
         }
 
         return ['system' => $system, 'conversation' => $conversation, 'dropped' => $dropped];
+    }
+
+    /**
+     * The marks a mode's provider options ask for, known before any request
+     * exists: `tool_result_cache_type` and the top-level automatic mark.
+     *
+     * @param  array<string, mixed>  $options
+     * @return list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>
+     */
+    public static function optionMarks(array $options): array
+    {
+        $marks = [];
+        if (self::filled($options['tool_result_cache_type'] ?? null)) {
+            $marks[] = ['at' => 'messages', 'ttl' => '5m'];
+        }
+        $automatic = $options['cache_control'] ?? null;
+        if (is_array($automatic) && $automatic !== []) {
+            $marks[] = ['at' => 'auto', 'ttl' => self::ttl($automatic['ttl'] ?? null)];
+        }
+
+        return $marks;
+    }
+
+    /**
+     * A sensitive mode's context and conversation never sit before a cache
+     * mark. The harness places none after the mode prompt (its conversation
+     * mark is off), so a host's mark after it would cache them: refused.
+     * Only providers the harness marks.
+     *
+     * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $hostMarks
+     *
+     * @throws CachePolicyWidened
+     */
+    public static function refuseSensitive(string $provider, bool $sensitive, array $hostMarks): void
+    {
+        if (! $sensitive || ! in_array(strtolower($provider), self::MARK_PROVIDERS, true)) {
+            return;
+        }
+        foreach ($hostMarks as $mark) {
+            if ($mark['at'] !== 'tools') {
+                throw CachePolicyWidened::sensitiveContext();
+            }
+        }
     }
 
     /**
