@@ -2422,7 +2422,8 @@ final readonly class AgentRuntime
             // a tool a source could supply. (A listed tool no source turns
             // out to supply is known only when the offer is built: left to
             // the resolution.)
-            $offered = in_array($call->name, $mode->tools, true) || (in_array('*', $mode->tools, true) && $this->tools->mayProvide($call->name));
+            $offered = in_array($call->name, $mode->tools, true) || (in_array('*', $mode->tools, true) && $this->tools->mayProvide($call->name))
+                || $this->harnessMayOffer($session, $mode, $call->name);
             $text = match (true) {
                 ! $offered => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
@@ -2437,6 +2438,19 @@ final readonly class AgentRuntime
         }
         $message = new ToolResultMessage($answers);
         self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId), ['answers' => $position]);
+    }
+
+    /**
+     * Whether a tool the harness itself adds to an offer (a plan tool, a
+     * subagent, the skill reader) could be offered under this mode: those
+     * are never listed by the mode's tools, so they are never answered "not
+     * offered" here; the resolution answers them.
+     */
+    private function harnessMayOffer(Session $session, AgentMode $mode, string $name): bool
+    {
+        return isset($mode->subagents[$name])
+            || ($name === 'skill_read' && $mode->skills !== [])
+            || (in_array($name, PlanMachine::TOOLS, true) && app(Plans::class)->enabledFor($session, $mode->name));
     }
 
     /** Detach the run's loop hooks, if it has any. */
