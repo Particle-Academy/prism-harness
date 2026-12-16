@@ -100,7 +100,7 @@ final class RunReaper
             // Never silent: runs the cap dropped are never reaped, so say how many, once.
             $dropped = RunIndex::takeDropped($this->durable);
             if ($dropped > 0) {
-                event(new RunIndexOverflowed($dropped, RunIndex::MAX));
+                event(new RunIndexOverflowed(RunIndex::KEY, $dropped, RunIndex::MAX));
             }
             $this->durable->put(self::HEARTBEAT_KEY, ['at' => $this->clock->now()]);
         }

@@ -1047,7 +1047,7 @@ built over those same stores.
 The index holds at most 5000 runs (`RunIndex::MAX`). Past that, the oldest entries are dropped,
 and a dropped run is never reaped. That is never silent: the next sweep fires
 `RunIndexOverflowed` once, with `dropped` (how many runs were dropped since the last
-announcement) and `max` (the cap).
+announcement), `max` (the cap) and `sessionKey` (the index's own record key).
 
 ## Events
 

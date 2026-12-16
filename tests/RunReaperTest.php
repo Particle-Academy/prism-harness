@@ -575,6 +575,7 @@ it('never overflows the run index silently: a sweep announces once how many runs
     $decisions = $reaper->sweep();
     $overflow = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed));
     expect(count($overflow))->toBe(1)
+        ->and($overflow[0]->toArray())->toBe(['session_key' => RunIndex::KEY, 'dropped' => 1, 'max' => RunIndex::MAX])
         ->and($overflow[0]->dropped)->toBe(1)
         ->and($overflow[0]->max)->toBe(RunIndex::MAX)
         // The newest run is the one kept, and it is still reaped.
