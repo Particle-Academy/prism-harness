@@ -28,14 +28,18 @@ use Prism\Prism\Providers\OpenAI\Support\OutputItems;
  *    reasoning item, Anthropic thinking, a call naming a reasoning item) is
  *    another response's: the provider content goes entirely, and the calls
  *    are sent without reasoning.
- *  - NO PROVIDER ITEM ID TWICE (G-418): a provider refuses a request that
+ *  - NO COPIED PROVIDER ITEM ID (G-418): a provider refuses a request that
  *    carries one item id twice ("Duplicate item found with id"), and the
  *    stored shape would refuse every later request of the session. A host
- *    row's call whose id or result id was already sent (by a row the runtime
- *    wrote, by an earlier host row, or earlier in the same row) is not sent,
- *    nor are the results that answer it; its provider content then goes too,
- *    as does content holding an id already sent. A row left with no call and
- *    no text is not sent; one left with no call sends no results.
+ *    row's COPY of a call ({@see self::withoutCopiedCalls()}: the same id,
+ *    tool and arguments while the earlier call has no result, or a row that
+ *    re-carries an earlier approval or provider item id) is not sent, nor
+ *    are the results that answer it; a host row's provider content holding
+ *    an id already sent goes too. A row left with no call and no text is not
+ *    sent. NOT covered: a host step that asks an ANSWERED call again under
+ *    its id, with no copied approval or item id, is kept as a step (a
+ *    provider may reuse a call id for a new call), so that call id is sent
+ *    twice, and a provider that requires unique ids may refuse the request.
  *
  * Every call that IS sent is still answered exactly once in its own result
  * run (round 17): the fold answers it as before.

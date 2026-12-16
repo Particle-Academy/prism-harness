@@ -373,6 +373,10 @@ it('keeps a host step that asks the same call again after its answer (a Gemini-s
     G360::text('Still sunny.');
     r18Session()->decide([new ToolApprovalResponse('apr_g2', true)]);
     expect($this->ran)->toBe(['Paris', 'Paris']);
+    // NOT covered by the copy rule (security review, registered): the kept
+    // repeat sends its call id a second time. A provider that requires
+    // unique ids may refuse this request. Pinned so a fix shows here.
+    expect(SentRequests::duplicatesSince())->toBe(['request 1: weather x2']);
 
     // A copy of the answered step (its approval re-carried) is no step.
     $thread->record([$ask('apr_g2')]);

@@ -1517,10 +1517,10 @@ class Thread extends Model implements ThreadContract
     /** The payload key marking a result row a runner start ended calls with (G-387). */
     public const ENDED_BY_START = 'harness_ended_by_start';
 
-    /** The payload key marking the row that denied a superseded step's calls (DECISION B, G-387 round 13). */
     /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
     public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
 
+    /** The payload key marking the row that denied a superseded step's calls (DECISION B, G-387 round 13). */
     public const SUPERSEDED = 'harness_superseded';
 
     /** The mark 0.26.x writes on the same row (release/0.26.x Thread::REPLACED_MARK), read for upgraded threads. */

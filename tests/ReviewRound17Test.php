@@ -364,9 +364,12 @@ it('marks as the harness own, at migration, only a top-level harness_replaced or
     r17Unmigrate();
     $ids = [];
     try {
-        // A host row carrying each mark name, from before the column.
+        // A row carrying each mark name, from before the column, under the
+        // run's id (a released started row is always written under one;
+        // round 18: the exact released shape is what is trusted).
+        $run = (string) r17Session()->thread()->storedMessages()->where('type', 'assistant')->value('run_id');
         foreach (R17_MARKS as $mark) {
-            $ids[$mark] = r17RawRow('tool_result', r17Marked($mark, $approval, $step), null);
+            $ids[$mark] = r17RawRow('tool_result', r17Marked($mark, $approval, $step), $run);
         }
         // A model-chosen tool argument and result named after every mark.
         $nested = array_fill_keys(R17_MARKS, ['approval_ids' => [$approval]]);

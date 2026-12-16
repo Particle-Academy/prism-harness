@@ -67,6 +67,15 @@ class Session
     /** @var (Closure(array<string, mixed>): bool)|null */
     private ?Closure $writeFence = null;
 
+    /**
+     * Asserts, writing nothing, that the fenced lock held here is still this
+     * holder's (throws SessionLockLost otherwise); null where only the write
+     * fence can say (a held streaming lock).
+     *
+     * @var (Closure(): void)|null
+     */
+    private ?Closure $leaseCheck = null;
+
     private bool $resolutionOnly = false;
 
     private ?string $resolvedMode = null;
@@ -1770,18 +1779,21 @@ class Session
         // Re-read inside the lock, as fencedLock() does.
         $this->cachedState = null;
         $previous = $this->writeFence;
+        $previousCheck = $this->leaseCheck;
         $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
+        $this->leaseCheck = null;
         $released = false;
         // Read once while held, as fencedLock() does (G-387 round 16).
         $leave = ThreadReads::enter();
 
-        return function () use ($store, $key, $token, $previous, &$released, $leave): void {
+        return function () use ($store, $key, $token, $previous, $previousCheck, &$released, $leave): void {
             if ($released) {
                 return;
             }
             $released = true;
             $leave();
             $this->writeFence = $previous;
+            $this->leaseCheck = $previousCheck;
             $this->cachedState = null;
             $store->releaseFencedLock($key, $token);
         };
@@ -1807,7 +1819,9 @@ class Session
         return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store): mixed {
             $this->cachedState = null;
             $previous = $this->writeFence;
+            $previousCheck = $this->leaseCheck;
             $this->writeFence = fn (array $state): bool => $store->putIfOwned($this->key(), $token, $state, $this->ttlSeconds);
+            $this->leaseCheck = $owned;
             try {
                 $owned();
 
@@ -1816,6 +1830,7 @@ class Session
                 return ThreadReads::scoped(fn (): mixed => $callback($this));
             } finally {
                 $this->writeFence = $previous;
+                $this->leaseCheck = $previousCheck;
                 $this->cachedState = null;
             }
         }, $ttlSeconds, $waitSeconds);
@@ -1823,9 +1838,13 @@ class Session
 
     /**
      * Whether the run that holds this session's fenced lock still holds it
-     * (G-414, round 18 A1): the state as stored is written back under the
-     * lock's token, which only the lease holder can do (and which renews the
-     * lease). True when no fenced lock is held here (nothing to fence).
+     * (G-414, round 18 A1). Under fencedLock() the store's own ownership
+     * check answers, writing nothing. Under a held streaming lock (no such
+     * check in that contract) the state as just read is written back under
+     * the lock's token, which only the holder can do. Neither renews the
+     * lease. A check, not a lock: a lease that lapses between it and the
+     * thread write that follows still lets that one write land. True when no
+     * fenced lock is held here (nothing to fence).
      *
      * @internal Called by the runtime before each of its own thread writes.
      */
@@ -1833,6 +1852,15 @@ class Session
     {
         if ($this->writeFence === null) {
             return true;
+        }
+        if ($this->leaseCheck !== null) {
+            try {
+                ($this->leaseCheck)();
+
+                return true;
+            } catch (SessionLockLost) {
+                return false;
+            }
         }
         $this->cachedState = null;
         $state = $this->state();
