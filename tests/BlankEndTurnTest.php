@@ -16,6 +16,7 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\RunOutcome;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Exceptions\PrismStructuredDecodingException;
@@ -399,3 +400,14 @@ it('fails a blank structured run loudly, never as a clean stop', function (): vo
         ->and(g3913EventNames($this->events))->toBe(['RunFailed'])
         ->and(g3913Session()->run()['status'] ?? null)->toBe('failed');
 });
+
+it('passes on only a short token as the provider stop reason', function (mixed $raw, ?string $expected): void {
+    expect(RunOutcome::providerStopReason(['stop_reason' => $raw]))->toBe($expected);
+})->with([
+    ['end_turn', 'end_turn'],
+    ['https://proxy.example/v1?key=abc', null],
+    ['a reason with spaces', null],
+    [str_repeat('a', 65), null],
+    ["end_turn\n", null],
+    [42, null],
+]);
