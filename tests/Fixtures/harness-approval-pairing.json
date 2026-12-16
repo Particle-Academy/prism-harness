@@ -2326,10 +2326,38 @@
           "refusals": [],
           "sent": true
         },
-        "ts": null,
-        "py": null
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "sent": true
+        },
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "sent": true
+        }
       },
-      "agrees": false
+      "agrees": true
     },
     {
       "id": "apr-0029",
@@ -2378,10 +2406,38 @@
           "refusals": [],
           "sent": true
         },
-        "ts": null,
-        "py": null
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "sent": true
+        },
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [
+            1
+          ],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "ok"
+          ],
+          "refusals": [],
+          "sent": true
+        }
       },
-      "agrees": false
+      "agrees": true
     }
   ]
 }
