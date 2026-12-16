@@ -1049,6 +1049,10 @@ and a dropped run is never reaped. That is never silent: the next sweep fires
 `RunIndexOverflowed` once, with `dropped` (how many runs were dropped since the last
 announcement), `max` (the cap) and `sessionKey` (the index's own record key).
 
+A run whose index write fails still runs, but is never reaped. It is logged at `warning` under
+the key `prism-harness.run_index_write_failed`, with `session_key`, `run_id` and `error` (the
+exception's class, never its message): alert on that key.
+
 ## Events
 
 `RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over

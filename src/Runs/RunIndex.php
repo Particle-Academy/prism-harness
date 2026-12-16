@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Runs;
 
+use Illuminate\Support\Facades\Log;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Events\RunIndexOverflowed;
 use Throwable;
@@ -30,6 +31,13 @@ final class RunIndex
      */
     public const MAX = 5000;
 
+    /**
+     * The log key of a run that could not be indexed: such a run is never
+     * reaped. Logged at warning with `session_key`, `run_id` and `error` (the
+     * exception's class only, never its message). Hosts should alert on it.
+     */
+    public const WRITE_FAILED_LOG = 'prism-harness.run_index_write_failed';
+
     /** {count: int}: entries the cap dropped since a sweep last announced them. */
     public const DROPPED_KEY = 'prism-harness:runs:running:dropped';
 
@@ -45,6 +53,8 @@ final class RunIndex
             }
 
             return array_slice($index, -self::MAX, preserve_keys: true);
+        }, static function (Throwable $failure) use ($sessionKey, $runId): void {
+            Log::warning(self::WRITE_FAILED_LOG, ['session_key' => $sessionKey, 'run_id' => $runId, 'error' => $failure::class]);
         });
     }
 
@@ -119,8 +129,11 @@ final class RunIndex
         return $entries;
     }
 
-    /** @param \Closure(array<string, mixed>): array<string, mixed> $change */
-    private static function change(SessionStore $store, \Closure $change): void
+    /**
+     * @param  \Closure(array<string, mixed>): array<string, mixed>  $change
+     * @param  (\Closure(Throwable): void)|null  $failed  how a failure is told; report() when null
+     */
+    private static function change(SessionStore $store, \Closure $change, ?\Closure $failed = null): void
     {
         try {
             $store->withLock(self::KEY, function () use ($store, $change): void {
@@ -131,7 +144,7 @@ final class RunIndex
             // The index is a candidate list for the reaper, never the run's
             // own state: failing to keep it never fails the run. A run missing
             // from it is simply not reaped.
-            report($failure);
+            $failed !== null ? $failed($failure) : report($failure);
         }
     }
 }

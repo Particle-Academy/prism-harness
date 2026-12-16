@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
@@ -587,6 +588,30 @@ it('never overflows the run index silently: a sweep announces once how many runs
     $this->events = [];
     $reaper->sweep();
     expect(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed))->toBe([]);
+});
+
+it('logs a run it could not index under one stable key, at warning, with no error text', function (): void {
+    Log::spy();
+    $failing = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public function withLock(string $key, Closure $callback, int $ttlSeconds = 10, int $waitSeconds = 5): mixed
+        {
+            if ($key === RunIndex::KEY) {
+                throw new RuntimeException('secret-looking detail sk-live-123');
+            }
+
+            return parent::withLock($key, $callback, $ttlSeconds, $waitSeconds);
+        }
+    };
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', new DatabaseSessionStore(DB::connection()), $failing, runtime: app(AgentRuntime::class));
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    // The run still begins: the index is a candidate list, never the run's state.
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+
+    expect($session->run()['status'])->toBe('running');
+    Log::shouldHaveReceived('warning')->once()
+        ->with('prism-harness.run_index_write_failed', ['session_key' => $session->key(), 'run_id' => $runId, 'error' => RuntimeException::class]);
 });
 
 it('reads a host as expired only once the store has let its heartbeat lapse', function (): void {
