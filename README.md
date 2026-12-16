@@ -541,6 +541,66 @@ A run whose provider step failed now ends with `FinishReason::Error` or
 `FinishReason::Unknown` instead of `Stop`; pending approvals from that step are
 refused. Raw provider stream events and existing cost settlement remain available.
 
+## Blank end_turn: an answer with nothing in it
+
+A provider can end a step cleanly with nothing in it, most often straight after tool
+results. That means no text a person can see, no tool call, sometimes only a thinking
+block. The run used to complete as `stop` with an empty answer. Now that step is
+**blank**, and the run handles it in three ways:
+
+- **It asks again, a bounded number of times.** The harness sends a continuation and
+  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
+  always wins. The continuation is `continuation_text` (default `Please continue.`), a
+  constant from config, never built from the turn.
+- **It ends `empty` when the continuations do not recover it.**
+  - `$response->isEmpty()` is true, `outcome()` is `empty`, `stopReason()` is
+    `end_turn` and `isError()` is false.
+  - The legacy finish reason never reads as a clean stop. `RunFinished::$finishReason`
+    and the run row read `empty`, and `$response->response->finishReason` is `Other`.
+  - **Read `isEmpty()` or `outcome()`.** A host that reads neither shows the person an
+    empty answer.
+- **It keeps the record honest.** The blank turn is kept in the thread, flagged
+  `harness_blank: true`. The continuation is stored as a user row with
+  `harness_origin: harness` and `harness_reason: blank_end_turn`, written by the
+  runtime, so it is never mistaken for the person's words. Only the runtime's own write
+  can set these keys.
+
+```php
+'modes' => [
+    'chat' => [
+        'blank_continuations' => 1,          // 0 (off) to 3; default 1
+        'continuation_text' => 'Please continue.',
+    ],
+],
+
+$session->usingBlankContinuations(0);       // a run may LOWER it; asking for more is refused
+```
+
+A step is blank when all of these hold:
+
+- it ended cleanly (Anthropic `end_turn`);
+- it called no tool, client or server;
+- the document, if one was asked for, is absent;
+- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
+  U+200D, U+2060 and U+FEFF.
+
+That set is the same one the TypeScript and Python harnesses use, never a language's
+own `trim()`. A length stop, a refusal and a pause are never blank.
+
+Every response and `RunFinished` also carry the following. `RunContinued` (reason,
+attempt, max, and no text) fires before each continuation.
+
+| field | values |
+|---|---|
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure |
+| `providerStopReason` | the provider's own stop reason, raw |
+| `blankContinuations` | continuations the run took |
+
+A blank **structured** step currently fails the run: core raises
+`PrismStructuredDecodingException` before the step reaches the harness. That failure
+is loud, never a clean stop.
+
 ## Attachments
 
 A turn can carry media alongside its prompt, on `send()` and `stream()` alike:
@@ -988,7 +1048,7 @@ before; telemetry reports one generation per model step.
 
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested` and `RunCancelled` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished`, `RunFailed`, `RunContinued`, `RunCancelRequested` and `RunCancelled` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read
