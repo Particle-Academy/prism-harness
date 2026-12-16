@@ -1026,11 +1026,13 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   step had delivered is on the exception (`partialText()`) for a closing call of your own, and
   none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
   never an argument in the exception's trace.
-- **Only a deadline is relabelled.** A transport failure counts as the deadline only when it is
-  one: Prism's stream deadline, or a connection TIMEOUT (cURL error 28) once the deadline has
-  passed. A refused connection or a 401 that happens to arrive late fails the run as it always
-  did. When a failure is relabelled, its class (never its message) is logged as a warning and
-  written on the run row as `deadline_failure`.
+- **Only a deadline is relabelled.** A failure counts as the step's deadline only when its
+  transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
+  own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
+  connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
+  a streamed step Prism itself reports any transport failure after its deadline as the deadline.
+  An exception a tool threw is never read for a deadline. When a failure is relabelled, its class
+  (never its message) is logged as a warning and written on the run row as `deadline_failure`.
 - **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
   any failed call is, so the cap fails closed on it.
 - **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.

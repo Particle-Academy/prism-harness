@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\ConnectTimeoutException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Event;
@@ -16,7 +18,9 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Prism\Exceptions\PrismInvalidStreamDeadlineException;
+use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
@@ -780,3 +784,76 @@ it('charges a child step stopped by its deadline in full, so the parent\'s cost 
         ->and(json_encode($session->thread()->storedMessages()->pluck('payload')))->not->toContain('PARTIAL-CHILD-TEXT')
         ->and($session->thread()->storedMessages()->where('type', 'tool_result')->count())->toBeGreaterThan(0);
 });
+
+// -- G-430 review round 3: only the transport's own chain, only this step's deadline
+
+it('never reads a deadline out of a tool\'s exception chain', function (int $requested, ?int $maxSeconds, float $at, Closure $failure): void {
+    $session = deadlineSession()->withStepDeadline($requested);
+    $context = $maxSeconds === null ? null : RunContext::root('tool-'.$requested.'-'.$at, new RunBudget(10, maxSeconds: $maxSeconds));
+
+    [$caught, $failed] = sendFailingLate($session, $context, $failure, $at);
+
+    expect($caught)->toBeInstanceOf(RuntimeException::class)
+        ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
+        ->and($failed)->toHaveCount(1)
+        ->and($session->run()['failure'] ?? null)->not->toBe('budget')
+        ->and($session->run())->not->toHaveKey('deadline_failure');
+})->with([
+    'step-bound, nested core deadline, early' => [120, null, 0.0,
+        fn () => throw new RuntimeException('tool failed', 0, new PrismStreamDeadlineExceededException(120.0, 120.0))],
+    'run-bound, nested core deadline, early' => [840, 900, 0.0,
+        fn () => throw new RuntimeException('tool failed', 0, new PrismStreamDeadlineExceededException(900.0, 900.0))],
+    'step-bound, nested timeout, late' => [120, null, 1000.0,
+        fn () => throw new RuntimeException('tool failed', 0, new ConnectionException('cURL error 28: Operation timed out'))],
+    'run-bound, nested timeout, late' => [840, 60, 1000.0,
+        fn () => throw new RuntimeException('tool failed', 0, new ConnectionException('cURL error 28: Operation timed out'))],
+]);
+
+it('reads core\'s deadline as this step\'s only when it is this step\'s and has passed', function (float $deadline, float $at, bool $relabelled): void {
+    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null,
+        fn () => throw new PrismStreamDeadlineExceededException($deadline, $at), $at);
+
+    expect($caught)->toBeInstanceOf($relabelled ? StepDeadlineExceeded::class : PrismStreamDeadlineExceededException::class);
+})->with([
+    'a nested call\'s own deadline, after this step\'s passed' => [5.0, 1000.0, false],
+    'this step\'s deadline, before it could have passed' => [120.0, 3.0, false],
+    'this step\'s deadline, passed' => [120.0, 120.5, true],
+]);
+
+it('reads a real Guzzle timeout by its class, not only its message', function (string $class, bool $deadline): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    Http::fake(['*' => function (HttpRequest $request) use (&$now, $class) {
+        $now = 1000.0;
+
+        throw new $class('the transfer stopped', $request->toPsrRequest());
+    }]);
+    $caught = null;
+    try {
+        deadlineSession()->withStepDeadline(120)->send('go');
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->not->toBeNull();
+    if ($deadline) {
+        expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
+    } else {
+        expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class);
+    }
+})->with([
+    'a connect timeout' => [ConnectTimeoutException::class, true],
+    'could not connect' => [ConnectException::class, false],
+]);
+
+it('refuses a zero or out-of-range deadline handed straight to a step, so core\'s deadline is never turned off', function (float $value): void {
+    expect(fn () => StepDeadline::start($value, RunContext::root('direct', new RunBudget(10, maxSeconds: 60))))
+        ->toThrow(InvalidArgumentException::class);
+})->with([
+    'zero' => [0.0],
+    'negative' => [-1.0],
+    'infinite' => [INF],
+]);
