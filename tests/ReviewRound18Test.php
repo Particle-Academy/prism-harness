@@ -553,3 +553,23 @@ it('takes no further model step over a newer step whose approval was decided mea
     r18Session()->send('');
     expect($this->ran)->toBe($approved ? ['outer', 'Rome'] : ['outer']);
 })->with(['approved' => true, 'denied' => false]);
+
+it('runs its own next step whole when a host step with an ungated call was written while a tool ran (A16)', function (bool $gatedToo): void {
+    G360::calls([['echo', ['text' => 'one'], 'u1']]);
+    $this->during = function (): void {
+        r18Session()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'host'], 'h1')])]);
+    };
+    G360::calls($gatedToo ? [['echo', ['text' => 'two'], 'u2'], ['weather', ['city' => 'Paris'], 'c3']] : [['echo', ['text' => 'two'], 'u2']]);
+    G360::text('Outer done.');
+
+    $response = r18Session()->send('Go.');
+
+    // The run's own step is its own: its ungated call runs, and every request
+    // sent answers every call (the host's open call is replaced).
+    expect($this->ran)->toBe(['one', 'two'])
+        ->and(SentRequests::since())->toBe([]);
+    if ($gatedToo) {
+        expect($response->pendingApprovals())->toHaveCount(1)
+            ->and($response->stoppedBecause)->toBeNull();
+    }
+})->with(['ungated only' => false, 'with a gated call' => true]);
