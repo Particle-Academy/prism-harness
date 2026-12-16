@@ -9,10 +9,14 @@ use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\StepDeadlineExceeded;
+use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunLedger;
+use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
@@ -22,6 +26,9 @@ use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Text\PendingRequest as TextPending;
+use ReflectionClass;
+use ReflectionException;
+use ReflectionMethod;
 use Throwable;
 
 /**
@@ -86,6 +93,7 @@ final class StepDeadline
         public readonly ?float $seconds,
         public readonly ?string $bound,
         public readonly float $startedAt,
+        private readonly int $toolDepth = 0,
     ) {}
 
     /**
@@ -94,6 +102,11 @@ final class StepDeadline
      * the time left alone when none was asked for, nothing when there is
      * neither. Held to core's one-day maximum, so a huge `max_seconds` is
      * never handed to core as a value it refuses.
+     *
+     * The run's remaining time alone only ever LOWERS the operator's bounds
+     * (PRISM_STREAM_DEADLINE, PRISM_REQUEST_TIMEOUT): a run with ten minutes
+     * left still stops a silent request at the operator's thirty seconds.
+     * Only a deadline the caller asked for replaces them.
      */
     public static function start(?float $requested, RunContext $run, TextPending|StructuredPending|null $generation = null): self
     {
@@ -113,10 +126,37 @@ final class StepDeadline
             $bound = $remaining !== null && $capped === $remaining ? self::BOUND_RUN : self::BOUND_STEP;
             $seconds = $capped;
             // The harness sets no other client option, so this replaces nothing a caller chose.
-            $generation?->withClientOptions([StreamDeadline::OPTION => $seconds, 'timeout' => $seconds]);
+            $generation?->withClientOptions($requested === null
+                ? self::lowered($seconds)
+                : [StreamDeadline::OPTION => $seconds, 'timeout' => $seconds]);
         }
 
-        return new self($seconds, $bound, StreamDeadline::now());
+        return new self($seconds, $bound, StreamDeadline::now(), self::toolFrames(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)));
+    }
+
+    /**
+     * The client options for a step bounded only by the run's remaining time:
+     * each of the operator's bounds, lowered to it and never raised. A
+     * stream deadline the operator turned off is the remaining time; one that
+     * core refuses as invalid is left to core, which refuses the request.
+     *
+     * @return array<string, float>
+     */
+    private static function lowered(float $remaining): array
+    {
+        $options = [];
+        try {
+            $stream = StreamDeadline::secondsFrom([]);
+            $options[StreamDeadline::OPTION] = $stream === null ? $remaining : min($remaining, $stream);
+        } catch (Throwable) {
+            // An invalid PRISM_STREAM_DEADLINE: core refuses the streamed request itself.
+        }
+        $timeout = config('prism.request_timeout');
+        $timeout = is_numeric($timeout) ? (float) (int) $timeout : 0.0;
+        // Zero is Guzzle's "no timeout", which the remaining time lowers.
+        $options['timeout'] = $timeout > 0 ? min($remaining, $timeout) : $remaining;
+
+        return $options;
     }
 
     /**
@@ -138,7 +178,7 @@ final class StepDeadline
             // Only the transport's own chain is read: a tool's exception (core
             // runs ungated tools inside the step, and one may rethrow) is never
             // examined, so a deadline from the tool's own calls is not this step's.
-            if (! self::transport($cause) || self::thrownByTool($cause)) {
+            if (! self::transport($cause) || ! $this->thrownByThisStep($cause)) {
                 return null;
             }
             // Only a failure that SAYS it was THIS step's deadline, once it has
@@ -162,35 +202,80 @@ final class StepDeadline
     }
 
     /**
-     * Core's frames that run a tool inside a step (its CallsTools trait), and
-     * the harness's own tool guard. An exception built under any of them came
-     * from a tool, whatever its class: a tool built withoutErrorHandling()
-     * that makes its own HTTP or Prism call throws exactly the classes the
-     * model request does.
+     * Core's frames that run a tool inside a step (its CallsTools trait); a
+     * frame counts only when the method it names is the trait's own. With the
+     * harness's own tool guard, these are the frames between a step and a
+     * tool it runs: a tool built withoutErrorHandling() that makes its own
+     * HTTP or Prism call throws exactly the classes the model request does,
+     * and a subagent's step runs inside its parent's tool.
      */
     private const TOOL_FRAMES = [
         'invokeToolCall', 'executeToolCall', 'executeConcurrentToolCall', 'executeToolsWithConcurrency',
         'callTools', 'callToolsWithPending', 'callToolsAndYieldEvents', 'callToolsAndYieldEventsWithPending',
     ];
 
+    /** The harness classes that send a model step's request. */
+    private const STEP_FRAMES = [StepCalls::class, BudgetedCalls::class, PrismLlmClient::class];
+
+    private static ?string $callsToolsFile = null;
+
     /**
-     * Whether an exception was built while a tool ran: decided by where it was
-     * thrown (its trace, captured when it was built), never by its class.
+     * Whether an exception was built by THIS step's own request: decided by
+     * where it was built (its trace), never by its class. Read from the inside
+     * out, the first step frame must come before any tool frame (else a tool
+     * built it), and as many tools must surround that step as surrounded this
+     * one when it started (else it is another step's: a subagent's, run inside
+     * one of this step's tools, or a parent's). A trace that reaches no step
+     * frame at all (built in a Fiber, say) is no step's.
      */
-    private static function thrownByTool(Throwable $cause): bool
+    private function thrownByThisStep(Throwable $cause): bool
     {
-        foreach ($cause->getTrace() as $frame) {
-            $class = $frame['class'] ?? '';
-            if ($class === CancelGuardedTool::class) {
-                return true;
+        $trace = $cause->getTrace();
+        foreach ($trace as $index => $frame) {
+            if (self::toolFrame($frame)) {
+                return false;
             }
-            if (in_array($frame['function'], self::TOOL_FRAMES, true)
-                && (str_starts_with($class, 'Prism\\Prism\\') || str_contains(str_replace('\\', '/', $frame['file'] ?? ''), '/particle-academy/prism/'))) {
-                return true;
+            if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
+                return self::toolFrames(array_slice($trace, $index)) === $this->toolDepth;
             }
         }
 
         return false;
+    }
+
+    /**
+     * How many tool frames a stack holds.
+     *
+     * @param  array<int, array<string, mixed>>  $trace
+     */
+    private static function toolFrames(array $trace): int
+    {
+        return count(array_filter($trace, self::toolFrame(...)));
+    }
+
+    /**
+     * Whether a frame runs a tool: the harness's tool guard, or a method of
+     * core's CallsTools trait, wherever core is installed.
+     *
+     * @param  array<string, mixed>  $frame
+     */
+    private static function toolFrame(array $frame): bool
+    {
+        $class = $frame['class'] ?? null;
+        $function = $frame['function'] ?? null;
+        if ($class === CancelGuardedTool::class) {
+            return true;
+        }
+        if (! is_string($class) || ! is_string($function) || ! in_array($function, self::TOOL_FRAMES, true) || ! method_exists($class, $function)) {
+            return false;
+        }
+        try {
+            self::$callsToolsFile ??= (string) (new ReflectionClass(CallsTools::class))->getFileName();
+
+            return (new ReflectionMethod($class, $function))->getFileName() === self::$callsToolsFile;
+        } catch (ReflectionException) {
+            return false;
+        }
     }
 
     /** Whether an exception is core's or the HTTP client's own: the only chain the deadline is read from. */

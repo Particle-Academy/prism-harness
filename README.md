@@ -1010,9 +1010,10 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
 - **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
   then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
 - **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
-  the run tree has left. With no deadline set, that remaining time IS the step's deadline.
-  With neither, nothing is set and Prism's own `PRISM_STREAM_DEADLINE` (300 s by default) and
-  `PRISM_REQUEST_TIMEOUT` apply.
+  the run tree has left. With no deadline set, that remaining time only ever LOWERS Prism's own
+  `PRISM_STREAM_DEADLINE` (300 s by default) and `PRISM_REQUEST_TIMEOUT`: a run with ten minutes
+  left still stops a silent request at the operator's 30 s, and when that bound fires it fails
+  the run as it always did. Only a deadline you set replaces them. With neither, nothing is set.
 - **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
   options, so a streamed step and a non-streamed one are both held to it.
 - **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
@@ -1031,8 +1032,11 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
   connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
   a streamed step Prism itself reports any transport failure after its deadline as the deadline.
-  An exception built while a tool ran (judged by where it was thrown, not its class) is never
-  read for a deadline. When a failure is relabelled, its class
+  A failure counts only when it was built by this step's own request, judged by where it was
+  built, never by its class: one built while a tool ran, one built before the step (or by
+  anything that is not a step), and a subagent's own step are never this step's. A subagent's
+  step is judged against its own deadline, so a child stopped by it ends with the same outcome
+  a top-level run does. When a failure is relabelled, its class
   (never its message) is logged as a warning and written on the run row as `deadline_failure`.
 - **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
   any failed call is, so the cap fails closed on it.
