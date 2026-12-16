@@ -371,3 +371,91 @@ it('keeps a host step that asks the same call again after its answer (a Gemini-s
     $thread->record([$ask('apr_g2')]);
     expect(r18Session()->thread()->pendingApprovalIds())->toBe([]);
 });
+
+// ---------------------------------------------------------------------------
+// F1 (release blocker): a write-ahead started row from v0.26.10 / v0.26.11
+// survives the upgrade, so the call it started never runs again.
+// ---------------------------------------------------------------------------
+
+/** A row stored raw, as a released version stored it (no trust column). */
+function r18RawRow(string $type, array $payload, ?string $runId): void
+{
+    $thread = r18Session()->thread();
+    $position = (int) DB::table('harness_thread_messages')->where('thread_id', $thread->getKey())->max('position') + 1;
+    DB::table('harness_thread_messages')->insert(['thread_id' => $thread->getKey(), 'position' => $position, 'type' => $type,
+        'run_id' => $runId, 'payload' => json_encode($payload), 'created_at' => now(), 'updated_at' => now()]);
+}
+
+function r18Migration(string $file): object
+{
+    return require dirname(__DIR__).'/database/migrations/'.$file;
+}
+
+it('never runs again a call v0.26.11 started before the upgrade (F1)', function (bool $started): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $step = (int) r18Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
+    $run = (string) r18Session()->thread()->storedMessages()->where('type', 'assistant')->value('run_id');
+
+    // The schema as v0.26.11 had it, and what it wrote: the person's
+    // approval, then (just before the call ran) its write-ahead started row,
+    // byte for byte what v0.26.11's Thread::startedPayload() returns. The
+    // worker then died before the result was stored.
+    $trust = '0001_01_01_000008_add_harness_written_to_thread_messages.php';
+    r18Migration($trust)->down();
+    ThreadMessage::forgetSchema();
+    try {
+        r18RawRow('tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => $approval, 'approved' => true, 'reason' => null]]], $run);
+        if ($started) {
+            $fixture = (string) json_encode(json_decode((string) file_get_contents(__DIR__.'/Fixtures/v0.26.11-started-row.json'), true)['payload']);
+            r18RawRow('tool_result', json_decode(str_replace(['{{approval_id}}', '999999'], [$approval, (string) $step], $fixture), true), $run);
+        }
+        // The upgrade.
+        r18Migration($trust)->up();
+        r18Migration('0001_01_01_000009_rederive_harness_written.php')->up();
+    } finally {
+        ThreadMessage::forgetSchema();
+    }
+
+    G360::text('Done.');
+    $resumed = r18Try(fn () => r18Session()->send(''));
+
+    expect($resumed)->toBe('recorded');
+    if ($started) {
+        // Started and never finished: it may have run, so it never runs again.
+        expect($this->ran)->toBe([])
+            ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']]);
+    } else {
+        // Approved and never started: the resume runs it, once.
+        expect($this->ran)->toBe(['Paris']);
+    }
+})->with(['with its started row' => true, 'approved, never started' => false]);
+
+it('untrusts at migration every row only a text match over the payload trusted (A4)', function (): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $thread = r18Session()->thread();
+    $raw = function (string $type, array $payload) use ($thread): int {
+        $position = (int) DB::table('harness_thread_messages')->where('thread_id', $thread->getKey())->max('position') + 1;
+
+        // As the unreleased text-match backfill left it: trusted.
+        return (int) DB::table('harness_thread_messages')->insertGetId(['thread_id' => $thread->getKey(), 'position' => $position, 'type' => $type,
+            'run_id' => null, 'payload' => json_encode($payload), 'harness_written' => true, 'created_at' => now(), 'updated_at' => now()]);
+    };
+    $ids = [
+        'superseded' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [], 'harness_superseded' => ['approval_ids' => [$approval]]]),
+        'in arguments' => $raw('tool_result', ['tool_results' => [['tool_call_id' => 'x', 'tool_name' => 'echo', 'args' => ['text' => 'x', 'harness_replaced' => 1],
+            'result' => 'x', 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => []]),
+        'user row' => $raw('user', ['content' => 'Hi', 'additional_content' => [], 'additional_attributes' => ['harness_replaced' => ['approval_ids' => [$approval]]]]),
+        'runtime user row' => $raw('user', ['content' => 'Hello', 'additional_content' => [], 'additional_attributes' => []]),
+        'replaced' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [], 'harness_replaced' => ['approval_ids' => [$approval]]]),
+        'started' => $raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [],
+            'harness_started' => ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'approval_id' => $approval], 'harness_answers_step' => ['position' => 2]]),
+    ];
+
+    r18Migration('0001_01_01_000009_rederive_harness_written.php')->up();
+
+    $trusted = DB::table('harness_thread_messages')->whereIn('id', array_values($ids))->where('harness_written', true)->pluck('id')->all();
+    // A row the text match never matched (the runtime's) is left as it was.
+    expect(array_keys(array_intersect($ids, $trusted)))->toBe(['runtime user row', 'replaced', 'started']);
+});
