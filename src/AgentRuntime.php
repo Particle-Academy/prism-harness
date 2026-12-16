@@ -16,6 +16,7 @@ use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunInputInjected;
 use Prism\Harness\Events\RunResumed;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\RunStepped;
@@ -24,6 +25,7 @@ use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolAutoAllowed;
 use Prism\Harness\Events\ToolDecision;
 use Prism\Harness\Events\ToolDenied;
+use Prism\Harness\Events\ToolsActivated;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -40,6 +42,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Sessions\StartView;
 use Prism\Harness\Skills\SkillRegistry;
+use Prism\Harness\Skills\ToolOffer;
 use Prism\Harness\Steps\RunStep;
 use Prism\Harness\Steps\RunStepTagger;
 use Prism\Harness\Structured\SchemaCheck;
@@ -56,6 +59,7 @@ use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
@@ -74,8 +78,10 @@ use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Streaming\Events\StreamEvent;
+use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Structured\Step as StructuredStep;
+use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -829,7 +835,15 @@ final readonly class AgentRuntime
                 $generation->withSystemPrompt($systemPrompt);
             }
 
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
+            $offer = new ToolOffer;
+            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            // G-391.4: activated tools, and a person's injected messages,
+            // recorded with everything the run has not yet recorded.
+            $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, &$history, $runId, $offer): void {
+                $all = [...$current, ...array_column($person, 'message')];
+                $this->recordTurn($session, $this->newMessageObjects($all, $history), $runId, $offer->current(), $person);
+                $history = $all;
+            });
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
@@ -843,17 +857,17 @@ final readonly class AgentRuntime
             // between steps where it could be read.
             $response = ! $run->capped()
                 ? (new StepCalls)->text($generation, $run,
-                    function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
-                    }, function (array $messages) use ($session, &$history, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                    function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
+                    }, function (array $messages) use ($session, &$history, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId))
                 : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
-                    function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
-                    }, function (array $messages) use ($session, &$history, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                    function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
+                    }, function (array $messages) use ($session, &$history, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId));
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
@@ -870,11 +884,15 @@ final readonly class AgentRuntime
                 $run->ledger->recordCost($this->costOf($response));
             }
 
+            // Injected messages the turn ended before delivering (G-391.4):
+            // still in the inbox, and the next turn opens with them.
+            $carried = count($session->pendingInjections());
             $agentResponse = new AgentResponse(
                 runId: $runId,
                 response: $response,
                 parentRunId: $run->parentRunId,
                 rootRunId: $run->rootRunId(),
+                injectionsCarried: $carried,
             );
 
             $cancelled = $this->announceEnd($session, $runId, $run, $failed
@@ -893,6 +911,7 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
+                    injectionsCarried: $carried,
                 ));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
@@ -929,7 +948,8 @@ final readonly class AgentRuntime
             return $agentResponse;
         }
         $still = $session->thread()->pendingApprovalIds();
-        $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still);
+        $open = new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId, $agentResponse->rootRunId, $still,
+            injectionsCarried: $agentResponse->injectionsCarried);
 
         // Its step is no longer the paused one (decision 8, as amended by the
         // round-17 review): say why, never "awaiting approval" with nothing to
@@ -941,9 +961,10 @@ final readonly class AgentRuntime
 
         return self::stillPaused($session, $agentResponse->response)
             ? new AgentResponse($agentResponse->runId, $agentResponse->response, $agentResponse->parentRunId,
-                $agentResponse->rootRunId, $still, decidedAwaitingResume: true)
+                $agentResponse->rootRunId, $still, decidedAwaitingResume: true, injectionsCarried: $agentResponse->injectionsCarried)
             : new AgentResponse($agentResponse->runId, $agentResponse->response,
-                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still));
+                $agentResponse->parentRunId, $agentResponse->rootRunId, $still, self::stoppedBecause($still),
+                injectionsCarried: $agentResponse->injectionsCarried);
     }
 
     /**
@@ -1102,7 +1123,12 @@ final readonly class AgentRuntime
                 $generation->withSystemPrompt($systemPrompt);
             }
 
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
+            $offer = new ToolOffer;
+            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            // G-391.4: activated tools only. A structured turn's transcript is
+            // rebuilt from its steps, so injected input waits for a turn that
+            // delivers it (the next one).
+            $this->armBoundary($session, $runId, $run, $offer, null);
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
@@ -1113,18 +1139,18 @@ final readonly class AgentRuntime
             // between steps (G-285); see send().
             $response = ! $run->capped()
                 ? (new StepCalls)->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
-                    }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer): void {
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $offer->current());
+                    }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId))
                 : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
-                    }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer): void {
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $offer->current());
+                    }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId));
@@ -1179,6 +1205,7 @@ final readonly class AgentRuntime
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
                     harnessAgent: $session->agent(),
+                    injectionsCarried: count($session->pendingInjections()),
                 ));
         } catch (Throwable $failure) {
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
@@ -1549,7 +1576,17 @@ final readonly class AgentRuntime
             if ($systemPrompt !== '') {
                 $generation->withSystemPrompt($systemPrompt);
             }
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
+            $offer = new ToolOffer;
+            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            // G-391.4: activated tools, and a person's injected messages. A
+            // stream records each step as it ends, so only the prompt (when
+            // no step recorded it yet) and the messages are new here.
+            $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, $prompt, $attachments, $runId, $offer, &$recorded): void {
+                $this->recordTurn($session, [
+                    ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...array_column($person, 'message'),
+                ], $runId, $offer->current(), $person);
+                $recorded = true;
+            });
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
                 $generation->withTools($tools);
@@ -1558,10 +1595,10 @@ final readonly class AgentRuntime
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
             yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
-                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
+                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $offer, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
-                    ], $runId, $tools);
+                    ], $runId, $offer->current());
                     $recorded = true;
                     $completedCall = true;
                     if (($cost = $this->costOf($response)) !== null) {
@@ -1574,8 +1611,8 @@ final readonly class AgentRuntime
                             $awaitingApproval = true;
                         }
                     }
-                }, function (array $messages) use ($session, &$history, $runId, $tools, &$recorded): void {
-                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                }, function (array $messages) use ($session, &$history, $runId, $offer, &$recorded): void {
+                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                     $history = $messages;
                     $recorded = true;
                 }, $this->starter($session, $runId)));
@@ -1600,7 +1637,7 @@ final readonly class AgentRuntime
                 } else {
                     $session->completeRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
-                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent(), injectionsCarried: count($session->pendingInjections())));
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
@@ -1687,16 +1724,26 @@ final readonly class AgentRuntime
             if ($systemPrompt !== '') {
                 $generation->withSystemPrompt($systemPrompt);
             }
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
+            $offer = new ToolOffer;
+            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            // G-391.4: activated tools, and a person's injected messages. A
+            // stream records each step as it ends, so only the prompt (when
+            // no step recorded it yet) and the messages are new here.
+            $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, $prompt, $attachments, $runId, $offer, &$recorded): void {
+                $this->recordTurn($session, [
+                    ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...array_column($person, 'message'),
+                ], $runId, $offer->current(), $person);
+                $recorded = true;
+            });
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
-                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
+                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $offer, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
-                    ], $runId, $tools);
+                    ], $runId, $offer->current());
                     $recorded = true;
                     $finish = $response->finishReason;
                     $steps++;
@@ -1705,8 +1752,8 @@ final readonly class AgentRuntime
                             $awaitingApproval = true;
                         }
                     }
-                }, function (array $messages) use ($session, &$history, $runId, $tools, &$recorded): void {
-                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                }, function (array $messages) use ($session, &$history, $runId, $offer, &$recorded): void {
+                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                     $history = $messages;
                     $recorded = true;
                 }, $this->starter($session, $runId)));
@@ -1728,7 +1775,7 @@ final readonly class AgentRuntime
                 } else {
                     $session->completeRun($runId, $finish->value);
                     $this->announceEnd($session, $runId, $run, new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
-                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+                        $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent(), injectionsCarried: count($session->pendingInjections())));
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
@@ -2267,10 +2314,12 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @return list<Tool>
      */
-    private function authorizedTools(AgentMode $mode, Session $session, ?array $toolNames, RunContext $run, string $runId): array
+    private function authorizedTools(AgentMode $mode, Session $session, ?array $toolNames, RunContext $run, string $runId, ?ToolOffer $offer = null): array
     {
+        $scoped = false;
         if ($session->agent() !== null) {
-            return $this->cancelGuarded($this->approvalScopedOffer($session, $this->ownedOffer($mode, $session, $toolNames, $run, $runId)['tools']), $run, $runId);
+            return $this->heldBack($offer, $mode,
+                $this->cancelGuarded($this->approvalScopedOffer($session, $this->ownedOffer($mode, $session, $toolNames, $run, $runId)['tools'], $scoped), $run, $runId), $scoped);
         }
         $names = $this->toolNamesFor($mode, $toolNames);
         if ($mode->skills !== []) {
@@ -2301,7 +2350,101 @@ final readonly class AgentRuntime
             $resolved[$name] = $tool;
         }
 
-        return $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved)), $run, $runId);
+        return $this->heldBack($offer, $mode,
+            $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved), $scoped), $run, $runId), $scoped);
+    }
+
+    /**
+     * The run's first offer (G-391.4): the resolved offer without the tools
+     * its mode's skills declare, which a successful `skill_read` of the
+     * skill brings in at the next step. Only names the pipeline already
+     * produced can be held back, so only those can ever be activated.
+     *
+     * @param  list<Tool>  $resolved
+     * @return list<Tool>
+     */
+    private function heldBack(?ToolOffer $offer, AgentMode $mode, array $resolved, bool $scoped): array
+    {
+        if ($offer === null) {
+            return $resolved;
+        }
+        $declared = [];
+        foreach ($mode->skills as $skill) {
+            $declared[$skill] = $this->skills->declaredTools($skill);
+        }
+
+        return $offer->settle($resolved, $declared, $scoped);
+    }
+
+    /**
+     * Arm the run's step boundary (G-391.4): before each provider request,
+     * after the step's tool results, the tools a skill read activated enter
+     * the offer, and a person's injected messages are delivered.
+     *
+     * @param  (Closure(list<Message>, list<array{message: UserMessage, meta: array<string, mixed>}>): void)|null  $record  records what the run has not yet recorded, then the injected messages; null where the path does not deliver injected input mid-turn
+     */
+    private function armBoundary(Session $session, string $runId, RunContext $run, ToolOffer $offer, ?Closure $record): void
+    {
+        $continued = false;
+        RunHooks::onBoundary($runId,
+            function (TextPending|StructuredPending $generation) use ($session, $runId, $run, $offer, $record): void {
+                $activated = $offer->apply();
+                if ($activated !== []) {
+                    $generation->withTools($offer->current());
+                    foreach ($activated as $skill => $names) {
+                        event(new ToolsActivated($session->key(), $runId, (string) $skill, $names, $run->parentRunId, $run->rootRunId(), $session->agent()));
+                    }
+                }
+                if ($record !== null) {
+                    $this->deliverInjections($session, $runId, $run, $generation, $record);
+                }
+            },
+            function () use ($session, $record, &$continued): bool {
+                // At most once per run, only when the host chose `continue`.
+                if ($record === null || $continued || ! InjectedInput::continuesOnTurnEnd()
+                    || $session->pendingInjections() === [] || $session->thread()->pendingApprovalIds() !== []) {
+                    return false;
+                }
+                $continued = true;
+
+                return true;
+            },
+            static function (string $skill) use ($offer): void {
+                $offer->read($skill);
+            });
+    }
+
+    /**
+     * Deliver the session's injected messages (G-391.4): recorded in the
+     * thread as the PERSON'S rows first, then appended after the step's tool
+     * results to the request about to be sent, then removed from the inbox.
+     * A crash before the record leaves them in the inbox; nothing is lost.
+     *
+     * Never while a step on the session waits on a person: a user row would
+     * replace that step, and chat must never stand in for a decision.
+     *
+     * @param  Closure(list<Message>, list<array{message: UserMessage, meta: array<string, mixed>}>): void  $record
+     */
+    private function deliverInjections(Session $session, string $runId, RunContext $run, TextPending|StructuredPending $generation, Closure $record): void
+    {
+        $entries = $session->pendingInjections();
+        if ($entries === [] || $session->thread()->pendingApprovalIds() !== []) {
+            return;
+        }
+        $step = $run->ledger->steps();
+        $person = [];
+        foreach ($entries as $entry) {
+            $person[] = ['message' => new UserMessage($entry['text']), 'meta' => [
+                'origin' => 'person', 'injected_at' => $entry['injected_at'], 'after_step' => $step,
+            ]];
+        }
+        $current = array_values($generation->toRequest()->messages());
+        $record($current, $person);
+        $generation->withMessages([...$current, ...array_column($person, 'message')]);
+        $session->acknowledgeInjections(array_column($entries, 'id'));
+        foreach ($entries as $entry) {
+            event(new RunInputInjected($session->key(), $runId, $step, $run->parentRunId, $run->rootRunId(), $session->agent()));
+        }
     }
 
     /**
@@ -2322,11 +2465,16 @@ final readonly class AgentRuntime
 
     /**
      * @param  list<Tool>  $tools
+     *
+     * @param-out bool $scoped
+     *
      * @return list<Tool>
      */
-    private function approvalScopedOffer(Session $session, array $tools): array
+    private function approvalScopedOffer(Session $session, array $tools, ?bool &$scoped = null): array
     {
         $scope = $session->thread()->approvalToolNames();
+        // Whether the offer is a parked step's stored one (G-391.4).
+        $scoped = $scope !== null;
 
         // Intersect AFTER resolving and authorizing the current mode, including
         // builtins. A changed mode or registry cannot expand the stored offer.
@@ -2415,8 +2563,9 @@ final readonly class AgentRuntime
     /**
      * @param  iterable<Message>  $messages
      * @param  list<Tool>  $tools
+     * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages among them (G-391.4)
      */
-    private function recordTurn(Session $session, iterable $messages, string $runId, array $tools): void
+    private function recordTurn(Session $session, iterable $messages, string $runId, array $tools, array $person = []): void
     {
         // Materialised once: the thread and the observers both read it.
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
@@ -2459,7 +2608,7 @@ final readonly class AgentRuntime
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $journal = $this->journalAnswered($runId, $messages);
         $removed = array_column($journal, 'id');
-        $context = ['answers' => $this->answering[$runId] ?? null, 'journal' => $removed];
+        $context = ['answers' => $this->answering[$runId] ?? null, 'journal' => $removed, 'person' => $person];
         self::recordInRun($runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         // The journal rows this write removed: their results are durable now.
         $this->journal[$runId] = array_values(array_filter($this->journal[$runId] ?? [],

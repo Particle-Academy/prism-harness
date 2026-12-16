@@ -160,6 +160,17 @@ function g3914Rows(): array
         ->map(fn ($row): array => ['type' => $row->type, 'harness' => (bool) $row->harness_written, 'payload' => $row->payload])->values()->all();
 }
 
+function g3914Fails(Closure $turn): bool
+{
+    try {
+        $turn();
+    } catch (Throwable) {
+        return true;
+    }
+
+    return false;
+}
+
 /** @return list<string> */
 function g3914EventNames(array $events): array
 {
@@ -267,7 +278,7 @@ it('never loses a message to a worker that dies before the boundary', function (
     };
     G360::$queue[] = G360::FAIL;
 
-    expect(fn () => g3914Worker()->send('go'))->toThrow(Throwable::class);
+    expect(g3914Fails(fn () => g3914Worker()->send('go')))->toBeTrue();
     // Durable: another process still sees it, and the next turn delivers it.
     expect(g3914Web()->pendingInjections())->toHaveCount(1)
         ->and(g3914Web()->pendingInjections()[0]['text'])->toBe('Do not lose me.');
@@ -275,7 +286,8 @@ it('never loses a message to a worker that dies before the boundary', function (
     G360::text('Now answered.');
     g3914Worker()->send('Again.');
 
-    expect(g3914Shape(1))->toContain('user:Do not lose me.')
+    // (The request that failed is never recorded by the fake.)
+    expect(g3914Shape(count(Http::recorded()) - 1))->toBe(['user:Again.', 'user:Do not lose me.'])
         ->and(g3914Web()->pendingInjections())->toBe([]);
 });
 
@@ -286,7 +298,7 @@ it('records the message before the request that carries it is sent', function ()
     G360::calls([['search', ['query' => 'tigers']]]);
     G360::$queue[] = G360::FAIL;
 
-    expect(fn () => g3914Worker()->send('go'))->toThrow(Throwable::class);
+    expect(g3914Fails(fn () => g3914Worker()->send('go')))->toBeTrue();
     expect(G360::threadText())->toContain('Recorded first.')
         ->and(g3914Web()->pendingInjections())->toBe([]);
 });
