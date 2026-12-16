@@ -357,32 +357,6 @@ it('gives a kept host call the result computed for its own arguments, never its 
         ->and($this->ran)->toBe([]);
 });
 
-it('keeps a host step that asks the same call again after its answer (a Gemini-style id), and runs it only with a person (G-418)', function (): void {
-    $thread = r18Session()->thread();
-    $ask = fn (string $approval): AssistantMessage => new AssistantMessage('', [new ToolCall('weather', 'weather', ['city' => 'Paris'])],
-        toolApprovalRequests: [new ToolApprovalRequest($approval, 'weather')]);
-    $thread->record([new UserMessage('Weather in Paris?'), $ask('apr_g1')]);
-    G360::text('Sunny.');
-    r18Session()->decide([new ToolApprovalResponse('apr_g1', true)]);
-    expect($this->ran)->toBe(['Paris']);
-
-    // The model asks the same thing again, under the same id: its own step.
-    $thread->record([new UserMessage('And now?'), $ask('apr_g2')]);
-    expect(r18Session()->thread()->pendingApprovalIds())->toBe(['apr_g2'])
-        ->and($this->ran)->toBe(['Paris']);
-    G360::text('Still sunny.');
-    r18Session()->decide([new ToolApprovalResponse('apr_g2', true)]);
-    expect($this->ran)->toBe(['Paris', 'Paris']);
-    // NOT covered by the copy rule (security review, registered): the kept
-    // repeat sends its call id a second time. A provider that requires
-    // unique ids may refuse this request. Pinned so a fix shows here.
-    expect(SentRequests::duplicatesSince())->toBe(['request 1: weather x2']);
-
-    // A copy of the answered step (its approval re-carried) is no step.
-    $thread->record([$ask('apr_g2')]);
-    expect(r18Session()->thread()->pendingApprovalIds())->toBe([]);
-});
-
 // ---------------------------------------------------------------------------
 // F1 (release blocker): a write-ahead started row from v0.26.10 / v0.26.11
 // survives the upgrade, so the call it started never runs again.
@@ -864,4 +838,115 @@ it('untrusts at migration a trusted row that carries any mark beside a released 
 
     $trusted = DB::table('harness_thread_messages')->whereIn('id', array_values($ids))->where('harness_written', true)->pluck('id')->all();
     expect(array_keys(array_intersect($ids, $trusted)))->toBe(['runtime started', 'replaced']);
+});
+
+// ---------------------------------------------------------------------------
+// G-472 (coordinator, before merge): W2b, W2a, F2, E2.
+// ---------------------------------------------------------------------------
+
+it('refuses the turn\'s write when the lease lapses and another worker takes the session between the lease check and the write (G-472, W2b)', function (string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $armed = false;
+    $taken = null;
+    $this->during = function () use (&$armed): void {
+        $armed = true;
+    };
+    // The first row the run writes after its call ran: past the lease check,
+    // before the write. The lease lapses and another worker takes the session.
+    ThreadMessage::creating(function () use (&$armed, &$taken): void {
+        if (! $armed || $taken !== null) {
+            return;
+        }
+        $armed = false;
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $taken = r18Try(fn () => r18Session()->fencedLock(fn (): bool => true));
+    });
+    G360::text('Done.');
+    $rows = r18Session()->thread()->storedMessages()->count();
+    $started = r18Session()->thread()->storedMessages()->where('type', 'tool_result')->count();
+
+    $decided = r18Try(fn () => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+
+    expect($taken)->toBe('recorded')
+        ->and($decided)->toBe('lock_lost')
+        ->and($this->ran)->toBe(['Paris'])
+        // Only what the run wrote BEFORE its call ran (the approval and its
+        // started row): no result, no "Done.".
+        ->and(r18Outcomes())->toBe([])
+        ->and(r18Session()->thread()->storedMessages()->where('type', 'assistant')->where('payload', 'like', '%Done.%')->count())->toBe(0);
+
+    G360::text('Later.');
+    r18Session()->send('Later?');
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['decide', 'streamDecision']);
+
+it('keeps a model, mode and capability another worker wrote while the run checked its lease (G-472, W2a)', function (string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $armed = false;
+    $fired = false;
+    $concurrent = function () use (&$armed, &$fired): void {
+        if (! $armed || $fired) {
+            return;
+        }
+        $fired = true;
+        $other = r18Session();
+        $other->usingModel('gpt-other');
+        $other->usingMode('plan');
+        $other->usingCapability('notes', ['kept' => true]);
+    };
+    $this->during = function () use (&$armed): void {
+        $armed = true;
+    };
+    // Another worker writes the session's settings at the first read of its
+    // state after the call ran (where a lease check that writes the state
+    // back reads it), or else as the run writes its result.
+    DB::listen(function ($query) use ($concurrent): void {
+        if (str_contains($query->sql, 'harness_session_state') && str_starts_with(strtolower(ltrim($query->sql)), 'select')
+            && in_array(r18Session()->key().':ephemeral', $query->bindings, true)) {
+            $concurrent();
+        }
+    });
+    ThreadMessage::creating(fn () => $concurrent());
+    G360::text('Done.');
+
+    $decided = r18Try(fn () => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+
+    $session = r18Session();
+    expect($decided)->toBe('recorded')
+        ->and($fired)->toBeTrue()
+        ->and($session->model())->toBe('gpt-other')
+        ->and($session->mode())->toBe('plan')
+        ->and($session->capability('notes'))->toBe(['kept' => true]);
+})->with(['decide', 'streamDecision']);
+
+it('never sends again a call a host step re-asks under its id after its answer, and the session keeps working (G-472, F2)', function (): void {
+    $thread = r18Session()->thread();
+    $ask = fn (string $approval): AssistantMessage => new AssistantMessage('', [new ToolCall('weather', 'weather', ['city' => 'Paris'])],
+        toolApprovalRequests: [new ToolApprovalRequest($approval, 'weather')]);
+    $thread->record([new UserMessage('Weather in Paris?'), $ask('apr_g1')]);
+    G360::text('Sunny.');
+    r18Session()->decide([new ToolApprovalResponse('apr_g1', true)]);
+    expect($this->ran)->toBe(['Paris']);
+
+    // The host re-asks the ANSWERED call under its id: a copy, never a step.
+    $thread->record([new UserMessage('And now?'), $ask('apr_g2')]);
+    expect(r18Session()->thread()->pendingApprovalIds())->toBe([])
+        ->and(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_g2', true)])))->not->toBe('recorded');
+
+    G360::text('Still sunny.');
+    G360::text('Fine.');
+    r18Session()->send('Next?');
+    r18Session()->send('And after?');
+    expect($this->ran)->toBe(['Paris'])
+        // The call id is sent once in every request, and every request is valid.
+        ->and(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
 });

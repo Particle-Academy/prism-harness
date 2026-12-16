@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -185,10 +186,44 @@ it('answers every call of a host step recorded without its tool offer', function
         ->and($this->ran)->toBe($expected);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
     ->with(['a new step with its own request', 'a copy of the resolved step', 'a step naming a tool not offered',
-        'a step requesting a tool that takes no approval'])
+        'a step naming a listed tool that is not registered', 'a step requesting a tool that takes no approval'])
     ->with(['an empty resume' => 'empty', 'an approval' => 'approve']);
 
-// Not carried yet (round 18, reported): a host request naming a tool the
-// mode LISTS but no source registers is left unanswered by the resolution,
-// and the provider refuses the request. Known only once the offer is built.
-it('answers a host request naming a listed tool that is not registered')->todo();
+// G-472 (E2): a host request naming a tool the mode LISTS but no source
+// registers is not offered: its call's one outcome is the stored "not
+// offered" result, whatever is decided, and nothing can make it runnable.
+it('answers a host request naming a listed tool that is not registered as not offered, and never runs it (G-472, E2)', function (string $provider, string $resume): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+
+    $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    carryhostOfferSession()->approve($id);
+    $hostApproval = carryhostOfferRecord('a step naming a listed tool that is not registered');
+    if ($resume === 'approve') {
+        carryhostOfferSession()->approve($hostApproval);
+    } else {
+        carryhostOfferSession()->send('');
+    }
+    // A tool registered under that name later still never runs this call.
+    app(ToolRegistry::class)->register((new Tool)->as('phantom')->for('Phantom.')->withStringParameter('city', 'City')
+        ->using(function (string $city): string {
+            $this->ran[] = 'phantom:'.$city;
+
+            return 'boo';
+        }));
+    carryhostOfferSession()->send('Next question.');
+
+    $outcomes = [];
+    foreach (carryhostOfferSession()->thread()->storedMessages()->where('type', 'tool_result')->reorder('position')->get() as $row) {
+        foreach ($row->payload['tool_results'] ?? [] as $result) {
+            $outcomes[$result['tool_call_id']][] = $result['result'];
+        }
+    }
+    expect($outcomes['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(carryhostOfferSession()->thread()->pendingApprovalIds())->toBe([])
+        ->and(carryhostOfferOrphans($this->requests))->toBe([])
+        ->and($this->rejected)->toBe(0)
+        ->and(SentRequests::since())->toBe([])
+        ->and($this->ran)->toBe(['Paris']);
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
+    ->with(['an empty resume' => 'empty', 'an approval' => 'approve']);
