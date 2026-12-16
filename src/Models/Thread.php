@@ -1675,7 +1675,40 @@ class Thread extends Model implements ThreadContract
         // (`harness_replaced: {approval_ids}`): an upgraded thread reads the
         // same. 0.26.x rows written before that mark carry none, and read by
         // the decision recorded, as they did there.
-        return $this->markedAfterRequest($approvalId, self::SUPERSEDED, self::REPLACED_026);
+        //
+        // A mark names approvals, and the 0.26.x one names EVERY approval of
+        // its step, a call that had already run included (Info 3c, run16
+        // ZU1). A call with a result of its own, on a row that ends nothing,
+        // ran: it reads by its decision, never superseded.
+        return $this->markedAfterRequest($approvalId, self::SUPERSEDED, self::REPLACED_026)
+            && ! $this->ranBeforeItsMark($approvalId);
+    }
+
+    /**
+     * Whether the call this approval was asked for has a result of its own
+     * on a result row that carries no ending mark (Info 3c).
+     */
+    private function ranBeforeItsMark(string $approvalId): bool
+    {
+        $view = $this->view();
+        $index = $view->askerOf($approvalId);
+        if ($index === null) {
+            return false;
+        }
+        $unmarked = [];
+        foreach ($view->owned[$index] ?? [] as $i) {
+            if (! ThreadView::isMarkedRow($view->honoured[$i])) {
+                $unmarked[] = $view->honoured[$i];
+            }
+        }
+        $step = self::pairedStep($view->step($index), $unmarked);
+        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
+            if (($request['approval_id'] ?? null) === $approvalId) {
+                return $at !== null && $step['answered'][$at] && ! $step['interrupted'][$at];
+            }
+        }
+
+        return false;
     }
 
     /**

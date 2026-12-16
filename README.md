@@ -1219,7 +1219,8 @@ again, `approvalStatus()` reads `interrupted`, and running it again needs a new 
 approval. An approval nobody decided whose call the host answered with a result of its own (a
 tool result row your application recorded, not one the harness wrote) reads `answered_by_host`:
 nothing replaced its step and the harness never ran it. A decided approval still reads the
-decision (`approved` or `denied`). A decision counts only while its call has no outcome: one recorded after the call
+decision (`approved` or `denied`), and so does a decided call that ran, even when a replaced mark
+an earlier version wrote names it. A decision counts only while its call has no outcome: one recorded after the call
 started, ran or was answered (by any writer) never stands, on any reader or in what the model is
 sent, which always shows the decision that stood when the call was resolved (a denial over an
 approval). An approval whose call already has an outcome is never pending, and a decision on it
