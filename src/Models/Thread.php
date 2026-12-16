@@ -1667,8 +1667,7 @@ class Thread extends Model implements ThreadContract
         }
         $extra = array_map(static fn (ToolResultMessage $m): array => MessageMapper::toArray($m), $alsoResults);
         $step = self::pairedStep($paused['assistant'], [...$paused['results'], ...$extra]);
-        // Every call of the step with no result of its own: a call that ran
-        // has one, so the rest were waiting on a person.
+        // Every call of the step with no result of its own.
         $open = array_keys(array_filter($step['answered'], static fn (bool $answered): bool => ! $answered));
         if ($open === []) {
             return null;
@@ -1682,7 +1681,10 @@ class Thread extends Model implements ThreadContract
         ksort($approvals);
         $results = [];
         foreach ($open as $at) {
-            $results[] = ThreadView::endedResult($step['calls'][$at], self::SUPERSEDED_RESULT);
+            // A call no request was issued for was not waiting on a person:
+            // it ran, or may have, where it was taken (an ungated call, or a
+            // host's), so it is never "not run" (round 18, A21).
+            $results[] = ThreadView::endedResult($step['calls'][$at], isset($approvals[$at]) ? self::SUPERSEDED_RESULT : StepRows::INTERRUPTED_RESULT);
         }
 
         return ['message' => new ToolResultMessage($results), 'approvals' => array_values($approvals)];
