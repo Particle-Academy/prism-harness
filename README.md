@@ -1009,7 +1009,8 @@ $outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage 
 - **When the turn ends first.** A message the turn finished before delivering is not lost.
   By default (`injection.on_turn_end` = `next_turn`) the session's next turn delivers it at
   its first request, after that turn's own input. With `continue`, the run takes one more
-  step for it, through every budget gate, at most once per run. `AgentResponse::$injectionsCarried`
+  step for it, through every budget gate, at most once per run, and never for a run whose
+  cancel was requested (the cancel is read first). `AgentResponse::$injectionsCarried`
   and `RunFinished::$injectionsCarried` say how many were left undelivered.
 - **Content, never control.** It changes only what the model reads. The run's mode, tool
   offer, approvals, tool policy and budgets stay those it started with. "Stop" typed here is
@@ -1058,6 +1059,9 @@ tools: [booking]
   offers exactly what was offered when it asked.
 - The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
 - Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
+- `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,
+  a workflow node). A read of any other registered skill is refused and activates nothing. A host
+  tool registered under the name `skill_read` is replaced by the harness's mode-scoped reader.
 
 ## Events
 

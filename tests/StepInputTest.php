@@ -550,3 +550,20 @@ it('refuses an agentless read of a skill outside the mode, and it activates noth
         ->and(G360::offered(1))->not->toContain('weather')
         ->and(g3914EventNames($this->events))->not->toContain('ToolsActivated');
 })->with(['send', 'streamSteps', 'stream']);
+
+it('never takes the continue step for a run cancelled during its last step', function (): void {
+    config()->set('prism-harness.injection.on_turn_end', 'continue');
+    G360::$onRequest = function (int $request): void {
+        if ($request === 1) {
+            expect(g3914Inject(g3914Web(), g3914RunId(), 'Late words.'))->toBe(InjectOutcome::Queued);
+            g3914Web()->cancel(g3914RunId());
+        }
+    };
+    G360::text('First.');
+
+    [, $refused] = g3914Turn('send');
+
+    expect($refused?->code())->toBe('run_cancelled')
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and(g3914Web()->pendingInjections())->toHaveCount(1);
+});

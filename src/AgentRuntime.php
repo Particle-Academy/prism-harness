@@ -2182,7 +2182,7 @@ final readonly class AgentRuntime
                 $additional['skill_read'] = ['tool' => $this->skills->readerTool($mode->skills), 'owner' => 'harness', 'source' => 'builtin'];
             }
             $subagents = array_map(static fn ($subagent): string => $subagent->name, array_values($mode->subagents));
-            $detailed = $this->tools->resolveDetailed(array_values(array_unique(array_diff($names, $subagents))), $view, $additional);
+            $detailed = $this->modeSkillReader($mode, $this->tools->resolveDetailed(array_values(array_unique(array_diff($names, $subagents))), $view, $additional));
             $resolved = [];
             foreach (array_diff_key($detailed, array_flip($subagents)) as $name => $entry) {
                 $resolved[$name] = $entry['tool'];
@@ -2287,7 +2287,7 @@ final readonly class AgentRuntime
                     $additional[$name] = ['tool' => $tool, 'owner' => 'harness.plans', 'source' => 'builtin'];
                 }
             }
-            $detailed = $this->tools->resolveDetailed($names, $view, $additional);
+            $detailed = $this->modeSkillReader($mode, $this->tools->resolveDetailed($names, $view, $additional));
             $resolved = [];
             foreach ($detailed as $name => $entry) {
                 // Plan tools gate themselves (G-360); the mode's gate never wraps them.
@@ -2325,7 +2325,8 @@ final readonly class AgentRuntime
         if ($mode->skills !== []) {
             $names[] = 'skill_read';
         }
-        $resolved = $this->tools->resolve(array_values(array_unique($names)), $session);
+        $resolved = array_map(static fn (array $entry): Tool => $entry['tool'],
+            $this->modeSkillReader($mode, $this->tools->resolveDetailed(array_values(array_unique($names)), $session)));
 
         // Subagents are authority, so they go through the SAME authorization
         // pass as any other tool rather than around it.
@@ -2352,6 +2353,27 @@ final readonly class AgentRuntime
 
         return $this->heldBack($offer, $mode,
             $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved), $scoped), $run, $runId), $scoped);
+    }
+
+    /**
+     * `skill_read` reads only THIS mode's skills, on every path (G-391.4).
+     * The registry holds one reader for every mode, able to open any skill in
+     * the registry; a run, a workflow and an inspection get the mode's own
+     * instead, so a model can neither read nor activate a skill outside its
+     * mode. A mode with no skills gets a reader that refuses every skill.
+     *
+     * @template T of array{tool: Tool, owner: string, source: string}
+     *
+     * @param  array<string, T>  $detailed
+     * @return array<string, T>
+     */
+    private function modeSkillReader(AgentMode $mode, array $detailed): array
+    {
+        if (isset($detailed['skill_read'])) {
+            $detailed['skill_read']['tool'] = $this->skills->readerTool($mode->skills);
+        }
+
+        return $detailed;
     }
 
     /**
@@ -2399,9 +2421,11 @@ final readonly class AgentRuntime
                     $this->deliverInjections($session, $runId, $run, $generation, $record);
                 }
             },
-            function () use ($session, $record, &$continued): bool {
-                // At most once per run, only when the host chose `continue`.
-                if ($record === null || $continued || ! InjectedInput::continuesOnTurnEnd()
+            function () use ($session, $run, $record, &$continued): bool {
+                // At most once per run, only when the host chose `continue`,
+                // and never for a cancelled run: the cancel is read FIRST
+                // (G-285), before anything else decides on another step.
+                if ($record === null || $run->ledger->cancelRequested() || $continued || ! InjectedInput::continuesOnTurnEnd()
                     || $session->pendingInjections() === [] || $session->thread()->pendingApprovalIds() !== []) {
                     return false;
                 }
