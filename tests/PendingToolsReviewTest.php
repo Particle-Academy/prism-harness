@@ -11,6 +11,7 @@ use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Enums\TaskState;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
+use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -22,12 +23,19 @@ use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Harness\Tools\PendingTool;
 use Prism\Harness\Tools\PendingTools;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Exceptions\PrismRateLimitedException;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ProviderRateLimit;
+use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolResult;
 
 require_once __DIR__.'/Support/PendingFixtures.php';
 
@@ -446,4 +454,141 @@ it('tells the model a cancelled call that never started was not run, and starts 
         ->and($results['write_report'] ?? null)->toStartWith('Not run: the run was cancelled')
         ->and($session->pendingTools())->toBe([])
         ->and($session->run()['status'])->toBe('cancelled');
+});
+
+// Review round 3 (PASS WITH WARNINGS, fixed to green).
+
+/** @return list<string> each cancel event, by class and state */
+function cancelEvents(): array
+{
+    $seen = [];
+    Event::listen([RunCancelRequested::class, RunCancelled::class], function (object $event) use (&$seen): void {
+        $seen[] = $event instanceof RunCancelRequested ? 'requested:'.$event->state : 'cancelled';
+    });
+
+    return [&$seen];
+}
+
+// R3-F1: a cancel that lands inside the tool's own handle() starts nothing.
+it('starts nothing when the run is cancelled inside the pending tool\'s handle', function (): void {
+    $session = pendingSession('pending', ['cancel_then_pend']);
+    app(ToolRegistry::class)->register((new Tool)->as('cancel_then_pend')->for('Cancels, then pends')
+        ->using(function () use ($session): PendingTool {
+            $session->cancel($session->run()['id']);
+
+            return PendingTool::start(function (string $capability): void {
+                probe()->starts++;
+                probe()->capabilities[] = $capability;
+            }, 900);
+        }));
+    pwire()->reply('gpt-a', 200, openaiCall('cancel_then_pend', 'call_c', '{}'))->install();
+
+    try {
+        $session->send('go');
+    } catch (RunNotPermitted) {
+    }
+
+    $results = [];
+    foreach (pendingRows() as $row) {
+        foreach ($row['type'] === 'tool_result' ? $row['payload']['tool_results'] : [] as $result) {
+            $results[] = $result['result'];
+        }
+    }
+    expect(probe()->starts)->toBe(0)
+        ->and($results)->toBe([CancelGuardedTool::REFUSAL])
+        ->and($session->pendingToolRecord())->toBeNull()
+        ->and($session->run()['status'])->toBe('cancelled');
+});
+
+// R3-F2: the mark check runs before anything about the step is written.
+it('writes no record and holds no claim when a mark is found outside the held step', function (): void {
+    pwire()->reply('gpt-a', 200, openaiText('gpt-a', 'unused'))->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $task = $tasks->add('write q3');
+    $tasks->claim('worker-1', 60);
+    $runtime = app(AgentRuntime::class);
+    $marks = new ReflectionProperty(PendingTools::class, 'marks');
+    $marks->setValue(null, ['n1' => 'run_x', 'n2' => 'run_x']);
+    $record = ['run_id' => 'run_x', 'held' => [], 'journal' => [], 'tool_names' => [], 'calls' => [
+        ['id' => 'n2', 'hash' => str_repeat('a', 64), 'tool_call_id' => null, 'tool_name' => 'write_report', 'deadline_at' => 1_800_000_900, 'handle' => null, 'status' => 'starting', 'output' => null],
+    ]];
+    $session->putPendingToolRecord($record);
+    $call = fn (string $id): AssistantMessage => new AssistantMessage('', [new ToolCall($id, 'write_report', [])]);
+    $result = fn (string $id, string $nonce): ToolResultMessage => new ToolResultMessage([new ToolResult($id, 'write_report', [], PendingTools::MARKER.$nonce)]);
+    $readers = new ReflectionProperty(AgentRuntime::class, 'readingRuns');
+    $readers->getValue($runtime)['run_x'] = RunContext::metadata(null, 'worker-1');
+    $hold = new ReflectionMethod(AgentRuntime::class, 'holdPendingStep');
+
+    expect(fn () => $hold->invoke($runtime, $session, 'run_x', [$call('a'), $result('a', 'n1'), $call('b'), $result('b', 'n2')], []))
+        ->toThrow(LogicException::class);
+    expect($session->pendingToolRecord())->toBe($record)
+        ->and($tasks->find($task->id)?->state)->toBe(TaskState::Claimed);
+});
+
+// R3-F3: an ended run holding a step: its own reason, and the pair closes.
+it('cancels an ended run that holds a step with ended_holding, then RunCancelled', function (string $ended): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $runId = $session->run()['id'];
+    $ended === 'failed' ? $session->failRun($runId, 'listener') : $session->completeRun($runId, 'stop');
+    [$seen] = cancelEvents();
+
+    expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
+
+    expect($seen)->toBe(['requested:ended_holding', 'cancelled'])
+        ->and($session->run()['status'])->toBe($ended)
+        ->and($session->pendingTools())->toBe([])
+        ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
+        ->and(pwire()->models())->toBe(['gpt-a']);
+})->with(['failed', 'completed']);
+
+// R3-F4: a start that dispatched and then threw may have run.
+it('reads a start that dispatched then threw as interrupted, never not run', function (): void {
+    probe()->throwOnStart = true;
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'after'))->install();
+    $session = pendingSession();
+
+    $session->send('write');
+
+    expect(probe()->starts)->toBe(1)
+        ->and(outputsSent(1)[0]['output'])->toBe('Tool call was interrupted, it may have run')
+        ->and(pwire()->sent[1]['body'])->not->toContain('Not run');
+});
+
+// R3-F5: with an uncounted tool offered, no failure of the step falls back,
+// a provider-mapped one included: the tool may have raised it.
+it('never falls back after an uncounted tool raised a provider-mapped 429', function (): void {
+    $flaky = new class extends Tool
+    {
+        public int $runs = 0;
+    };
+    $flaky->as('flaky')->for('Flaky')->using(function () use ($flaky): string {
+        $flaky->runs++;
+
+        throw PrismRateLimitedException::make([], 30);
+    })->withoutErrorHandling();
+    pwire()->reply('gpt-a', 200, openaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, openaiText('gpt-b', 'fell back'))->reply('gpt-a', 200, openaiText('gpt-a', 'retried'))->install();
+    $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']], ['flaky'], 'flaky');
+    app(ToolRegistry::class)->register($flaky);
+    Event::fake([RunFellBack::class]);
+
+    expect(fn () => $session->send('go', context: fallbackContext()))->toThrow(PrismRateLimitedException::class);
+    expect($flaky->runs)->toBe(1)->and(pwire()->models())->toBe(['gpt-a']);
+    Event::assertNotDispatched(RunFellBack::class);
+});
+
+// R3-F7: a resume acts only for the actor its run was bound to.
+it('never resumes for an actor the run was not bound to', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'resumed'))->install();
+    $session = pendingSession();
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    $record = $session->pendingToolRecord();
+    $record['resume']['actor'] = 'worker-2';
+    $session->putPendingToolRecord($record);
+
+    expect($session->completeTool(probe()->capabilities[0], 'written'))->toBe(CompleteOutcome::Ok)
+        ->and(pwire()->models())->toBe(['gpt-a'])
+        ->and(json_encode(pendingRows()))->toContain('written');
 });

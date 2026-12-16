@@ -166,7 +166,7 @@ it('refuses a malformed handle and never starts the tool', function (string $han
     expect(probe()->starts)->toBe(0)->and(pwire()->sent[1]['body'])->toContain('handle is malformed');
 })->with(['empty' => '', 'space' => 'job 1', 'trailing space' => 'job-1 ', 'zero width' => "job\u{200B}1", 'too long' => str_repeat('a', 129)]);
 
-it('drops the call when its start throws, and never echoes the error', function (): void {
+it('drops the call when its start throws, reads it as interrupted, and never echoes the error', function (): void {
     probe()->throwOnStart = true;
     pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'failed'))->install();
     $session = pendingSession();
@@ -174,7 +174,7 @@ it('drops the call when its start throws, and never echoes the error', function 
     $response = $session->send('write');
 
     expect($response->awaitingTool())->toBe([])
-        ->and(pwire()->sent[1]['body'])->toContain(PendingTools::NOT_STARTED)
+        ->and(pwire()->sent[1]['body'])->toContain('Tool call was interrupted, it may have run')
         ->and(pwire()->sent[1]['body'])->not->toContain('phc_')
         ->and($session->pendingToolRecord())->toBeNull()
         ->and($session->run()['status'])->toBe('completed');
