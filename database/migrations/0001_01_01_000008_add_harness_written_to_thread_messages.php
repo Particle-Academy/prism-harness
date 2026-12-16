@@ -6,6 +6,7 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Prism\Harness\Models\ThreadMessage;
 
 /**
  * Which rows the harness runtime wrote itself (G-387 round 16).
@@ -64,6 +65,8 @@ return new class extends Migration
             };
             $rows->update(['harness_written' => true]);
         }
+        // This process reads the schema again (round 18, A5).
+        ThreadMessage::forgetSchema();
     }
 
     public function down(): void
@@ -71,5 +74,6 @@ return new class extends Migration
         Schema::table('harness_thread_messages', function (Blueprint $table): void {
             $table->dropColumn('harness_written');
         });
+        ThreadMessage::forgetSchema();
     }
 };
