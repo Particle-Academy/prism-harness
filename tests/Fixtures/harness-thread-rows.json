@@ -4498,6 +4498,77 @@
         },
         "agrees": false,
         "notes": "G-387 round 18, coordinator ruling on string arguments. A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call."
+      },
+    {
+        "id": "thr-0056",
+        "title": "an empty arguments string is the empty object: a host copy stored as \"\" of an open call stored as {} is dropped, and both are sent as {}",
+        "since": "0.8.0",
+        "place": [
+          {
+            "type": "user",
+            "content": "What time is it?",
+            "additional_content": [],
+            "additional_attributes": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "clock",
+                "arguments": {},
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "clock",
+                "arguments": "",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": []
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c2",
+                "name": "clock",
+                "arguments": "",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [],
+            "harness": true
+          }
+        ],
+        "rows": {
+          "php": "[{\"type\":\"user\",\"content\":\"What time is it?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"clock\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"name\":\"clock\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
+          "ts": null,
+          "py": null
+        },
+        "agrees": false,
+        "notes": "G-387 round 18, coordinator ruling on string arguments, item 3. An empty arguments string counts as {} for the call key and for what is sent. The runtime call c1 (stored as {}, still open) and the host call c1 (stored as \"\") are one key, so the host step is a copy and is no row; the runtime call c2 stored as \"\" is sent with arguments {}."
       }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."
