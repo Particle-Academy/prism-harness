@@ -2,9 +2,11 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
@@ -20,6 +22,8 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Schema\BooleanSchema;
+use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -464,11 +468,11 @@ it('untrusts at migration every row only a text match over the payload trusted (
 
 it('reads the trust column again until it is there: a missing column is never cached (A5)', function (): void {
     ThreadMessage::forgetSchema();
-    Illuminate\Support\Facades\Schema::table('harness_thread_messages', fn (Illuminate\Database\Schema\Blueprint $table) => $table->dropColumn('harness_written'));
+    Schema::table('harness_thread_messages', fn (Blueprint $table) => $table->dropColumn('harness_written'));
     try {
         expect(ThreadMessage::hasTrustColumn(null))->toBeFalse();
         // Migrated while this process runs: no restart needed to see it.
-        Illuminate\Support\Facades\Schema::table('harness_thread_messages', fn (Illuminate\Database\Schema\Blueprint $table) => $table->boolean('harness_written')->default(false));
+        Schema::table('harness_thread_messages', fn (Blueprint $table) => $table->boolean('harness_written')->default(false));
         expect(ThreadMessage::hasTrustColumn(null))->toBeTrue();
     } finally {
         ThreadMessage::forgetSchema();
@@ -489,12 +493,12 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
             $thread = r18Session()->thread();
             $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
                 [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
-            $thread->record([new Prism\Prism\ValueObjects\Messages\ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+            $thread->record([new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
         }
     });
 
     $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
-        : r18Session()->sendStructured('Weather in Paris?', new Prism\Prism\Schema\ObjectSchema('doc', 'A document.', [new Prism\Prism\Schema\BooleanSchema('ok', 'Ok.')], ['ok']));
+        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
     Event::forget(RunFinished::class);
 
     expect($response->awaitingApproval())->toBeFalse()
@@ -507,3 +511,17 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
     r18Session()->send('');
     expect($this->ran)->toBe($approved ? ['Rome'] : []);
 })->with(['send', 'sendStructured'])->with(['approved' => true, 'denied' => false]);
+
+it('reads a copy of an in-flight call from a request body alone (invariant 9 oracle)', function (): void {
+    $call = fn (string $id, array $args): array => ['type' => 'function_call', 'call_id' => $id, 'name' => 't', 'arguments' => json_encode($args)];
+    $output = fn (string $id): array => ['type' => 'function_call_output', 'call_id' => $id, 'output' => 'x'];
+
+    // Asked again after its answer, and two identical calls in one step: calls.
+    expect(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), $output('c1'), $call('c1', ['a' => 1]), $output('c1')]]))->toBe([])
+        ->and(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), $call('c1', ['a' => 1]), $output('c1'), $output('c1')]]))->toBe([])
+        // A copy while the first is still unanswered; a string of the same object is the same call.
+        ->and(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), ['role' => 'user', 'content' => 'x'], $call('c1', ['a' => 1])]]))->toHaveCount(1)
+        ->and(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), ['role' => 'user', 'content' => 'x'], ['type' => 'function_call', 'call_id' => 'c1', 'name' => 't', 'arguments' => '{"a": 1}']]]))->toHaveCount(1)
+        // Another argument value is another call.
+        ->and(SentRequests::inFlightRepeats(['input' => [$call('c1', ['a' => 1]), ['role' => 'user', 'content' => 'x'], $call('c1', ['a' => 2])]]))->toBe([]);
+});

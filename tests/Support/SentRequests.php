@@ -104,41 +104,7 @@ final class SentRequests
         return array_filter($ids, fn (int $count): bool => $count > 1);
     }
 
-    /**
-     * The tool calls one request carries, by call key (id, tool name and
-     * canonical arguments), with how many times each is carried (G-418's
-     * property form: no call is sent twice unless the model issued it twice).
-     *
-     * @param  array<array-key, mixed>  $request  a decoded request body
-     * @return array<string, int>
-     */
-    public static function callKeys(array $request): array
-    {
-        $keys = [];
-        $add = function (mixed $id, mixed $name, mixed $arguments) use (&$keys): void {
-            $key = self::callKey($id, $name, $arguments);
-            $keys[$key] = ($keys[$key] ?? 0) + 1;
-        };
-        foreach (is_array($request['input'] ?? null) ? $request['input'] : [] as $item) {
-            if (($item['type'] ?? null) === 'function_call') {
-                $add($item['call_id'] ?? null, $item['name'] ?? null, $item['arguments'] ?? null);
-            }
-        }
-        foreach (is_array($request['messages'] ?? null) ? $request['messages'] : [] as $message) {
-            foreach (is_array($message['tool_calls'] ?? null) ? $message['tool_calls'] : [] as $call) {
-                $add($call['id'] ?? null, $call['function']['name'] ?? null, $call['function']['arguments'] ?? null);
-            }
-            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
-                if (($block['type'] ?? null) === 'tool_use') {
-                    $add($block['id'] ?? null, $block['name'] ?? null, $block['input'] ?? null);
-                }
-            }
-        }
-
-        return $keys;
-    }
-
-    /** The key {@see self::callKeys()} counts by: id, tool name and canonical arguments (a JSON string decoded). */
+    /** A call's key: id, tool name and canonical arguments (a JSON string decoded). */
     public static function callKey(mixed $id, mixed $name, mixed $arguments): string
     {
         $arguments = is_string($arguments) ? json_decode($arguments, true) : $arguments;
@@ -148,22 +114,58 @@ final class SentRequests
     }
 
     /**
-     * Every call key carried more often in one request recorded from the
-     * `$from`-th on than `$issued` allows (the times the model issued it).
-     * A call under the empty id is skipped: the empty id is no provider id.
+     * The calls of one request sent again while an earlier occurrence of
+     * the same call (non-empty id, tool, canonical arguments) is still in
+     * flight: no answer to it was sent before the repeat (G-418's property
+     * form, round 18). A call may appear again only after an answer to its
+     * earlier occurrence; identical calls of ONE step (one run of calls)
+     * are calls. Read from the output only. OpenAI Responses `input`.
      *
-     * @param  array<string, int>  $issued
+     * @param  array<array-key, mixed>  $request  a decoded request body
      * @return list<string>
      */
-    public static function callsSentTwice(array $issued, int $from = 0): array
+    public static function inFlightRepeats(array $request): array
+    {
+        $out = [];
+        // By call id: the keys of earlier steps' occurrences with no answer yet.
+        $open = [];
+        $run = [];
+        $close = function () use (&$open, &$run): void {
+            foreach ($run as [$id, $key]) {
+                $open[$id][] = $key;
+            }
+            $run = [];
+        };
+        foreach (is_array($request['input'] ?? null) ? array_values($request['input']) : [] as $item) {
+            $type = $item['type'] ?? null;
+            if ($type === 'function_call') {
+                $id = is_scalar($item['call_id'] ?? null) ? (string) $item['call_id'] : '';
+                $key = self::callKey($id, $item['name'] ?? null, $item['arguments'] ?? null);
+                if ($id !== '' && in_array($key, $open[$id] ?? [], true)) {
+                    $out[] = $key;
+                }
+                $run[] = [$id, $key];
+
+                continue;
+            }
+            $close();
+            if ($type === 'function_call_output') {
+                $id = is_scalar($item['call_id'] ?? null) ? (string) $item['call_id'] : '';
+                array_shift($open[$id]);
+            }
+        }
+
+        return $out;
+    }
+
+    /** @return list<string> every in-flight repeat ({@see self::inFlightRepeats()}) of every request recorded from the `$from`-th on */
+    public static function inFlightRepeatsSince(int $from = 0): array
     {
         $out = [];
         foreach (Http::recorded() as $k => [$request]) {
             if ($k >= $from) {
-                foreach (self::callKeys((array) json_decode((string) $request->body(), true)) as $key => $count) {
-                    if (! str_starts_with($key, '[""') && $count > max(1, $issued[$key] ?? 0)) {
-                        $out[] = "request {$k}: {$key} x{$count}";
-                    }
+                foreach (self::inFlightRepeats((array) json_decode((string) $request->body(), true)) as $key) {
+                    $out[] = "request {$k}: {$key}";
                 }
             }
         }

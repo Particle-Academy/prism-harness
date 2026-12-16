@@ -189,7 +189,7 @@ final class CallPairing
             }
             $arguments = $entry[$id === 'id' ? 'arguments' : 'args'] ?? null;
             $out[] = [is_scalar($entry[$id] ?? null) ? (string) $entry[$id] : '', is_string($entry[$name] ?? null) ? $entry[$name] : '',
-                self::digest(is_string($arguments) ? json_decode($arguments, true) : $arguments)];
+                $arguments === null ? null : self::digest(ProviderItems::canonicalArguments($arguments))];
         }
 
         return $out;

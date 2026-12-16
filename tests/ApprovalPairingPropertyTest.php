@@ -1277,35 +1277,12 @@ function ppRunCase(array $c): void
     ppCheck(SentRequests::since(PpRan::$sentFrom, ids: false) === [], '8: every sent request answers every call in its own step',
         ['problems' => SentRequests::since(PpRan::$sentFrom, ids: false), 'requests' => array_map(fn (int $k): string => $k.': '.SentRequests::outline($k), SentRequests::invalid(PpRan::$sentFrom, ids: false))]);
 
-    // Invariant 9 (round 18, G-418): no call (a non-empty id, tool,
-    // arguments) is sent twice in one request unless the model issued it
-    // twice: every time a step the runtime wrote carries it, plus the most
-    // times ONE host step does (identical calls in one step are calls; a
-    // host's copy in another row is not). The empty id is no provider id.
-    $issued = [];
-    $host = [];
-    foreach (ppSession($c)->thread()->storedMessages()->where('type', 'assistant')->get() as $row) {
-        $calls = $row->payload['tool_calls'] ?? [];
-        $own = [];
-        foreach (is_array($calls) ? $calls : [] as $call) {
-            if (is_array($call)) {
-                $key = SentRequests::callKey($call['id'] ?? null, $call['name'] ?? null, $call['arguments'] ?? null);
-                $own[$key] = ($own[$key] ?? 0) + 1;
-            }
-        }
-        foreach ($own as $key => $count) {
-            if ($row->harness_written) {
-                $issued[$key] = ($issued[$key] ?? 0) + $count;
-            } else {
-                $host[$key] = max($host[$key] ?? 0, $count);
-            }
-        }
-    }
-    foreach ($host as $key => $count) {
-        $issued[$key] = ($issued[$key] ?? 0) + $count;
-    }
-    ppCheck(SentRequests::callsSentTwice($issued, PpRan::$sentFrom) === [], '9: no call is sent twice unless the model issued it twice (G-418)',
-        ['twice' => SentRequests::callsSentTwice($issued, PpRan::$sentFrom)]);
+    // Invariant 9 (round 18, G-418, as reworded): a call (a non-empty id,
+    // tool, arguments) may appear again in a request only after an answer to
+    // its earlier occurrence was sent; a copy of an IN-FLIGHT call is never
+    // sent. Read from the output only (never mirroring the copy rule).
+    ppCheck(SentRequests::inFlightRepeatsSince(PpRan::$sentFrom) === [], '9: no copy of an in-flight call is sent (G-418)',
+        ['repeats' => SentRequests::inFlightRepeatsSince(PpRan::$sentFrom)]);
 }
 
 /**

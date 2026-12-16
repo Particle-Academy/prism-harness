@@ -392,7 +392,8 @@ final class ThreadView
             }
         }
 
-        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => $row['payload']], ProviderItems::ofHostRows($out));
+        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => ProviderItems::withDecodedArguments($row['payload'])],
+            ProviderItems::ofHostRows($out));
     }
 
     /**

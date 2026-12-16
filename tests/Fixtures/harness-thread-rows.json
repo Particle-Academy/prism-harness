@@ -3355,7 +3355,7 @@
           }
         ],
         "rows": {
-          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]",
+          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]",
           "ts": null,
           "py": null
         },
@@ -3530,7 +3530,7 @@
           }
         ],
         "rows": {
-          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]",
+          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_p\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":\"call_p\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"rs_p\",\"type\":\"reasoning\",\"summary\":[]},{\"id\":\"fc_p\",\"type\":\"function_call\",\"status\":\"completed\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"call_p\",\"name\":\"weather\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_1\",\"tool_call_id\":\"fc_p\"}]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"fc_p\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Sunny in Paris\",\"tool_call_result_id\":\"call_p\",\"artifacts\":[]}],\"tool_approval_responses\":[{\"approval_id\":\"apr_1\",\"approved\":true,\"reason\":null}]},{\"type\":\"assistant\",\"content\":\"Done.\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"annotations\":[],\"text\":\"Done.\",\"refusal\":null}]}]},\"tool_approval_requests\":[]}]",
           "ts": null,
           "py": null
         },
@@ -4366,6 +4366,138 @@
         },
         "agrees": false,
         "notes": "G-387 round 18, G-418 as narrowed (coordinator, the legitimate host repeat). A host call with an earlier call's id, tool and arguments is a COPY only when the row shows it: the earlier call has no result yet (a replaced denial does not count: it is written because the later step arrived), or the row re-carries an approval id an earlier row asked, or provider content with an item id an earlier row carries. Here the earlier call was answered and the row brings its own request apr_2 and no provider content: the model asked again under an id it reuses (Gemini names a call by its function), so it is a step, parked on apr_2."
+      },
+    {
+        "id": "thr-0054",
+        "title": "arguments stored as JSON strings are those objects: a Rome call is never a copy of a Paris call, and both are sent as objects",
+        "since": "0.8.0",
+        "place": [
+          {
+            "type": "user",
+            "content": "Weather in Paris?",
+            "additional_content": [],
+            "additional_attributes": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": "{\"city\":\"Paris\"}",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": "{\"city\":\"Rome\"}",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": []
+          },
+          {
+            "type": "tool_result",
+            "tool_results": [
+              {
+                "tool_call_id": "c1",
+                "tool_name": "weather",
+                "args": {
+                  "city": "Rome"
+                },
+                "result": "Rainy in Rome",
+                "tool_call_result_id": null,
+                "artifacts": []
+              }
+            ],
+            "tool_approval_responses": []
+          }
+        ],
+        "rows": {
+          "php": "[{\"type\":\"user\",\"content\":\"Weather in Paris?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Paris\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":{\"city\":\"Rome\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{\"city\":\"Rome\"},\"result\":\"Rainy in Rome\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]}]",
+          "ts": null,
+          "py": null
+        },
+        "agrees": false,
+        "notes": "G-387 round 18, coordinator ruling on string arguments. A stored arguments string that decodes to a JSON object or list IS that value, for the call key (G-418 copies, the exact-args pass) and for what is sent. Here the runtime call (Paris, still open) and the host call (Rome, same id) are two calls: the host step is kept and replaces the open runtime call. Before: both keyed as {} and the Rome call was dropped as a copy."
+      },
+    {
+        "id": "thr-0055",
+        "title": "arguments that are not JSON are keyed by their raw value: an identical raw copy is dropped, a different raw value is another call",
+        "since": "0.8.0",
+        "place": [
+          {
+            "type": "user",
+            "content": "Weather?",
+            "additional_content": [],
+            "additional_attributes": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": "not json",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": [],
+            "harness": true
+          },
+          {
+            "type": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": "not json",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              },
+              {
+                "id": "c1",
+                "name": "weather",
+                "arguments": "other raw",
+                "result_id": null,
+                "reasoning_id": null,
+                "reasoning_summary": null
+              }
+            ],
+            "additional_content": {},
+            "tool_approval_requests": []
+          }
+        ],
+        "rows": {
+          "php": "[{\"type\":\"user\",\"content\":\"Weather?\",\"additional_content\":[],\"additional_attributes\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]},{\"type\":\"tool_result\",\"tool_results\":[{\"tool_call_id\":\"c1\",\"tool_name\":\"weather\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[]},{\"type\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"weather\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[]}]",
+          "ts": null,
+          "py": null
+        },
+        "agrees": false,
+        "notes": "G-387 round 18, coordinator ruling on string arguments. A string that does not decode, or any other scalar, is keyed as {\"$raw\": value}, never {}: the host's first call (the same raw value, the runtime call still open) is a copy and is dropped; its second (another raw value) is a call."
       }
   ],
   "divergence_note": "thr-0001..thr-0013 agree across PHP, TypeScript and Python. thr-0016 and thr-0017 (0.5.0) pin the replay fold for same-id calls and for a step whose result rows are not consecutive; the ports agree once they fold by id, tool name and arguments, once per segment. thr-0015 (0.4.0) pins how the ended mark is READ on a step whose call ids repeat; it agrees once each port reads every result row of the step, not only the first that carries the call id. thr-0014 (0.3.0) pins the ended mark, which the three languages wrote in three different shapes before it; it agrees once each port records the PHP reference's row. Seven did not on the first run: the reference stored an empty provider state as an empty list, [], where the ports store an empty map, {}, and the reference moved. Agreement here means a run stored by one language has the same rows, and replays as the same messages, in the others. It does not mean the decisions in those rows were authorised. User rows are out of scope here by decision; a draft of thr-0013 that carried them found PHP writing additional_content and additional_attributes as empty LISTS where both ports write neither key, recorded under G-58 rather than pinned in a suite that says it does not cover them."
