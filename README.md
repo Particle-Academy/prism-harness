@@ -795,8 +795,9 @@ unless the mode lists it:
   per tenant, or one tenant's exhausted window skips the binding for all of them.
 - **Sticky.** Once a run has fallen back, its later steps stay on that binding. A later turn on
   any binding, with or without a fallback list, never receives another binding's own content.
-- **Tools the harness cannot count.** A tool it cannot wrap (a `Tool` subclass with its own
-  state) or a concurrent tool may run without the harness seeing it. While one is offered, no
+- **Tools the harness cannot count.** A tool it cannot wrap may run without the harness seeing
+  it: a `Tool` subclass with its own state, or one that overrides any of `Tool`'s methods other
+  than `handle()`; an MCP tool; and a concurrent tool, which runs in a child process. While one is offered, no
   failure of the step falls back, a rate limit or overload included: the tool may have raised
   it itself. This lifts once core 0.157's `beforeToolDispatch` hook counts every dispatch.
 - `fallback_backoff_ms` is capped at 5000, because the wait holds the session lock.

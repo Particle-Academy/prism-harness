@@ -11,12 +11,14 @@ use Prism\Harness\Context\MemoryHooks;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\HeldToolsCancelled;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
+use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunResumed;
@@ -2875,6 +2877,37 @@ final readonly class AgentRuntime
             if (self::allSettled($record)) {
                 $this->settleHeld($session, $record);
             }
+        }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
+    }
+
+    /**
+     * Cancel the held tools of a run that ENDED while its step was held
+     * (G-391.6 review round 4). Decided under the session lock, then the
+     * cancel lock: a completion or a new turn that came first wins, and
+     * nothing is written. Otherwise the calls are settled as cancelled in the
+     * same lock, so RunCancelRequested(ended_holding) is always closed by
+     * HeldToolsCancelled.
+     *
+     * @internal Called by {@see Session::cancel()}.
+     */
+    public function cancelHeldTools(Session $session, string $runId): CancelOutcome
+    {
+        return $session->fencedLock(function (Session $session) use ($runId): CancelOutcome {
+            $tags = $session->cancelEndedHolding($runId);
+            if ($tags === null) {
+                return CancelOutcome::NotRunning;
+            }
+            event(new RunCancelRequested($session->key(), $runId, $tags['parent_run_id'], $tags['root_run_id'],
+                $session->agent(), $tags['turn_id'], 'ended_holding'));
+            $record = $session->pendingToolRecord();
+            if ($record !== null && ($record['run_id'] ?? null) === $runId) {
+                [$record] = $this->dueCalls($session, $record);
+                if (self::allSettled($record)) {
+                    $this->settleHeld($session, $record);
+                }
+            }
+
+            return CancelOutcome::Ok;
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
 

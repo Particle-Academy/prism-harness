@@ -110,7 +110,9 @@ final class PendingTools
     /**
      * A tool of run `$runId` returned `$pending`: record it, start it, and
      * give core the mark that stands in for its result until it completes.
-     * Anything else is refused with a fixed text, and nothing starts.
+     * Anything else is refused with a fixed text, and nothing starts; each
+     * refusal is recorded as one ({@see ToolRefusals}), so the step stream
+     * labels it refused.
      *
      * @internal Called by {@see CancelGuardedTool}.
      */
@@ -118,15 +120,15 @@ final class PendingTools
     {
         $session = $runId === null ? null : ($this->sessions[$runId] ?? null);
         if ($runId === null || $session === null || ! RunHooks::generatingRun($runId)) {
-            return self::NOT_HERE;
+            return ToolRefusals::record($runId, $toolName, self::NOT_HERE);
         }
         $deadline = $pending->deadlineSeconds;
         if (! is_int($deadline) || $deadline < self::MIN_DEADLINE || $deadline > self::MAX_DEADLINE) {
-            return self::BAD_DEADLINE;
+            return ToolRefusals::record($runId, $toolName, self::BAD_DEADLINE);
         }
         $handle = $pending->handle;
         if ($handle !== null && (! is_string($handle) || preg_match(self::HANDLE, $handle) !== 1)) {
-            return self::BAD_HANDLE;
+            return ToolRefusals::record($runId, $toolName, self::BAD_HANDLE);
         }
         $nonce = bin2hex(random_bytes(16));
         $capability = 'phc_'.bin2hex(random_bytes(32));
@@ -143,11 +145,11 @@ final class PendingTools
         // A cancel that landed while the tool decided to go pending (review
         // round 3): nothing is recorded and nothing starts.
         if ($session->cancelRequestedFor($runId)) {
-            return CancelGuardedTool::REFUSAL;
+            return ToolRefusals::record($runId, $toolName, CancelGuardedTool::REFUSAL);
         }
         $record = $session->pendingToolRecord() ?? ['run_id' => $runId, 'held' => [], 'journal' => [], 'tool_names' => [], 'calls' => []];
         if (($record['run_id'] ?? null) !== $runId) {
-            return self::NOT_HERE;
+            return ToolRefusals::record($runId, $toolName, self::NOT_HERE);
         }
         $record['calls'][] = $entry;
         // DURABLE BEFORE THE JOB STARTS.
@@ -157,7 +159,7 @@ final class PendingTools
             if ($session->cancelRequestedFor($runId)) {
                 $this->forgetEntry($session, $nonce);
 
-                return CancelGuardedTool::REFUSAL;
+                return ToolRefusals::record($runId, $toolName, CancelGuardedTool::REFUSAL);
             }
             ($pending->start)($capability);
         } catch (Throwable) {
