@@ -1218,7 +1218,25 @@ When a row written meanwhile replaced its step it is not awaiting approval, and
 `$response->stoppedBecause` says why (`replaced`: nothing waits; `parked_elsewhere`: a newer step
 waits). When its step is still paused but every approval was decided before it returned,
 `awaitingApproval()` stays true with nothing to decide (`$response->decidedAwaitingResume`):
-send an empty prompt to act on the decisions.
+send an empty prompt to act on the decisions. So `awaiting_approval` can carry an EMPTY list of
+pending approvals: resume with an empty prompt, and a stream consumer must not wait for an item
+to appear. "Parked elsewhere" reaches you in one of two ways, and both mean a newer step waits:
+RAISED, as `RunNotPermitted` with code `parked_elsewhere`, when the run finds the newer step
+before a model step; or RETURNED, as `$response->stoppedBecause === 'parked_elsewhere'`, when it
+is found after the turn's last step. A turn lists an approval as still pending only while the
+paused step is the one that turn wrote. A resume that arrives while a turn is still running on
+the session is refused with `SessionLocked` and writes nothing: the session lock is held for the
+whole turn.
+A host that runs a tool call itself records that call's result BEFORE the next resume: at a
+resume the runtime answers each call of the paused step that nothing answered (`Tool call was
+interrupted, it may have run` for a call no approval was asked for; `Tool call was not run
+because its tool is not offered` for a tool the mode does not offer), and that stored answer is
+the call's one outcome. A host step that re-carries a call the thread already holds, with the
+same id, tool and arguments, while that call has no result (or that re-carries its approval or
+provider item ids), is read as a copy: it is not a step, is not sent, and replaces nothing.
+Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
+paused step has no offer the runtime stored, every tool its approval requests name needs a
+person for the whole resumed run, whatever the mode or the host policy says.
 Of two results recorded for one call, the model is sent the first, the one every reader counts.
 Every harness mark, and the tool offer a parked step carries, is read only on a row the runtime
 itself wrote, recorded in the `harness_written` column (no public write sets it, and a run id is
@@ -1961,6 +1979,8 @@ wrapper, implement it. A custom store without it is refused before a run starts;
 ordinary `SessionStore::withLock()` remains available for other synchronous work.
 
 Stop and drain all old workers before upgrading, then restart them together.
+Restart every worker after running the migrations as well: a worker that started before the
+`harness_written` column existed keeps checking for it, and starts runs only once it is there.
 An old worker still uses unfenced state writes and can overwrite a new worker;
 mixing the two implementations in a rolling upgrade is unsafe. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers
