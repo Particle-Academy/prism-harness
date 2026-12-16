@@ -230,6 +230,13 @@ it('sends a fallback binding no other model\'s own content, and stores the origi
         ->and($bodies[2])->not->toContain('rs_OWN_gpt-a')
         ->and($bodies[2])->toContain('function_call_output')
         ->and($bodies[2])->toContain('ticked');
+    // The hop keeps the pairing: the call and its output name one call_id.
+    $hop = json_decode($bodies[2], true)['input'];
+    $call = array_values(array_filter($hop, fn (array $item): bool => ($item['type'] ?? null) === 'function_call'));
+    $output = array_values(array_filter($hop, fn (array $item): bool => ($item['type'] ?? null) === 'function_call_output'));
+    expect($call)->toHaveCount(1)->and($output)->toHaveCount(1)
+        ->and($call[0]['call_id'])->toBe('call_1')
+        ->and($output[0]['call_id'])->toBe('call_1');
     // The stored step is the original, its own content intact.
     $stored = json_encode(Thread::query()->firstOrFail()->storedMessages()->where('type', 'assistant')->get()->pluck('payload'));
     expect($stored)->toContain('ENC-OWN-gpt-a');
