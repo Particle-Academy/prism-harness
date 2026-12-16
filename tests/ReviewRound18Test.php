@@ -459,3 +459,16 @@ it('untrusts at migration every row only a text match over the payload trusted (
     // A row the text match never matched (the runtime's) is left as it was.
     expect(array_keys(array_intersect($ids, $trusted)))->toBe(['runtime user row', 'replaced', 'started']);
 });
+
+it('reads the trust column again until it is there: a missing column is never cached (A5)', function (): void {
+    ThreadMessage::forgetSchema();
+    Illuminate\Support\Facades\Schema::table('harness_thread_messages', fn (Illuminate\Database\Schema\Blueprint $table) => $table->dropColumn('harness_written'));
+    try {
+        expect(ThreadMessage::hasTrustColumn(null))->toBeFalse();
+        // Migrated while this process runs: no restart needed to see it.
+        Illuminate\Support\Facades\Schema::table('harness_thread_messages', fn (Illuminate\Database\Schema\Blueprint $table) => $table->boolean('harness_written')->default(false));
+        expect(ThreadMessage::hasTrustColumn(null))->toBeTrue();
+    } finally {
+        ThreadMessage::forgetSchema();
+    }
+});
