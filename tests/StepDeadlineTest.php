@@ -19,6 +19,8 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Support\StepDeadline;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismInvalidStreamDeadlineException;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Facades\Prism;
@@ -27,6 +29,7 @@ use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\StreamDeadline;
+use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
 require_once __DIR__.'/Support/CallBudgetFixtures.php';
@@ -857,3 +860,87 @@ it('refuses a zero or out-of-range deadline handed straight to a step, so core\'
     'negative' => [-1.0],
     'infinite' => [INF],
 ]);
+
+// -- G-430 review round 4: a tool's own failure is never the step's deadline ---
+
+/** @return array{0: ?Throwable, 1: ?array<string, mixed>} */
+function runWithFailingTool(bool $stream, ?int $maxSeconds, int $deadline, Closure $toolFailure): array
+{
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $tools = app(ToolRegistry::class);
+    $tool = (new Tool)->as('fetch_page')->for('Fetches a page')->withStringParameter('url', 'u')
+        ->using(function (string $url) use (&$now, $toolFailure): string {
+            // The TOOL's own call fails, after the step deadline has passed.
+            $now = 1000.0;
+
+            return $toolFailure();
+        })->withoutErrorHandling();
+    in_array('fetch_page', $tools->names(), true) ? $tools->replace($tool, 'legacy') : $tools->register($tool);
+    config()->set('prism-harness.agent.modes.chat.tools', ['fetch_page']);
+    if ($stream) {
+        $events = [
+            ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
+            ['content_block_start', ['type' => 'content_block_start', 'index' => 0, 'content_block' => ['type' => 'tool_use', 'id' => 'tu_1', 'name' => 'fetch_page', 'input' => new stdClass]]],
+            ['content_block_delta', ['type' => 'content_block_delta', 'index' => 0, 'delta' => ['type' => 'input_json_delta', 'partial_json' => '{"url":"https://x.test"}']]],
+            ['content_block_stop', ['type' => 'content_block_stop', 'index' => 0]],
+            ['message_delta', ['type' => 'message_delta', 'delta' => ['stop_reason' => 'tool_use'], 'usage' => ['output_tokens' => 2]]],
+            ['message_stop', ['type' => 'message_stop']],
+        ];
+        $sse = implode('', array_map(fn (array $e): string => 'event: '.$e[0]."\ndata: ".json_encode($e[1])."\n\n", $events));
+        Http::fake(['*' => Http::response($sse, 200, ['Content-Type' => 'text/event-stream'])]);
+    } else {
+        Http::fake(['*' => Http::response((string) json_encode(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
+            'content' => [['type' => 'tool_use', 'id' => 'tu_1', 'name' => 'fetch_page', 'input' => ['url' => 'https://x.test']]],
+            'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]), 200)]);
+    }
+    $session = deadlineSession()->withStepDeadline($deadline);
+    $context = $maxSeconds === null ? null : RunContext::root('tool-'.($stream ? 's' : 'n').$maxSeconds.'-'.$deadline, new RunBudget(10, maxSeconds: $maxSeconds));
+    $caught = null;
+    try {
+        if ($stream) {
+            foreach ($session->stream('go', context: $context) as $event) {
+            }
+        } else {
+            $session->send('go', context: $context);
+        }
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    return [$caught, $session->run()];
+}
+
+it('never relabels a real tool\'s own transport failure as the step\'s deadline', function (bool $stream, ?int $maxSeconds, int $deadline, Closure $toolFailure, ?string $class): void {
+    [$caught, $run] = runWithFailingTool($stream, $maxSeconds, $deadline, $toolFailure);
+
+    // A raw transport failure escapes the tool and fails the run as itself;
+    // core answers a Prism exception from a tool as the tool's result. Either
+    // way, never as the step's deadline or the run's time.
+    if ($class === null) {
+        expect($caught)->toBeNull();
+    } else {
+        expect($caught)->toBeInstanceOf($class)
+            ->and($run['status'] ?? null)->toBe('failed');
+    }
+    expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
+        ->and($run['failure'] ?? null)->not->toBe('budget')
+        ->and($run ?? [])->not->toHaveKey('deadline_failure');
+})->with(function (): array {
+    $timeout = fn () => throw new ConnectionException('cURL error 28: Operation timed out after 5000 milliseconds');
+    $wrapped = fn () => throw new PrismException('nested call failed', previous: new ConnectionException('cURL error 28: Operation timed out'));
+    $coreDeadline = fn () => throw new PrismStreamDeadlineExceededException(120.0, 1000.0);
+    $cases = [];
+    foreach (['send' => false, 'stream' => true] as $shape => $stream) {
+        foreach (['step-bound' => [null, 120], 'run-bound' => [60, 840]] as $bound => [$max, $d]) {
+            $cases["$shape, $bound, raw timeout"] = [$stream, $max, $d, $timeout, ConnectionException::class];
+            $cases["$shape, $bound, wrapped timeout"] = [$stream, $max, $d, $wrapped, null];
+        }
+        $cases["$shape, step-bound, a nested call's core deadline equal to D"] = [$stream, null, 120, $coreDeadline, null];
+    }
+
+    return $cases;
+});

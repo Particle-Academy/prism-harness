@@ -12,6 +12,7 @@ use Prism\Harness\Exceptions\StepDeadlineExceeded;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunLedger;
+use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
@@ -137,7 +138,7 @@ final class StepDeadline
             // Only the transport's own chain is read: a tool's exception (core
             // runs ungated tools inside the step, and one may rethrow) is never
             // examined, so a deadline from the tool's own calls is not this step's.
-            if (! self::transport($cause)) {
+            if (! self::transport($cause) || self::thrownByTool($cause)) {
                 return null;
             }
             // Only a failure that SAYS it was THIS step's deadline, once it has
@@ -158,6 +159,38 @@ final class StepDeadline
         }
 
         return null;
+    }
+
+    /**
+     * Core's frames that run a tool inside a step (its CallsTools trait), and
+     * the harness's own tool guard. An exception built under any of them came
+     * from a tool, whatever its class: a tool built withoutErrorHandling()
+     * that makes its own HTTP or Prism call throws exactly the classes the
+     * model request does.
+     */
+    private const TOOL_FRAMES = [
+        'invokeToolCall', 'executeToolCall', 'executeConcurrentToolCall', 'executeToolsWithConcurrency',
+        'callTools', 'callToolsWithPending', 'callToolsAndYieldEvents', 'callToolsAndYieldEventsWithPending',
+    ];
+
+    /**
+     * Whether an exception was built while a tool ran: decided by where it was
+     * thrown (its trace, captured when it was built), never by its class.
+     */
+    private static function thrownByTool(Throwable $cause): bool
+    {
+        foreach ($cause->getTrace() as $frame) {
+            $class = $frame['class'] ?? '';
+            if ($class === CancelGuardedTool::class) {
+                return true;
+            }
+            if (in_array($frame['function'], self::TOOL_FRAMES, true)
+                && (str_starts_with($class, 'Prism\\Prism\\') || str_contains(str_replace('\\', '/', $frame['file'] ?? ''), '/particle-academy/prism/'))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Whether an exception is core's or the HTTP client's own: the only chain the deadline is read from. */
