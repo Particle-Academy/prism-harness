@@ -606,6 +606,90 @@ rather than running without the option you believe is on.
 Extended thinking survives a stored thread: the signature Anthropic needs on a later tool-use
 turn is recorded with the assistant message and replayed with it.
 
+## Prompt caching
+
+Each mode has a cache policy. You state what may be cached; the harness places the markers.
+
+```php
+'modes' => [
+    'support' => [
+        'cache' => [
+            'system' => '5m',        // off | 5m | 1h: tools, mode prompt, skills, Stable context
+            'conversation' => 'on',  // off | on: a moving mark on the newest message of each step
+            'key' => 'auto',         // off | auto: a prompt-cache key for providers that take one
+        ],
+        'sensitive' => false,                // true: conversation caching defaults to off
+        'context_position' => 'conversation', // or 'system_prompt' for the pre-0.27 layout
+    ],
+],
+```
+
+The default is `5m` / `on` / `auto`. A mode marked `sensitive` defaults `conversation` to `off`. A
+malformed `cache`, `context_position` or `sensitive` value is refused when the mode is resolved.
+
+A request is laid out as follows:
+
+1. The tools, in the mode's order.
+2. System block #1: the mode prompt, its skills and any Stable context.
+3. The conversation history.
+4. The newest user message.
+5. The Volatile context, as a system message.
+
+**Context moves out of the system prompt.** By default a `ContextProvider` is Volatile. Its text
+goes after the conversation, so a memory that changes every turn no longer forces the whole
+history to be processed again:
+
+- **OpenAI and Mistral:** a system message after the newest user message.
+- **Anthropic:** a separate system block after the cached one. Anthropic cannot take a system
+  message inside the conversation yet.
+
+Context is never sent as user text, and it is never recorded in the thread.
+
+To put the context back in one system prompt, as before 0.27, set
+`'context_position' => 'system_prompt'`. That prompt is not marked for caching, because it changes.
+
+**Stable context.** A provider whose text is the same on every turn and for every participant
+implements `DeclaresStability`. Its text joins the cached block:
+
+```php
+final class Handbook implements ContextProvider, DeclaresStability
+{
+    public function context(Session $session, string $prompt): string { /* shared text */ }
+    public function stability(): CacheStability { return CacheStability::Stable; }
+}
+```
+
+Never declare per-user text Stable. It would make the cached prefix per-user.
+
+**Anthropic markers.** The harness writes two `cache_control` marks: one on system block #1, and
+Anthropic's automatic mark for the conversation.
+
+- Your own marks are counted first. These include tool `cacheType`, message `cacheType`,
+  `tool_result_cache_type`, `withCacheHint` and a top-level `cache_control`.
+- When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
+  the conversation mark first, then the system mark.
+- A one-hour system mark is never placed after a five-minute mark.
+- Anything the harness leaves out is reported in a `CacheMarksDropped` event. A request is never
+  sent with a mark layout Anthropic would refuse.
+
+**OpenAI and Mistral keys.** These providers cache automatically. The harness derives a
+`prompt_cache_key` from the provider, the model, the tool names and the mode prompt only. It
+never uses a session, a participant, a tenant or Stable context. The key is not sent yet: Prism
+core does not carry it.
+
+**Narrowing per run.** A session can ask for less caching than its mode, never more:
+
+```php
+PrismHarness::for($user)->cache(new CachePolicy('off', 'off', 'off'))->session('support');
+$session->usingCache(new CachePolicy(system: '5m', conversation: 'off'));
+```
+
+A wider policy is refused with `cache_policy_widened` when the run starts.
+
+**Cost caps.** A capped run that writes a one-hour cache needs a `cacheWrite1hPerMTok` price on
+the model, and on every tier. Without it the run is refused with `budget_unpriced`, because the
+five-minute rate would under-reserve it.
+
 ## Provider and model per mode, subagent and agent
 
 Several agents can share one app, each on its own provider and model. A mode and a subagent

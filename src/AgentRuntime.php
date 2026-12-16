@@ -7,10 +7,14 @@ namespace Prism\Harness;
 use Closure;
 use Generator;
 use Illuminate\Container\Container;
+use Prism\Harness\Context\CacheBreakpoints;
+use Prism\Harness\Context\ContextMessages;
 use Prism\Harness\Context\MemoryHooks;
+use Prism\Harness\Context\PromptLayout;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Events\CacheMarksDropped;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\RunCancelled;
@@ -74,11 +78,14 @@ use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Streaming\Events\StreamEvent;
+use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Structured\Step as StructuredStep;
+use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -824,15 +831,12 @@ final readonly class AgentRuntime
                 $generation->withProviderOptions($mode->providerOptions);
             }
 
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
-            }
-
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, [...$history, ...$turn],
+                count($turn) === 1 && $turn[0] instanceof UserMessage, $runId);
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
             }
@@ -1097,15 +1101,12 @@ final readonly class AgentRuntime
                 $generation->withProviderOptions($mode->providerOptions);
             }
 
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
-            }
-
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools,
+                $userMessage instanceof UserMessage ? [...$history, $userMessage] : $history, $userMessage instanceof UserMessage, $runId);
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
             }
@@ -1539,21 +1540,19 @@ final readonly class AgentRuntime
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
+            $sent = $prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))];
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, $sent, count($sent) !== count($history), $runId);
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
@@ -1677,21 +1676,19 @@ final readonly class AgentRuntime
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
+            $sent = $prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))];
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, $sent, count($sent) !== count($history), $runId);
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
@@ -1863,6 +1860,92 @@ final readonly class AgentRuntime
             $tagger->observe($event);
             yield $key => $event;
         }
+    }
+
+    /**
+     * Lay the request out for the provider's prompt cache (G-391.2): system
+     * block #1 (mode prompt, skills, Stable context) carrying B1, the
+     * Volatile context after the newest user message or as a separate system
+     * block, and B2 as Anthropic's automatic mark. See {@see PromptLayout}.
+     *
+     * Call it with the tools and messages already on the generation: the
+     * host's own marks are counted from the request first, and the harness's
+     * are the ones left out when there is no room.
+     *
+     * DEGRADES TO NO HINT. Marks are written only where this core can carry
+     * them (Anthropic); OpenAI and Mistral get no key until core sends one.
+     * A request is never sent with more marks than the provider takes: the
+     * projected body is counted, and the harness's own marks go first.
+     *
+     * @param  list<Tool>  $tools
+     * @param  list<Message>  $messages  the request's messages, as set
+     */
+    private function layOut(TextPending|StructuredPending $generation, Session $session, AgentMode $mode, string $provider, string $model, string $prompt, array $tools, array $messages, bool $newUserTurn, string $runId): PromptLayout
+    {
+        $layout = PromptLayout::build(
+            $provider,
+            $model,
+            $this->skills->augmentPrompt($mode->systemPrompt, $mode->skills),
+            app(MemoryHooks::class)->contexts($session, $prompt),
+            $mode->cachePolicy()->narrowedBy($session->cachePolicy()),
+            $this->toolNames($tools),
+            CacheBreakpoints::hostMarks($generation->toRequest()),
+            $mode->contextPosition,
+            $newUserTurn,
+        );
+        $this->applyLayout($generation, $mode, $layout, $messages);
+
+        // The bytes that will be sent, counted: a mark from a source the
+        // request objects do not show still counts against the four.
+        if ($layout->systemMark() !== null || $layout->conversationMark) {
+            foreach (['conversation', 'system'] as $mark) {
+                if (! $this->overMarked($generation)) {
+                    break;
+                }
+                if (($mark === 'conversation' && $layout->conversationMark) || ($mark === 'system' && $layout->systemMark() !== null)) {
+                    $layout = $layout->dropping($mark, 'verified_budget');
+                    $this->applyLayout($generation, $mode, $layout, $messages);
+                }
+            }
+        }
+
+        if ($layout->dropped !== []) {
+            event(new CacheMarksDropped($session->key(), $runId, $provider, $model, $layout->dropped, $session->agent()));
+        }
+
+        return $layout;
+    }
+
+    /** @param list<Message> $messages */
+    private function applyLayout(TextPending|StructuredPending $generation, AgentMode $mode, PromptLayout $layout, array $messages): void
+    {
+        $generation->withSystemPrompts(array_map(static function (array $block): SystemMessage {
+            $message = new SystemMessage($block['text']);
+            if ($block['cacheTtl'] !== null) {
+                // Anthropic's default TTL is five minutes; only 1h is spelled.
+                $message->withProviderOptions($block['cacheTtl'] === '1h'
+                    ? ['cacheType' => 'ephemeral', 'cacheTtl' => '1h'] : ['cacheType' => 'ephemeral']);
+            }
+
+            return $message;
+        }, $layout->systemBlocks));
+        $generation->withProviderOptions($layout->conversationMark
+            ? [...$mode->providerOptions, 'cache_control' => ['type' => 'ephemeral']]
+            : $mode->providerOptions);
+        if ($layout->contextMessages !== []) {
+            $generation->withMessages([...$messages, ...array_map(ContextMessages::of(...), $layout->contextMessages)]);
+        }
+    }
+
+    private function overMarked(TextPending|StructuredPending $generation): bool
+    {
+        try {
+            $payload = $generation->provider()->projectPayload($generation->toRequest(), $generation instanceof StructuredPending ? 'structured' : 'text');
+        } catch (Throwable) {
+            return false;
+        }
+
+        return $payload !== null && CacheBreakpoints::countIn($payload) > CacheBreakpoints::LIMIT;
     }
 
     /**
@@ -2418,8 +2501,10 @@ final readonly class AgentRuntime
      */
     private function recordTurn(Session $session, iterable $messages, string $runId, array $tools): void
     {
-        // Materialised once: the thread and the observers both read it.
-        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // Materialised once: the thread and the observers both read it. The
+        // run's volatile context was sent, never said: it is not recorded
+        // (G-391.2), or the next turn would replay this turn's memory.
+        $messages = ContextMessages::without($messages);
         // A NESTED PARK (G-387 round 17, item 3): a tool this run ran (an
         // ungated one inside the model step, or an approved one) parked a
         // newer step on the session, or the host did, after the run read it.

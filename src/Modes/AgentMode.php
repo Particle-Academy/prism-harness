@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Modes;
 
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Subagents\Subagent;
 
 final readonly class AgentMode
@@ -32,7 +33,19 @@ final readonly class AgentMode
         public array $agents = [],
         /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
         public bool $plans = false,
+        /** What runs in this mode may cache at the provider (G-391.2). Null is the default policy. */
+        public ?CachePolicy $cache = null,
+        /** Where Volatile context goes: `conversation` (after the history) or `system_prompt` (the pre-0.27 position). */
+        public string $contextPosition = 'conversation',
+        /** A sensitive mode defaults conversation caching to off (G-391.2). */
+        public bool $sensitive = false,
     ) {}
+
+    /** The mode's cache policy: as declared, or the default for its sensitivity. */
+    public function cachePolicy(): CachePolicy
+    {
+        return $this->cache ?? CachePolicy::defaults($this->sensitive);
+    }
 
     /**
      * Whether a named tool needs a human before it runs in this mode.

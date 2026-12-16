@@ -6,6 +6,7 @@ namespace Prism\Harness\Modes;
 
 use InvalidArgumentException;
 use Prism\Harness\Console\HarnessDoctorCommand;
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\Subagent;
@@ -171,7 +172,35 @@ final class ModeRegistry
             self::bindingValue($mode, 'model', sprintf('Harness mode [%s] declares a malformed provider/model: expected a nonempty string or null.', $name)),
             $agents,
             $plans,
+            ...$this->cacheFor($name, $mode),
         );
+    }
+
+    /**
+     * G-391.2: `cache` (system off|5m|1h, conversation off|on, key off|auto),
+     * `context_position` (conversation|system_prompt) and `sensitive`.
+     * Refused when malformed, never ignored: a typo must not leave a
+     * sensitive mode's conversation cached.
+     *
+     * @param  array<string, mixed>  $mode
+     * @return array{cache: CachePolicy, contextPosition: string, sensitive: bool}
+     */
+    private function cacheFor(string $name, array $mode): array
+    {
+        $sensitive = $mode['sensitive'] ?? false;
+        $position = $mode['context_position'] ?? 'conversation';
+        $declared = $mode['cache'] ?? [];
+        if (! is_bool($sensitive) || ! in_array($position, ['conversation', 'system_prompt'], true)
+            || ! is_array($declared) || ($declared !== [] && array_is_list($declared))) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed cache, context_position or sensitive setting.', $name));
+        }
+        try {
+            $cache = CachePolicy::fromArray($declared, $sensitive);
+        } catch (InvalidArgumentException) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed cache, context_position or sensitive setting.', $name));
+        }
+
+        return ['cache' => $cache, 'contextPosition' => $position, 'sensitive' => $sensitive];
     }
 
     /**

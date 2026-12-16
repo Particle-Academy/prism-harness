@@ -9,6 +9,7 @@ use Generator;
 use Illuminate\Database\Eloquent\Model;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
@@ -659,6 +660,30 @@ class Session
     public function usingMaxSteps(int $steps): self
     {
         return $this->write('max_steps', max(1, $steps));
+    }
+
+    /**
+     * The cache policy this session's runs ask for (G-391.2), or null for the
+     * mode's. A run may NARROW its mode's policy and never widen it: a wider
+     * request is refused with `cache_policy_widened` when the run starts.
+     */
+    public function cachePolicy(): ?CachePolicy
+    {
+        $cache = $this->state()['cache'] ?? null;
+        if (! is_array($cache)) {
+            return null;
+        }
+        try {
+            return CachePolicy::fromArray($cache);
+        } catch (\InvalidArgumentException) {
+            // A stored policy that no longer reads is the narrowest one, never the default.
+            return CachePolicy::off();
+        }
+    }
+
+    public function usingCache(?CachePolicy $policy): self
+    {
+        return $this->write('cache', $policy?->toArray());
     }
 
     /** @return array<string, mixed>|null */
