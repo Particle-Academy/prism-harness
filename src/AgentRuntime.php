@@ -831,7 +831,8 @@ final readonly class AgentRuntime
 
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             if ($tools !== []) {
-                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
+                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1)
+                    ->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
@@ -1104,7 +1105,8 @@ final readonly class AgentRuntime
 
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             if ($tools !== []) {
-                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
+                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1)
+                    ->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
@@ -1552,7 +1554,7 @@ final readonly class AgentRuntime
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($tools)->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
@@ -1690,7 +1692,7 @@ final readonly class AgentRuntime
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($tools)->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
@@ -2316,10 +2318,8 @@ final readonly class AgentRuntime
     {
         $ledger = $run->ledger;
 
-        // A tool core runs in a child process is journaled by the parent
-        // instead (Info 5a): the child holds none of the runtime's hooks.
-        return array_map(static fn (Tool $tool): Tool => CancelGuardedTool::journaled(CancelGuardedTool::guard($tool,
-            static fn (): bool => $ledger->cancelRequested(), $runId), $runId), $tools);
+        return array_map(static fn (Tool $tool): Tool => CancelGuardedTool::guard($tool,
+            static fn (): bool => $ledger->cancelRequested(), $runId), $tools);
     }
 
     /**

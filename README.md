@@ -1234,12 +1234,12 @@ answers one call of its step and is sent with that call's ids; a second result f
 that answers no call of its step, stays stored but is not sent. Before core runs an
 ungated call inside a model step the harness records a write-ahead journal row for it, removed
 by the write that stores its result: if that write never happens, the call reads, and is
-replayed, as interrupted, under ids every provider accepts. A tool marked `concurrent()` runs in a
-child process (core's `Concurrency::run`), which holds none of the runtime's hooks, so its journal
-row is written by the parent, when core asks whether the call needs approval, before anything in
-the step is dispatched. If that write fails, the step stops before any of its calls runs. A
-concurrent tool the harness cannot copy (a Laravel MCP tool, or a `Tool` subclass that overrides
-anything but `handle()` or declares properties of its own) is not journaled this way. A run takes no further model step,
+replayed, as interrupted, under ids every provider accepts. The journal row is written
+through core's pre-dispatch hook (core 0.157 or later), in the parent process, immediately before
+core dispatches the call: every tool shape is covered, a tool marked `concurrent()` that core runs
+in a child process, a Laravel MCP tool and any `Tool` subclass included. If that write fails, the
+call is not dispatched. A call core never dispatches (in a step a client-executed tool holds back,
+for example) gets no journal row, so it never reads as interrupted. A run takes no further model step,
 and writes nothing that would replace it, once a newer step on its session, written by anyone
 else (a tool's own work included, from an approved or an ungated call), is waiting on approval
 (it ends with `RunNotPermitted`, code `parked_elsewhere`): it never replaces the step a caller was

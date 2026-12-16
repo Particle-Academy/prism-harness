@@ -7,6 +7,7 @@ namespace Prism\Harness\Support;
 use Closure;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Prism\ValueObjects\ToolDispatch;
 use WeakMap;
 
 /**
@@ -18,9 +19,10 @@ use WeakMap;
  *    own nested send, or the host, parked the session after the run read
  *    it). Its answer would replace the step a caller was just told is
  *    waiting. It ends `parked_elsewhere` ({@see RunNotPermitted::parkedElsewhere()}).
- *  - Before each UNGATED call core runs inside a model step: the write-ahead
- *    journal row ({@see StepRows::JOURNAL}), because that step is not stored
- *    yet. An approved call has its own started row, written by the resolver.
+ *  - Before each UNGATED call core dispatches inside a model step (core's
+ *    pre-dispatch hook, {@see self::dispatchHook()}): the write-ahead journal
+ *    row ({@see StepRows::JOURNAL}), because that step is not stored yet. An
+ *    approved call has its own started row, written by the resolver.
  *
  * Attached by the runtime to the RunContext it hands its loop, detached when
  * the run ends; a loop or a tool of a run nothing attached to does nothing
@@ -99,6 +101,29 @@ final class RunHooks
                 self::$hooks[$runId]['generating']--;
             }
             $done = true;
+        };
+    }
+
+    /**
+     * Core's pre-dispatch hook for a run's generation (G-455, core 0.157):
+     * called in the PARENT immediately before core dispatches each call,
+     * in-process or in a concurrent child, Laravel MCP tools included, and
+     * never for a call core does not dispatch (a step a client-executed tool
+     * withholds, a malformed or unknown call, one waiting on approval). An
+     * ungated call's write-ahead journal row is written here; a write that
+     * throws stops the dispatch. A call the approval resolver runs (an
+     * approval id) has its own started row and writes none here.
+     *
+     * @return Closure(ToolDispatch): ?string
+     */
+    public static function dispatchHook(string $runId): Closure
+    {
+        return static function (ToolDispatch $dispatch) use ($runId): ?string {
+            if ($dispatch->approvalId === null) {
+                self::beforeUngatedCall($runId, $dispatch->toolName, $dispatch->arguments);
+            }
+
+            return null;
         };
     }
 

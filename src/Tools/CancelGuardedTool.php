@@ -40,9 +40,6 @@ final class CancelGuardedTool extends Tool
 
     private ?string $runId = null;
 
-    /** A child-process call's copy (Info 5a): journaled by the parent, never cancel-checked here. */
-    private bool $inChild = false;
-
     /**
      * The guarded tool, or the tool itself when it cannot be guarded without
      * changing what it does: a tool class that overrides anything but
@@ -58,57 +55,6 @@ final class CancelGuardedTool extends Tool
         if ($tool instanceof self || ! self::guardable($tool)) {
             return $tool;
         }
-
-        return self::copyOf($tool, $cancelled, $runId);
-    }
-
-    /**
-     * A tool core runs in a CHILD PROCESS (a `concurrent()` tool: core's
-     * Concurrency::run), journaled by the PARENT (G-387 final review, Info
-     * 5a). The child holds none of the runtime's hooks, so a journal row
-     * written from the tool's handle() would never be written. Core asks
-     * every call whether it needs approval in the parent, after the step's
-     * malformed-call check and before it dispatches anything
-     * ({@see self::needsApproval()}): an ungated call's journal row is
-     * written there. A journal write that fails stops the step before any
-     * call in it has run (core lets an approval check's failure stop it).
-     *
-     * Every other tool, and a concurrent tool a copy would change (the same
-     * shapes {@see self::guard()} leaves alone), is returned as it is.
-     */
-    public static function journaled(Tool $tool, ?string $runId): Tool
-    {
-        if ($tool instanceof self || ! $tool->isConcurrent() || ! self::guardable($tool, concurrent: true)) {
-            return $tool;
-        }
-        // Serialised into the child with the step's other tools: nothing of
-        // the run's ledger is carried there, and the child never checks it.
-        $copy = self::copyOf($tool, static fn (): bool => false, $runId);
-        $copy->inChild = true;
-
-        return $copy;
-    }
-
-    /**
-     * Whether this call needs a person. For a child-process copy, an ungated
-     * call's write-ahead journal row is written here, in the parent, before
-     * core dispatches it.
-     *
-     * @param  array<string, mixed>  $arguments
-     */
-    public function needsApproval(array $arguments = []): bool
-    {
-        $needs = $this->inner->needsApproval($arguments);
-        if (! $needs && $this->inChild) {
-            RunHooks::beforeUngatedCall($this->runId, $this->name(), $arguments);
-        }
-
-        return $needs;
-    }
-
-    /** @param  Closure(): bool  $cancelled */
-    private static function copyOf(Tool $tool, Closure $cancelled, ?string $runId): self
-    {
         /** @var self $guarded */
         $guarded = (new ReflectionClass(self::class))->newInstanceWithoutConstructor();
         // Only the state Tool itself declares: guardable() leaves alone any
@@ -133,23 +79,17 @@ final class CancelGuardedTool extends Tool
 
     public function handle(...$args): string|ToolOutput|ToolError
     {
-        // Runs in the child: its journal row was written by the parent.
-        if ($this->inChild) {
-            return $this->inner->handle(...$args);
-        }
         if (($this->cancelled)()) {
             return ToolRefusals::record($this->runId, $this->name(), self::REFUSAL);
         }
 
-        // The write-ahead journal row of an ungated call core runs inside a
-        // model step, whose step is not stored yet (G-387 round 16): until
-        // its result is durable, the thread says it ran, or may have.
-        RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
+        // Its write-ahead journal row is written by core's pre-dispatch hook,
+        // in the parent, before this runs (G-455, {@see RunHooks::dispatchHook()}).
 
         return $this->inner->handle(...$args);
     }
 
-    private static function guardable(Tool $tool, bool $concurrent = false): bool
+    private static function guardable(Tool $tool): bool
     {
         // Core decides by CLASS whether to offer a Laravel MCP tool at all
         // (its eligibleForRegistration()), so a copy of another class would
@@ -157,7 +97,7 @@ final class CancelGuardedTool extends Tool
         if ($tool instanceof LaravelMcpTool) {
             return false;
         }
-        if (! $concurrent && Closure::bind(static fn (Tool $source): bool => $source->concurrent, null, Tool::class)($tool)) {
+        if (Closure::bind(static fn (Tool $source): bool => $source->concurrent, null, Tool::class)($tool)) {
             return false;
         }
         if ($tool::class === Tool::class) {
