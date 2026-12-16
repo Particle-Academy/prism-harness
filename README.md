@@ -1024,7 +1024,8 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   as a spent time budget does between steps: `RunNotPermitted`, reason
   `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
   step had delivered is on the exception (`partialText()`) for a closing call of your own, and
-  none of it is recorded in the thread. It is model output: treat it as untrusted data.
+  none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
+  never an argument in the exception's trace.
 - **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
 
 ## Events

@@ -302,7 +302,8 @@ final readonly class BudgetedCalls
                             }
                         }
                     } catch (Throwable $failure) {
-                        $deadline->rethrow($failure, $run, $partial);
+                        // Built in THIS frame, the text set after: never an argument in the trace.
+                        throw $deadline->failure($failure, $run)?->withPartialText($partial) ?? $failure;
                     } finally {
                         $generating();
                     }

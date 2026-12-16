@@ -19,6 +19,7 @@ use Prism\Prism\Exceptions\PrismInvalidStreamDeadlineException;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\StreamDeadline;
 use Tests\Fixtures\Participant;
@@ -307,7 +308,7 @@ it('ends a streamed step that passed its deadline with step_deadline_exceeded, a
     expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
         ->and($caught->code())->toBe('step_deadline_exceeded')
         ->and($caught->seconds)->toEqual(120.0)
-        ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
+        ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(0);
 });
 
 it('ends a non-streamed step whose transport timed out at its deadline with step_deadline_exceeded', function (): void {
@@ -421,7 +422,7 @@ it('ends a run whose remaining max_seconds runs out mid-stream EXACTLY as a spen
         ->and($session->run()['failure'] ?? null)->toBe('budget')
         ->and($failed)->toHaveCount(1)
         // Never recorded as an answer that would replay as finished.
-        ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
+        ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(0);
 });
 
 it('ends a run as the between-steps time check does: the same refusal, status and event', function (): void {
@@ -460,7 +461,7 @@ it('ends a step whose OWN deadline ran out mid-stream with step_deadline_exceede
     expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
         ->and($caught->code())->toBe('step_deadline_exceeded')
         ->and($caught->partialText())->toBe('partial text')
-        ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
+        ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(0);
 });
 
 it('reads the cancel flag at most once per 250 ms of the injected clock while a step streams', function (): void {
@@ -552,7 +553,7 @@ it('stops a streamSteps() step cancelled while it was being asked for, at its fi
         ->and($caught->code())->toBe('run_cancelled')
         ->and($caught->partialText())->toBeNull()
         ->and($session->run()['status'] ?? null)->toBe('cancelled')
-        ->and($session->thread()->storedMessages()->where('role', 'assistant')->count())->toBe(0);
+        ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(0);
 });
 
 it('labels a step the one-day cap bound as the step\'s own deadline, not the run\'s time running out', function (): void {
@@ -567,4 +568,59 @@ it('labels a step the one-day cap bound as the step\'s own deadline, not the run
 
     expect($seen[0]['stream_deadline'])->toEqual(86400)
         ->and($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
+});
+
+it('keeps partial text out of the refusal\'s trace arguments, on both bounds', function (string $bound): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $seen = new ArrayObject;
+    recordTransport($seen, stream: true, deltas: ['SECRETPART', 'XY', ' lost']);
+    $session = deadlineSession()->withStepDeadline($bound === 'step' ? 120 : 840);
+    $budget = $bound === 'step' ? 3600 : 60;
+
+    [$caught] = streamWithClock($session, RunContext::root('trace-'.$bound, new RunBudget(10, maxSeconds: $budget)), [2 => 900.0], $now);
+
+    expect($caught)->not->toBeNull()->and($caught->partialText())->toBe('SECRETPARTXY');
+    $arguments = [];
+    foreach ($caught->getTrace() as $frame) {
+        foreach ($frame['args'] ?? [] as $argument) {
+            if (is_string($argument)) {
+                $arguments[] = $argument;
+            }
+        }
+    }
+    expect(implode('|', $arguments))->not->toContain('SECRETPART')
+        ->and((string) $caught)->not->toContain('SECRETPART');
+})->with(['step', 'run']);
+
+it('never discards a completed streamed step: a cancel read after its stream end keeps its answer', function (): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $runId = null;
+    Event::listen(RunStarted::class, function (RunStarted $event) use (&$runId): void {
+        $runId = $event->runId;
+    });
+    $seen = new ArrayObject;
+    recordTransport($seen, stream: true, deltas: ['kept ', 'answer']);
+    $session = deadlineSession();
+
+    $caught = null;
+    try {
+        foreach ($session->stream('go') as $event) {
+            if ($event instanceof StreamEndEvent) {
+                expect($session->cancel((string) $runId)->value)->toBe('ok');
+                $now += 1.0;
+            }
+        }
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    expect($session->run()['status'] ?? null)->toBe('cancelled')
+        ->and($session->thread()->storedMessages()->where('type', 'assistant')->count())->toBe(1)
+        ->and($caught?->getMessage() ?? '')->not->toContain('kept answer');
 });

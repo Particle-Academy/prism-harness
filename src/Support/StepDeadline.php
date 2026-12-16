@@ -150,23 +150,6 @@ final class StepDeadline
     }
 
     /**
-     * A streamed step's cancel check between chunks (G-285's flag, read
-     * through the ledger), at most once per CANCEL_POLL_SECONDS so a fast
-     * stream does not read the durable store on every chunk.
-     */
-    /**
-     * Rethrow a mid-stream failure: as the deadline refusal it maps to, with
-     * the text the step had delivered set AFTER construction, so it is never
-     * an argument in the exception's trace (and so never in a logged trace).
-     */
-    public function rethrow(Throwable $failure, RunContext $run, string $partialText): never
-    {
-        $mapped = $this->failure($failure, $run);
-
-        throw $mapped === null ? $failure : $mapped->withPartialText($partialText);
-    }
-
-    /**
      * Whether a streamed step may still be stopped by a cancel: only while it
      * has yielded no tool call, tool result or step end. Past that point core
      * may have run a tool, and a step that ran a tool always finishes and is
@@ -179,6 +162,11 @@ final class StepDeadline
             || $event instanceof StreamEndEvent);
     }
 
+    /**
+     * A streamed step's cancel check between chunks (G-285's flag, read
+     * through the ledger), at most once per CANCEL_POLL_SECONDS so a fast
+     * stream does not read the durable store on every chunk.
+     */
     public static function cancelledMidStream(RunContext $run, float &$lastPoll): bool
     {
         $now = StreamDeadline::now();
