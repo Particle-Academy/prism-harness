@@ -749,3 +749,20 @@ it('never lets the continuation of a step with no trusted offer run a denied or 
     r18Session()->decide([new ToolApprovalResponse(r18Session()->thread()->pendingApprovalIds()[0], false)]);
     expect($this->ran)->toBe(['Paris']);
 })->with(['denied', 'unanswered'])->with(['decide', 'streamDecision']);
+
+it('answers the open ungated call of a host step at the tail as interrupted in every request it sends (thr-0055 tail)', function (string $prompt): void {
+    r18Session()->thread()->record([
+        new UserMessage('Say x.'),
+        new AssistantMessage('', [new ToolCall('call_h', 'echo', ['text' => 'x'], 'call_h')]),
+    ]);
+    G360::text('Done.');
+
+    r18Session()->send($prompt);
+
+    // The tail call has no request and no result: a host wrote it, so it
+    // ran, or may have, where the host ran it. Every request answers it, as
+    // interrupted, and the harness never runs it.
+    expect($this->ran)->toBe([])
+        ->and(G360::outputs())->toBe(['call_h' => 'Tool call was interrupted, it may have run'])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['a resume' => '', 'a new message' => 'And now?']);
