@@ -594,3 +594,19 @@ it('never hides an ungated call that ran behind a result a host wrote while the 
         ->and(r18SentOutputs())->toBe(['u1' => ['echo:one'], 'u2' => ['echo:two']])
         ->and(SentRequests::since())->toBe([]);
 })->with(['send', 'stream']);
+
+it('reads an ungated call of a released step with no started row as interrupted, never as not run (A21)', function (): void {
+    // As v0.26.9 / v0.26.10 stored a step: no write-ahead row for an
+    // ungated call; the worker died after the step was stored.
+    r18RawRow('user', ['content' => 'Echo and weather.', 'additional_content' => [], 'additional_attributes' => []], 'run_old');
+    r18RawRow('assistant', ['content' => '', 'tool_calls' => [
+        ['id' => 'u1', 'name' => 'echo', 'arguments' => ['text' => 'one'], 'result_id' => 'u1', 'reasoning_id' => null, 'reasoning_summary' => null],
+        ['id' => 'c2', 'name' => 'weather', 'arguments' => ['city' => 'Paris'], 'result_id' => 'c2', 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => [], 'tool_approval_requests' => [['approval_id' => 'apr_old', 'tool_call_id' => 'c2']]], 'run_old');
+    G360::text('Done.');
+
+    r18Session()->decide([new ToolApprovalResponse('apr_old', true)]);
+
+    expect($this->ran)->toBe(['Paris'])
+        ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run']);
+});
