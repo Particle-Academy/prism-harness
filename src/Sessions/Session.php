@@ -1222,7 +1222,9 @@ class Session
     {
         $status = $run['status'] ?? null;
         if ($status !== 'running' && $status !== 'cancelled' && is_string($run['id'] ?? null) && $this->cancelRequestedFor($run['id'])) {
+            // Why it ended, as for a run a cancel stopped while running.
             $run['status'] = 'cancelled';
+            $run['failure'] = 'cancelled';
         }
 
         return $run;
@@ -1539,8 +1541,9 @@ class Session
     }
 
     /**
-     * Whether an empty-prompt turn would continue a run parked on approvals
-     * that a person cancelled (G-285). Such a turn is refused: a cancelled
+     * Whether an empty-prompt turn would continue a cancelled run (G-285):
+     * one parked on approvals of a cancelled run, or a current run a person
+     * cancelled while it ran. Such a turn is refused: a cancelled
      * run never resumes.
      *
      * @internal
@@ -1557,8 +1560,13 @@ class Session
                 return true;
             }
         }
+        // ONE rule for every cancelled run (G-285 ruling): an empty prompt
+        // continues the current run, and a run a person cancelled, parked or
+        // stopped while running, is never continued. Refused before anything
+        // begins; a new message is a new turn and runs.
+        $current = $this->run()['id'] ?? null;
 
-        return false;
+        return is_string($current) && $this->cancelRequestedFor($current);
     }
 
     /**

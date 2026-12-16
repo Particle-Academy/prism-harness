@@ -965,7 +965,9 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
-  resumes: an empty-prompt turn that would continue it throws `run_cancelled`. A run whose
+  resumes: an empty-prompt turn that would continue it throws `run_cancelled` before anything
+  begins (no run, no row, no event), whether the run was parked or stopped while running. A
+  cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
   approvals a person already decided, but that no resume has acted on yet (a decision stream
   dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
   the approved call never runs, and its approval reads `cancelled`, because it never ran.
