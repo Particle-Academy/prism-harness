@@ -694,3 +694,31 @@ it('lists a request as still pending only while its own step is the paused one, 
         ->and($response->stoppedBecause)->not->toBeNull()
         ->and($this->ran)->toBe([]);
 })->with(['send', 'sendStructured'])->with(['undecided' => false, 'decided meanwhile' => true]);
+
+it('refuses a resume that arrives while a parking turn stops, and the turn still lists its request (A14)', function (string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $concurrent = null;
+    Event::listen(RunFinished::class, function () use (&$concurrent): void {
+        if ($concurrent === null) {
+            $id = r18Session()->thread()->pendingApprovalIds()[0];
+            $concurrent = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($id, true)]));
+        }
+    });
+
+    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
+        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    Event::forget(RunFinished::class);
+
+    // The parking turn still holds the session's lock in its end events: the
+    // concurrent resume is refused and writes nothing, so it cannot resolve
+    // the step in the window. A person decides it afterwards, once.
+    expect($concurrent)->toBe('locked')
+        ->and($response->awaitingApproval())->toBeTrue()
+        ->and($response->pendingApprovals())->toHaveCount(1)
+        ->and($response->decidedAwaitingResume)->toBeFalse()
+        ->and($this->ran)->toBe([]);
+    G360::text('Done.');
+    r18Session()->decide([new ToolApprovalResponse($response->pendingApprovals()[0]->approvalId, true)]);
+    expect($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes()['call_paris'])->toHaveCount(1);
+})->with(['send', 'sendStructured']);

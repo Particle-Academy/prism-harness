@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -53,7 +55,7 @@ function approvalPairingSession(): Session
 
 /**
  * @param  array<string, mixed>  $row
- * @return array{approvals: int, free: int, ran: list<int>, decided: list<bool|null>, outcomes?: list<string|null>, later_outcomes?: list<string|null>, refusals?: list<string|null>}
+ * @return array{approvals: int, free: int, ran: list<int>, decided: list<bool|null>, outcomes?: list<string|null>, later_outcomes?: list<string|null>, refusals?: list<string|null>, sent?: bool, turn?: array<string, mixed>}
  */
 function recordApprovalPairingRow(array $row): array
 {
@@ -108,8 +110,31 @@ function recordApprovalPairingRow(array $row): array
             'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]]);
     });
 
+    // 0.7.0 (G-387 round 18, A20): a host records a decision of every
+    // pending approval at RunFinished of the parking turn, before send()
+    // returns; the turn's shape is read from that response.
+    $window = in_array($row['supersede'] ?? null, ['approved_in_window', 'denied_in_window'], true);
+    $windowIds = [];
+    if ($window) {
+        Event::listen(RunFinished::class, function () use (&$windowIds, $row): void {
+            if ($windowIds !== []) {
+                return;
+            }
+            $windowIds = approvalPairingSession()->thread()->pendingApprovalIds();
+            approvalPairingSession()->thread()->record([new ToolResultMessage([], array_map(
+                fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, $row['supersede'] === 'approved_in_window'), $windowIds))]);
+        });
+    }
+
     $parked = approvalPairingSession()->send('go');
     $pending = $parked->pendingApprovals();
+    $turn = null;
+    if ($window) {
+        Event::forget(RunFinished::class);
+        $turn = ['awaiting_approval' => $parked->awaitingApproval(), 'pending' => count($pending),
+            'decided_awaiting_resume' => $parked->decidedAwaitingResume, 'stopped_because' => $parked->stoppedBecause];
+        $pending = array_map(fn (string $id): ToolApprovalRequest => new ToolApprovalRequest($id, ''), $windowIds);
+    }
 
     // DECISION B (0.2.0): a row that supersedes the parked step, recorded by
     // a host (outside the run that owns the step), or a new message.
@@ -159,6 +184,8 @@ function recordApprovalPairingRow(array $row): array
             approvalPairingSession()->send('');
             approvalPairingSession()->send('later');
         })(),
+        // 0.7.0: one resume acts on the decisions recorded in the window.
+        'approved_in_window', 'denied_in_window' => approvalPairingSession()->send(''),
         // 0.3.0 (G-404): a new message whose turn then fails.
         'new_message_failed' => (function (): void {
             try {
@@ -242,6 +269,9 @@ function recordApprovalPairingRow(array $row): array
         // call of every step it carries, exactly once, in that step's own
         // result run.
         $outcome['sent'] = SentRequests::since() === [];
+    }
+    if ($turn !== null) {
+        $outcome['turn'] = $turn;
     }
 
     return $outcome;
