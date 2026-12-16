@@ -796,8 +796,9 @@ unless the mode lists it:
 - **Sticky.** Once a run has fallen back, its later steps stay on that binding. A later turn on
   any binding, with or without a fallback list, never receives another binding's own content.
 - **Tools the harness cannot count.** A tool it cannot wrap (a `Tool` subclass with its own
-  state) or a concurrent tool may run without the harness seeing it. With one offered, a raw
-  transport error is never treated as the provider's, so the step does not fall back.
+  state) or a concurrent tool may run without the harness seeing it. While one is offered, no
+  failure of the step falls back, a rate limit or overload included: the tool may have raised
+  it itself. This lifts once core 0.157's `beforeToolDispatch` hook counts every dispatch.
 - `fallback_backoff_ms` is capped at 5000, because the wait holds the session lock.
 
 `RunFellBack {from, to, reason, primaryMayStillBill, cacheLost}` is emitted on every switch. A
@@ -824,8 +825,10 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
 ```
 
 - **The harness calls `start` once, after the pending record is durable.** Start nothing
-  before. If `start` throws, the call is dropped and its result reads `Not run: the tool could
-  not start.` The error's text is never used.
+  before. If the run was cancelled by then, `start` is not called and the result reads `Not run:
+  the run was cancelled.` If `start` throws, the call is dropped and its result reads `Tool call
+  was interrupted, it may have run`, because it may have dispatched the job before it threw. The
+  error's text is never used.
 - **The capability is a bearer secret.** It is `phc_` plus 64 hex characters. It is passed only
   to `start`, and the store keeps only its SHA-256, compared in constant time. It is never put
   in an event, a log, the thread or a tool result. It completes one call in one session, once.
@@ -862,9 +865,10 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
 - **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
   was interrupted, it may have run`: its job had started, so the model is never told it did
   not run. It records the step and never resumes. A
-  later completion returns `already_done`. A run that failed after its step was held (for
-  example, a listener of its end event threw) still blocks the session. Cancel it the same way:
-  its pending calls are settled, and it keeps the status it ended with. While a call is pending, workflow model calls and
+  later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
+  step was held still blocks the session (for example, a listener of its end event threw).
+  Cancel it the same way: its pending calls are settled, `RunCancelRequested` (state
+  `ended_holding`) and then `RunCancelled` are emitted, and the run reads `cancelled`. While a call is pending, workflow model calls and
   tools, and `newConversation()`, are refused with `awaiting_tool` too.
 - **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
   `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the

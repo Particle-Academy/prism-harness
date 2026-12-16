@@ -2670,6 +2670,15 @@ final readonly class AgentRuntime
             // A marked result with no call before it: never written as if real.
             throw new \LogicException('A pending tool result has no step to hold.');
         }
+        $before = array_slice($messages, 0, $at);
+        // A mark is never recorded as a tool's result: only the held step
+        // carries one, and settling it replaces each (review round 2). Checked
+        // before anything about the step is written or held (review round 3).
+        foreach ($before as $message) {
+            if ($message instanceof ToolResultMessage && PendingTools::anyMarked($message->toolResults)) {
+                throw new \LogicException('A pending tool result outside its held step.');
+            }
+        }
         $step = array_slice($messages, $at, $resultsAt - $at + 1);
         foreach (array_slice($messages, $resultsAt + 1) as $message) {
             if ($message instanceof AssistantMessage && $message->toolCalls === [] && $message->toolApprovalRequests === []) {
@@ -2732,14 +2741,6 @@ final readonly class AgentRuntime
         $actor = ($this->readingRuns[$runId] ?? null)?->actor;
         if ($first !== null && $actor !== null && $actor !== '') {
             $session->tasks()->holdClaimed($runId, $first, (int) $until, $actor);
-        }
-        $before = array_slice($messages, 0, $at);
-        // A mark is never recorded as a tool's result: only the held step
-        // carries one, and settling it replaces each (review round 2).
-        foreach ($before as $message) {
-            if ($message instanceof ToolResultMessage && PendingTools::anyMarked($message->toolResults)) {
-                throw new \LogicException('A pending tool result outside its held step.');
-            }
         }
 
         return $before;
@@ -2812,6 +2813,11 @@ final readonly class AgentRuntime
         $tree = $stored['tree'] ?? 'none';
         $own = $run->rootRunId() === $runId && $run->parentRunId === null && $run->depth === 0 && $run->fallback === null
             && ($tree === 'none' || (is_array($tree) && ($tree['run'] ?? null) === $runId)) && ($stored['provisional'] ?? null) !== true;
+        if ($own) {
+            // The run row names its actor too (review round 3): a resume acts
+            // only for the actor both agree on.
+            $session->bindRunActor($runId, $run->actor);
+        }
         $record['resume'] = $own ? [
             'actor' => $run->actor,
             'steps_left' => max(0, $run->budget->maxSteps - $run->ledger->steps()),
@@ -3089,6 +3095,10 @@ final readonly class AgentRuntime
             || ($run['parent_run_id'] ?? null) !== null) {
             return null;
         }
+        $actor = is_string($resume['actor'] ?? null) ? $resume['actor'] : null;
+        if (! array_key_exists('resume_actor', $run) || $run['resume_actor'] !== $actor) {
+            return null;
+        }
         $steps = is_int($resume['steps_left'] ?? null) ? $resume['steps_left'] : 0;
         $cost = $resume['cost_left'] ?? null;
         $cost = is_int($cost) || is_float($cost) ? (float) $cost : null;
@@ -3097,8 +3107,7 @@ final readonly class AgentRuntime
             return null;
         }
 
-        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost,
-            'actor' => is_string($resume['actor'] ?? null) ? $resume['actor'] : null];
+        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $actor];
     }
 
     /**

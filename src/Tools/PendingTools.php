@@ -44,7 +44,11 @@ final class PendingTools
 
     public const BAD_HANDLE = "Not run: a pending tool's handle is malformed.";
 
-    public const NOT_STARTED = 'Not run: the tool could not start.';
+    /**
+     * A start that threw (review round 3): it may have dispatched the job
+     * before it threw, so it may have run. Never "Not run".
+     */
+    public const START_FAILED = StepRows::INTERRUPTED_RESULT;
 
     public const EXPIRED_TEXT = 'Error: the tool did not complete before its deadline.';
 
@@ -75,9 +79,8 @@ final class PendingTools
 
     public function __construct(?Closure $clock = null)
     {
-        // Built once per request or job (scoped): marks live only while a
-        // run reads, so none an earlier unit of work left can survive it.
-        self::$marks = [];
+        // Marks are forgotten per run when its reading ends ({@see self::forgetRun()}),
+        // never wholesale here: another run of this process may still hold its own.
         $this->clock = $clock ?? static fn (): int => Carbon::now()->getTimestamp();
     }
 
@@ -137,6 +140,11 @@ final class PendingTools
             'status' => 'starting',
             'output' => null,
         ];
+        // A cancel that landed while the tool decided to go pending (review
+        // round 3): nothing is recorded and nothing starts.
+        if ($session->cancelRequestedFor($runId)) {
+            return CancelGuardedTool::REFUSAL;
+        }
         $record = $session->pendingToolRecord() ?? ['run_id' => $runId, 'held' => [], 'journal' => [], 'tool_names' => [], 'calls' => []];
         if (($record['run_id'] ?? null) !== $runId) {
             return self::NOT_HERE;
@@ -145,12 +153,18 @@ final class PendingTools
         // DURABLE BEFORE THE JOB STARTS.
         $session->putPendingToolRecord($record);
         try {
+            // And again once the record is durable, right before the job starts.
+            if ($session->cancelRequestedFor($runId)) {
+                $this->forgetEntry($session, $nonce);
+
+                return CancelGuardedTool::REFUSAL;
+            }
             ($pending->start)($capability);
         } catch (Throwable) {
             // The error's text is never read: it may carry the capability.
             $this->forgetEntry($session, $nonce);
 
-            return self::NOT_STARTED;
+            return self::START_FAILED;
         } finally {
             $capability = null;
         }

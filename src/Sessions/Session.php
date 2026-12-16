@@ -1516,16 +1516,19 @@ class Session
                 return CancelOutcome::Ok;
             }
             $pending = $this->pendingToolRecord();
-            if (! $requested && $status !== 'cancelled' && $pending !== null
+            if (! $requested && in_array($status, ['failed', 'completed'], true) && $pending !== null
                 && ($pending['run_id'] ?? null) === $runId && ($pending['held'] ?? []) !== []) {
-                // A run that ENDED (it failed) after its step was held
-                // (G-391.6 review round 2): its pending calls still block the
-                // session, and a cancel is the host's way out. They end with
-                // the fixed text; the run keeps the status it ended with.
+                // A run that ENDED after its step was held (G-391.6 review
+                // rounds 2 and 3): its pending calls still block the session,
+                // and a cancel is the host's way out. They end with the fixed
+                // text; the run keeps the status it ended with. Its own state,
+                // and the pair closes as every other settled cancel does.
                 $this->recordCancel($runId);
                 $awaiting = true;
                 $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
-                    $this->agent(), $tag('turn_id'), 'awaiting_tool');
+                    $this->agent(), $tag('turn_id'), 'ended_holding');
+                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'));
 
                 return CancelOutcome::Ok;
             }
@@ -1866,6 +1869,23 @@ class Session
     public function failRun(string $id, string $failure): self
     {
         return $this->finishRun($id, 'failed', ['failure' => $failure]);
+    }
+
+    /**
+     * The actor a run that may resume after its pending tools acts for
+     * (G-391.6 review round 3): a resume runs only when its record names
+     * the same one.
+     *
+     * @internal
+     */
+    public function bindRunActor(string $id, ?string $actor): self
+    {
+        $run = $this->storedRun();
+        if (! is_array($run) || ($run['id'] ?? null) !== $id) {
+            return $this;
+        }
+
+        return $this->write('run', [...$run, 'resume_actor' => $actor]);
     }
 
     /**

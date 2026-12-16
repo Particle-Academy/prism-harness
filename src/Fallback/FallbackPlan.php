@@ -59,18 +59,18 @@ final class FallbackPlan
      * Whether a failed attempt may have dispatched a tool this package does
      * not count (G-391.6 review F4): one core runs without passing through
      * {@see CancelGuardedTool} (a subclass it cannot wrap) or in a child
-     * process (a concurrent tool), offered with a failure core did not map
-     * from a provider response. A raw transport error may then be that
-     * tool's own, so the attempt is never retried elsewhere. Core 0.157's
-     * pre-dispatch hook counts every dispatch in the parent, and closes this.
+     * process (a concurrent tool), offered at all. Any failure may then be
+     * that tool's own, so the attempt is never retried elsewhere. Core
+     * 0.157's pre-dispatch hook counts every dispatch in the parent, and
+     * lifts this.
      *
      * @param  array<array-key, mixed>  $tools
      */
     public static function uncountedDispatch(array $tools, Throwable $failure): bool
     {
-        if (AvailabilityFailure::providerMapped($failure)) {
-            return false;
-        }
+        // ANY failure (review round 3): a provider-mapped one too, because
+        // such a tool may raise one itself. Lifted when core's
+        // beforeToolDispatch hook (0.157, G-455) counts every dispatch.
         foreach ($tools as $tool) {
             if (! $tool instanceof CancelGuardedTool || $tool->isConcurrent()) {
                 return true;

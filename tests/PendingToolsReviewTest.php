@@ -538,7 +538,8 @@ it('cancels an ended run that holds a step with ended_holding, then RunCancelled
     expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
 
     expect($seen->getArrayCopy())->toBe(['requested:ended_holding', 'cancelled'])
-        ->and($session->run()['status'])->toBe($ended)
+        // The pair closed: the run now reads cancelled, as RunCancelled says.
+        ->and($session->run()['status'])->toBe('cancelled')
         ->and($session->pendingTools())->toBe([])
         ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
         ->and(pwire()->models())->toBe(['gpt-a']);
