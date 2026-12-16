@@ -293,6 +293,8 @@ it('settles a run parked on an approval as cancelled, and it never resumes', fun
         ->and($this->events[0]->state)->toBe('parked')
         ->and(g285Web()->approvalStatus($pending->approvalId))->toBe('cancelled')
         ->and(g285Web()->run()['status'])->toBe('cancelled')
+        // Why it ended, as for a run a cancel stopped while running.
+        ->and(g285Web()->run()['failure'] ?? null)->toBe('cancelled')
         ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning);
 
     $requests = count(Http::recorded());
@@ -842,4 +844,35 @@ it('records a turn refused for continuing a cancelled tree as a cancelled run, a
         ->and(Http::recorded())->toHaveCount($requests)
         ->and(g285EventNames($this->events))->toBe(['RunCancelled'])
         ->and($this->events[0]->runId)->toBe($run['id']);
+})->with(['send', 'streamSteps', 'stream']);
+
+it('refuses an empty-prompt resume of a run cancelled while running, beginning nothing', function (string $path): void {
+    // One rule (G-285 ruling): an empty-prompt resume of a cancelled run,
+    // parked or stopped while running, is refused before it begins: no run,
+    // no row, no event, no provider call.
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    $rows = G360::threadText();
+    $requests = count(Http::recorded());
+    $this->events = [];
+    Event::listen([RunStarted::class, RunResumed::class], function (object $event): void {
+        $this->events[] = $event;
+    });
+    G360::text('A resumed run must never be asked for.');
+
+    expect(g285Turn($path, '')?->code())->toBe('run_cancelled')
+        ->and(g285RunId())->toBe($runId)
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and(g285Web()->run()['failure'] ?? null)->toBe('cancelled')
+        ->and(G360::threadText())->toBe($rows)
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and($this->events)->toBe([]);
+
+    // A new message is a new turn, and runs.
+    expect(g285Turn($path, 'Something else'))->toBeNull()
+        ->and(g285Web()->run()['status'])->toBe('completed');
 })->with(['send', 'streamSteps', 'stream']);
