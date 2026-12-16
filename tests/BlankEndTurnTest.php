@@ -25,6 +25,9 @@ use Prism\Prism\Exceptions\PrismStructuredDecodingException;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
 // G-391.3: a blank end_turn. A provider can end a step cleanly with nothing in
@@ -551,3 +554,29 @@ it('never projects a row the runtime did not write, whatever marks it carries', 
     expect($sent[1]['content'])->toBe([['type' => 'text', 'text' => 'my real words']])
         ->and(json_encode($sent))->not->toContain('(no reply)');
 });
+
+it('never lets a continuation replace a step another writer parked during the blank step', function (string $path): void {
+    $sse = $path !== 'send';
+    $wrap = fn (array $reply): array|string => $sse ? g3913Sse($reply) : $reply;
+    g3913Queue([$wrap(g3913Tool()), $wrap(g3913Blank()), $wrap(g3913Text())], function (int $n): void {
+        if ($n === 2) {
+            // Another writer (the host, another run) parks a step on this
+            // session while the blank step is in flight.
+            g3913Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_inner', 'lookup', ['q' => 'rome'], 'call_inner')], [],
+                [new ToolApprovalRequest('apr_inner', 'call_inner')])], toolNames: ['lookup']);
+        }
+    });
+
+    try {
+        $sse ? iterator_to_array(g3913Session()->stream('Weather in Paris?'), false) : g3913Session()->send('Weather in Paris?');
+        $outcome = 'returned';
+    } catch (RunNotPermitted $refused) {
+        $outcome = 'refused';
+    }
+
+    // No continuation request, no continuation row, and the parked step still waits.
+    expect($outcome)->toBe('refused')
+        ->and(Http::recorded())->toHaveCount(2)
+        ->and(g3913Session()->thread()->pendingApprovalIds())->toBe(['apr_inner'])
+        ->and(json_encode(array_column(g3913Rows(), 'payload')))->not->toContain('Please continue.');
+})->with(['send', 'stream']);
