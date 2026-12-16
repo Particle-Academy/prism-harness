@@ -9,6 +9,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Enums\TaskState;
+use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Exceptions\RunNotPermitted;
@@ -23,6 +24,8 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\PendingTools;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Schema\BooleanSchema;
+use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ProviderRateLimit;
 
@@ -304,4 +307,111 @@ it('caps the wait between attempts', function (): void {
     $session->send('go', context: fallbackContext());
 
     expect(app(FallbackTimer::class)->waits)->toBe([5000]);
+});
+
+// Review round 2 (BLOCK): the structured seam, a run that fails after its
+// step was held, the stream seam's actor, and a forged resume budget.
+
+/** @return list<array<string, mixed>> every function_call_output a request carried */
+function outputsSent(int $request): array
+{
+    $input = json_decode(pwire()->sent[$request]['body'], true)['input'] ?? [];
+
+    return array_values(array_filter($input, fn (mixed $item): bool => is_array($item) && ($item['type'] ?? null) === 'function_call_output'));
+}
+
+it('holds a structured turn whose call went pending, and records only the real output', function (bool $capped): void {
+    if ($capped) {
+        capConfig(1.0);
+    }
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', '{"ok":true}'))->install();
+    $session = pendingSession();
+    $schema = new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']);
+
+    $response = $session->sendStructured('write', $schema);
+
+    expect($response->awaitingTool())->toHaveCount(1)
+        ->and($response->awaitingTool()[0]['toolCallId'])->toBe('fc_w')
+        ->and($session->run()['status'])->toBe('awaiting_tool')
+        ->and(json_encode(pendingRows()))->not->toContain(PendingTools::MARKER);
+    expect(fn () => $session->send('hello'))->toThrow(RunNotPermitted::class);
+
+    expect($session->completeTool(probe()->capabilities[0], 'written'))->toBe(CompleteOutcome::Ok);
+
+    // The resumed request carries the real output, paired, and no marker went anywhere.
+    expect(pwire()->models())->toBe(['gpt-a', 'gpt-a'])
+        ->and(outputsSent(1))->toHaveCount(1)
+        ->and(outputsSent(1)[0]['call_id'])->toBe('call_w')
+        ->and(outputsSent(1)[0]['output'])->toBe('written');
+    foreach (pwire()->sent as $sent) {
+        expect(str_contains($sent['body'], PendingTools::MARKER))->toBeFalse();
+    }
+    expect(json_encode(pendingRows()))->toContain('written')->not->toContain(PendingTools::MARKER);
+})->with(['uncapped' => false, 'capped' => true]);
+
+it('lets a cancel unblock a session whose run failed after its step was held', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'after'))->install();
+    $session = pendingSession();
+    Event::listen(RunAwaitingTool::class, function (): void {
+        throw new RuntimeException('listener down');
+    });
+
+    expect(fn () => $session->send('write'))->toThrow(RuntimeException::class);
+    $runId = $session->run()['id'];
+    expect($session->run()['status'])->toBe('failed');
+
+    expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
+
+    $results = array_values(array_filter(pendingRows(), fn (array $row): bool => $row['type'] === 'tool_result'));
+    expect($results)->toHaveCount(1)
+        ->and($results[0]['payload']['tool_results'][0]['result'])->toBe(PendingTools::CANCELLED_TEXT)
+        ->and($session->pendingTools())->toBe([])
+        ->and($session->completeTool(probe()->capabilities[0], 'late'))->toBe(CompleteOutcome::AlreadyDone)
+        // Nothing resumed it.
+        ->and(pwire()->models())->toBe(['gpt-a']);
+    expect($session->send('next')->text())->toBe('after');
+});
+
+it('holds the actor\'s claim when a streamed run goes pending', function (): void {
+    $sse = fn (array $events): string => implode('', array_map(fn (array $event): string => 'event: '.$event['type']."\ndata: ".json_encode($event)."\n\n", $events));
+    $call = ['id' => 'fc_w', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"topic":"q3"}', 'call_id' => 'call_w', 'name' => 'write_report'];
+    pwire()->reply('gpt-a', 200, $sse([
+        ['type' => 'response.created', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'created_at' => 1]],
+        ['type' => 'response.output_item.added', 'output_index' => 0, 'item' => [...$call, 'status' => 'in_progress', 'arguments' => '']],
+        ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc_w', 'output_index' => 0, 'arguments' => '{"topic":"q3"}'],
+        ['type' => 'response.output_item.done', 'output_index' => 0, 'item' => $call],
+        ['type' => 'response.completed', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [$call]]],
+    ]), ['Content-Type' => 'text/event-stream'])->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $task = $tasks->add('write q3');
+    $tasks->claim('worker-1', 60);
+
+    foreach ($session->stream('write', context: RunContext::metadata(null, 'worker-1')) as $event) {
+    }
+
+    expect($session->run()['status'])->toBe('awaiting_tool')
+        ->and($tasks->find($task->id)?->state)->toBe(TaskState::Held)
+        ->and($tasks->claim('worker-2', 60))->toBeNull();
+});
+
+it('never lets a forged resume record lift the configured cost cap', function (): void {
+    // $0.10 reserved per call, $0.01 spent. Under the configured $0.105 cap
+    // a resumed turn could make one call at most.
+    capConfig(0.105);
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))
+        ->reply('gpt-a', 200, openaiTick('gpt-a', 'call_t'))
+        ->reply('gpt-a', 200, openaiText('gpt-a', 'over the cap'))->install();
+    $session = pendingSession('pending', ['write_report', 'tick']);
+    $session->send('write');
+    $record = $session->pendingToolRecord();
+    $record['resume'] = ['actor' => null, 'steps_left' => 10, 'cost_left' => 1e9];
+    $session->putPendingToolRecord($record);
+
+    try {
+        $session->completeTool(probe()->capabilities[0], 'written');
+    } catch (RunNotPermitted) {
+    }
+
+    expect(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
