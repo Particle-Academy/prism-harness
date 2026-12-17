@@ -2,18 +2,27 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\DB;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\ToolResultRuns;
+use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Enums\FinishReason;
+use Prism\Prism\Facades\Prism;
+use Prism\Prism\Testing\TextResponseFake;
+use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use Tests\Support\G360;
 
 /**
  * The cross-language thread-rows corpus from `prism-parity`.
@@ -99,13 +108,14 @@ function corpusRows(array $case): array
         return array_map(fn (string $id): array => ['approval_id' => $id, 'ended_by_start' => Thread::endedByStartIn($case['stored'], $id)],
             $case['approvals']);
     }
+    if (isset($case['in_run'])) {
+        return corpusInRun($case['in_run']);
+    }
     if (isset($case['place'])) {
         // Rows as stored (0.5.1, G-387 round 15): placed as the replay
         // places them, then folded.
-        $messages = array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']),
-            Thread::placedRows(corpusStoredRows($case['place'])));
-
-        return array_map(corpusRow(...), iterator_to_array(ToolResultRuns::fold($messages), false));
+        // As the request sends them (0.10.0): every call under its wire id.
+        return array_map(corpusRow(...), Thread::requestView(corpusStoredRows($case['place'])));
     }
     if (isset($case['fold'])) {
         $messages = array_map(function (array $stored): Message {
@@ -186,8 +196,90 @@ function corpusRows(array $case): array
     })];
 }
 
+/**
+ * A run driven through the public session API (0.10.0): its prompt, the
+ * model's steps, each tool returning the result the case names for its city.
+ * `observe: stored_ids` records the call ids of the stored assistant rows and
+ * the tool_call_id of each stored approval request, in stored order (the
+ * real OpenAI handler on faked HTTP, so a gated call parks as it does in
+ * production); otherwise the output is the run's `request`-th model request,
+ * its messages as rows (Prism's fake, which records each request).
+ *
+ * @param  array<string, mixed>  $run
+ * @return array<array-key, mixed>
+ */
+function corpusInRun(array $run): array
+{
+    $names = [];
+    foreach ($run['model_steps'] as $step) {
+        foreach ($step['tool_calls'] as $call) {
+            $names[$call['name']] = true;
+        }
+    }
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', array_keys($names));
+    config()->set('prism-harness.agent.modes.chat.requires_approval', $run['approval_required'] ?? []);
+    config()->set('prism-harness.agent.modes.chat.skills', []);
+    foreach ([ToolRegistry::class, AgentRuntime::class, PrismHarness::class, SubagentRunner::class] as $bound) {
+        app()->forgetInstance($bound);
+    }
+    $results = $run['tool_results'];
+    foreach (array_keys($names) as $name) {
+        app(ToolRegistry::class)->register((new Tool)->as($name)->for('The '.$name.' tool.')->withStringParameter('city', 'City')
+            ->using(static fn (string $city): string => $results[$city] ?? $name.' '.$city));
+    }
+
+    if (($run['observe'] ?? 'request') === 'stored_ids') {
+        G360::reset();
+        foreach ($run['model_steps'] as $step) {
+            G360::raw(array_map(static fn (array $call): array => [
+                'id' => $call['id'], 'type' => 'function_call', 'status' => 'completed',
+                'arguments' => json_encode($call['arguments'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                'call_id' => $call['result_id'] ?? $call['id'], 'name' => $call['name'],
+            ], $step['tool_calls']));
+        }
+        G360::text('Done.');
+        G360::session()->send($run['prompt']);
+        $callIds = [];
+        $approvalIds = [];
+        foreach (DB::table('harness_thread_messages')->orderBy('position')->get() as $row) {
+            $payload = json_decode((string) $row->payload, true);
+            if ($row->type !== MessageMapper::TYPE_ASSISTANT) {
+                continue;
+            }
+            foreach ($payload['tool_calls'] ?? [] as $call) {
+                $callIds[] = $call['id'];
+            }
+            foreach ($payload['tool_approval_requests'] ?? [] as $request) {
+                $approvalIds[] = $request['tool_call_id'];
+            }
+        }
+
+        return ['call_ids' => $callIds, 'approval_tool_call_ids' => $approvalIds];
+    }
+
+    $responses = [];
+    foreach ($run['model_steps'] as $step) {
+        $calls = corpusToolCalls(array_map(static fn (array $call): array => [...$call, 'reasoning_id' => null, 'reasoning_summary' => null], $step['tool_calls']));
+        $responses[] = TextResponseFake::make()->withText('')->withFinishReason(FinishReason::ToolCalls)->withToolCalls($calls)
+            ->withToolResults(array_map(static fn (ToolCall $call): ToolResult => new ToolResult($call->id, $call->name, $call->arguments(),
+                $results[$call->arguments()['city'] ?? ''] ?? '', $call->resultId), $calls));
+    }
+    $responses[] = TextResponseFake::make()->withText('Done.')->withFinishReason(FinishReason::Stop);
+    $fake = Prism::fake($responses);
+    G360::session()->send($run['prompt']);
+    $sent = null;
+    $fake->assertRequest(function (array $requests) use ($run, &$sent): void {
+        $sent = $requests[$run['request'] - 1]->messages();
+    });
+
+    return array_map(corpusRow(...), array_values($sent ?? []));
+}
+
 it('is the whole suite, not a subset someone trimmed to green', function (): void {
-    expect(threadRowsCorpus()['cases'])->toHaveCount(69);
+    expect(threadRowsCorpus()['cases'])->toHaveCount(80);
 });
 
 it('stores and replays every row as the corpus records for the reference', function (array $case): void {

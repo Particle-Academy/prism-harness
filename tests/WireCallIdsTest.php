@@ -12,6 +12,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -308,4 +309,75 @@ it('sends unique ids, each call with its own result, whatever ids the stored row
         }
     }
     expect(true)->toBeTrue();
+});
+
+/** One turn by the named route. */
+function wireTurn(string $route, string $prompt): void
+{
+    match ($route) {
+        'send' => wireSession()->send($prompt),
+        'streamSteps' => iterator_to_array(wireSession()->streamSteps($prompt), false),
+        'stream' => iterator_to_array(wireSession()->stream($prompt), false),
+    };
+}
+
+it('sends each call under an id of its own, with its own result, on every route a run sends by', function (string $route, bool $capped): void {
+    if ($capped) {
+        // A run with a cost cap is priced step by step on its own route.
+        config()->set('prism-harness.agent.max_cost_usd', 5.0);
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing.openai.gpt-4o', ['inputPerMTok' => 2.5, 'outputPerMTok' => 10.0, 'toolOverheadTokens' => 300]);
+    }
+    G360::raw([
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"two"}', 'call_id' => 'c1', 'name' => 'echo'],
+    ]);
+    G360::text('Done.');
+    wireTurn($route, 'Echo both.');
+    G360::text('Again.');
+    wireTurn($route, 'And?');
+    $requests = wireRequests();
+
+    expect($requests)->toHaveCount(3);
+    foreach (array_slice($requests, 1) as $request) {
+        expect(wireDuplicates($request))->toBe([])
+            ->and(collect(wireOwnResults($request))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+            ->toBe([['one', ['echoed one']], ['two', ['echoed two']]]);
+    }
+    expect($this->ran)->toBe(['echo:one', 'echo:two'])
+        ->and(wireStoredCallIds())->toBe(['fc_1', 'fc_1']);
+})->with(['send', 'streamSteps', 'stream'])->with(['uncapped' => false, 'capped' => true]);
+
+it('sends a workflow model call over a session under the same wire ids', function (): void {
+    G360::raw([
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"two"}', 'call_id' => 'c1', 'name' => 'echo'],
+    ]);
+    G360::text('Done.');
+    wireSession()->send('Echo both.');
+    G360::text('From the workflow.');
+
+    (new PrismLlmClient('openai', 'gpt-4o', wireSession()))->complete('Summarise.');
+    [, $inRun, $workflow] = wireRequests();
+
+    expect(wireDuplicates($workflow))->toBe([])
+        ->and($workflow['calls'])->toBe($inRun['calls'])
+        ->and($workflow['outputs'])->toBe($inRun['outputs']);
+});
+
+it('answers each of two same-id host calls once, under ids of their own, when the host answered one', function (): void {
+    G360::text('Hello.');
+    wireSession()->send('Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'a'], 'h1'), new ToolCall('h1', 'echo', ['text' => 'b'], 'h1')]),
+        new ToolResultMessage([new ToolResult('h1', 'echo', ['text' => 'a'], 'host a', 'h1')]),
+    ]);
+    G360::text('Next.');
+    wireSession()->send('And?');
+    $last = wireRequests()[1];
+
+    expect(wireDuplicates($last))->toBe([])
+        ->and(array_map(fn (array $pair): int => count($pair[1]), wireOwnResults($last)))->toBe([1, 1])
+        ->and(wireOwnResults($last)[0][1])->toBe(['host a'])
+        ->and($this->ran)->toBe([]);
 });

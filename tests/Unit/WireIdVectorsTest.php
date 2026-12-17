@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Support\WireIds;
-use Prism\Prism\Enums\CacheStability;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Enums\CacheStability;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolCall;
