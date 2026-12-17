@@ -2067,9 +2067,10 @@ class Thread extends Model implements ThreadContract
      * @internal
      *
      * Each also says whether its tool was not supplied when the step parked
-     * (G-493): named by the step's row, or its record is unresolvable.
+     * (G-493): named by the step's row, or its record is unresolvable; and,
+     * when a person denied it, the text its denial is answered with.
      *
-     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool}>
+     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool, denial: ?string}>
      */
     public function pausedOpenCalls(): array
     {
@@ -2079,9 +2080,16 @@ class Thread extends Model implements ThreadContract
         }
         $step = self::pairedStep($paused['assistant'], $paused['results']);
         $asked = [];
-        foreach ($step['requests'] as ['call' => $at]) {
-            if ($at !== null) {
-                $asked[$at] = true;
+        $denials = [];
+        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
+            if ($at === null) {
+                continue;
+            }
+            $asked[$at] = true;
+            $response = is_string($request['approval_id'] ?? null) ? ($step['standing'][$request['approval_id']] ?? null) : null;
+            if (is_array($response) && ($response['approved'] ?? false) !== true) {
+                // As the resolution answers a denial: its reason, else the default.
+                $denials[$at] = is_string($response['reason'] ?? null) ? $response['reason'] : 'User denied tool execution';
             }
         }
         $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
@@ -2090,7 +2098,7 @@ class Thread extends Model implements ThreadContract
         $open = [];
         foreach ($calls as $at => $call) {
             if (! ($step['answered'][$at] ?? true)) {
-                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true];
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true, 'denial' => $denials[$at] ?? null];
             }
         }
 

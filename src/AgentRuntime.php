@@ -35,6 +35,7 @@ use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\PlanMachine;
@@ -79,7 +80,9 @@ use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Facades\Prism;
+use Prism\Prism\Streaming\EventID;
 use Prism\Prism\Streaming\Events\StreamEvent;
+use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Structured\Step as StructuredStep;
@@ -126,6 +129,15 @@ final readonly class AgentRuntime
      * @var \ArrayObject<string, int|null>
      */
     private \ArrayObject $answering;
+
+    /**
+     * Per run: the answers {@see self::answerUnservedCalls()} wrote for a step
+     * with no offer record the harness can verify, as the result events the
+     * resolution would have streamed for them, taken once by a streamed run.
+     *
+     * @var \ArrayObject<string, list<ToolResultEvent>>
+     */
+    private \ArrayObject $unservedEvents;
 
     /**
      * The asking run whose approvals each live run has recorded, durably,
@@ -203,6 +215,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, list<array{id: int, key: string}>> $journal */
         $journal = new \ArrayObject;
         $this->journal = $journal;
+        /** @var \ArrayObject<string, list<ToolResultEvent>> $unservedEvents */
+        $unservedEvents = new \ArrayObject;
+        $this->unservedEvents = $unservedEvents;
         /** @var \ArrayObject<string, Closure(): void> $hooksOff */
         $hooksOff = new \ArrayObject;
         $this->hooksOff = $hooksOff;
@@ -464,6 +479,9 @@ final readonly class AgentRuntime
             }
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
+
+    /** How core answers a gated call no person decided, and how a call left undecided beside a denial is answered. */
+    private const NO_APPROVAL_RESPONSE = 'No approval response provided';
 
     /** What a call the child was parked on reads when a runner start ends it (G-387). */
     private const ENDED_BY_START = 'Not run: the delegation this call was proposed under ended.';
@@ -805,6 +823,9 @@ final readonly class AgentRuntime
             if ($stop !== null) {
                 throw $context->ledger->refusal($stop);
             }
+        }
+        if (! $onlyDenials) {
+            $this->assertApprovable($session);
         }
     }
 
@@ -1622,6 +1643,7 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
+            yield from $this->observed($tagger, $this->unservedEvents($runId));
             $history = iterator_to_array($session->thread()->messages(), false);
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
@@ -1770,6 +1792,7 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
+            yield from $this->observed($tagger, $this->unservedEvents($runId));
             $history = iterator_to_array($session->thread()->messages(), false);
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
@@ -2594,11 +2617,16 @@ final readonly class AgentRuntime
         // the parking run's mark, the same record that run parked with. The
         // resuming runtime's own offer never stands in for it.
         if (! $scope['trusted']) {
-            // A step with no offer the harness recorded, settled: a run that
-            // would act on it was refused when it began reading
-            // ({@see self::assertVerifiableOffer()}). Nothing stands in for
-            // the record, so nothing is offered while it is the paused step.
-            return $offered;
+            // A step with no offer the harness recorded: a run reaches here
+            // only once a person denied it, and every one of its calls is
+            // answered before the model is asked
+            // ({@see self::assertVerifiableOffer()},
+            // {@see self::answerUnservedCalls()}), so none of them runs. The
+            // continuation is offered only the tools the step asked a person
+            // about, and each needs a person for the WHOLE resumed run,
+            // whatever the mode or the host policy says (A2).
+            return array_map(fn (Tool $tool): Tool => $this->gated($session, $tool, $runId, person: true),
+                array_values(array_filter($tools, static fn (Tool $tool): bool => in_array($tool->name(), $scope['requested'], true))));
         }
 
         // A tool the resumed step asked a person about is gated for the
@@ -2611,22 +2639,57 @@ final readonly class AgentRuntime
 
     /**
      * Refuse, before the run writes anything, a run that would act on a
-     * paused step whose offer record the harness cannot verify: a step with
-     * calls still open (a new message already replaced them before this
-     * point) whose offer was never recorded by the runtime (a host step, or
-     * one stored without it), or whose record no longer matches the digest
-     * the parking run kept. The resuming runtime's own offer never stands in
-     * for it. A settled step (every call has its outcome) is not refused, so
-     * a session never stays blocked on it.
+     * paused step whose offer record the harness cannot verify, so the
+     * resuming runtime's own offer never stands in for it:
+     *
+     *  - a step with no offer the runtime recorded (a host step, or one an
+     *    earlier version parked), with a call still standing APPROVED, or
+     *    with nothing denied while a call is undecided: such a step can
+     *    only be denied ({@see Session::deniedWhenOfferUnverifiable()}).
+     *    A resume of one a person denied answers every open call of it,
+     *    runs none, and goes on, offered only the tools the step asked
+     *    about, each needing a person;
+     *  - a step whose offer record no longer matches the digest its parking
+     *    run kept, with any call still open.
+     *
+     * A settled step (every call has its outcome) is never refused, so a
+     * session never stays blocked on one; a new message replaces an open
+     * step before this point, as it replaces any.
      */
     private function assertVerifiableOffer(Session $session): void
     {
         $thread = $session->thread();
         $scope = $thread->approvalToolScope();
-        if ($scope === null || ! $thread->supersedes()) {
+        if ($scope === null) {
             return;
         }
-        if (! $scope['trusted'] || $session->parkOfferChanged($thread->pausedPark())) {
+        // Nothing approved stands, and a denial does: the step is settled
+        // by its denial, and the resume answers each of its open calls.
+        if (! $scope['trusted'] && ($thread->approvedIdsAwaitingRun() !== []
+            || ($thread->decidedApprovalIdsAwaitingResult() === [] && $thread->unansweredApprovals() !== []))) {
+            throw RunNotPermitted::offerProbeRequired();
+        }
+        if ($thread->supersedes() && $session->parkOfferChanged($thread->pausedPark())) {
+            throw RunNotPermitted::offerProbeRequired();
+        }
+    }
+
+    /**
+     * Refuse an approval of a paused step with no offer the runtime recorded
+     * (a host step, or one an earlier version parked), before it is
+     * recorded: such a step can only be denied.
+     */
+    private function assertApprovable(Session $session): void
+    {
+        $scope = $session->thread()->approvalToolScope();
+        if ($scope !== null && ! $scope['trusted']) {
+            // On a schema without the trust column no row reads as the
+            // runtime's own: the cause is the schema, refused as a run
+            // start there is ({@see Session::beginRun()}).
+            if (! ThreadMessage::hasTrustColumn($session->thread()->getConnectionName())) {
+                throw RunNotPermitted::notMigrated();
+            }
+
             throw RunNotPermitted::offerProbeRequired();
         }
     }
@@ -2679,13 +2742,26 @@ final readonly class AgentRuntime
         }
         $thread = $session->thread();
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
+        // A step with no offer record the harness can verify: every one of
+        // its open calls is answered here, in this one write, so none is
+        // left to the resolution and none runs. A run reaches this only once a person
+        // denied it and nothing of it stands approved
+        // ({@see self::assertVerifiableOffer()}).
+        $unverified = ($thread->approvalToolScope()['trusted'] ?? true) === false;
+        // Such a step whose call ids repeat: each call is answered as every
+        // decision for it was recorded, the repeated-id denial.
+        $repeats = $unverified && $thread->pausedStepRepeatsCallIds();
         $answers = [];
-        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied]) {
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'denial' => $denial]) {
             // A call whose tool no source supplied when its step parked never
             // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
+                $repeats => Session::REPEATED_CALL_ID_REASON,
                 $unsupplied, ! $this->offeredHere($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
+                // Its denial; left undecided beside a denial, as core denies
+                // an unanswered request; a call no request asked about, not offered.
+                $unverified => $denial ?? ($asked ? self::NO_APPROVAL_RESPONSE : Thread::NOT_OFFERED_RESULT),
                 default => null,
             };
             if ($text !== null) {
@@ -2697,6 +2773,27 @@ final readonly class AgentRuntime
         }
         $message = new ToolResultMessage($answers);
         self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId), ['answers' => $position]);
+        if ($unverified) {
+            // Written: a streamed run reports each, as a result that did not run.
+            $messageId = EventID::generate();
+            $this->unservedEvents[$runId] = array_map(static fn (ToolResult $answer): ToolResultEvent => new ToolResultEvent(
+                EventID::generate(), time(), $answer, $messageId, false, is_string($answer->result) ? $answer->result : null), $answers);
+        }
+    }
+
+    /**
+     * The result events of the answers this run wrote for a step with no
+     * offer record the harness can verify, once.
+     *
+     * @return Generator<int, ToolResultEvent>
+     */
+    private function unservedEvents(string $runId): Generator
+    {
+        $events = $this->unservedEvents[$runId] ?? [];
+        unset($this->unservedEvents[$runId]);
+        foreach ($events as $event) {
+            yield $event;
+        }
     }
 
     /**
@@ -2770,7 +2867,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->unservedEvents[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
     }
@@ -3385,6 +3482,9 @@ final readonly class AgentRuntime
         }
         $run->ledger->recordSteps((int) $facts['used']);
         if ($paused) {
+            // Refused here, before its calls are announced denied: a resume
+            // that may not act on the step announces nothing it never wrote.
+            $this->assertVerifiableOffer($session);
             foreach ($session->thread()->unansweredApprovals() as $call) {
                 $this->emitToolDecision(ToolDenied::class, $session, $runId, $this->declaredTool($session, $call['name']), $call['name'], $call['arguments'], 'person');
             }
@@ -3525,9 +3625,10 @@ final readonly class AgentRuntime
      * @internal Called by Session when decisions are recorded.
      *
      * @param  list<ToolApprovalResponse>  $decisions
+     * @param  list<string>  $policy  approval ids the harness recorded as denied, not their person
      * @return Closure(): void
      */
-    public function recordToolDecisions(Session $session, array $decisions): Closure
+    public function recordToolDecisions(Session $session, array $decisions, array $policy = []): Closure
     {
         $announce = [];
         $runId = (string) ($session->run()['id'] ?? '');
@@ -3538,7 +3639,9 @@ final readonly class AgentRuntime
             }
             $tool = $this->declaredTool($session, $call['name']);
             $event = $decision->approved ? ToolApproved::class : ToolDenied::class;
-            $announce[] = fn () => $this->emitToolDecision($event, $session, $runId, $tool, $call['name'], $call['arguments'], 'person');
+            $by = in_array($decision->approvalId, $policy, true) ? 'policy' : 'person';
+            $announce[] = fn () => $this->emitToolDecision($event, $session, $runId, $tool, $call['name'], $call['arguments'], $by,
+                $by === 'policy' ? $decision->reason : null);
         }
 
         return static function () use ($announce): void {

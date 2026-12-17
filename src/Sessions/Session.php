@@ -223,6 +223,14 @@ class Session
     public const REPEATED_CALL_ID_REASON = 'Tool call was not run because another call in this step has the same id';
 
     /**
+     * The outcome of a call a person approved on a paused step with no offer
+     * record the harness can verify, in a batch that denies another call of
+     * it: such a step can only be denied, so the approval is recorded as a
+     * denial, by policy, and the call never runs.
+     */
+    public const UNVERIFIABLE_OFFER_REASON = 'Tool call was not run because its step has no offer record the harness can verify';
+
+    /**
      * The mode a runner start's commit (b) writes (G-387): PROVISIONAL like
      * the rest of (b), read as the mode before it until the start's task row
      * exists ({@see self::mode()}).
@@ -1154,6 +1162,7 @@ class Session
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
         $decisions = $this->deniedWhenCallIdsRepeat($decisions);
+        $decisions = $this->deniedWhenOfferUnverifiable($decisions, $policyDenied);
         // A decision the resuming turn could not act on at all (a lost child
         // binding, a cancelled or spent context) is refused here, with
         // nothing recorded, rather than consumed by a resume that refuses.
@@ -1167,7 +1176,7 @@ class Session
         app(RunTrees::class)->assertDecisionsFunded($this, $context);
 
         // Announced only once written (G-472): see AgentRuntime::recordToolDecisions().
-        $announce = $this->runtime?->recordToolDecisions($this, $decisions);
+        $announce = $this->runtime?->recordToolDecisions($this, $decisions, $policyDenied);
         // Under the run lease the resumer holds (G-472): checked inside the
         // write's transaction, so a resumer whose lease lapsed after the
         // pending check above writes no decision.
@@ -1210,6 +1219,44 @@ class Session
             static fn (ToolApprovalResponse $decision): ToolApprovalResponse => new ToolApprovalResponse($decision->approvalId, false, self::REPEATED_CALL_ID_REASON),
             $decisions,
         );
+    }
+
+    /**
+     * A paused step with no offer record the harness can verify (a host
+     * step, or one an earlier version parked) can only be denied. In a
+     * batch with a denial in it, each approval is recorded as denied, so the
+     * step can never be resumed into an approval; the resume then answers
+     * every open call of the step, in one write, and runs none
+     * ({@see AgentRuntime}). A batch with no denial is returned unchanged;
+     * the runtime refuses it (offer_probe_required) before anything is
+     * recorded.
+     *
+     * @param  list<ToolApprovalResponse>  $decisions
+     * @param  list<string>|null  $policy
+     *
+     * @param-out list<string> $policy the approval ids recorded as denied here, not by their person
+     *
+     * @return list<ToolApprovalResponse>
+     */
+    protected function deniedWhenOfferUnverifiable(array $decisions, ?array &$policy = null): array
+    {
+        $policy = [];
+        $denies = array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => ! $decision->approved) !== [];
+        if (! $denies) {
+            return $decisions;
+        }
+        $scope = $this->thread()->approvalToolScope();
+        if ($scope === null || $scope['trusted']) {
+            return $decisions;
+        }
+        foreach ($decisions as $decision) {
+            if ($decision->approved) {
+                $policy[] = $decision->approvalId;
+            }
+        }
+
+        return array_map(static fn (ToolApprovalResponse $decision): ToolApprovalResponse => $decision->approved
+            ? new ToolApprovalResponse($decision->approvalId, false, self::UNVERIFIABLE_OFFER_REASON) : $decision, $decisions);
     }
 
     /**

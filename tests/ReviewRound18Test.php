@@ -284,27 +284,32 @@ it('never runs a tool a host step asked about without a person, in the resolutio
     G360::calls([['echo', ['text' => 'again'], 'call_again']]);
     G360::text('Done.');
 
-    $run = fn () => $path === 'decide'
-        ? r18Session()->decide([new ToolApprovalResponse('apr_e', $approved)])
-        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_e', $approved)]), false);
-    $result = r18Try($run);
+    $run = fn (bool $verdict) => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse('apr_e', $verdict)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_e', $verdict)]), false);
+    if ($approved) {
+        // A host step has no offer the harness recorded: it can only be
+        // denied. The approval is refused, with nothing written or run.
+        expect(r18Try(fn () => $run(true)))->toBe('run_not_permitted:offer_probe_required')
+            ->and($this->ran)->toBe([])
+            ->and(r18Session()->thread()->pendingApprovalIds())->toBe(['apr_e']);
+    }
+    $result = r18Try(fn () => $run(false));
 
-    // The resolution answers the request as the person decided; the
+    // The resolution answers the request as the person denied it; the
     // continuation's call parks on a new approval and does not run.
     expect($result)->toBe('recorded')
-        ->and($this->ran)->toBe($approved ? ['x'] : [])
+        ->and($this->ran)->toBe([])
         ->and(r18Session()->thread()->pendingApprovalCalls())->toHaveCount(1)
-        ->and(SentRequests::since())->toBe([]);
-    if (! $approved) {
-        expect(r18Outcomes()['call_e'] ?? [])->toBe(['User denied tool execution']);
-    }
+        ->and(SentRequests::since())->toBe([])
+        ->and(r18Outcomes()['call_e'] ?? [])->toBe(['User denied tool execution']);
 
     // A person approves the new call: it runs, once.
     $pending = r18Session()->thread()->pendingApprovalIds();
     G360::text('Finished.');
     r18Session()->decide([new ToolApprovalResponse($pending[0], true)]);
-    expect($this->ran)->toBe($approved ? ['x', 'again'] : ['again']);
-})->with([true, false])->with(['decide', 'streamDecision']);
+    expect($this->ran)->toBe(['again']);
+})->with(['an approval first' => true, 'a denial' => false])->with(['decide', 'streamDecision']);
 
 // ---------------------------------------------------------------------------
 // A3: what is sent uses the readers' assignment.
@@ -412,14 +417,23 @@ it('never runs again a call v0.26.11 started before the upgrade (F1)', function 
     G360::text('Done.');
     $resumed = r18Try(fn () => r18Session()->send(''));
 
-    expect($resumed)->toBe('recorded');
     if ($started) {
         // Started and never finished: it may have run, so it never runs again.
-        expect($this->ran)->toBe([])
+        expect($resumed)->toBe('recorded')
+            ->and($this->ran)->toBe([])
             ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']]);
     } else {
-        // Approved and never started: the resume runs it, once.
-        expect($this->ran)->toBe(['Paris']);
+        // Approved and never started: the step v0.26.11 parked has no offer
+        // record this version can verify, so the approval is never acted on.
+        // The resume is refused with nothing written; a new message
+        // replaces the step, and the call never runs.
+        expect($resumed)->toBe('run_not_permitted:offer_probe_required')
+            ->and($this->ran)->toBe([]);
+        G360::text('Something else.');
+        expect(r18Try(fn () => r18Session()->send('Something else.')))->toBe('recorded')
+            ->and($this->ran)->toBe([])
+            ->and(r18Outcomes()['call_paris'] ?? [])->toBe([Thread::SUPERSEDED_RESULT])
+            ->and(SentRequests::since())->toBe([]);
     }
 })->with(['with its started row' => true, 'approved, never started' => false]);
 
@@ -494,10 +508,13 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
         ->and($response->stoppedBecause)->toBe('parked_elsewhere')
         ->and($this->ran)->toBe([]);
 
-    // The next resume acts on the newer step, as decided.
+    // The next resume acts on the newer step, as decided. A host wrote it,
+    // so it has no offer the harness recorded and can only be denied: an
+    // approval stored for it is never run, and its resume is refused.
     G360::text('Done.');
-    r18Session()->send('');
-    expect($this->ran)->toBe($approved ? ['Rome'] : []);
+    $resumed = r18Try(fn () => r18Session()->send(''));
+    expect($resumed)->toBe($approved ? 'run_not_permitted:offer_probe_required' : 'recorded')
+        ->and($this->ran)->toBe([]);
 })->with(['send', 'sendStructured'])->with(['approved' => true, 'denied' => false]);
 
 it('reads a copy of an in-flight call from a request body alone (invariant 9 oracle)', function (): void {
@@ -537,9 +554,12 @@ it('takes no further model step over a newer step whose approval was decided mea
     expect($outcome)->toBe('run_not_permitted:parked_elsewhere')
         ->and($this->ran)->toBe(['outer'])
         ->and(r18Session()->thread()->storedMessages()->get()->map(fn (ThreadMessage $row): string => (string) ($row->payload['content'] ?? ''))->all())->not->toContain('Outer done.');
+    // A host wrote the newer step, so it can only be denied: an approval
+    // stored for it is never run, and its resume is refused.
     G360::text('Done.');
-    r18Session()->send('');
-    expect($this->ran)->toBe($approved ? ['outer', 'Rome'] : ['outer']);
+    $resumed = r18Try(fn () => r18Session()->send(''));
+    expect($resumed)->toBe($approved ? 'run_not_permitted:offer_probe_required' : 'recorded')
+        ->and($this->ran)->toBe(['outer']);
 })->with(['approved' => true, 'denied' => false]);
 
 it('runs its own next step whole when a host step with an ungated call was written while a tool ran (A16)', function (bool $gatedToo): void {
@@ -593,9 +613,13 @@ it('reads an ungated call of a released step with no started row as interrupted,
     ], 'additional_content' => [], 'tool_approval_requests' => [['approval_id' => 'apr_old', 'tool_call_id' => 'c2']]], 'run_old');
     G360::text('Done.');
 
-    r18Session()->decide([new ToolApprovalResponse('apr_old', true)]);
+    // A released step has no offer the harness recorded: it can only be
+    // denied, and the denial settles it.
+    expect(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_old', true)])))->toBe('run_not_permitted:offer_probe_required');
+    r18Session()->decide([new ToolApprovalResponse('apr_old', false, 'No.')]);
 
-    expect($this->ran)->toBe(['Paris'])
+    expect($this->ran)->toBe([])
+        ->and(r18SentOutputs()['c2'] ?? null)->toBe(['No.'])
         ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run'])
         ->and(SentRequests::since())->toBe([]);
 
@@ -622,10 +646,11 @@ it('sends the result a host recorded for an ungated call of its step before the 
     ]);
     G360::text('Done.');
 
-    r18Session()->decide([new ToolApprovalResponse('apr_h', true)]);
+    // A host step can only be denied.
+    r18Session()->decide([new ToolApprovalResponse('apr_h', false, 'No.')]);
 
-    expect($this->ran)->toBe(['Paris'])
-        ->and(r18SentOutputs())->toBe(['u1' => ['echo:one (host)'], 'c2' => ['Sunny in Paris']])
+    expect($this->ran)->toBe([])
+        ->and(r18SentOutputs())->toBe(['u1' => ['echo:one (host)'], 'c2' => ['No.']])
         ->and(SentRequests::since())->toBe([]);
 });
 
@@ -719,22 +744,32 @@ it('never lets the continuation of a step with no trusted offer run a denied or 
     // The model, resumed, calls the denied (or unanswered) tool again.
     G360::calls([['echo', ['text' => 'again'], 'call_again']]);
     G360::text('Done.');
-    $decisions = [new ToolApprovalResponse('apr_w', true), ...($echo === 'denied' ? [new ToolApprovalResponse('apr_e', false)] : [])];
+    $decide = fn (array $decisions) => $path === 'decide' ? r18Session()->decide($decisions) : iterator_to_array(r18Session()->streamDecision($decisions), false);
+    if ($echo === 'denied') {
+        // A denial beside an approval: a host step can only be denied, so
+        // the approval is recorded as denied too.
+        $decide([new ToolApprovalResponse('apr_w', true), new ToolApprovalResponse('apr_e', false)]);
+    } else {
+        // An approval alone is refused, with nothing written; a denial of
+        // the other call settles the step, the unanswered one with it.
+        expect(r18Try(fn () => $decide([new ToolApprovalResponse('apr_w', true)])))->toBe('run_not_permitted:offer_probe_required')
+            ->and(r18Outcomes())->toBe([]);
+        $decide([new ToolApprovalResponse('apr_w', false)]);
+    }
 
-    $path === 'decide' ? r18Session()->decide($decisions) : iterator_to_array(r18Session()->streamDecision($decisions), false);
-
-    // The resolution answers each request as decided (the tool is offered so
-    // core's resolution, and a stream's tool_result step, answer it); every
-    // tool the step asked about needs a person for the whole resumed run, so
-    // the continuation's call parks and does not run.
-    expect($this->ran)->toBe(['Paris'])
-        ->and(r18Outcomes())->toBe(['call_e' => [$echo === 'denied' ? 'User denied tool execution' : 'No approval response provided'], 'call_w' => ['Sunny in Paris']])
+    // Every call of the step is answered, and none runs; every tool the step
+    // asked about needs a person for the whole resumed run, so the
+    // continuation's call parks and does not run.
+    expect($this->ran)->toBe([])
+        ->and(r18Outcomes())->toBe($echo === 'denied'
+            ? ['call_e' => ['User denied tool execution'], 'call_w' => [Session::UNVERIFIABLE_OFFER_REASON]]
+            : ['call_e' => ['No approval response provided'], 'call_w' => ['User denied tool execution']])
         ->and(G360::offered(0))->toEqualCanonicalizing(['echo', 'weather'])
         ->and(r18Session()->thread()->pendingApprovalCalls())->toHaveCount(1)
         ->and(SentRequests::since())->toBe([]);
     G360::text('Finished.');
     r18Session()->decide([new ToolApprovalResponse(r18Session()->thread()->pendingApprovalIds()[0], false)]);
-    expect($this->ran)->toBe(['Paris']);
+    expect($this->ran)->toBe([]);
 })->with(['denied', 'unanswered'])->with(['decide', 'streamDecision']);
 
 it('answers the open call of a host step at the tail in every request it sends, never running it (thr-0055 tail)', function (string $prompt): void {
@@ -940,8 +975,9 @@ it('never sends again a call a host step re-asks under its id after its answer, 
         toolApprovalRequests: [new ToolApprovalRequest($approval, 'weather')]);
     $thread->record([new UserMessage('Weather in Paris?'), $ask('apr_g1')]);
     G360::text('Sunny.');
-    r18Session()->decide([new ToolApprovalResponse('apr_g1', true)]);
-    expect($this->ran)->toBe(['Paris']);
+    // A host step can only be denied: denied, its call is answered and never runs.
+    r18Session()->decide([new ToolApprovalResponse('apr_g1', false)]);
+    expect($this->ran)->toBe([]);
 
     // The host re-asks the ANSWERED call under its id: a copy, never a step.
     $thread->record([new UserMessage('And now?'), $ask('apr_g2')]);
@@ -952,7 +988,7 @@ it('never sends again a call a host step re-asks under its id after its answer, 
     G360::text('Fine.');
     r18Session()->send('Next?');
     r18Session()->send('And after?');
-    expect($this->ran)->toBe(['Paris'])
+    expect($this->ran)->toBe([])
         // The call id is sent once in every request, and every request is valid.
         ->and(SentRequests::duplicatesSince())->toBe([])
         ->and(SentRequests::since())->toBe([]);
@@ -995,7 +1031,10 @@ it('answers not offered a host request for a listed factory tool the authorizer 
     r18Session()->decide([new ToolApprovalResponse($approval, true)]);
     r18Session()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_h', 'h1')])]);
     G360::text('Noted.');
-    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_h', true)]));
+    // A host step can only be denied: its approval is refused, and the
+    // denial gives the call its one outcome, "not offered".
+    expect(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_h', true)])))->toBe('run_not_permitted:offer_probe_required');
+    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_h', false)]));
 
     expect($decided)->toBe('recorded')
         ->and(r18Outcomes()['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
@@ -1237,7 +1276,9 @@ it('never spreads a host call\'s string arguments into its result\'s arguments, 
         // never the string's characters, never the string itself.
         expect($stored)->toBe([]);
     }
-    expect($ended)->toBe('recorded')
+    // A host step can only be denied: an approval is refused, and the next
+    // message replaces the call.
+    expect($ended)->toBe($end === 'approved' ? 'run_not_permitted:offer_probe_required' : 'recorded')
         ->and($args)->not->toBe([])
         ->and($sent)->each->toBe('{}')
         ->and($this->ran)->toBe([])
@@ -1744,10 +1785,13 @@ it('never runs an unsupplied-at-park call when an earlier call of its step is a 
     r18RegisterLater($this->ran);
     G360::text('Resolved.');
     G360::text('Again.');
-    $decide = fn () => $resume === 'decide'
-        ? r18Session()->decide([new ToolApprovalResponse('apr_l', true)])
-        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_l', true)]), false);
-    $first = r18Try($decide);
+    $decide = fn (bool $approved) => $resume === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse('apr_l', $approved)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_l', $approved)]), false);
+    // A host step can only be denied: the approval is refused, and the
+    // denial gives the call its one outcome.
+    expect(r18Try(fn () => $decide(true)))->toBe('run_not_permitted:offer_probe_required');
+    $first = r18Try(fn () => $decide(false));
     $next = r18Try(fn () => r18Session()->send('Next?'));
 
     expect($first)->toBe('recorded')
@@ -1765,7 +1809,10 @@ it('fails closed on a supplied-at-park record it cannot resolve to a call of the
     expect($row->payload[Thread::UNSUPPLIED_AT_PARK])->toBe([]);
     $row->forceFill(['payload' => [...$row->payload, Thread::UNSUPPLIED_AT_PARK => $record]])->save();
     G360::text('Resolved.');
-    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_w', true)]));
+    // A host step can only be denied: the approval is refused, and the
+    // denial gives the call its one outcome.
+    expect(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_w', true)])))->toBe('run_not_permitted:offer_probe_required');
+    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_w', false)]));
 
     expect($decided)->toBe('recorded')
         ->and($this->ran)->toBe([])

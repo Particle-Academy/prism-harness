@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -11,8 +12,10 @@ use Tests\Fixtures\Participant;
 
 // Approvals stored by earlier releases carry no marker. On a tool with a
 // parameter named `input` or `raw`, core cannot tell a real call from one an
-// earlier version stored unparsed under that name, so the approval expires:
-// the call does not run, and the model is told to call again.
+// earlier version stored unparsed under that name. A step an earlier release
+// parked also has no offer record this harness can verify, so it can only be
+// denied: an approval of it is refused (offer_probe_required) with nothing
+// written or run, and a denial answers it, after which the model may ask again.
 //
 // The rows in Fixtures/legacy-approvals were written by the RELEASED
 // prism-harness 0.26.4 (on prism 0.151.1) and 0.26.5 (on prism 0.152.0),
@@ -110,29 +113,43 @@ function legacyToolResults(Session $session): string
     return (string) json_encode($session->thread()->storedMessages()->where('type', 'tool_result')->get()->pluck('payload')->all());
 }
 
-it('expires the unparsed call 0.26.4 stored instead of running it with that text', function (): void {
+/** Approve, expecting the refusal, and return how many rows the thread stores. */
+function legacyRefusedApproval(Session $session, string $approvalId): int
+{
+    $rows = $session->thread()->storedMessages()->count();
+    expect(fn () => $session->approve($approvalId))->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+    expect($session->thread()->storedMessages()->count())->toBe($rows);
+
+    return $rows;
+}
+
+it('never runs the unparsed call 0.26.4 stored: its approval is refused, and a denial answers it', function (): void {
     $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
     Http::fakeSequence()->push(anthropicText());
 
     $session = legacySession($fixture);
-    $session->approve($fixture['approval_id']);
+    legacyRefusedApproval($session, $fixture['approval_id']);
+    expect($this->received)->toBe([]);
+    $session->deny($fixture['approval_id']);
 
+    // Its one outcome is the denial; nothing ran with the unparsed text.
+    $outcomes = $session->thread()->storedMessages()->where('type', 'tool_result')->get()
+        ->flatMap(fn ($row): array => $row->payload['tool_results'] ?? [])->pluck('result', 'tool_call_id')->all();
     expect($this->received)->toBe([])
-        ->and(legacyToolResults($session))->toContain(LEGACY_EXPIRED)
-        ->and(legacyToolResults($session))->not->toContain('Par');
+        ->and($outcomes)->toBe(['toolu_1' => 'User denied tool execution']);
 });
 
-it('expires once an approval an earlier release stored on a real call, then asks again and runs the new approval once', function (string $name): void {
+it('refuses an approval an earlier release stored on a real call; a denial asks again, and the new approval runs once', function (string $name): void {
     $fixture = legacyFixture($name);
     Http::fakeSequence()
         ->push(openAiCall('resp_2', 'call_2', '{"input":"Hello"}'))
         ->push(openAiText('resp_3'));
 
     $session = legacySession($fixture);
-    $paused = $session->approve($fixture['approval_id']);
+    legacyRefusedApproval($session, $fixture['approval_id']);
+    $paused = $session->deny($fixture['approval_id']);
 
     expect($this->received)->toBe([])
-        ->and(legacyToolResults($session))->toContain(LEGACY_EXPIRED)
         ->and($paused->pendingApprovals())->toHaveCount(1);
 
     app()->forgetInstance(PrismHarness::class);
@@ -142,7 +159,7 @@ it('expires once an approval an earlier release stored on a real call, then asks
     expect($this->received)->toBe(['Hello']);
 })->with(['v0.26.4-genuine-input', 'v0.26.5-genuine-input']);
 
-it('treats a marker it does not recognise as none', function (mixed $marker): void {
+it('refuses an approval of a legacy step whatever marker it carries', function (mixed $marker): void {
     $fixture = legacyFixture('v0.26.5-genuine-input');
     Http::fakeSequence()->push(openAiText('resp_2'));
 
@@ -151,10 +168,11 @@ it('treats a marker it does not recognise as none', function (mixed $marker): vo
 
         return $payload;
     });
-    $session->approve($fixture['approval_id']);
+    legacyRefusedApproval($session, $fixture['approval_id']);
+    $session->deny($fixture['approval_id']);
 
     expect($this->received)->toBe([])
-        ->and(legacyToolResults($session))->toContain(LEGACY_EXPIRED);
+        ->and(legacyToolResults($session))->not->toContain(LEGACY_EXPIRED);
     // No float: the payload column is JSON written with json_encode(), which
     // stores 1.0 as 1, so a float never reaches the stored row.
 })->with(['a string' => '1', 'zero' => 0, 'a future version' => 99, 'true' => true]);

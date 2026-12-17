@@ -211,12 +211,17 @@ it('never replaces a step a tool parked from inside an ungated call, and takes n
         ->and(r17Outcomes())->toBe([])
         ->and(r17Session()->thread()->storedMessages()->where('type', 'user')->count())->toBe(0);
 
-    // The parked step is answerable: approved, its call runs once.
+    // The parked step is answerable, and only by a denial: a step a tool
+    // wrote has no offer the harness recorded. An approval is refused with
+    // nothing written; a denial is recorded and its call never runs.
     G360::text('Done.');
-    $decision = r17Try(fn () => r17Session()->decide([new ToolApprovalResponse('apr_inner', true)]));
+    $approval = r17Try(fn () => r17Session()->decide([new ToolApprovalResponse('apr_inner', true)]));
+    expect($approval)->toBe('run_not_permitted:offer_probe_required')
+        ->and(r17Session()->thread()->pendingApprovalIds())->toBe(['apr_inner']);
+    $decision = r17Try(fn () => r17Session()->decide([new ToolApprovalResponse('apr_inner', false, 'No.')]));
     expect($decision)->toBe('recorded')
-        ->and($this->ran)->toBe(['hi', 'Rome'])
-        ->and(r17Outcomes())->toBe(['call_inner' => ['Sunny in Rome']])
+        ->and($this->ran)->toBe(['hi'])
+        ->and(r17Outcomes())->toBe(['call_inner' => ['No.']])
         ->and(SentRequests::since())->toBe([]);
 })->with(['send', 'streamSteps'])->with(['alone' => false, 'beside a gated call' => true]);
 
@@ -394,17 +399,22 @@ it('marks as the harness own, at migration, only a top-level harness_replaced or
     expect(array_keys(array_intersect($ids, $flagged)))->toBe(['harness_replaced', 'harness_started']);
 });
 
-it('reads a parked step offered tools only from a step the runtime wrote: a host step resumes with the legacy scope', function (?string $runId): void {
+it('reads a parked step offered tools only from a step the runtime wrote: a host step can only be denied', function (?string $runId): void {
     // A host step that names a WIDER offer than its one request.
     r17Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [new ToolCall('call_h', 'weather', ['city' => 'Oslo'], 'call_h')], [],
         [new ToolApprovalRequest('apr_h', 'call_h')])], $runId, toolNames: ['weather', 'echo']);
     G360::text('Done.');
 
-    r17Session()->decide([new ToolApprovalResponse('apr_h', true)]);
+    // The offer it names is never read: its approval is refused, with
+    // nothing written or sent; a denial is recorded, and nothing runs.
+    expect(r17Try(fn () => r17Session()->decide([new ToolApprovalResponse('apr_h', true)])))->toBe('run_not_permitted:offer_probe_required')
+        ->and(SentRequests::count())->toBe(0)
+        ->and(r17Session()->thread()->pendingApprovalIds())->toBe(['apr_h']);
+    r17Session()->decide([new ToolApprovalResponse('apr_h', false, 'No.')]);
 
-    // The continuation is offered only the approved request's tool.
-    expect($this->ran)->toBe(['Oslo'])
-        ->and(G360::offered(0))->toBe(['weather']);
+    expect($this->ran)->toBe([])
+        ->and(r17Outcomes())->toBe(['call_h' => ['No.']])
+        ->and(SentRequests::since())->toBe([]);
 })->with(['no run id' => null, 'another run' => 'run_'.str_repeat('1', 24)]);
 
 it('stops at a nested park recorded under the running turn OWN run id: a caller-passed run id is never ownership', function (string $path): void {

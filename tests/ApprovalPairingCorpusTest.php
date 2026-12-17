@@ -51,6 +51,9 @@ final class PairingCorpusRan
     /** @var list<string> the code of each resume the harness refused to start (0.10.0) */
     public static array $resumeRefusals = [];
 
+    /** @var list<string> the code of each batch of decisions the harness refused to record (0.10.0) */
+    public static array $decisionRefusals = [];
+
     /** The G-493 kinds (0.9.0): echo is supplied by no source while the step parks. */
     public const UNSUPPLIED = ['unsupplied_at_park_resume', 'unsupplied_at_park_new_message', 'unsupplied_after_copy_resume'];
 }
@@ -67,6 +70,24 @@ function approvalPairingResume(string $prompt = ''): void
         approvalPairingSession()->send($prompt);
     } catch (RunNotPermitted $refused) {
         PairingCorpusRan::$resumeRefusals[] = $refused->code();
+    }
+}
+
+/**
+ * Record a decision for every pending approval, with no resume: a batch the
+ * harness refuses to record (0.10.0: an approval of a step with no offer the
+ * harness recorded, `offer_probe_required`) is recorded by its code, in
+ * order, and the row goes on.
+ *
+ * @param  list<ToolApprovalRequest>  $pending
+ */
+function approvalPairingRecord(array $pending, bool $approved): void
+{
+    $session = approvalPairingSession();
+    try {
+        (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, $approved), $pending)))->call($session);
+    } catch (RunNotPermitted $refused) {
+        PairingCorpusRan::$decisionRefusals[] = $refused->code();
     }
 }
 
@@ -91,6 +112,7 @@ function recordApprovalPairingRow(array $row): array
     PairingCorpusRan::$free = 0;
     PairingCorpusRan::$during = null;
     PairingCorpusRan::$resumeRefusals = [];
+    PairingCorpusRan::$decisionRefusals = [];
 
     config()->set('prism.providers.openai.api_key', 'sk-test');
     config()->set('prism-harness.agent.provider', 'openai');
@@ -201,8 +223,7 @@ function recordApprovalPairingRow(array $row): array
         // pending approval was recorded approved and before the resume.
         'altered_copy' => approvalPairingAlteredCopy($row, $pending),
         'altered_copy_after_approval' => (function () use ($row, $pending): void {
-            $session = approvalPairingSession();
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
+            approvalPairingRecord($pending, true);
             approvalPairingAlteredCopy($row, $pending);
             approvalPairingResume();
         })(),
@@ -216,8 +237,7 @@ function recordApprovalPairingRow(array $row): array
         // one resume runs them, then a host records a denial of each: it
         // never stood (item 1).
         'denial_after_run' => (function () use ($pending): void {
-            $session = approvalPairingSession();
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
+            approvalPairingRecord($pending, true);
             approvalPairingResume();
             approvalPairingSession()->thread()->record([new ToolResultMessage([], array_map(
                 fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, false, 'Too late.'), $pending))]);
@@ -225,17 +245,15 @@ function recordApprovalPairingRow(array $row): array
         // 0.8.0 (G-472, DENIAL WINS): every pending approval recorded
         // approved, then denied, both before any resume; then one resume.
         'denied_before_run' => (function () use ($pending): void {
-            $session = approvalPairingSession();
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, false), $pending)))->call($session);
+            approvalPairingRecord($pending, true);
+            approvalPairingRecord($pending, false);
             approvalPairingResume();
         })(),
         // 0.6.0 (G-387 round 17, item 1): every pending approval recorded
         // approved, and WHILE the resume runs the call a host records a user
         // row (or an assistant text row); then one more turn, `later`.
         'concurrent_user', 'concurrent_text' => (function () use ($row, $pending): void {
-            $session = approvalPairingSession();
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
+            approvalPairingRecord($pending, true);
             PairingCorpusRan::$during = fn () => approvalPairingSession()->thread()->record([$row['supersede'] === 'concurrent_user'
                 ? new UserMessage('A host row while the call runs.') : new AssistantMessage('A host note while the call runs.')]);
             approvalPairingResume();
@@ -244,8 +262,7 @@ function recordApprovalPairingRow(array $row): array
         // 0.9.0 (G-493): every pending approval recorded approved with no
         // resume, echo registered, then one empty resume or a new message.
         'unsupplied_at_park_resume', 'unsupplied_at_park_new_message', 'unsupplied_after_copy_resume' => (function () use ($row, $pending, $echo): void {
-            $session = approvalPairingSession();
-            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
+            approvalPairingRecord($pending, true);
             app(ToolRegistry::class)->register($echo);
             if (PairingCorpusRan::$shim) {
                 // The defect the row must catch: the approved call runs now
@@ -348,6 +365,10 @@ function recordApprovalPairingRow(array $row): array
     }
     if ($turn !== null) {
         $outcome['turn'] = $turn;
+    }
+    if (PairingCorpusRan::$decisionRefusals !== []) {
+        // 0.10.0: the code of each batch of decisions the harness refused to record, in order.
+        $outcome['decision_refusals'] = PairingCorpusRan::$decisionRefusals;
     }
     if (PairingCorpusRan::$resumeRefusals !== []) {
         // 0.10.0: the code of each resume the harness refused to start, in order.

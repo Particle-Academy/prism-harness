@@ -1417,14 +1417,17 @@ it('fails closed on a released child that lost even its parent link: its address
     $pending = g387Child('worker')->thread()->pendingApprovalIds();
     g387Pad();
 
+    // A step the released code parked has no offer record the harness can
+    // verify: it can only be denied, and its approval is refused.
+    expect(fn () => g387Child('worker')->approve($pending[0]))->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
     try {
-        g387Child('worker')->approve($pending[0]);
+        g387Child('worker')->deny($pending[0]);
     } catch (RunNotPermitted) {
     }
 
     // Its declared 2 (1 taken) is not known here: it gets no model step, never its mode's 8.
     expect(g387Requests())->toBe(0)
-        ->and($this->ran['weather'])->toBe(1);
+        ->and($this->ran['weather'])->toBe(0);
 });
 
 // ---------------------------------------------------------------------------

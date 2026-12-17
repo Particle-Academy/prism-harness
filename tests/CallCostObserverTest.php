@@ -258,6 +258,10 @@ it('observes approval continuations after resolving the approved or denied side 
     }));
     $session->thread()->record([new AssistantMessage('', [new ToolCall('approved', 'tick', [])],
         toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved')])]);
+    // The step as the runtime parks it, with its own offer record: only such
+    // a step can be approved.
+    $step = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
+    $step->forceFill(['harness_written' => true, 'payload' => [...$step->payload, 'harness_tool_names' => ['tick']]])->save();
     Http::fakeSequence()->push(budgetHttpReply(2, true));
     Http::preventStrayRequests();
     $observer = new CostObserver;

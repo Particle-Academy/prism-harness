@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -728,39 +729,30 @@ it('never moves a later segment\'s result to an earlier same-id call: a forged r
         ->and(g392HarnessSession()->approvalStatus($earlier))->toBe('superseded');
 });
 
-it('keeps an approved newest call done when its recorded result carries an earlier same-id call\'s arguments', function (): void {
+it('never runs a newest same-id call another writer recorded: an approval is refused, and a denial answers it once', function (): void {
     [$earlier, $newest] = segmentSetup(true);
+    $rows = g392HarnessSession()->thread()->storedMessages()->count();
+
+    // Another writer's step has no offer the harness recorded: it can only
+    // be denied. The approval is refused with nothing written or run.
+    expect(fn () => g392HarnessSession()->decide([new ToolApprovalResponse($newest, true)]))
+        ->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+    expect($this->ran)->toBe([])
+        ->and(g392HarnessSession()->thread()->storedMessages()->count())->toBe($rows);
+
     try {
-        g392HarnessSession()->decide([new ToolApprovalResponse($newest, true)]);
+        g392HarnessSession()->decide([new ToolApprovalResponse($newest, false, 'No.')]);
     } catch (Throwable) {
-        // The model request after the run fails: the result is recorded.
+        // The model request after the denial fails: its answers are recorded.
     }
-    expect($this->ran)->toBe(['Rome']);
-
-    // The newest call's recorded result carries LOSSY arguments that exactly
-    // match the earlier same-id call (as stored, not as the call had them).
-    $thread = g392HarnessSession()->thread();
-    $row = $thread->storedMessages()->where('type', 'tool_result')->orderByDesc('position')->get()
-        ->first(fn ($row): bool => collect($row->payload['tool_results'] ?? [])->contains(fn (array $r): bool => $r['result'] === 'Sunny in Rome'));
-    expect($row)->not->toBeNull();
-    $payload = $row->payload;
-    foreach ($payload['tool_results'] as $i => $entry) {
-        if ($entry['result'] === 'Sunny in Rome') {
-            $payload['tool_results'][$i]['args'] = ['city' => 'Paris'];
-        }
-    }
-    $row->payload = $payload;
-    $row->save();
-
     segmentResumes(3, $newest);
 
-    // It answers the newest call, whose segment it sits in: the approved call
-    // ran exactly once over three resumes, and the earlier call kept its one
-    // replaced denial.
-    expect($this->ran)->toBe(['Rome'])
+    // Over three more resumes nothing runs: the newest call keeps its one
+    // denial, and the earlier call its one replaced denial.
+    expect($this->ran)->toBe([])
         ->and(segmentOutcomes())->toBe([
             [['city' => 'Paris'], 'Tool call was not run because a later step replaced it'],
-            [['city' => 'Paris'], 'Sunny in Rome'],
+            [['city' => 'Rome'], 'No.'],
         ])
         ->and(g392HarnessSession()->approvalStatus($earlier))->toBe('superseded');
 });
