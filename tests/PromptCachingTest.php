@@ -19,6 +19,9 @@ use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\CacheStability;
+use Prism\Prism\PrismManager;
+use Prism\Prism\Providers\Anthropic\Anthropic;
+use Prism\Prism\Providers\Provider;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
@@ -339,7 +342,63 @@ it('refuses a sensitive run whose context would sit before a host cache mark, be
     cachingNothingRecorded($ada);
 })->with(['send', 'structured', 'stream'])->with([
     'automatic' => [['cache_control' => ['type' => 'ephemeral']]],
+    // Core sends any value that is not null, so every form is a mark.
+    'automatic as an object' => [['cache_control' => (object) ['type' => 'ephemeral']]],
+    'automatic as an object with a TTL' => [['cache_control' => (object) ['type' => 'ephemeral', 'ttl' => '1h']]],
+    'automatic as a string' => [['cache_control' => 'ephemeral']],
     'tool results' => [['tool_result_cache_type' => 'ephemeral']],
+]);
+
+it('refuses a host mark after a sensitive mode\'s prompt whatever the provider is called', function (string $provider, string $entry, array $options): void {
+    // Decided by what the request would carry, never by the provider's name:
+    // the stock Anthropic map registered under another name marks the same.
+    if ($provider === 'my-claude') {
+        app(PrismManager::class)->extend('my-claude', static fn ($app, array $config): Provider => new Anthropic('sk-test', '2023-06-01', 'https://api.anthropic.com/v1'));
+    }
+    cachingSetUp($provider, 'claude-sonnet-5-5', ['sensitive' => true, 'provider_options' => $options]);
+    Http::fakeSequence()->push(cachingFixture('anthropic'));
+    $ada = Participant::create(['name' => 'Ada']);
+    $session = app(PrismHarness::class)->for($ada)->session('chat');
+
+    try {
+        match ($entry) {
+            'send' => $session->send('Hello'),
+            'structured' => $session->sendStructured('Hello', new ObjectSchema('answer', 'The answer.', [new StringSchema('text', 'Text.')], ['text'])),
+            'stream' => iterator_to_array($session->stream('Hello'), false),
+        };
+        $this->fail('A sensitive context before a host mark was sent.');
+    } catch (CachePolicyWidened $refused) {
+        expect($refused->code())->toBe('cache_policy_widened');
+    }
+    expect(Http::recorded())->toHaveCount(0);
+    cachingNothingRecorded($ada);
+})->with(['openrouter', 'requesty', 'my-claude'])->with(['send', 'structured', 'stream'])->with([
+    'automatic' => [['cache_control' => ['type' => 'ephemeral']]],
+    'automatic as an object' => [['cache_control' => (object) ['type' => 'ephemeral']]],
+    'tool results' => [['tool_result_cache_type' => 'ephemeral']],
+]);
+
+it('counts a host automatic mark in any form toward the four', function (mixed $automatic): void {
+    cachingSetUp('anthropic', 'claude-sonnet-5-5', ['tools' => ['t1', 't2', 't3'], 'provider_options' => ['cache_control' => $automatic]]);
+    $tools = app(ToolRegistry::class);
+    foreach (['t1', 't2', 't3'] as $name) {
+        $tool = (new Tool)->as($name)->for('T.')->using(fn (): string => 'ok')->withProviderOptions(['cacheType' => 'ephemeral']);
+        in_array($name, $tools->names(), true) ? $tools->replace($tool, 'legacy') : $tools->register($tool);
+    }
+    Event::fake([CacheMarksDropped::class]);
+    Http::fakeSequence()->push(cachingFixture('anthropic'));
+
+    app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat')->send('Hello');
+
+    // Three host tool marks and the host's automatic one fill the four, so
+    // the harness places neither of its own.
+    $marks = cachingMarks(cachingBodies()[0]);
+    expect($marks)->toHaveCount(4)
+        ->and(array_values(array_filter($marks, fn (array $m): bool => ! str_starts_with($m[0], 'tools.'))))->toBe([['auto', '5m']]);
+    Event::assertDispatched(CacheMarksDropped::class, fn (CacheMarksDropped $e): bool => in_array(['mark' => 'system', 'reason' => 'budget'], $e->dropped, true));
+})->with([
+    'an array' => [['type' => 'ephemeral']],
+    'an object' => [(object) ['type' => 'ephemeral']],
 ]);
 
 it('keeps a sensitive mode\'s context out of the cache key and the cached prefix on OpenAI', function (): void {
