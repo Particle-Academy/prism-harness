@@ -375,6 +375,8 @@ it('sends the request and tells the host nothing when the hook is handed somethi
     'a string' => [fn (): array => ['x']],
     'null' => [fn (): array => [null]],
     'an array shaped like a mark' => [fn (): array => [['origin' => 'system', 'location' => 'system.0', 'reason' => 'over_limit', 'step' => 0]]],
+    'a bare string, not a list' => [fn (): string => 'x'],
+    'null, not a list' => [fn (): mixed => null],
 ]);
 
 it('takes the event\'s step as the lowest step of the marks it keeps', function (): void {
@@ -405,3 +407,75 @@ it('reports a listener that throws by its class only, never its message', functi
     Exceptions::assertNotReported(fn (RuntimeException $e): bool => str_contains($e->getMessage(), 'LISTENER-SECRET'));
     expect(Http::recorded()->all())->toHaveCount(1);
 });
+
+/**
+ * A provider that keeps the first request's hook and, during the second
+ * request of the same run, calls it and then the second request's own hook.
+ */
+class DroppedHookKeepingProvider extends Provider
+{
+    public static ?Closure $kept = null;
+
+    public static int $calls = 0;
+
+    public function __construct(private readonly Provider $inner) {}
+
+    public function projectPayload(TextRequest|StructuredRequest $request, string $mode): ?array
+    {
+        return $this->inner->projectPayload($request, $mode);
+    }
+
+    private function report(TextRequest|StructuredRequest $request): void
+    {
+        self::$calls++;
+        if (self::$calls === 1) {
+            self::$kept = $request->cacheMarksReport();
+
+            return;
+        }
+        (self::$kept)?->__invoke([DroppedCacheMark::breakpoint('system', 'system.9', 'over_limit')]);
+        $request->cacheMarksReport()?->__invoke([DroppedCacheMark::breakpoint('system', 'system.1', 'over_limit')]);
+    }
+
+    public function text(TextRequest $request): TextResponse
+    {
+        $this->report($request);
+
+        return $this->inner->text($request);
+    }
+
+    public function structured(StructuredRequest $request): StructuredResponse
+    {
+        $this->report($request);
+
+        return $this->inner->structured($request);
+    }
+
+    public function stream(TextRequest $request): Generator
+    {
+        $this->report($request);
+
+        yield from $this->inner->stream($request);
+    }
+}
+
+it('tells the host nothing from an earlier request\'s hook called during a later request of the same run', function (string $shape, bool $capped): void {
+    Http::preventStrayRequests();
+    $session = droppedBaseSession('dropped-kept-'.$shape.($capped ? '-capped' : ''));
+    $inner = Prism::text()->using('anthropic', 'budget-model', ['api_key' => 'offline-only'])->provider();
+    DroppedHookKeepingProvider::$kept = null;
+    DroppedHookKeepingProvider::$calls = 0;
+    app(PrismManager::class)->extend('anthropic', static fn ($app, array $config): Provider => new DroppedHookKeepingProvider($inner), true);
+    Http::fakeSequence()
+        ->push($shape === 'stream' ? budgetSseReply(1) : budgetHttpReply(1), 200, $shape === 'stream' ? ['Content-Type' => 'text/event-stream'] : [])
+        ->push($shape === 'stream' ? budgetSseReply(2, true) : budgetHttpReply(2, true), 200, $shape === 'stream' ? ['Content-Type' => 'text/event-stream'] : []);
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun($shape, $session, $capped ? droppedRun() : null);
+
+    // Only the second request's own hook reports; the kept one is inert.
+    $events = Event::dispatched(ProviderCacheMarksDropped::class);
+    expect(DroppedHookKeepingProvider::$calls)->toBe(2)
+        ->and($events)->toHaveCount(1)
+        ->and(array_column($events[0][0]->marks, 'location'))->toBe(['system.1']);
+})->with(['send', 'structured', 'stream'])->with([false, true]);
