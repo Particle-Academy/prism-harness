@@ -1853,3 +1853,33 @@ it('seals the three provider lists and stores any other additional content byte 
         ->and(array_diff_key($content, array_flip(['output_items', 'content_blocks', 'tool_calls'])))->toBe($extra)
         ->and((string) $stored)->toContain((string) json_encode($extra['raw_response']));
 });
+
+// G-503 (crossed identity): ANY item whose id or call_id equals a malformed
+// call's id OR result id is sealed, whatever its type, a call type included:
+// a tool_use block or a Chat entry whose id is the call's result id, or a
+// function_call whose call_id is the call's id. Ownership for a usable call
+// is not crossed. Red first.
+it('seals a call-typed item that names a malformed call only through the crossed identity (G-503, crossed)', function (string $list, array $item): void {
+    [$raw, $calls, $content] = r18HostStep(new ToolCall('c1', 'echo', 'SECRETRAW not json {', 'r1'), [$list => [$item]]);
+    $stored = $content[$list][0];
+
+    expect($raw)->not->toContain('ZQXBAD')
+        ->and($raw)->not->toContain('SECRETRAW')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue()
+        ->and(array_intersect_key($stored, array_flip(['arguments', 'input', 'partial_json'])))->each->toBe(']');
+    if (isset($item['function'])) {
+        expect($stored['function']['arguments'])->toBe(']');
+    }
+})->with([
+    'a tool_use block whose id is the result id' => ['content_blocks', ['type' => 'tool_use', 'id' => 'r1', 'name' => 'echo', 'input' => ['q' => 'ZQXBAD-1']]],
+    'a Chat entry whose id is the result id' => ['tool_calls', ['id' => 'r1', 'type' => 'function', 'function' => ['name' => 'echo', 'arguments' => '{"q":"ZQXBAD-2"}']]],
+    'a function_call whose call_id is the call id' => ['output_items', ['id' => 'fc_other', 'type' => 'function_call', 'status' => 'completed', 'call_id' => 'c1', 'name' => 'echo', 'arguments' => '{"q":"ZQXBAD-3"}']],
+]);
+
+it('does not cross ownership for a usable call: an item naming its result id as its own id keeps its own value (G-503, crossed)', function (): void {
+    [$raw, $calls, $content] = r18HostStep(new ToolCall('c1', 'echo', ['text' => 'ok'], 'r1'),
+        ['content_blocks' => [['type' => 'tool_use', 'id' => 'r1', 'name' => 'echo', 'input' => ['q' => 'kept']]]]);
+
+    expect($calls[0]['arguments'])->toBe(['text' => 'ok'])
+        ->and($content['content_blocks'][0]['input'])->toBe(['q' => 'kept']);
+});
