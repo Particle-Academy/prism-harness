@@ -1582,13 +1582,28 @@ class Session
             return $this->runtime->cancelHeldTools($this, $runId);
         }
         if ($awaiting) {
-            // Under the session lock. When another request holds it, the
-            // flag is durable: the next completion, expiry or request
-            // settles the calls as cancelled before anything else.
+            // The request is announced first, the cancellation last, and
+            // both whatever a listener of the settled calls does (G-489
+            // delta review). The calls settle under the session lock; when
+            // another request holds it, the flag is durable: the next
+            // completion, expiry or request settles them as cancelled first.
+            $requestedEvent = array_shift($events);
             try {
-                $this->runtime->settleCancelledTools($this, $runId);
-            } catch (SessionLocked) {
+                if ($requestedEvent !== null) {
+                    event($requestedEvent);
+                }
+            } finally {
+                try {
+                    $this->runtime->settleCancelledTools($this, $runId);
+                } catch (SessionLocked) {
+                } finally {
+                    foreach ($events as $event) {
+                        event($event);
+                    }
+                }
             }
+
+            return $outcome;
         }
         foreach ($events as $event) {
             event($event);
