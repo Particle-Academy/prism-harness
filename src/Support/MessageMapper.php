@@ -77,7 +77,7 @@ final class MessageMapper
                 // A MAP even when empty. A bare empty array is stored as `[]`,
                 // a list, where the TypeScript and Python harnesses store `{}`;
                 // prism-parity's harness-thread-rows corpus pins the shape.
-                'additional_content' => JsonMap::of(ValueObjectMapper::encode($message->additionalContent)),
+                'additional_content' => JsonMap::of(ValueObjectMapper::encode(self::withoutReplayedMarks($message->additionalContent))),
                 'tool_approval_requests' => array_map(
                     fn (ToolApprovalRequest $r): array => $r->toArray(),
                     $message->toolApprovalRequests,
@@ -111,7 +111,7 @@ final class MessageMapper
                 // One rule for what is a step (G-408): only the objects of a
                 // tool_calls list are calls, here as for every reader.
                 array_map(self::toolCall(...), StepRows::objectCalls($payload['tool_calls'] ?? null) ?? []),
-                ValueObjectMapper::decode(self::arr($payload, 'additional_content')),
+                self::withoutReplayedMarks(ValueObjectMapper::decode(self::arr($payload, 'additional_content'))),
                 array_map(self::approvalRequest(...), self::arr($payload, 'tool_approval_requests')),
             ),
             self::TYPE_TOOL_RESULT => new ToolResultMessage(
@@ -120,6 +120,46 @@ final class MessageMapper
             ),
             default => throw UnmappableContent::unknownMessageType($type),
         };
+    }
+
+    /**
+     * What the provider returned, kept for replay, can carry no cache mark.
+     *
+     * A cache mark is the caller's decision. `content_blocks`,
+     * `thinking_blocks` and `provider_tool_results` are the provider's reply,
+     * replayed as stored, so a mark inside them would be a breakpoint the
+     * caller never placed, on every later turn. Removed at
+     * any depth when a turn is stored, and again when one is read, so rows
+     * stored before this rule are read the same way.
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function withoutReplayedMarks(mixed $additionalContent): array
+    {
+        $additionalContent = is_array($additionalContent) ? $additionalContent : [];
+        foreach (['content_blocks', 'thinking_blocks', 'provider_tool_results'] as $key) {
+            if (is_array($additionalContent[$key] ?? null)) {
+                $additionalContent[$key] = self::withoutMarks($additionalContent[$key]);
+            }
+        }
+
+        return $additionalContent;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $value
+     * @return array<array-key, mixed>
+     */
+    private static function withoutMarks(array $value): array
+    {
+        unset($value['cache_control']);
+        foreach ($value as $key => $child) {
+            if (is_array($child)) {
+                $value[$key] = self::withoutMarks($child);
+            }
+        }
+
+        return $value;
     }
 
     /**
