@@ -130,12 +130,13 @@ it('sends a host call that reuses an answered call id with other arguments under
     G360::raw([['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo']]);
     G360::text('Done.');
     wireSession()->send('Echo one.');
-    $original = new ToolCall('c1', 'echo', ['text' => 'one'], 'c1');
-    $changed = new ToolCall('c1', 'echo', ['text' => 'two'], 'c1');
+    // The host's calls carry the model call's item id and call id.
+    $original = new ToolCall('fc_1', 'echo', ['text' => 'one'], 'c1');
+    $changed = new ToolCall('fc_1', 'echo', ['text' => 'two'], 'c1');
     $calls = $shape === 'changed' ? [$changed] : [$original, $changed];
     $results = $shape === 'changed'
-        ? [new ToolResult('c1', 'echo', ['text' => 'two'], 'host two', 'c1')]
-        : [new ToolResult('c1', 'echo', ['text' => 'one'], 'host one', 'c1'), new ToolResult('c1', 'echo', ['text' => 'two'], 'host two', 'c1')];
+        ? [new ToolResult('fc_1', 'echo', ['text' => 'two'], 'host two', 'c1')]
+        : [new ToolResult('fc_1', 'echo', ['text' => 'one'], 'host one', 'c1'), new ToolResult('fc_1', 'echo', ['text' => 'two'], 'host two', 'c1')];
     wireSession()->thread()->record([new AssistantMessage('', $calls), new ToolResultMessage($results)]);
     G360::text('Next.');
     wireSession()->send('And?');
@@ -144,7 +145,7 @@ it('sends a host call that reuses an answered call id with other arguments under
     expect(wireDuplicates($last))->toBe([])
         ->and(collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
         ->toBe([['one', ['echoed one']], ['two', ['host two']]])
-        ->and(wireStoredCallIds())->toBe($shape === 'changed' ? ['c1', 'c1'] : ['c1', 'c1', 'c1']);
+        ->and(wireStoredCallIds())->toBe($shape === 'changed' ? ['fc_1', 'fc_1'] : ['fc_1', 'fc_1', 'fc_1']);
 })->with(['changed', 'original and changed']);
 
 it('sends two calls the model gave one id in one step under ids of their own, each with its own result', function (): void {
@@ -192,11 +193,10 @@ it('sends a parked call and a host call that reuses its id with other arguments 
     expect($this->ran)->toBe(['weather:Paris']);
 });
 
-/** A thread's rows as the replay places them, mapped by core's Responses map. */
+/** A thread's rows as a request sends them, mapped by core's Responses map. */
 function wireReplay(array $rows): array
 {
-    $messages = array_map(static fn (array $row) => MessageMapper::fromArray($row['type'], $row['payload']), Thread::placedRows($rows));
-    $body = SentRequests::mapped($messages)['openai responses'];
+    $body = SentRequests::mapped(Thread::requestView($rows))['openai responses'];
     $calls = [];
     $outputs = [];
     foreach ($body['input'] as $item) {
