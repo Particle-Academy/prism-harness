@@ -739,7 +739,9 @@ flagged `sensitive` goes further, whatever its sources declare:
 - a host cache mark after the system prompt (`provider_options.cache_control`,
   `tool_result_cache_type`, or a marked message) is refused with
   `cache_policy_widened` before anything is sent, because it would cache the
-  context and the conversation;
+  context and the conversation. This holds on Anthropic, and on OpenRouter and
+  Requesty, whose maps also send a message's mark; the harness gives a host no
+  route to put a mark on a message for those two today;
 - context never feeds the prompt-cache key, sensitive or not.
 
 ## Provider and model per mode, subagent and agent

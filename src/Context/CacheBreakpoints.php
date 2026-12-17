@@ -48,6 +48,15 @@ final class CacheBreakpoints
     public const MARK_PROVIDERS = ['anthropic'];
 
     /**
+     * Providers core sends a host's cache mark for: Anthropic, and OpenRouter
+     * and Requesty, whose maps send a message's cacheType as a mark. A
+     * sensitive mode refuses a host mark after its prompt on each. The harness
+     * gives a host no route to a message mark on the last two today; the
+     * refusal is there should one appear.
+     */
+    public const SENSITIVE_PROVIDERS = ['anthropic', 'openrouter', 'requesty'];
+
+    /**
      * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $host  in render order
      * @return array{system: ?string, conversation: bool, dropped: list<array{mark: 'system'|'conversation', reason: string}>}
      */
@@ -132,7 +141,7 @@ final class CacheBreakpoints
      * A sensitive mode's context and conversation never sit before a cache
      * mark. The harness places none after the mode prompt (its conversation
      * mark is off), so a host's mark after it would cache them: refused.
-     * Only providers the harness marks.
+     * On every provider core sends a host mark for.
      *
      * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $hostMarks
      *
@@ -140,7 +149,7 @@ final class CacheBreakpoints
      */
     public static function refuseSensitive(string $provider, bool $sensitive, array $hostMarks): void
     {
-        if (! $sensitive || ! in_array(strtolower($provider), self::MARK_PROVIDERS, true)) {
+        if (! $sensitive || ! in_array(strtolower($provider), self::SENSITIVE_PROVIDERS, true)) {
             return;
         }
         foreach ($hostMarks as $mark) {

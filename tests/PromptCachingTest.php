@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Context\CacheBreakpoints;
 use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Context\ContextProvider;
 use Prism\Harness\Context\DeclaresStability;
@@ -465,3 +466,15 @@ it('produces the reference layout for every corpus vector, the bytes the ports m
         expect(json_encode($build()->toArray()))->toBe(json_encode($case['layout']), $name);
     }
 });
+
+// Defence in depth: core's OpenRouter and Requesty maps send a message's
+// cacheType as a mark. The harness has no route for a host to put one there
+// today, but should one appear, a sensitive mode refuses it as on Anthropic.
+it('refuses a host mark after a sensitive mode\'s prompt on every provider core marks messages for', function (string $provider): void {
+    foreach (['messages', 'last', 'auto'] as $at) {
+        expect(fn () => CacheBreakpoints::refuseSensitive($provider, true, [['at' => $at, 'ttl' => '5m']]))
+            ->toThrow(CachePolicyWidened::class);
+    }
+    CacheBreakpoints::refuseSensitive($provider, true, [['at' => 'tools', 'ttl' => '5m']]);
+    CacheBreakpoints::refuseSensitive($provider, false, [['at' => 'messages', 'ttl' => '5m']]);
+})->with(['anthropic', 'openrouter', 'requesty', 'OpenRouter']);
