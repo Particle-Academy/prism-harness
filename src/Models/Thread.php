@@ -26,6 +26,7 @@ use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
@@ -561,6 +562,17 @@ class Thread extends Model implements ThreadContract
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // Each call, request, result and decision as the plain value it is
+        // stored as, before anything reads it: what is checked is what is
+        // stored. The runtime's ended rows keep pointing at their messages.
+        $plain = HostValues::messages($messages);
+        foreach ($endedByStart as $k => $ended) {
+            $at = array_search($ended['message'], $messages, true);
+            if ($at !== false) {
+                $endedByStart[$k]['message'] = $plain[$at];
+            }
+        }
+        $messages = $plain;
         // The runtime's OWN record call, and only that one (G-406): claimed
         // on entry, so a record() a host makes while this write runs (from a
         // model event, say) is outside, whatever run id it names.
@@ -591,7 +603,7 @@ class Thread extends Model implements ThreadContract
      */
     public function recordUnderLease(array $messages, ?string $runId, array $lease): self
     {
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
+        return $this->recordRows(HostValues::messages($messages), $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
     }
 
     /**

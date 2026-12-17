@@ -35,6 +35,7 @@ use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\ThreadReads;
@@ -1069,6 +1070,9 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('decide() needs at least one decision.');
         }
+        // Each decision as the plain value it is stored as, before any check,
+        // event or write: what is checked and announced is what is stored.
+        $decisions = HostValues::decisions($decisions);
 
         // Checked and written INSIDE the session's fenced lock, which the
         // resumed run then keeps: a session another request holds refuses with
@@ -1124,6 +1128,7 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('streamDecision() needs at least one decision.');
         }
+        $decisions = HostValues::decisions($decisions);
 
         return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions, $context): array {
             // Inside the held lock: the run state read here is the one the
@@ -1147,6 +1152,8 @@ class Session
      */
     protected function recordDecisions(array $decisions, ?RunContext $context = null): array
     {
+        // A subclass may call this directly: the same plain values.
+        $decisions = HostValues::decisions($decisions);
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);

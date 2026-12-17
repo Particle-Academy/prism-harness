@@ -56,6 +56,7 @@ use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
@@ -1346,6 +1347,7 @@ final readonly class AgentRuntime
      */
     public function streamDecisionSteps(Session $session, array $decisions, Closure $record, ?RunContext $context): Generator
     {
+        $decisions = HostValues::decisions($decisions);
         // The lock FIRST, before the decisions are written or any provider is
         // called. A held session refuses here, having changed nothing.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
@@ -3282,6 +3284,7 @@ final readonly class AgentRuntime
      */
     public function recordToolDecisions(Session $session, array $decisions): Closure
     {
+        $decisions = HostValues::decisions($decisions);
         $announce = [];
         $runId = (string) ($session->run()['id'] ?? '');
         foreach ($decisions as $decision) {
