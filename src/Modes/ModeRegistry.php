@@ -10,6 +10,7 @@ use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\Subagent;
 use Prism\Harness\Support\RegistrationOwner;
+use Prism\Harness\Support\StepDeadline;
 
 final class ModeRegistry
 {
@@ -171,6 +172,7 @@ final class ModeRegistry
             self::bindingValue($mode, 'model', sprintf('Harness mode [%s] declares a malformed provider/model: expected a nonempty string or null.', $name)),
             $agents,
             $plans,
+            StepDeadline::parse($mode['step_deadline'] ?? null, sprintf('harness mode [%s]', $name)),
         );
     }
 
