@@ -116,7 +116,10 @@ it('removes marks from replayed provider content on write and on read, and leave
     $message = new AssistantMessage('x', [new ToolCall('c1', 't', ['cache_control' => 'kept'])], $content);
 
     $written = MessageMapper::toArray($message);
-    $read = MessageMapper::fromArray('assistant', [...$written, 'additional_content' => $content]);
+    // Read back a row as stored, holding the marks a row written before this
+    // rule would hold.
+    $stored = json_decode((string) json_encode($written), true);
+    $read = MessageMapper::fromArray('assistant', [...$stored, 'additional_content' => $content]);
 
     expect(json_decode((string) json_encode($written['additional_content']), true))->toEqual($clean)
         ->and($read)->toBeInstanceOf(AssistantMessage::class)
