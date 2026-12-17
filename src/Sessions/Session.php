@@ -171,7 +171,17 @@ class Session
         if ($this->resolvedMode !== null) {
             return $this->resolvedMode;
         }
-        $state = $this->state();
+
+        return $this->modeIn($this->state());
+    }
+
+    /**
+     * The mode a state holds, read as {@see self::mode()} reads it.
+     *
+     * @param  array<string, mixed>  $state
+     */
+    private function modeIn(array $state): ?string
+    {
         $mode = $state['mode'] ?? null;
         if (array_key_exists(self::MODE_MARK, $state)) {
             // Written by a runner start (G-387): its mode only once that
@@ -219,12 +229,11 @@ class Session
     public function usingProvisionalMode(string $mode, string $runId): self
     {
         $this->assertWritableResolution();
-        if ($this->writeFence !== null) {
-            $this->cachedState = null;
-        }
-        $prior = $this->mode();
 
-        return $this->changeState(static function (array $state) use ($mode, $runId, $prior): array {
+        // The mode before it, read from the state the write applies to: a
+        // mode another worker set before this write is the one kept.
+        return $this->changeState(function (array $state) use ($mode, $runId): array {
+            $prior = $this->resolvedMode ?? $this->modeIn($state);
             $state['mode'] = $mode;
             $state[self::MODE_MARK] = ['run' => $runId, 'prior' => $prior];
 
@@ -482,15 +491,21 @@ class Session
 
     /**
      * Put the mode slot back as {@see self::modeSlot()} read it, absent
-     * included, in one write.
+     * included, in one write, and only while the slot is still the one the
+     * runner start `$runId` wrote with `$mode`: checked against the state the
+     * write applies to, so a mode another worker set meanwhile is kept.
      *
      * @internal
      *
      * @param  array{0: bool, 1: mixed, 2: bool, 3: mixed}  $slot
      */
-    public function restoreModeSlot(array $slot): void
+    public function restoreModeSlot(array $slot, string $mode, string $runId): void
     {
-        $this->changeState(static function (array $state) use ($slot): array {
+        $this->changeState(static function (array $state) use ($slot, $mode, $runId): array {
+            $mark = $state[self::MODE_MARK] ?? null;
+            if (($state['mode'] ?? null) !== $mode || ! is_array($mark) || ($mark['run'] ?? null) !== $runId) {
+                return $state;
+            }
             unset($state['mode'], $state[self::MODE_MARK]);
             if ($slot[0]) {
                 $state['mode'] = $slot[1];

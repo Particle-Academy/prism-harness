@@ -3531,10 +3531,8 @@ final readonly class AgentRuntime
                     $confirmed = ['tree' => $session->childTree(), 'plan_ledger' => $session->childPlanLedger()];
                     $restore = static function () use ($session, $priorChild, $priorMode, $mode, $runId): void {
                         $session->restoreChildRecord($priorChild);
-                        $slot = $session->modeSlot();
-                        if ($slot[0] && $slot[1] === $mode && $slot[2] && is_array($slot[3]) && ($slot[3]['run'] ?? null) === $runId) {
-                            $session->restoreModeSlot($priorMode);
-                        }
+                        // Only while the slot is still this start's, checked in the write.
+                        $session->restoreModeSlot($priorMode, $mode, $runId);
                     };
                     try {
                         $session->rememberChildBinding($child, $membership['depth'], $refs['plan_ledger'], $refs['tree'], $ceiling, $delegation,
