@@ -645,10 +645,7 @@ final readonly class AgentRuntime
         // record it parked with, both as the write made them (never read
         // back from the row), so a record recreated or rewritten without
         // them, or a row whose offer record changed, never resumes.
-        $parked = Thread::takeParkedIn($runId);
-        if ($parked !== null) {
-            $session->rememberParkMark($runId, $parked['mark'], $parked['offer']);
-        }
+        $session->rememberParkMark($runId);
 
         return $result;
     }
