@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ConnectTimeoutException;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Promise\FulfilledPromise;
 use GuzzleHttp\Psr7\PumpStream;
 use GuzzleHttp\Psr7\Response;
@@ -1457,3 +1458,52 @@ it('judges core\'s deadline by the time core measured, not by when it was caught
     'core measured it past the deadline' => [120.5, 120.5, true],
     'core measured it before the deadline, caught after' => [119.0, 200.0, false],
 ]);
+
+// -- G-430 review round 10: the harness clock must agree; what core does not bound
+
+it('never believes a core deadline whose own elapsed contradicts the harness clock', function (): void {
+    // Thrown at harness elapsed 0, reporting 999 s of its own.
+    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(5), null,
+        fn () => throw new PrismStreamDeadlineExceededException(5.0, 999.0), 0.0);
+
+    expect($caught)->toBeInstanceOf(PrismStreamDeadlineExceededException::class);
+});
+
+it('fails a streamed step whose provider fell back to a non-streamed request that timed out, as a plain failure (G-480)', function (): void {
+    // Today's behaviour, pinned: Azure falls back to a non-streamed request
+    // when its streams send nothing, and core's stream deadline does not
+    // bound that request. Its timeout fails the run as the connection
+    // failure it is. Core item G-480 bounds it; this test then changes.
+    config()->set('prism.providers.azure.api_key', 'synthetic-test-key');
+    config()->set('prism.providers.azure.url', 'https://probe.openai.azure.com/openai/deployments/probe');
+    config()->set('prism.providers.azure.api_version', '2024-10-21');
+    config()->set('prism-harness.agent.provider', 'azure');
+    config()->set('prism-harness.agent.model', 'probe');
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $calls = 0;
+    Http::fake(['*' => function (HttpRequest $request) use (&$calls, &$now) {
+        $calls++;
+        if ($calls <= 2) {
+            return new FulfilledPromise(new Response(200, ['Content-Type' => 'text/event-stream'], ''));
+        }
+        $now = 6.0;
+
+        return Create::rejectionFor(new ConnectException('cURL error 28: Operation timed out after 5000 milliseconds', $request->toPsrRequest()));
+    }]);
+    $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Deadline']))->session('azure-fallback')->withStepDeadline(5);
+    $caught = null;
+    try {
+        foreach ($session->stream('go') as $event) {
+        }
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($calls)->toBe(3)
+        ->and($caught)->toBeInstanceOf(ConnectionException::class)
+        ->and($session->run()['status'] ?? null)->toBe('failed')
+        ->and($session->run())->not->toHaveKey('deadline_failure');
+});

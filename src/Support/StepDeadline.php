@@ -197,13 +197,16 @@ final class StepDeadline
             // late is the transport's own failure, and fails the run as it
             // always did.
             // Core's own deadline is judged by the time core measured when it
-            // built it, never by when the host let the step catch it. On a
+            // built it, never by when the host let the step catch it, and only
+            // once this step's own clock agrees it has passed: a self-reported
+            // elapsed that contradicts the harness clock is not believed. On a
             // streamed step core is the authority: it reports a transport
             // failure after its deadline as its own deadline, so a raw timeout
             // there is one core judged to have come before it.
             if (($cause instanceof PrismStreamDeadlineExceededException
                     && abs($cause->deadlineSeconds - $this->seconds) < 0.000001
-                    && $cause->elapsedSeconds >= $this->seconds)
+                    && $cause->elapsedSeconds >= $this->seconds
+                    && $elapsed >= $this->seconds)
                 || (! $streamed && $elapsed >= $this->seconds && $cause instanceof ConnectionException && self::timedOut($cause))) {
                 // A transport failure further along the chain must be this
                 // step's too: core reports a nested step's failure, thrown into
