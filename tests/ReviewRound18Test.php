@@ -1265,22 +1265,49 @@ function r18DecisionRows(string $approval): array
     return $out;
 }
 
+/**
+ * Run `$hook` once a resumer has checked its decisions are pending and before
+ * it writes them: where it resolves the decided tool for the decision's audit
+ * event (a tool provider is asked then, outside any write's transaction).
+ */
+function r18BetweenCheckAndDecision(Closure $hook): void
+{
+    app(ToolRegistry::class)->registerProvider(function () use ($hook): array {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if (($frame['function'] ?? null) === 'recordToolDecisions') {
+                $hook();
+
+                break;
+            }
+        }
+
+        return [];
+    }, name: 'between-check-and-decision');
+}
+
 it('writes no decision for a resumer whose lease lapsed after its pending check, while another worker decided and ran (G-472, review WARNING-1)', function (bool $firstApproves, bool $secondApproves, string $path): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $second = null;
     $fired = false;
-    // Between the first resumer's pending check and its decision row (the
-    // decision event it emits there): its lock and lease lapse, and another
-    // worker takes the session and decides the same approval to the end.
-    $listener = function ($event) use (&$fired, &$second, $approval, $secondApproves): void {
-        if ($fired || $event->decidedBy !== 'person') {
+    // Between the first resumer's pending check and its decision row (where
+    // it resolves the decided tool for its audit event): its lock and lease
+    // lapse, and another worker takes the session and decides the same
+    // approval to the end.
+    r18BetweenCheckAndDecision(function () use (&$fired, &$second, $approval, $secondApproves): void {
+        if ($fired) {
             return;
         }
         $fired = true;
         DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
         DB::table('harness_run_leases')->update(['lease_until' => 1]);
         $second = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, $secondApproves)]));
+    });
+    $events = [];
+    $listener = function ($event) use (&$events): void {
+        if ($event->decidedBy === 'person') {
+            $events[] = $event::class;
+        }
     };
     Event::listen(ToolApproved::class, $listener);
     Event::listen(ToolDenied::class, $listener);
@@ -1298,6 +1325,8 @@ it('writes no decision for a resumer whose lease lapsed after its pending check,
         ->and($first)->toBe('lock_lost')
         // ONE decision for the approval: the lapsed resumer wrote none.
         ->and(r18DecisionRows($approval))->toBe([['approved' => $secondApproves]])
+        // ONE audit event, the second's: a refused decision is never announced.
+        ->and($events)->toBe([$secondApproves ? ToolApproved::class : ToolDenied::class])
         ->and($this->ran)->toBe($secondApproves ? ['Paris'] : []);
 })->with(['approve, then approve' => [true, true], 'approve, then deny' => [true, false], 'deny, then approve' => [false, true]])->with(['decide', 'streamDecision']);
 
@@ -1377,3 +1406,133 @@ it('stores an empty arguments string as no arguments, and runs the call (G-472, 
         ->and($calls[0]['arguments_malformed'] ?? null)->toBeNull()
         ->and($calls[0]['arguments'])->not->toBe(']');
 });
+
+// ---------------------------------------------------------------------------
+// G-472 coordinator ruling: a call core accepts is stored as WHAT RAN (its
+// decoded object); a refused call as "]" with arguments_malformed. No raw
+// model argument text is stored for any call. Each red first.
+// ---------------------------------------------------------------------------
+
+/** A tool with no parameters, ungated: the handler records that it ran. */
+function r18Clock(array &$ran): void
+{
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'echo', 'clock']);
+    foreach ([ModeRegistry::class, PrismHarness::class, AgentRuntime::class] as $class) {
+        app()->forgetInstance($class);
+    }
+    app(ToolRegistry::class)->register((new Tool)->as('clock')->for('Clock.')->using(function (...$args) use (&$ran): string {
+        $ran[] = 'clock:'.json_encode($args === [] ? new stdClass : $args);
+
+        return 'noon';
+    }));
+}
+
+it('stores a model call core accepts as the object it ran with, and none of the raw text (G-472, stored form is what ran)', function (string $raw, string $stored, string $path): void {
+    $ran = [];
+    r18Clock($ran);
+    G360::raw([['id' => 'fc_c', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $raw, 'call_id' => 'call_c', 'name' => 'clock']]);
+    G360::text('Done.');
+    $sent = r18Try(fn () => $path === 'send' ? r18Session()->send('Time?') : iterator_to_array(r18Session()->streamSteps('Time?'), false));
+    $row = DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->first();
+    $payload = json_decode((string) $row->payload);
+
+    expect($sent)->toBe('recorded')
+        ->and($ran)->toBe(['clock:'.$stored])
+        ->and(json_encode($payload->tool_calls[0]->arguments))->toBe($stored)
+        ->and(property_exists($payload->tool_calls[0], 'arguments_malformed'))->toBeFalse()
+        // The provider's own item carries what ran too, never the model's text.
+        ->and($payload->additional_content->output_items[0]->arguments)->toBe($stored)
+        ->and(SentRequests::since())->toBe([]);
+    if (! in_array($raw, ['', '{}'], true) && $raw !== $stored) {
+        expect(DB::table('harness_thread_messages')->pluck('payload')->implode("\n"))->not->toContain(json_encode($raw));
+    }
+})->with([
+    'empty' => ['', '{}'],
+    'null' => ['null', '{}'],
+    'empty list' => ['[]', '{}'],
+    'empty object' => ['{}', '{}'],
+    'zero' => ['0', '{}'],
+    'spaced object' => ['{ "zone" :  "UTC" }', '{"zone":"UTC"}'],
+])->with(['send', 'streamSteps']);
+
+it('reads a host copy stored as {} of a model call that arrived as "0" or "null" as a copy, and sends the id once (G-472, keying)', function (string $raw): void {
+    $ran = [];
+    r18Clock($ran);
+    G360::raw([['id' => 'fc_c', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $raw, 'call_id' => 'call_c', 'name' => 'clock']]);
+    G360::text('Noon.');
+    r18Session()->send('Time?');
+    r18Session()->thread()->record([new AssistantMessage('', [new ToolCall('fc_c', 'clock', [], 'call_c')])]);
+    G360::text('Still noon.');
+    r18Session()->send('And now?');
+
+    expect($ran)->toBe(['clock:{}'])
+        ->and(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['zero' => ['0'], 'null' => ['null']]);
+
+/** Queue an Anthropic reply whose one tool_use block carries `$input`, then a text reply. */
+function r18AnthropicToolUse(mixed $input): void
+{
+    $usage = ['input_tokens' => 1, 'output_tokens' => 1];
+    G360::$queue[] = (string) json_encode(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'stop_reason' => 'tool_use', 'stop_sequence' => null,
+        'content' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'echo', 'input' => $input]], 'usage' => $usage]);
+    G360::$queue[] = (string) json_encode(['id' => 'msg_2', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'stop_reason' => 'end_turn', 'stop_sequence' => null,
+        'content' => [['type' => 'text', 'text' => 'Done.']], 'usage' => $usage]);
+}
+
+it('stores an Anthropic tool_use input core refuses, of any shape, as the marker and none of its values (G-472, review Q1)', function (mixed $input): void {
+    config()->set('prism.providers.anthropic.api_key', 'sk-ant-test');
+    config()->set('prism-harness.agent.provider', 'anthropic');
+    config()->set('prism-harness.agent.model', 'claude-sonnet-5-5');
+    r18AnthropicToolUse($input);
+    $sent = r18Try(fn () => r18Session()->send('Go.'));
+    [$raw, $calls] = r18StoredCalls();
+
+    expect($sent)->toBe('recorded')
+        ->and($this->ran)->toBe([])
+        ->and($raw)->not->toContain('SECRETRAW')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue();
+})->with([
+    'list' => [['SECRETRAW']],
+    'integer keys' => [['0' => 'SECRETRAW', '1' => 'x']],
+    'string' => ['SECRETRAW not json'],
+]);
+
+it('stores OpenAI arguments core refuses that arrive as a non-string as the marker and none of their values (G-472, review Q2)', function (mixed $arguments): void {
+    G360::raw([['id' => 'fc_m', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => 'call_m', 'name' => 'echo']]);
+    G360::text('Done.');
+    $sent = r18Try(fn () => r18Session()->send('Go.'));
+    [$raw, $calls] = r18StoredCalls();
+
+    expect($sent)->toBe('recorded')
+        ->and($this->ran)->toBe([])
+        ->and($raw)->not->toContain('SECRETRAW')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue();
+})->with([
+    'list' => [['SECRETRAW']],
+    'map with integer keys' => [['0' => 'SECRETRAW']],
+]);
+
+it('carries no unusable argument text in any event or stream step (G-472, review Q3)', function (string $arguments): void {
+    $events = [];
+    Event::listen('*', function (string $name, array $payload) use (&$events): void {
+        if (str_starts_with($name, 'Prism\\')) {
+            $events[] = $name.' '.json_encode(array_map(fn ($p) => is_object($p) ? get_object_vars($p) : $p, $payload), JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
+        }
+    });
+    G360::raw([['id' => 'fc_m', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => 'call_m', 'name' => 'echo']]);
+    G360::text('Done.');
+    $steps = [];
+    foreach (r18Session()->streamSteps('Go.') as $step) {
+        $steps[] = (string) json_encode($step, JSON_PARTIAL_OUTPUT_ON_ERROR);
+    }
+
+    expect($events)->not->toBe([])
+        ->and($steps)->not->toBe([])
+        ->and(array_values(array_filter($events, fn (string $e): bool => str_contains($e, 'SECRETRAW'))))->toBe([])
+        ->and(array_values(array_filter($steps, fn (string $s): bool => str_contains($s, 'SECRETRAW'))))->toBe([]);
+})->with(['SECRETRAW not json {', '"SECRETRAW"', '["SECRETRAW"]', '{"text":"SECRETRAW']);
