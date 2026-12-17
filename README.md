@@ -680,8 +680,10 @@ Anthropic's automatic mark for the conversation.
   `tool_result_cache_type`, `withCacheHint` on messages and system prompts, and a top-level
   `cache_control`. Core's own budget applies too: the automatic mark and hint-derived marks give
   way first.
-- A reply from the provider is stored with no cache mark in it, and a stored turn is read back
-  without one. Only you place marks; content that came back from the provider never does.
+- A reply from the provider is stored with no mark on any of its blocks and none in tool output,
+  and a stored turn is read back the same way. Only you place marks; content that came back from
+  the provider never does. Everything else in a stored block, tool input and a thinking block's
+  signature included, is kept exactly as it came back.
 - When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
