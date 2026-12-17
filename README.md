@@ -380,6 +380,11 @@ the run's own:
   remains in view."*
 - without it: *"Earlier messages in this conversation are out of view and are not available."*
 
+The first wording needs the harness's own recall tool: a `recall_context` offered while a
+`ContextRecall` is bound. A host tool that only has that name gets the second wording. The
+wording is chosen when the run builds its request; a tool a skill activates later in the same
+turn does not change it.
+
 It never says how much was cut and never quotes it. It is never stored in the thread, is never a
 user message, and cannot come between a tool call and its result. Because it comes after the
 run's own system prompt and its text is fixed, the tools and the run's own system prompt (and any

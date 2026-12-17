@@ -12,7 +12,11 @@ use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\ContextRecall;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\RunBudget;
+use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Exceptions\PrismException;
+use Prism\Prism\Facades\Tool;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -47,6 +51,8 @@ beforeEach(function (): void {
     config()->set('prism-harness.agent.modes.chat.system_prompt', CUT_NOTICE_RUN_PROMPT);
     config()->set('prism-harness.agent.modes.chat.tools', []);
     config()->set('prism-harness.agent.modes.chat.skills', []);
+    // Read when the runtime is built: a capped run needs the model priced.
+    config()->set('prism-harness.pricing.anthropic.claude-sonnet-5-5', ['inputPerMTok' => 3.0, 'outputPerMTok' => 15.0, 'toolOverheadTokens' => 300]);
 });
 
 function cutNoticeSession(): Session
@@ -255,6 +261,46 @@ it('is turned off by prism-harness.context.cut_notice', function (): void {
         ->and(cutNoticeAnywhere($bodies, 'out of view'))->toBeFalse();
 });
 
+it('reads the opt-out as a boolean, and leaves the notice on when it is unset', function (mixed $value, bool $on): void {
+    config()->set('prism-harness.context.cut_notice', $value);
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $session = cutNoticeSession();
+    cutNoticeHistory($session);
+    $bodies = cutNoticeRecordAnthropic();
+
+    $session->send('go');
+
+    expect(cutNoticeAnywhere($bodies, CUT_NOTICE_PLAIN))->toBe($on);
+})->with([
+    'false' => [false, false],
+    '"false"' => ['false', false],
+    '0' => [0, false],
+    '"0"' => ['0', false],
+    '"off"' => ['off', false],
+    'null (unset)' => [null, true],
+    'true' => [true, true],
+    '"true"' => ['true', true],
+]);
+
+it('never points the model at a host tool that is merely named recall_context', function (): void {
+    // No ContextRecall is bound, so the harness offers no recall tool of its
+    // own: a host tool under that name is not endorsed by harness text.
+    app(ToolRegistry::class)->register(
+        Tool::as('recall_context')->for('A host tool.')
+            ->withStringParameter('query', 'Q')->using(fn (string $query): string => 'host')
+    );
+    config()->set('prism-harness.agent.modes.chat.tools', ['recall_context']);
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $session = cutNoticeSession();
+    cutNoticeHistory($session);
+    $bodies = cutNoticeRecordAnthropic();
+
+    $session->send('go');
+
+    expect(collect($bodies[0]['tools'])->pluck('name')->all())->toContain('recall_context')
+        ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_PLAIN]);
+});
+
 it('is never stored in the thread', function (): void {
     cutNoticeOfferRecall();
     app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
@@ -278,10 +324,15 @@ it('reaches the structured and the streamed paths too', function (string $path):
     cutNoticeHistory($session);
     $bodies = cutNoticeCaptureAndFail();
 
+    // A cost cap sends each step through the budgeted path instead.
+    $capped = fn (): RunContext => RunContext::root('capped', new RunBudget(10, maxCostUsd: 5.0, maxOutputTokensPerCall: 1000));
     try {
         match ($path) {
             'structured' => $session->sendStructured('go', new ObjectSchema('r', 'R.', [new BooleanSchema('ok', 'Ok.')], ['ok'])),
             'stream' => iterator_to_array($session->stream('go')),
+            'capped send' => $session->send('go', context: $capped()),
+            'capped stream' => iterator_to_array($session->stream('go', context: $capped())),
+            'capped structured' => $session->sendStructured('go', new ObjectSchema('r', 'R.', [new BooleanSchema('ok', 'Ok.')], ['ok']), context: $capped()),
         };
     } catch (Throwable) {
         // The fake fails every request once its body is read.
@@ -289,7 +340,7 @@ it('reaches the structured and the streamed paths too', function (string $path):
 
     expect($bodies)->not->toBeEmpty()
         ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_PLAIN]);
-})->with(['structured', 'stream']);
+})->with(['structured', 'stream', 'capped send', 'capped stream', 'capped structured']);
 
 // -- Anthropic: the cached prefix is untouched ------------------------------------
 

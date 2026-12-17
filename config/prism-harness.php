@@ -126,7 +126,7 @@ return [
         // Tell the model when compaction cut its history: one fixed system
         // prompt after the run's own, pointing at `recall_context` when that
         // tool is offered. Never stored, and never a message in the thread.
-        'cut_notice' => (bool) env('HARNESS_CUT_NOTICE', true),
+        'cut_notice' => filter_var(env('HARNESS_CUT_NOTICE', true), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) ?? true,
 
         /*
         | A SUMMARISING strategy, off unless you name a model.

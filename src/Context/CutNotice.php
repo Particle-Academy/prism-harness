@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Context;
 
+use Prism\Harness\Contracts\ContextRecall;
 use Prism\Prism\Tool;
 
 /**
@@ -38,10 +39,18 @@ final class CutNotice
     /**
      * The notice for a request offering these tools.
      *
+     * The recall wording only when a tool of that name is offered AND a
+     * {@see ContextRecall} is bound, which is when the harness offers its
+     * own: a host tool merely named `recall_context` is never endorsed by
+     * harness-authored text.
+     *
      * @param  array<array-key, Tool>  $tools
      */
     public static function for(array $tools): string
     {
+        if (! app()->bound(ContextRecall::class)) {
+            return self::WITHOUT_RECALL;
+        }
         foreach ($tools as $tool) {
             if ($tool->name() === self::RECALL_TOOL) {
                 return self::WITH_RECALL;
