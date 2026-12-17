@@ -46,7 +46,7 @@ function wire(): FallbackWire
 }
 
 it('falls back on a 529 to the listed secondary and settles both calls', function (): void {
-    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'from the secondary'))->install();
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'from the secondary'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
     $observer = new CostObserver;
     $base = fallbackContext(cap: 1.0);
@@ -162,7 +162,7 @@ it('skips a binding that would need a provider file re-uploaded', function (): v
 });
 
 it('sends each binding only its own key (credential isolation at the seam)', function (): void {
-    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'ok'))->install();
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'ok'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
 
     $session->send('go', context: fallbackContext());
@@ -178,7 +178,7 @@ it('sends each binding only its own key (credential isolation at the seam)', fun
 });
 
 it('passes over a binding whose tightest known window is empty, and treats an unread window as unknown', function (): void {
-    wire()->reply('claude-a', 529, overloaded())->reply('gpt-b', 200, openaiText('gpt-b', 'from b'))->install();
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'from b'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [
         ['provider' => 'openai', 'model' => 'gpt-a', 'account' => 'team-a'],
         ['provider' => 'openai', 'model' => 'gpt-b', 'account' => 'team-b'],
@@ -215,7 +215,7 @@ it('marks a 429 binding full until its retry-after, then unknown', function (): 
 it('sends a fallback binding no other model\'s own content, and stores the original', function (): void {
     wire()->reply('gpt-a', 200, openaiTick('gpt-a'))
         ->reply('gpt-a', 500, ['error' => ['message' => 'boom', 'type' => 'server_error']])
-        ->reply('gpt-b', 200, openaiText('gpt-b', 'done'))->install();
+        ->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'done'))->install();
     $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']]);
 
     $session->send('go', context: fallbackContext());
@@ -246,7 +246,7 @@ it('never runs a tool twice: a step whose tool ran is not asked again elsewhere'
     // Step 1 runs tick on the primary; step 2 fails over; tick has run once
     // and its result reaches the fallback binding.
     wire()->reply('claude-a', 200, anthropicTick())->reply('claude-a', 529, overloaded())
-        ->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'done'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
 
     $session->send('go', context: fallbackContext());
@@ -290,7 +290,7 @@ it('caps a step at one call plus step_retries attempts', function (): void {
 
 it('waits through the injected timer between attempts', function (): void {
     config()->set('prism-harness.agent.fallback_backoff_ms', 250);
-    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'ok'))->install();
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'ok'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
 
     $session->send('go', context: fallbackContext());
@@ -322,7 +322,7 @@ it('falls back in a stream when nothing reached the host yet', function (bool $c
 })->with(['uncapped' => false, 'capped' => true]);
 
 it('falls back in a structured turn', function (): void {
-    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', '{"ok":true}'))->install();
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', '{"ok":true}'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
     $schema = new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']);
 

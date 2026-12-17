@@ -111,7 +111,7 @@ function fallbackContext(?float $cap = null, int $steps = 10): RunContext
 }
 
 /** @return array<string, mixed> */
-function anthropicText(string $text): array
+function fakeAnthropicText(string $text): array
 {
     return ['id' => 'msg_t', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-a',
         'content' => [['type' => 'text', 'text' => $text]], 'stop_reason' => 'end_turn', 'stop_sequence' => null,
@@ -137,7 +137,7 @@ function openaiUsage(): array
 }
 
 /** @return array<string, mixed> */
-function openaiText(string $model, string $text): array
+function fakeOpenaiText(string $model, string $text): array
 {
     return ['id' => 'resp_t', 'object' => 'response', 'status' => 'completed', 'model' => $model, 'usage' => openaiUsage(), 'output' => [
         ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed',

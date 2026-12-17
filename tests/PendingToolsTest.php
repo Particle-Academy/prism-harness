@@ -40,7 +40,7 @@ afterEach(function (): void {
 });
 
 it('holds the step of a 15-minute writer and completes it exactly once', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'all done'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'all done'))->install();
     $session = pendingSession();
     Event::fake([RunAwaitingTool::class, RunFinished::class]);
 
@@ -80,7 +80,7 @@ it('holds the step of a 15-minute writer and completes it exactly once', functio
 });
 
 it('refuses a duplicate, a forged, a malformed and another session\'s capability', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $mine = pendingSession('mine');
     $mine->send('write');
     $theirs = pendingSession('theirs');
@@ -95,7 +95,7 @@ it('refuses a duplicate, a forged, a malformed and another session\'s capability
         ->and($mine->completeTool($capTheirs, 'cross session'))->toBe(CompleteOutcome::Unknown)
         ->and($mine->pendingTools()[0]['status'])->toBe('pending');
 
-    pwire()->reply('gpt-a', 200, openaiText('gpt-a', 'ok'));
+    pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'ok'));
     expect($mine->completeTool($capMine, 'done'))->toBe(CompleteOutcome::Ok);
 });
 
@@ -113,7 +113,7 @@ it('returns already_done for a second completion while a sibling call is still p
         ->and($session->completeTool($a, 'A again'))->toBe(CompleteOutcome::AlreadyDone)
         ->and(pwire()->models())->toBe(['gpt-a']);
 
-    pwire()->reply('gpt-a', 200, openaiText('gpt-a', 'both done'));
+    pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'both done'));
     expect($session->completeTool($b, 'B'))->toBe(CompleteOutcome::Ok)
         ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
     $result = array_values(array_filter(pendingRows(), fn (array $row): bool => $row['type'] === 'tool_result'))[0];
@@ -121,7 +121,7 @@ it('returns already_done for a second completion while a sibling call is still p
 });
 
 it('settles a call past its deadline as expired and the turn continues', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'it timed out'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'it timed out'))->install();
     $session = pendingSession();
     $session->send('write');
 
@@ -132,7 +132,7 @@ it('settles a call past its deadline as expired and the turn continues', functio
 });
 
 it('expires pending calls on request and resumes once', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'expired'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'expired'))->install();
     $session = pendingSession();
     $session->send('write');
 
@@ -145,7 +145,7 @@ it('expires pending calls on request and resumes once', function (): void {
 
 it('refuses a deadline outside 1..86400 seconds and never starts the tool', function (int $deadline): void {
     probe()->deadline = $deadline;
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'refused'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'refused'))->install();
     $session = pendingSession();
 
     $response = $session->send('write');
@@ -158,7 +158,7 @@ it('refuses a deadline outside 1..86400 seconds and never starts the tool', func
 
 it('refuses a malformed handle and never starts the tool', function (string $handle): void {
     probe()->handle = $handle;
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'refused'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'refused'))->install();
     $session = pendingSession();
 
     $session->send('write');
@@ -168,7 +168,7 @@ it('refuses a malformed handle and never starts the tool', function (string $han
 
 it('drops the call when its start throws, reads it as interrupted, and never echoes the error', function (): void {
     probe()->throwOnStart = true;
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'failed'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'failed'))->install();
     $session = pendingSession();
 
     $response = $session->send('write');
@@ -189,7 +189,7 @@ it('refuses a pending tool outside a harness model step', function (): void {
 });
 
 it('refuses every new turn while a call is pending, with no run row', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $runId = $session->run()['id'];
@@ -215,7 +215,7 @@ it('refuses every new turn while a call is pending, with no run row', function (
 });
 
 it('settles expired calls first when a new message arrives after the deadline', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'moved on'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'moved on'))->install();
     $session = pendingSession();
     $session->send('write');
 
@@ -228,7 +228,7 @@ it('settles expired calls first when a new message arrives after the deadline', 
 });
 
 it('holds a claimed task: never reclaimed, never lease-expired, never released by a worker', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'done'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $task = $tasks->add('write q3');
@@ -258,7 +258,7 @@ it('holds a claimed task: never reclaimed, never lease-expired, never released b
 });
 
 it('reads a held task past its hold as the claim it was', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $task = $tasks->add('write q3');
@@ -299,7 +299,7 @@ it('shows a pending call in a stream with the fixed text, never the mark', funct
 });
 
 it('never lets the raw capability reach an event, a log, the store, the thread or a provider', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'all done'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'all done'))->install();
     $session = pendingSession();
     $captured = [];
     Event::listen('*', function (string $name, array $payload) use (&$captured): void {

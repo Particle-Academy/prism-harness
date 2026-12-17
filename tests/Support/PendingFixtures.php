@@ -42,7 +42,7 @@ function probe(): PendingProbe
 }
 
 /** @return array<string, mixed> */
-function openaiCall(string $name, string $call = 'call_w', string $arguments = '{"topic":"q3"}'): array
+function fakeOpenaiCall(string $name, string $call = 'call_w', string $arguments = '{"topic":"q3"}'): array
 {
     return ['id' => 'resp_w', 'object' => 'response', 'status' => 'completed', 'model' => 'gpt-a', 'usage' => openaiUsage(), 'output' => [
         ['id' => 'fc_w', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => $call, 'name' => $name],

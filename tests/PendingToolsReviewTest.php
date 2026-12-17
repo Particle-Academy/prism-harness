@@ -59,7 +59,7 @@ afterEach(function (): void {
 });
 
 /** @return list<string> the tool names one request offered */
-function offeredTools(int $request): array
+function pendingOfferedTools(int $request): array
 {
     $body = json_decode(pwire()->sent[$request]['body'], true);
 
@@ -76,23 +76,23 @@ function capConfig(float $cap): void
 // F1: the resumed turn keeps the run's narrowed offer and its budget.
 it('resumes with the narrowed tool offer of the run that went pending', function (): void {
     capConfig(1.0);
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'done'))->install();
     $session = pendingSession('pending', ['write_report', 'tick']);
 
     $session->send('write', ['write_report']);
     $session->completeTool(probe()->capabilities[0], 'written');
 
     expect(pwire()->models())->toBe(['gpt-a', 'gpt-a'])
-        ->and(offeredTools(0))->toBe(['write_report'])
+        ->and(pendingOfferedTools(0))->toBe(['write_report'])
         // Never the mode's whole ceiling: tick was not offered to the turn.
-        ->and(offeredTools(1))->toBe(['write_report']);
+        ->and(pendingOfferedTools(1))->toBe(['write_report']);
 });
 
 it('counts the resumed turn against what the run had left of its cap', function (): void {
     // $0.10 reserved per call, $0.01 spent: 0.095 is left after the first
     // call, less than the second call's reservation. A fresh cap would allow it.
     capConfig(0.105);
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'never'))->install();
     $session = pendingSession();
 
     $session->send('write');
@@ -106,7 +106,7 @@ it('counts the resumed turn against what the run had left of its cap', function 
 });
 
 it('leaves the resume to the host when the run had a host context', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
 
     $session->send('write', context: fallbackContext(cap: 1.0));
@@ -115,14 +115,14 @@ it('leaves the resume to the host when the run had a host context', function ():
         ->and($session->pendingTools())->toBe([]);
 
     // The host resumes with its own context.
-    pwire()->reply('gpt-a', 200, openaiText('gpt-a', 'resumed by the host'));
+    pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed by the host'));
     expect($session->send('', context: fallbackContext(cap: 1.0))->text())->toBe('resumed by the host');
 });
 
 // F2: the capability is never an argument a trace keeps.
 it('keeps the capability out of a stack trace taken with arguments on', function (): void {
     $previous = ini_set('zend.exception_ignore_args', '0');
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $capability = probe()->capabilities[0];
@@ -155,7 +155,7 @@ it('keeps the capability out of a stack trace taken with arguments on', function
 
 // F3: a cancel settles the pending calls, never resumes, and kills the capability.
 it('settles every pending call when the waiting run is cancelled, and never resumes', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $task = $tasks->add('write q3');
@@ -190,7 +190,7 @@ it('never falls back after an uncounted tool ran and threw a connection error', 
         throw new ConnectionException('cURL error 7: tool backend down');
     })->withoutErrorHandling();
     // A scripted secondary, so a fallback would visibly succeed.
-    pwire()->reply('gpt-a', 200, openaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, openaiText('gpt-b', 'fell back'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'fell back'))->install();
     $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']], ['flaky'], 'flaky');
     app(ToolRegistry::class)->register($flaky);
     Event::fake([RunFellBack::class]);
@@ -204,8 +204,8 @@ it('never falls back after an uncounted tool ran and threw a connection error', 
 it('strips another binding\'s own content from history when the turn has no fallback plan', function (): void {
     pwire()->reply('gpt-a', 200, openaiTick('gpt-a'))
         ->reply('gpt-a', 500, ['error' => ['message' => 'boom', 'type' => 'server_error']])
-        ->reply('gpt-b', 200, openaiText('gpt-b', 'done'))
-        ->reply('gpt-c', 200, openaiText('gpt-c', 'next'))->install();
+        ->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'done'))
+        ->reply('gpt-c', 200, fakeOpenaiText('gpt-c', 'next'))->install();
     $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']]);
     $session->send('go', context: fallbackContext());
 
@@ -230,7 +230,7 @@ it('strips another binding\'s own content from history when the turn has no fall
 
 // F8: a workflow and a new conversation wait too.
 it('refuses a flow model call and a new conversation while a call is pending', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
 
@@ -299,7 +299,7 @@ it('holds only the claims of the run\'s worker, until its last deadline', functi
 });
 
 it('holds no claim for a run that names no worker', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $task = $tasks->add('x');
@@ -313,7 +313,7 @@ it('holds no claim for a run that names no worker', function (): void {
 // Info: the wait between attempts is capped; it is taken holding the lock.
 it('caps the wait between attempts', function (): void {
     config()->set('prism-harness.agent.fallback_backoff_ms', 600000);
-    pwire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, openaiText('gpt-a', 'ok'))->install();
+    pwire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'ok'))->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
 
     $session->send('go', context: fallbackContext());
@@ -336,7 +336,7 @@ it('holds a structured turn whose call went pending, and records only the real o
     if ($capped) {
         capConfig(1.0);
     }
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', '{"ok":true}'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', '{"ok":true}'))->install();
     $session = pendingSession();
     $schema = new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']);
 
@@ -362,7 +362,7 @@ it('holds a structured turn whose call went pending, and records only the real o
 })->with(['uncapped' => false, 'capped' => true]);
 
 it('lets a cancel unblock a session whose run failed after its step was held', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'after'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'after'))->install();
     $session = pendingSession();
     Event::listen(RunAwaitingTool::class, function (): void {
         throw new RuntimeException('listener down');
@@ -411,9 +411,9 @@ it('never lets a forged resume record lift the configured cost cap', function ()
     // $0.10 reserved per call, $0.01 spent. Under the configured $0.105 cap
     // a resumed turn could make one call at most.
     capConfig(0.105);
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, openaiTick('gpt-a', 'call_t'))
-        ->reply('gpt-a', 200, openaiText('gpt-a', 'over the cap'))->install();
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'over the cap'))->install();
     $session = pendingSession('pending', ['write_report', 'tick']);
     $session->send('write');
     $record = $session->pendingToolRecord();
@@ -489,7 +489,7 @@ it('starts nothing when the run is cancelled inside the pending tool\'s handle',
                 probe()->capabilities[] = $capability;
             }, 900);
         }));
-    pwire()->reply('gpt-a', 200, openaiCall('cancel_then_pend', 'call_c', '{}'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('cancel_then_pend', 'call_c', '{}'))->install();
 
     try {
         $session->send('go');
@@ -510,7 +510,7 @@ it('starts nothing when the run is cancelled inside the pending tool\'s handle',
 
 // R3-F2: the mark check runs before anything about the step is written.
 it('writes no record and holds no claim when a mark is found outside the held step', function (): void {
-    pwire()->reply('gpt-a', 200, openaiText('gpt-a', 'unused'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'unused'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $task = $tasks->add('write q3');
@@ -539,7 +539,7 @@ it('writes no record and holds no claim when a mark is found outside the held st
 // reached the person; billing reads it), and the pair closes with
 // HeldToolsCancelled, never RunCancelled (G-285: that replaces a run's end).
 it('cancels the held tools of an ended run, which keeps its status', function (string $ended): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $runId = $session->run()['id'];
@@ -561,7 +561,7 @@ it('cancels the held tools of an ended run, which keeps its status', function (s
 // R3-F4: a start that dispatched and then threw may have run.
 it('reads a start that dispatched then threw as interrupted, never not run', function (): void {
     probe()->throwOnStart = true;
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'after'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'after'))->install();
     $session = pendingSession();
 
     $session->send('write');
@@ -585,7 +585,7 @@ it('never falls back after an uncounted tool raised a provider-mapped 429', func
 
         throw new RuntimeException('tool backend said 429', 0, PrismRateLimitedException::make([], 30));
     })->withoutErrorHandling();
-    pwire()->reply('gpt-a', 200, openaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, openaiText('gpt-b', 'fell back'))->reply('gpt-a', 200, openaiText('gpt-a', 'retried'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('flaky', 'call_f', '{}'))->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'fell back'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'retried'))->install();
     // Its own account: the 429 cannot mark the secondary's window exhausted,
     // so nothing but the uncounted-tool rule stands between it and a fallback.
     $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b', 'account' => 'other']], ['flaky'], 'flaky');
@@ -601,7 +601,7 @@ it('never falls back after an uncounted tool raised a provider-mapped 429', func
 // for. One forged there is ignored, and the turn resumes as whoever completed
 // the call (here none, so no claims), never as the turn that went pending.
 it('ignores an actor forged into the resume record, and resumes as the completer', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'resumed'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $record = $session->pendingToolRecord();
@@ -616,7 +616,7 @@ it('ignores an actor forged into the resume record, and resumes as the completer
 // G-489 delta review: the run row still says which run may resume on its own,
 // so a resume forged into the record never resumes a host-context run.
 it('never resumes a host-context run on a resume forged into its record', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'never'))->install();
     $session = pendingSession();
     $session->send('write', context: fallbackContext(cap: 1.0));
     $record = $session->pendingToolRecord();
@@ -648,7 +648,7 @@ function interleaveAfterPendingRead(Session $session, Closure $interleave): void
 // R4-1: the held cancel never writes the whole state outside the session
 // lock, so a turn that began meanwhile is never overwritten with a stale row.
 it('never restores a stale run row when a new turn begins during an ended run\'s held cancel', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $x = $session->run()['id'];
@@ -672,7 +672,7 @@ it('never restores a stale run row when a new turn begins during an ended run\'s
 // R4-2: a completion that settles the record while the cancel decides leaves
 // nothing half-open: no mark, no requested event, NotRunning.
 it('opens no cancel pair when a completion settles the held step during the cancel', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $x = $session->run()['id'];
@@ -724,7 +724,7 @@ it('labels a pending tool refused at open as refused in the step stream', functi
 // R5: cancelling an ended run's held tools takes the session lock. Busy:
 // SessionLocked, nothing written, nothing announced; calling again works.
 it('throws SessionLocked having written nothing when the session lock is held', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $x = $session->run()['id'];

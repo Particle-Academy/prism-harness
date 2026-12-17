@@ -57,7 +57,7 @@ function twoClaims(Session $session): array
 
 it('g489_completion_is_attributed_to_the_completing_actor', function (): void {
     // The resumed turn goes pending again: whose claims it holds shows whose run it is.
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     [$one, $two] = twoClaims($session);
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
@@ -71,7 +71,7 @@ it('g489_completion_is_attributed_to_the_completing_actor', function (): void {
 });
 
 it('g489_no_actor_records_host_never_the_original_turns_actor', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     [$one, $two] = twoClaims($session);
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
@@ -88,7 +88,7 @@ it('g489_no_actor_records_host_never_the_original_turns_actor', function (): voi
 });
 
 it('g489_forged_actor_in_output_payload_or_record_is_ignored', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $nine = $tasks->add('nine');
@@ -111,7 +111,7 @@ it('g489_forged_actor_in_output_payload_or_record_is_ignored', function (): void
 });
 
 it('g489_expiry_attributes_the_expiring_actor_or_host', function (string $how): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'after'))->reply('gpt-a', 200, openaiText('gpt-a', 'next'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'after'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'next'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     Carbon::setTestNow(Carbon::createFromTimestamp(1_800_001_000));
@@ -139,7 +139,7 @@ function openaiTwoCalls(): array
 }
 
 it('attributes each call of a step to its own completer, and resumes as the last', function (): void {
-    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $two = $tasks->add('two');
@@ -162,7 +162,7 @@ it('attributes each call of a step to its own completer, and resumes as the last
 it('ignores a stamp forged on a call still pending', function (): void {
     // A call that is still pending carries no attribution the harness reads:
     // whatever is stored on it is replaced when it settles.
-    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
+    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'done'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $record = $session->pendingToolRecord();
@@ -178,7 +178,7 @@ it('ignores a stamp forged on a call still pending', function (): void {
 });
 
 it('attributes cancelled calls to the host, and a late completion changes nothing', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $seen = settledCalls();
@@ -192,7 +192,7 @@ it('attributes cancelled calls to the host, and a late completion changes nothin
 
 it('takes the completer only from a metadata context, never a run context carrying the turn\'s actor', function (): void {
     // Handing back the run's own context is not naming who completed the call.
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     [$one] = twoClaims($session);
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
@@ -210,7 +210,7 @@ it('takes the completer only from a metadata context, never a run context carryi
 
 it('never takes the reserved host value as a named actor', function (): void {
     // "host" means nobody was named: a context naming it resumes as nobody.
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $host = $tasks->add('host task');
@@ -228,7 +228,7 @@ it('never takes the reserved host value as a named actor', function (): void {
 
 it('attributes a completion that arrives after the deadline to the host, and resumes as nobody', function (): void {
     // The late output is thrown away: the call expired, nobody completed it.
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $one = $tasks->add('one')->id;
@@ -249,7 +249,7 @@ it('attributes a completion that arrives after the deadline to the host, and res
 });
 
 it('resumes as the actor that expired the last call', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $one = $tasks->add('one');
@@ -265,8 +265,8 @@ it('resumes as the actor that expired the last call', function (): void {
 });
 
 it('never lets an earlier run\'s resumable mark resume a later host-context run', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'resumed'))
-        ->reply('gpt-a', 200, openaiCall('write_report', 'call_y'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed'))
+        ->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_y'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'never'))->install();
     $session = pendingSession();
     $session->send('write');
     $session->completeTool(probe()->capabilities[0], 'first');
@@ -282,7 +282,7 @@ it('never lets an earlier run\'s resumable mark resume a later host-context run'
 });
 
 it('ends a run cancelled while it waited even when a settled listener throws', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $runId = $session->run()['id'];
@@ -310,7 +310,7 @@ it('ends a run cancelled while it waited even when a settled listener throws', f
 // Third delta review of the G-489 fix.
 
 it('closes an ended run\'s held-tools cancel even when a settled listener throws', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write');
     $runId = $session->run()['id'];
@@ -335,7 +335,7 @@ it('resumes as nobody when the completing call also expired the call settled las
     // A finishes in time; B's deadline passed unseen. The completion settles
     // both, the last by expiry it found, so the turn is nobody's.
     probe()->deadlines = [900, 100];
-    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, fakeOpenaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
     $one = $tasks->add('one');
@@ -358,7 +358,7 @@ it('resumes as nobody when the completing call also expired the call settled las
 // Fifth delta review of the G-489 fix.
 
 it('cancels a waiting run in full even when a cancel-request listener throws', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $runId = $session->run()['id'];
@@ -384,7 +384,7 @@ it('cancels a waiting run in full even when a cancel-request listener throws', f
 });
 
 it('cancels a waiting run while the session is busy, and the next completion settles it as the host\'s', function (): void {
-    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'never'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $runId = $session->run()['id'];
