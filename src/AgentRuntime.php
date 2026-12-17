@@ -1892,9 +1892,10 @@ final readonly class AgentRuntime
      * DEGRADES TO NO HINT. Marks are written only where this core can carry
      * them (Anthropic); OpenAI and Mistral get no key until core sends one.
      * The harness adds no mark that would take the built request past the
-     * provider's limit: the marks are counted from the request objects, the
-     * way core's Anthropic map reads them, and the harness's own go first. A
-     * mark a custom provider adds only in its own mapping is not seen here.
+     * provider's limit: the marks are read from the request objects as core's
+     * Anthropic map builds the body (see {@see CacheBreakpoints::hostMarks()}),
+     * and the harness's own go first. A mark a custom provider adds only in
+     * its own mapping is not seen here.
      *
      * @param  list<Tool>  $tools
      * @param  list<Message>  $messages  the request's messages, as set
@@ -1958,8 +1959,10 @@ final readonly class AgentRuntime
     }
 
     /**
-     * Read from the request objects, with the reader core's Anthropic map
-     * follows, never from a provider projection. The call budget projects
+     * Read from the request objects as core's Anthropic map builds the body,
+     * its breakpoint budget included, never from a provider projection. Core
+     * gives up the automatic and derived marks first, so this is true only
+     * when the explicit marks alone pass the limit. The call budget projects
      * each model call once, and that projection is its own. A second one here
      * would run the provider's projection twice, and there is no outcome a
      * failed projection could give this check that is not a guess.

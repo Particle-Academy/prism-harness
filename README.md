@@ -664,8 +664,13 @@ Never declare per-user text Stable. It would make the cached prefix per-user.
 **Anthropic markers.** The harness writes two `cache_control` marks: one on system block #1, and
 Anthropic's automatic mark for the conversation.
 
-- Your own marks are counted first. These include tool `cacheType`, message `cacheType`,
-  `tool_result_cache_type`, `withCacheHint` and a top-level `cache_control`.
+- Your own marks are counted first, as Prism core's Anthropic map sends them. These include
+  tool, system prompt and message `cacheType`, `cache_control` in a provider tool's options,
+  `tool_result_cache_type`, `withCacheHint` on messages and system prompts, and a top-level
+  `cache_control`. Core's own budget applies too: the automatic mark and hint-derived marks give
+  way first.
+- A reply from the provider is stored with no cache mark in it, and a stored turn is read back
+  without one. Only you place marks; content that came back from the provider never does.
 - When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
@@ -1483,7 +1488,7 @@ the host owns account persistence and coordination across workers. Child output-
 ceilings can narrow, never raise, the parent's ceiling. Config-based budgets use
 `max_output_tokens_per_call` (under `prism-harness.agent` or a subagent declaration).
 
-Harness requires Prism core `^0.155`; the provider request projection API it uses here arrived in 0.152.
+Harness requires Prism core `^0.157`; the provider request projection API it uses here arrived in 0.152.
 The input bound counts UTF-8 **bytes** of the configured provider's projected JSON
 request, plus 64 tokens per message/tool for framing. Anthropic and OpenAI projections
 include the actual message mapping, tools, provider options and structured instructions.
