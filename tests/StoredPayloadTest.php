@@ -2,16 +2,22 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\UnmappableContent;
+use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StoredPayload;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Harness\Voice\VoiceExchange;
+use Prism\Prism\Audio\AudioResponse;
 use Prism\Prism\Enums\Citations\CitationSourcePositionType;
 use Prism\Prism\Enums\Citations\CitationSourceType;
+use Prism\Prism\Facades\Prism;
 use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicCitation;
 use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicMessagePartWithCitations;
 use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
@@ -19,6 +25,7 @@ use Prism\Prism\Providers\Gemini\ValueObjects\SearchGrounding;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Citation;
+use Prism\Prism\ValueObjects\GeneratedAudio;
 use Prism\Prism\ValueObjects\Media\Image;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -450,3 +457,37 @@ it('refuses a decision whose reason is not UTF-8, with nothing written and the a
         ->and(count(Http::recorded()->all()))->toBe($sent)
         ->and($session->send('again')->pendingApprovals())->toBeArray();
 })->with(['deny', 'decide']);
+
+it('refuses a flow completion whose prompt or system text is not UTF-8, before any lock, row, lease or request', function (string $client, string $where): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $llm = $client === 'session'
+        ? $session->flowTools()->llmClient('anthropic', 'claude-sonnet-5-5')
+        : new PrismLlmClient('anthropic', 'claude-sonnet-5-5');
+    $leases = fn (): int => Schema::hasTable('harness_run_leases') ? DB::table('harness_run_leases')->count() : 0;
+
+    [$refusal, $code, $message] = storedUtf8Refusal(fn () => $where === 'prompt'
+        ? $llm->complete("bad \xB1\x31")
+        : $llm->complete('fine', ['system' => "bad \xB1\x31"]));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and($message)->toBe('A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and(Http::recorded()->all())->toBe([])
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and($leases())->toBe(0);
+})->with(['session', 'no session'])->with(['prompt', 'system']);
+
+it('refuses speech whose text is not UTF-8, before any request', function (): void {
+    Http::preventStrayRequests();
+    $fake = Prism::fake([new AudioResponse(audio: new GeneratedAudio(base64_encode('spoken'), 'audio/mpeg'))]);
+
+    [$refusal, $code] = storedUtf8Refusal(fn () => (new VoiceExchange)->speak("bad \xB1\x31"));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and(Http::recorded()->all())->toBe([]);
+    $fake->assertCallCount(0);
+});
