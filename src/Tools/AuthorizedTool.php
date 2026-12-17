@@ -49,12 +49,15 @@ final class AuthorizedTool
 
             if (! $authorizer->allowsCall($session, $tool, $arguments)) {
                 // A SUBAGENT fails closed instead (G-479). Its tools are a
-                // grant from the parent, and a refusal mid-run withdraws it:
-                // the child run fails here, with no further provider request
-                // and no other tool run, as in the TypeScript and Python ports.
+                // grant from the parent, and a refusal withdraws it: the child
+                // run fails at this call, no tool runs after it, and the child
+                // makes no further provider request, as in the TypeScript and
+                // Python ports. A child is known by its DURABLE link, not by
+                // the run slot: a host resuming a parked child with no
+                // RunContext, or a slot lost mid-run, is still a child.
                 // Error handling is switched off on THIS clone only, so core
                 // rethrows rather than turning the refusal into a tool result.
-                if (self::inChildRun($session)) {
+                if ($session->isLinkedChild()) {
                     $guarded->withoutErrorHandling();
 
                     throw CallNotAuthorized::forTool($tool->name());
@@ -91,14 +94,5 @@ final class AuthorizedTool
             // what the tool returns.
             return $tool->handle(...$args);
         });
-    }
-
-    /** Whether the session is running a run started beneath a parent run. */
-    private static function inChildRun(Session $session): bool
-    {
-        $run = $session->run();
-
-        return is_array($run) && ($run['status'] ?? null) === 'running'
-            && is_string($run['parent_run_id'] ?? null) && $run['parent_run_id'] !== '';
     }
 }

@@ -50,9 +50,12 @@ final readonly class SubagentResult
         public string $content = '',
         public ?string $reason = null,
         public array $usage = [],
+        // Null: the outcome decides. Set only where the cause is known not to
+        // change on a retry (a policy refusal, G-479).
+        public ?bool $retryable = null,
     ) {}
 
-    public static function failed(string $subagent, string $runId, string $parentRunId, string $reason): self
+    public static function failed(string $subagent, string $runId, string $parentRunId, string $reason, ?bool $retryable = null): self
     {
         return new self(
             subagent: $subagent,
@@ -60,6 +63,7 @@ final readonly class SubagentResult
             parentRunId: $parentRunId,
             outcome: SubagentOutcome::Failed,
             reason: $reason,
+            retryable: $retryable,
         );
     }
 
@@ -91,7 +95,7 @@ final readonly class SubagentResult
             'parent_run_id' => $this->parentRunId,
             'outcome' => $this->outcome->value,
             'succeeded' => $this->outcome->succeeded(),
-            'retryable' => $this->outcome->retryable(),
+            'retryable' => $this->retryable ?? $this->outcome->retryable(),
             'reason' => $this->reason,
             'usage' => $this->usage,
             'content' => $this->content,

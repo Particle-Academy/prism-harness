@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -94,6 +95,8 @@ final readonly class SubagentRunner
                 $childRunId,
                 $parentRunId,
                 sprintf('The subagent failed with %s. The details are in the application log.', ClassLabel::of($e)),
+                // A policy refusal is the same on a retry (G-479).
+                retryable: $e instanceof CallNotAuthorized ? false : null,
             );
         }
     }
