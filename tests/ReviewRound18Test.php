@@ -140,6 +140,20 @@ function r18SentOutputs(): array
     return $out;
 }
 
+/** The outputs the last request sent each of its calls, in call order: each call by its own wire id. */
+function r18SentOutputsByCall(): array
+{
+    $outputs = r18SentOutputs();
+    $out = [];
+    foreach (G360::lastRequest()['input'] ?? [] as $item) {
+        if (($item['type'] ?? null) === 'function_call') {
+            $out[] = $outputs[$item['call_id']] ?? [];
+        }
+    }
+
+    return $out;
+}
+
 /** The step the run parked on, re-recorded by a host exactly as stored (provider content included). */
 function r18HostCopiesTheStep(): void
 {
@@ -331,8 +345,10 @@ it('sends only the first result the readers assign to each call (A3)', function 
 
     // The readers: row 1 answers A, row 2 is A's again, B has no outcome
     // (the new message gives it its replaced denial). The model is sent
-    // exactly that: never row 2's result as B's.
-    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was not run because a later step replaced it']])
+    // exactly that, each call under an id of its own: never row 2's result
+    // as B's, and never one id twice.
+    expect(SentRequests::duplicateIds(G360::lastRequest()))->toBe([])
+        ->and(r18SentOutputsByCall())->toBe([['r9'], ['Tool call was not run because a later step replaced it']])
         ->and($this->ran)->toBe([]);
 });
 
@@ -360,7 +376,8 @@ it('gives a kept host call the result computed for its own arguments, never its 
     G360::text('Done.');
     r18Session()->send('Next?');
 
-    expect(r18SentOutputs())->toBe(['h1' => ['Tool call was not run because a later step replaced it', 'r2']])
+    expect(SentRequests::duplicateIds(G360::lastRequest()))->toBe([])
+        ->and(r18SentOutputsByCall())->toBe([['Tool call was not run because a later step replaced it'], ['r2']])
         ->and($this->ran)->toBe([]);
 });
 
