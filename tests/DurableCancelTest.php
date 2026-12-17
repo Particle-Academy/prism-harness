@@ -877,6 +877,54 @@ it('refuses an empty-prompt resume of a run cancelled while running, beginning n
         ->and(g285Web()->run()['status'])->toBe('completed');
 })->with(['send', 'streamSteps', 'stream']);
 
+it('keeps cancelled when an earlier build writes a terminal state after cancel, and leaves a new run\'s own end alone', function (): void {
+    // Mixed deploy (G-285, decision D): an earlier build does not read the
+    // cancel flag, so its process can still end the run its own way after a
+    // cancel. The cancel was recorded first, durably, so every read of this
+    // build keeps it cancelled. A new run with no cancel recorded for it reads
+    // exactly what it wrote: the rule cannot hide a genuine outcome.
+    $this->during['search'] = function (): void {
+        expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    $this->during = [];
+
+    $store = new DatabaseSessionStore(DB::connection());
+    $key = g285Web()->key().':ephemeral';
+    foreach (['failed', 'completed'] as $status) {
+        $state = $store->get($key);
+        $old = $state['run'];
+        unset($old['failure']);
+        $state['run'] = [...$old, 'status' => $status];
+        $store->put($key, $state);
+
+        $read = g285Web()->run();
+        expect($read['id'])->toBe($runId)
+            ->and($read['status'])->toBe('cancelled')
+            ->and($read['failure'])->toBe('cancelled')
+            ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning);
+    }
+
+    G360::text('Done.');
+    expect(g285Turn('send', 'Next question'))->toBeNull();
+    $completed = g285Web()->run();
+    expect($completed['id'])->not->toBe($runId)
+        ->and($completed['status'])->toBe('completed')
+        ->and($completed['failure'] ?? null)->not->toBe('cancelled');
+
+    G360::$queue[] = G360::FAIL;
+    try {
+        g285Worker()->send('And another');
+    } catch (Throwable) {
+    }
+    $failed = g285Web()->run();
+    expect($failed['id'])->not->toBe($completed['id'])
+        ->and($failed['status'])->toBe('failed')
+        ->and($failed['failure'] ?? null)->not->toBe('cancelled');
+});
+
 it('never reads a run_cancelled thrown by host code as a cancel', function (): void {
     // A tool (host code) that throws the harness's own refusal is not a
     // person's cancel: only the durable flag (or the run's own ledger) is.

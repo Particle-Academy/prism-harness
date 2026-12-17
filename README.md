@@ -962,6 +962,13 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
   Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
   `turnId` when the run serves an ACP turn.
+- **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
+  end a run. A listener should treat the first one it receives for a `run_id` as final and
+  ignore any later one for the same id. During a deploy that mixes this release with an
+  earlier one, an old process does not read the cancel flag: its run continues to its own end
+  and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first. Drain every process on an earlier release before relying on
+  cancel.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
