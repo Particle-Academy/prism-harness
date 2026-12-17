@@ -2746,7 +2746,21 @@
             "Tool call was not run because its tool is not offered"
           ]
         },
-        "ts": null,
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
+        },
         "py": null
       },
       "agrees": false
@@ -2798,7 +2812,21 @@
             "Tool call was not run because a later step replaced it"
           ]
         },
-        "ts": null,
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because a later step replaced it"
+          ]
+        },
         "py": null
       },
       "agrees": false
@@ -2850,7 +2878,21 @@
             "Tool call was not run because its tool is not offered"
           ]
         },
-        "ts": null,
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            true
+          ],
+          "outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ],
+          "refusals": [],
+          "wire_outcomes": [
+            "Tool call was not run because its tool is not offered"
+          ]
+        },
         "py": null
       },
       "agrees": false
