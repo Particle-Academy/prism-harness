@@ -1555,3 +1555,111 @@ it('reads a host {} copy of a call an earlier build stored with its raw "0" or "
     // Core runs "0" and "null" with no arguments: the host's {} is the same call.
     expect(array_column(ProviderItems::withoutCopiedCalls($rows), 'position'))->toBe([1, 2, 3]);
 })->with(['zero' => ['0'], 'null' => ['null'], 'empty list' => ['[]']]);
+
+// ---------------------------------------------------------------------------
+// G-494: the seal reads arguments only on the items that carry a call the
+// harness runs (OpenAI `function_call`, Anthropic `tool_use`). Any other item
+// with an `input` or `arguments` field (a free-text custom tool input, a
+// server-run tool's input) is the provider's own record and round-trips
+// unchanged, beside a malformed call that is still sealed. Red first.
+// ---------------------------------------------------------------------------
+
+/** @return array<string, mixed> the stored additional content of the first assistant row with calls */
+function r18StoredContent(): array
+{
+    foreach (DB::table('harness_thread_messages')->orderBy('position')->get() as $row) {
+        $payload = json_decode((string) $row->payload, true);
+        if (($payload['tool_calls'] ?? []) !== []) {
+            return $payload['additional_content'];
+        }
+    }
+
+    return [];
+}
+
+it('keeps a non-call item\'s input as written, and still seals a malformed call beside it (G-494)', function (string $provider): void {
+    $free = 'free text: not json { [ at all';
+    if ($provider === 'openai') {
+        $content = ['output_items' => [
+            ['id' => 'ctc_1', 'type' => 'custom_tool_call', 'status' => 'completed', 'call_id' => 'call_ctc', 'name' => 'grammar', 'input' => $free],
+            ['id' => 'mcp_1', 'type' => 'mcp_call', 'server_label' => 'docs', 'name' => 'lookup', 'arguments' => $free],
+            ['id' => 'fc_h', 'type' => 'function_call', 'status' => 'completed', 'arguments' => 'SECRETRAW not json {', 'call_id' => 'call_h', 'name' => 'echo'],
+        ]];
+    } else {
+        $content = ['content_blocks' => [
+            ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_search', 'input' => $free],
+            ['type' => 'mcp_tool_use', 'id' => 'mcptoolu_1', 'name' => 'lookup', 'server_name' => 'docs', 'input' => ['query' => $free]],
+            ['type' => 'tool_use', 'id' => 'fc_h', 'name' => 'echo', 'input' => 'SECRETRAW not json {'],
+        ]];
+    }
+    r18Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [new ToolCall('fc_h', 'echo', 'SECRETRAW not json {', 'call_h')], $content)]);
+    [$raw, $calls] = r18StoredCalls();
+    $stored = r18StoredContent();
+    $items = $stored['output_items'] ?? $stored['content_blocks'];
+    $expected = $content['output_items'] ?? $content['content_blocks'];
+
+    // The two non-call items round-trip exactly; the call and its item carry the marker.
+    expect($items[0])->toBe($expected[0])
+        ->and($items[1])->toBe($expected[1])
+        ->and($items[2][$provider === 'openai' ? 'arguments' : 'input'])->toBe(']')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue()
+        ->and($raw)->not->toContain('SECRETRAW');
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
+
+// Scrub ruling (2a): a tool-call item's nested `function.arguments` (a
+// Responses item that carries one, or a Chat Completions `tool_calls` entry)
+// is the call's arguments too: stored as the call's form, the canonical
+// object's text or "]", never the raw text. Red first.
+it('stores a function_call item\'s nested function.arguments as its call\'s stored form, never the raw text (G-472, scrub 2a)', function (string $topLevel, array $ran, string $form): void {
+    G360::raw([
+        ['id' => 'fc_n', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $topLevel, 'call_id' => 'call_n', 'name' => 'echo',
+            'function' => ['name' => 'echo', 'arguments' => 'SECRETRAW nested {']],
+    ]);
+    G360::text('Done.');
+    $sent = r18Try(fn () => r18Session()->send('Go.'));
+    [$raw, $calls] = r18StoredCalls();
+    $item = r18StoredContent()['output_items'][0];
+
+    // Core decides the call from the top-level arguments: that is what ran,
+    // and both of the item's fields carry its stored form.
+    expect($sent)->toBe('recorded')
+        ->and($raw)->not->toContain('SECRETRAW')
+        ->and($this->ran)->toBe($ran)
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBe($form === ']' ? true : null)
+        ->and($item['arguments'])->toBe($form)
+        ->and($item['function']['arguments'])->toBe($form);
+})->with([
+    'malformed top level' => ['SECRETRAW top', [], ']'],
+    'valid top level' => ['{"text":"x"}', ['x'], '{"text":"x"}'],
+]);
+
+it('stores a usable nested function.arguments as the canonical text of what ran (G-472, scrub 2a)', function (): void {
+    G360::raw([
+        ['id' => 'fc_n', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{ "text" :  "x" }', 'call_id' => 'call_n', 'name' => 'echo',
+            'function' => ['name' => 'echo', 'arguments' => '{ "text" :  "x" }']],
+    ]);
+    G360::text('Done.');
+    r18Try(fn () => r18Session()->send('Go.'));
+    $item = r18StoredContent()['output_items'][0];
+
+    expect($this->ran)->toBe(['x'])
+        ->and($item['arguments'])->toBe('{"text":"x"}')
+        ->and($item['function']['arguments'])->toBe('{"text":"x"}');
+});
+
+it('stores a host row\'s Chat Completions tool_calls function.arguments as its call\'s stored form (G-472, scrub 2a)', function (string $arguments, string $stored): void {
+    r18Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [new ToolCall('call_c', 'echo', $arguments)],
+        ['tool_calls' => [['id' => 'call_c', 'type' => 'function', 'function' => ['name' => 'echo', 'arguments' => $arguments]]]])]);
+    [$raw, $calls] = r18StoredCalls();
+    $entry = r18StoredContent()['tool_calls'][0];
+
+    expect($raw)->not->toContain('SECRETRAW')
+        ->and($entry['function']['arguments'])->toBe($stored)
+        ->and($entry['function']['name'])->toBe('echo')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBe($stored === ']' ? true : null);
+})->with([
+    'malformed' => ['SECRETRAW chat {', ']'],
+    'usable, spaced' => ['{ "text" : "SECRET" }', '{"text":"SECRET"}'],
+]);
