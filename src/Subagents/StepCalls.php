@@ -9,6 +9,7 @@ use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\CallPairing;
+use Prism\Harness\Support\ProviderDropHooks;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Prism\Contracts\Message;
@@ -60,11 +61,14 @@ final readonly class StepCalls
                 // The resolution's reports go to THIS call's generation, and only it.
                 $approved->arm();
                 // Core runs the step's ungated calls inside it (their journal, round 16).
+                // This request's own cache-mark hook, inert once it settles.
+                $closeDrops = ProviderDropHooks::open($generation);
                 $generating = RunHooks::generating($run);
                 try {
                     $response = $generation->asText();
                 } finally {
                     $generating();
+                    $closeDrops();
                     $approved->announce();
                 }
                 if ($response->steps->isEmpty()) {
@@ -118,11 +122,14 @@ final readonly class StepCalls
                 // The resolution's reports go to THIS call's generation, and only it.
                 $approved->arm();
                 // Core runs the step's ungated calls inside it (their journal, round 16).
+                // This request's own cache-mark hook, inert once it settles.
+                $closeDrops = ProviderDropHooks::open($generation);
                 $generating = RunHooks::generating($run);
                 try {
                     $response = $generation->asStructured();
                 } finally {
                     $generating();
+                    $closeDrops();
                     $approved->announce();
                 }
                 $single = $builder->steps->isEmpty() && $response->steps->isEmpty() ? $response : null;
@@ -198,6 +205,8 @@ final readonly class StepCalls
                 $failed = false;
                 $failureFinish = null;
                 $run->ledger->recordSteps(1);
+                // This request's own cache-mark hook, inert once it settles.
+                $closeDrops = ProviderDropHooks::open($generation);
                 $collector = new StreamCollector($generation->asStream(), null,
                     function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                         $collected = ['messages' => $messages->all(), 'response' => $response];
@@ -228,6 +237,7 @@ final readonly class StepCalls
                     }
                 } finally {
                     $generating();
+                    $closeDrops();
                 }
                 if ($collected === null) {
                     return;

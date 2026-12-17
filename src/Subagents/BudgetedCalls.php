@@ -9,6 +9,7 @@ use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\CallPairing;
+use Prism\Harness\Support\ProviderDropHooks;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Prism\Contracts\Message;
@@ -69,11 +70,14 @@ final readonly class BudgetedCalls
                     // The resolution's reports go to THIS call's generation, and only it.
                     $approved->arm();
                     // Core runs the step's ungated calls inside it (their journal, round 16).
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $generating = RunHooks::generating($run);
                     try {
                         $response = $generation->asText();
                     } finally {
                         $generating();
+                        $closeDrops();
                         $approved->announce();
                     }
                     $usage = $response->usage;
@@ -135,11 +139,14 @@ final readonly class BudgetedCalls
                     // The resolution's reports go to THIS call's generation, and only it.
                     $approved->arm();
                     // Core runs the step's ungated calls inside it (their journal, round 16).
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $generating = RunHooks::generating($run);
                     try {
                         $response = $generation->asStructured();
                     } finally {
                         $generating();
+                        $closeDrops();
                         $approved->announce();
                     }
                     $usage = $response->usage;
@@ -230,6 +237,8 @@ final readonly class BudgetedCalls
                 $failureFinish = null;
                 try {
                     $run->ledger->recordSteps(1);
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $collector = new StreamCollector($generation->asStream(), null,
                         function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                             $collected = ['messages' => $messages->all(), 'response' => $response];
@@ -281,6 +290,7 @@ final readonly class BudgetedCalls
                         }
                     } finally {
                         $generating();
+                        $closeDrops();
                     }
                     // Read to the end, but not ended normally: a provider error, a
                     // truncated stream, an Error/Unknown finish. Hosts label these.

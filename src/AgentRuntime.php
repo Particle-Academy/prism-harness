@@ -63,6 +63,7 @@ use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
+use Prism\Harness\Support\ProviderDropHooks;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunSettles;
 use Prism\Harness\Support\StepRows;
@@ -1962,9 +1963,11 @@ final readonly class AgentRuntime
      * throws would stop the send, so nothing in it throws: a listener's
      * failure, or anything else, is reported and the request goes on.
      *
-     * Only while the run is running: a call after the run has settled (by
-     * anything still holding the request) tells the host nothing, so no
-     * event names a run that is over. A mark that is not core's shape (a
+     * Each request gets a hook of its own ({@see ProviderDropHooks}), live
+     * only while its call is open: one kept by anything still holding an
+     * earlier request tells the host nothing, and nor does one called after
+     * the run has settled, so no event names a request or a run that is over.
+     * A value that is not a list of marks is ignored. A mark that is not core's shape (a
      * negative step) is left out, and the event's step is read from the marks
      * that are kept: the lowest step among them.
      */
@@ -1972,9 +1975,9 @@ final readonly class AgentRuntime
     {
         $sessionKey = $session->key();
         $agent = $session->agent();
-        $generation->onCacheMarksDropped(static function (array $dropped) use ($session, $sessionKey, $agent, $provider, $model, $runId): void {
+        ProviderDropHooks::register($generation, static fn (Closure $open): Closure => static function (mixed $dropped) use ($open, $session, $sessionKey, $agent, $provider, $model, $runId): void {
             try {
-                if ($session->runStatus($runId) !== 'running') {
+                if (! is_array($dropped) || ! $open() || $session->runStatus($runId) !== 'running') {
                     return;
                 }
                 $kept = self::coreShapedMarks($dropped);
