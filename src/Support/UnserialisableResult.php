@@ -15,9 +15,11 @@ use Prism\Prism\ValueObjects\ToolOutput;
  * stored, so a started call would otherwise be left with no outcome, read
  * back as interrupted.
  *
- * Where the harness wraps a tool's handler, the value becomes a ToolError
- * before core sees it, so the model is sent the same message the thread
- * stores.
+ * Where the harness wraps a tool's handler ({@see self::output()}), the
+ * value becomes a ToolError before core sees it, so the model is sent the
+ * same message the thread stores. Only a tool's own return: a host's result
+ * holding such a value is refused, never stored as a failure
+ * ({@see HostValues::assertSerialisable()}).
  *
  * @internal
  */
