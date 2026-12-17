@@ -292,7 +292,7 @@ it('accepts a subclass that only adds fields of its own, and stores it as core d
         ->and(json_encode($step))->not->toContain('host_note');
 });
 
-it('stores and runs a usable call as checked when an item also names a refused call: the row is sealed once', function (): void {
+it('refuses a usable call when an item also names a refused call, and never runs it: the row is sealed once', function (): void {
     $first = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [
         new ToolCall('fc_v', 'echo', '{"x":"hi"}', 'call_v'),
         new ToolCall('fc_m', 'echo', 'RAW not json', 'call_m'),
@@ -305,9 +305,44 @@ it('stores and runs a usable call as checked when an item also names a refused c
     $step = collect(hostValuesRows())->firstWhere('type', 'assistant')['payload'];
 
     expect($first)->toBe('recorded')
-        ->and($step['tool_calls'][0]['arguments'])->toBe(['x' => 'hi'])
-        ->and($step['tool_calls'][0])->not->toHaveKey('arguments_malformed')
+        ->and($step['tool_calls'][0]['arguments'])->toBe(']')
+        ->and($step['tool_calls'][0]['arguments_malformed'] ?? false)->toBeTrue()
         ->and($step['tool_calls'][1]['arguments'])->toBe(']')
         ->and(json_encode(hostValuesRows()))->not->toContain('RAW')
-        ->and($this->ran)->toBe(['echo:hi']);
+        ->and($this->ran)->toBe([]);
+});
+
+it('runs only calls it stored as usable, whatever names the items carry', function (): void {
+    $seed = (int) (getenv('PRISM_PROPERTY_SEED') ?: 20261217);
+    mt_srand($seed);
+    $pick = static fn (array $of): mixed => $of[mt_rand(0, count($of) - 1)];
+    $ids = ['a', 'b', 'c'];
+    for ($example = 0; $example < 40; $example++) {
+        DB::table('harness_thread_messages')->delete();
+        G360::reset();
+        $this->ran = [];
+        $calls = [];
+        $requests = [];
+        foreach (array_slice($ids, 0, mt_rand(1, 3)) as $id) {
+            $calls[] = new ToolCall('fc_'.$id, 'echo', $pick(['{"x":"'.$id.'"}', 'RAW not json']), 'call_'.$id);
+            $requests[] = new ToolApprovalRequest('apr_'.$id, 'fc_'.$id);
+        }
+        $items = [];
+        for ($i = 0, $n = mt_rand(0, 3); $i < $n; $i++) {
+            $items[] = ['type' => $pick(['function_call', 'reasoning']), 'id' => $pick(['fc_', 'call_']).$pick($ids), 'call_id' => $pick(['fc_', 'call_']).$pick($ids)];
+        }
+        $session = G360::session('P2-'.$example);
+        hostValuesTry(fn () => $session->thread()->record([new UserMessage('Go.'), new AssistantMessage('', $calls,
+            additionalContent: $items === [] ? [] : ['output_items' => $items], toolApprovalRequests: $requests)]));
+        G360::text('Done.');
+        hostValuesTry(fn () => G360::session('P2-'.$example)->decide(array_map(fn (ToolApprovalRequest $r) => new ToolApprovalResponse($r->approvalId, true), $requests)));
+        $step = collect(hostValuesRows())->firstWhere('type', 'assistant')['payload'] ?? ['tool_calls' => []];
+        $usable = collect($step['tool_calls'])->reject(fn (array $c): bool => ($c['arguments_malformed'] ?? false) === true)
+            ->map(fn (array $c): string => 'echo:'.($c['arguments']['x'] ?? ''))->all();
+        $stray = array_diff($this->ran, $usable);
+        if ($stray !== []) {
+            throw new RuntimeException('A call ran that was not stored usable (replay: PRISM_PROPERTY_SEED='.$seed.', example '.$example.'): '.json_encode($stray));
+        }
+    }
+    expect(true)->toBeTrue();
 });

@@ -36,9 +36,11 @@ it('leaves a row it sealed unchanged when it seals it again: an item naming a us
         ['type' => 'function_call', 'id' => 'fc_x', 'call_id' => 'call_m', 'name' => 'echo', 'arguments' => 'RAW twin'],
     ]]);
 
-    expect($first[0][0]['arguments'])->toBe(['text' => 'hi'])
-        ->and($first[0][0])->not->toHaveKey('arguments_malformed')
+    // The first item names v (call_id) and m (id): both are refused.
+    expect($first[0][0]['arguments'])->toBe(']')
+        ->and($first[0][0]['arguments_malformed'] ?? false)->toBeTrue()
         ->and($first[0][1]['arguments'])->toBe(']')
+        ->and($first[0][1]['arguments_malformed'] ?? false)->toBeTrue()
         ->and($second)->toBe($first);
 });
 
