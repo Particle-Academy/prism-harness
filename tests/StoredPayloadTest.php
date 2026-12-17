@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\StoredPayload;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\Citations\CitationSourcePositionType;
 use Prism\Prism\Enums\Citations\CitationSourceType;
@@ -162,4 +163,18 @@ it('round-trips a stored value object at each position the harness writes one', 
         ->and($read->citations[0]->sourcePositionType)->toBe(CitationSourcePositionType::Character)
         // A citation's own provider content is data, even when it looks like a record.
         ->and($read->citations[0]->additionalContent)->toBe(['raw' => ['__prism_class' => 'App\Evil', '__prism_props' => []]]);
+});
+
+it('stores a turn read back exactly as it was read, empty objects and lists included', function (): void {
+    $assistant = '{"content":"x","tool_calls":[{"id":"toolu_1","name":"lookup","arguments":{},"result_id":null,"reasoning_id":null,"reasoning_summary":null}],'
+        .'"additional_content":{"content_blocks":[{"type":"text","text":"x","citations":[]},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{}},'
+        .'{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","meta":{},"tags":[]}]}],'
+        .'"output_items":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","extra":{}}]},"tool_approval_requests":[]}';
+    $result = '{"tool_results":[{"tool_call_id":"toolu_1","tool_name":"lookup","args":{},"result":{"rows":[],"meta":{},"deep":[{"x":{}}]},"tool_call_result_id":null,"artifacts":[]}],"tool_approval_responses":[]}';
+
+    foreach (['assistant' => $assistant, 'tool_result' => $result] as $type => $json) {
+        $read = MessageMapper::fromArray($type, StoredPayload::decode($type, $json));
+
+        expect(json_encode(MessageMapper::toArray($read)))->toBe(json_encode(json_decode($json)));
+    }
 });

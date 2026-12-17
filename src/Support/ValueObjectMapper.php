@@ -6,8 +6,13 @@ namespace Prism\Harness\Support;
 
 use BackedEnum;
 use Prism\Harness\Exceptions\UnmappableContent;
+use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicMessagePartWithCitations;
+use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
+use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use ReflectionClass;
 use ReflectionNamedType;
+use ReflectionParameter;
+use stdClass;
 
 /**
  * Round-trips the Prism value objects that live inside a message's
@@ -68,6 +73,25 @@ final class ValueObjectMapper
     private const PROPS_KEY = '__prism_props';
 
     /**
+     * The plain objects being encoded right now, by object id.
+     *
+     * @var array<int, true>
+     */
+    private static array $encoding = [];
+
+    /**
+     * The array properties that hold a list of value objects, by class. Each
+     * element of these is rebuilt; every other array property is data.
+     *
+     * @var array<class-string, list<string>>
+     */
+    private const OBJECT_LISTS = [
+        MessagePartWithCitations::class => ['citations'],
+        LegacyAnthropicMessagePartWithCitations::class => ['citations'],
+        MessagePartWithSearchGroundings::class => ['groundings'],
+    ];
+
+    /**
      * Encode a value for storage, descending into arrays and objects.
      */
     public static function encode(mixed $value): mixed
@@ -87,6 +111,29 @@ final class ValueObjectMapper
             return $value;
         }
 
+        // A plain JSON object, as a reply's content holds one: stored as
+        // `{...}`, so an empty one is not written as a list. It has no class
+        // to rebuild and runs no code; its values are encoded like any other.
+        if ($value::class === stdClass::class) {
+            // One that holds itself has no JSON form: refused, as json_encode
+            // would refuse it, rather than walked without end.
+            $id = spl_object_id($value);
+            if (isset(self::$encoding[$id])) {
+                throw UnmappableContent::unstorableObject(stdClass::class);
+            }
+            self::$encoding[$id] = true;
+            try {
+                $object = new stdClass;
+                foreach (get_object_vars($value) as $name => $prop) {
+                    $object->{$name} = self::encode($prop);
+                }
+            } finally {
+                unset(self::$encoding[$id]);
+            }
+
+            return $object;
+        }
+
         if (! self::isAllowed($value::class)) {
             throw UnmappableContent::unstorableObject($value::class);
         }
@@ -104,21 +151,26 @@ final class ValueObjectMapper
     }
 
     /**
-     * Rebuild what encode() wrote.
+     * Rebuild the value object encode() wrote at a position where the harness
+     * stores one; any other value is returned as it is.
+     *
+     * POSITIONAL. A value is rebuilt only where the caller says the harness
+     * wrote a value object, never because a map holds the class keys: inside
+     * a rebuilt object, only a constructor parameter typed as a class or enum,
+     * or a list of value objects the class declares ({@see self::OBJECT_LISTS}),
+     * is read as one. Everything else, a provider's own content above all, is
+     * data and comes back byte for byte, whatever keys it holds.
      */
     public static function decode(mixed $value): mixed
     {
-        if (! is_array($value)) {
+        if (! is_array($value) || ! array_key_exists(self::CLASS_KEY, $value)) {
             return $value;
         }
 
-        if (! array_key_exists(self::CLASS_KEY, $value)) {
-            return array_map(self::decode(...), $value);
-        }
-
         $class = $value[self::CLASS_KEY];
+        $stored = $value[self::PROPS_KEY] ?? [];
         /** @var array<string, mixed> $props */
-        $props = $value[self::PROPS_KEY] ?? [];
+        $props = $stored instanceof stdClass ? get_object_vars($stored) : (is_array($stored) ? $stored : []);
 
         if (! is_string($class) || ! self::isAllowed($class) || ! class_exists($class)) {
             throw UnmappableContent::unknownStoredClass(is_string($class) ? $class : gettype($class));
@@ -131,7 +183,7 @@ final class ValueObjectMapper
             return $case ?? throw UnmappableContent::unknownStoredClass($class);
         }
 
-        return self::construct($class, array_map(self::decode(...), $props));
+        return self::construct($class, $props);
     }
 
     private static function isAllowed(string $class): bool
@@ -193,7 +245,7 @@ final class ValueObjectMapper
             $name = $parameter->getName();
 
             if (array_key_exists($name, $props)) {
-                $arguments[$name] = $props[$name];
+                $arguments[$name] = self::property($class, $parameter, $props[$name]);
 
                 continue;
             }
@@ -219,5 +271,25 @@ final class ValueObjectMapper
         }
 
         return $reflection->newInstanceArgs(array_values($arguments));
+    }
+
+    /**
+     * A stored property, read by the position the class gives it: a value
+     * object where the parameter is typed as a class or enum, each element of
+     * a declared list of value objects, and data everywhere else.
+     *
+     * @param  class-string  $class
+     */
+    private static function property(string $class, ReflectionParameter $parameter, mixed $value): mixed
+    {
+        $type = $parameter->getType();
+        if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
+            return self::decode($value);
+        }
+        if (is_array($value) && array_is_list($value) && in_array($parameter->getName(), self::OBJECT_LISTS[$class] ?? [], true)) {
+            return array_map(self::decode(...), $value);
+        }
+
+        return $value;
     }
 }

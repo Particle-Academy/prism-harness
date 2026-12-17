@@ -182,7 +182,7 @@ final class ThreadReads
         $trusted = ThreadMessage::hasTrustColumn($connection->getName());
         $columns = ['id', 'position', 'type', 'run_id', 'payload', 'updated_at', ...($trusted ? ['harness_written'] : [])];
         foreach ($query->orderBy('position')->get($columns) as $row) {
-            $payload = is_string($row->payload) ? json_decode($row->payload, true) : null;
+            $payload = is_string($row->payload) ? StoredPayload::decode((string) $row->type, $row->payload) : null;
             $rows[] = ['id' => (int) $row->id, 'position' => (int) $row->position, 'type' => (string) $row->type,
                 'run_id' => is_string($row->run_id) ? $row->run_id : null,
                 // FAIL CLOSED (round 17): without the trust column no row is

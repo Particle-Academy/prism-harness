@@ -130,7 +130,7 @@ final class MessageMapper
                 // One rule for what is a step (G-408): only the objects of a
                 // tool_calls list are calls, here as for every reader.
                 array_map(self::toolCall(...), StepRows::objectCalls($payload['tool_calls'] ?? null) ?? []),
-                ValueObjectMapper::decode(self::arr($payload, 'additional_content')),
+                self::storedAdditionalContent(self::arr($payload, 'additional_content')),
                 array_map(self::approvalRequest(...), self::arr($payload, 'tool_approval_requests')),
             ),
             self::TYPE_TOOL_RESULT => new ToolResultMessage(
@@ -170,6 +170,24 @@ final class MessageMapper
         }
 
         return array_values($parts);
+    }
+
+    /**
+     * An assistant turn's additional content, read back. The only position the
+     * harness stores value objects at is `citations`, a list of citation parts
+     * core builds from a reply; each is rebuilt there. Every other key is the
+     * provider's own content, returned as data however its maps are keyed.
+     *
+     * @param  array<array-key, mixed>  $content
+     * @return array<array-key, mixed>
+     */
+    private static function storedAdditionalContent(array $content): array
+    {
+        if (is_array($content['citations'] ?? null) && array_is_list($content['citations'])) {
+            $content['citations'] = array_map(ValueObjectMapper::decode(...), $content['citations']);
+        }
+
+        return $content;
     }
 
     /**
