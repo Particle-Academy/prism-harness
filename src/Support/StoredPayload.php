@@ -6,6 +6,7 @@ namespace Prism\Harness\Support;
 
 use JsonException;
 use Prism\Prism\Support\Json;
+use stdClass;
 
 /**
  * A stored thread row's payload, read back.
@@ -62,8 +63,65 @@ final class StoredPayload
                     $payload['tool_results'][$index]['result'] = $output;
                 }
             }
+            $payload = self::withArtifactMetadata($payload, $raw);
         }
 
         return $payload;
+    }
+
+    /**
+     * Whether a row's payload is stored, and read back, as it is: what the
+     * write's json_encode() and the read's json_decode() both accept, at
+     * their own depth.
+     *
+     * @param  array<array-key, mixed>  $payload
+     */
+    public static function fits(array $payload): bool
+    {
+        $json = json_encode($payload);
+
+        return $json !== false && is_array(json_decode($json, true)) && json_decode($json) instanceof stdClass;
+    }
+
+    /**
+     * A tool result's artifact metadata, read with EVERY object kept an
+     * object and every list a list: `{}` stays `{}`, `[]` stays `[]`, and a
+     * map whose keys are numbers stays a map. Metadata is the tool's own
+     * value, carried as itself, so it reads back as it was stored. Only the
+     * metadata itself is an array, as an artifact holds one.
+     *
+     * @param  array<array-key, mixed>  $payload
+     * @return array<array-key, mixed>
+     */
+    private static function withArtifactMetadata(array $payload, string $raw): array
+    {
+        $objects = null;
+        foreach ($payload['tool_results'] as $index => $result) {
+            foreach (is_array($result) && is_array($result['artifacts'] ?? null) ? $result['artifacts'] : [] as $at => $artifact) {
+                if (! is_array($artifact) || ! array_key_exists('metadata', $artifact)) {
+                    continue;
+                }
+                $objects ??= json_decode($raw);
+                $metadata = self::field(self::field(self::field(self::field($objects, 'tool_results'), $index), 'artifacts'), $at);
+                $metadata = self::field($metadata, 'metadata');
+                if ($metadata instanceof stdClass) {
+                    $payload['tool_results'][$index]['artifacts'][$at]['metadata'] = get_object_vars($metadata);
+                } elseif (is_array($metadata)) {
+                    $payload['tool_results'][$index]['artifacts'][$at]['metadata'] = $metadata;
+                }
+            }
+        }
+
+        return $payload;
+    }
+
+    /** `$key` of a decoded object's property or a decoded list's element, or null. */
+    private static function field(mixed $value, int|string $key): mixed
+    {
+        if (is_array($value)) {
+            return $value[$key] ?? null;
+        }
+
+        return $value instanceof stdClass && is_string($key) && property_exists($value, $key) ? $value->{$key} : null;
     }
 }

@@ -79,20 +79,22 @@ final class MessageMapper
     }
 
     /**
-     * A tool result as stored. Artifact metadata JSON would write as
-     * something else (a closure or a private property as `{}`) is refused
-     * with the code, so nothing of the write happens; a tool the harness
-     * wraps has already been made the tool failing before it reaches here.
+     * A tool result as stored, its artifacts' metadata as their plain copy
+     * ({@see JsonCarried}). Metadata JSON would write as something else (a
+     * closure, an enum, a private property as `{}`) is refused with the code,
+     * so nothing of the write happens; a tool the harness wraps has already
+     * been made the tool failing before it reaches here.
      *
      * @return array<string, mixed>
      */
     private static function storableToolResult(ToolResult $result): array
     {
-        if (! UnserialisableResult::metadataCarried($result->artifacts)) {
+        $artifacts = JsonCarried::artifacts($result->artifacts);
+        if ($artifacts === null) {
             throw UnmappableContent::unserialisableValue();
         }
 
-        return $result->toArray();
+        return [...$result->toArray(), 'artifacts' => array_map(static fn (Artifact $artifact): array => $artifact->toArray(), $artifacts)];
     }
 
     /**

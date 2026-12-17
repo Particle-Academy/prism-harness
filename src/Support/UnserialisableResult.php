@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
-use Prism\Prism\ValueObjects\Artifact;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
+use Prism\Prism\ValueObjects\ToolResult;
 
 /**
  * A tool's result that cannot be serialised (bytes that are not UTF-8, in
@@ -29,35 +30,23 @@ final class UnserialisableResult
 
     public static function output(string|ToolOutput|ToolError $output): string|ToolOutput|ToolError
     {
-        // An artifact's metadata JSON would write as something else (a
-        // closure or a private property as `{}`) is checked first, at every
-        // depth, before json_encode() runs any of its code.
-        if ($output instanceof ToolOutput && ! self::metadataCarried($output->artifacts)) {
+        if (! $output instanceof ToolOutput) {
+            return json_encode(is_string($output) ? $output : $output->message) === false ? new ToolError(self::MESSAGE) : $output;
+        }
+
+        // Each artifact's metadata resolved ONCE into a plain copy, before
+        // anything encodes it: the copy runs no code, so what is checked
+        // here is what core sends and the thread stores.
+        $artifacts = JsonCarried::artifacts($output->artifacts);
+        if ($artifacts === null) {
             return new ToolError(self::MESSAGE);
         }
 
-        $value = match (true) {
-            is_string($output) => $output,
-            $output instanceof ToolOutput => [$output->result, array_map(static fn (Artifact $artifact): array => $artifact->toArray(), $output->artifacts)],
-            default => $output->message,
-        };
+        // Measured against the row it is stored in, not the bare value: the
+        // row holds the metadata inside its own containers, so a value JSON
+        // carries alone can still be too deep for the row to store or read.
+        $row = MessageMapper::toArray(new ToolResultMessage([new ToolResult('', '', [], $output->result, null, $artifacts)]));
 
-        return json_encode($value) === false ? new ToolError(self::MESSAGE) : $output;
-    }
-
-    /**
-     * Whether every artifact's metadata is carried by JSON as itself.
-     *
-     * @param  array<array-key, mixed>  $artifacts
-     */
-    public static function metadataCarried(array $artifacts): bool
-    {
-        foreach ($artifacts as $artifact) {
-            if ($artifact instanceof Artifact && ! JsonCarried::holds($artifact->metadata)) {
-                return false;
-            }
-        }
-
-        return true;
+        return StoredPayload::fits($row) ? new ToolOutput($output->result, $artifacts) : new ToolError(self::MESSAGE);
     }
 }

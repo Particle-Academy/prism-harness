@@ -124,10 +124,23 @@ final class HostValues
         return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary), ['arguments_malformed']);
     }
 
-    /** @throws InconsistentHostValue */
+    /**
+     * The plain result carries its artifacts' metadata as their plain copy,
+     * resolved once ({@see JsonCarried}), so nothing after this asks a
+     * JsonSerializable in it again. Metadata JSON does not carry as itself
+     * is refused here, before anything is written.
+     *
+     * @throws InconsistentHostValue
+     * @throws UnmappableContent unserialisable_value
+     */
     private static function result(ToolResult $result): ToolResult
     {
-        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts));
+        $artifacts = JsonCarried::artifacts($result->artifacts);
+        if ($artifacts === null) {
+            throw UnmappableContent::unserialisableValue();
+        }
+
+        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $artifacts));
     }
 
     /**
