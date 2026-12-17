@@ -17,6 +17,7 @@ use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Text\Response as TextResponse;
+use Prism\Prism\Support\CacheMarkLedger;
 use Prism\Prism\Tool;
 use Tests\Fixtures\CostObserver;
 use Tests\Fixtures\Participant;
@@ -189,4 +190,109 @@ it('passes on only core\'s keys of each mark, whatever else a mark carries', fun
     expect($events)->toHaveCount(1);
     expect($events[0][0]->marks)->toBe([['origin' => 'system', 'location' => 'system.0', 'reason' => 'over_limit', 'step' => 0]])
         ->and(json_encode($events[0][0]))->not->toContain('PROMPT-SECRET');
+})->with(['send', 'structured', 'stream']);
+
+// A provider can record any DroppedCacheMark through core's API, a subclass
+// included, and a hook can be called after its call has settled by anything
+// still holding the request. Neither stops a request or reaches the host.
+class DroppedRecordingProvider extends Provider
+{
+    public static TextRequest|StructuredRequest|null $last = null;
+
+    /** @param Closure(): list<DroppedCacheMark> $marks */
+    public function __construct(private readonly Provider $inner, private readonly Closure $marks) {}
+
+    public function projectPayload(TextRequest|StructuredRequest $request, string $mode): ?array
+    {
+        return $this->inner->projectPayload($request, $mode);
+    }
+
+    public function text(TextRequest $request): TextResponse
+    {
+        self::$last = $request;
+        $request->recordCacheMarks(($this->marks)());
+
+        return $this->inner->text($request);
+    }
+
+    public function structured(StructuredRequest $request): StructuredResponse
+    {
+        self::$last = $request;
+        $request->recordCacheMarks(($this->marks)());
+
+        return $this->inner->structured($request);
+    }
+
+    public function stream(TextRequest $request): Generator
+    {
+        self::$last = $request;
+        $request->recordCacheMarks(($this->marks)());
+
+        yield from $this->inner->stream($request);
+    }
+}
+
+/** A mark that keeps whatever step it was built with, as a subclass may. */
+function droppedMarkAtStep(int $step): DroppedCacheMark
+{
+    return new class('system', 'over_limit', location: 'system.0', step: $step) extends DroppedCacheMark
+    {
+        public function atStep(int $step): DroppedCacheMark
+        {
+            return $this;
+        }
+    };
+}
+
+function droppedWithProvider(string $scope, Closure $marks): Session
+{
+    $session = droppedBaseSession($scope);
+    $inner = Prism::text()->using('anthropic', 'budget-model', ['api_key' => 'offline-only'])->provider();
+    DroppedRecordingProvider::$last = null;
+    app(PrismManager::class)->extend('anthropic', static fn ($app, array $config): Provider => new DroppedRecordingProvider($inner, $marks), true);
+
+    return $session;
+}
+
+it('sends the request and tells the host nothing when a mark is not core\'s shape', function (string $shape): void {
+    Http::preventStrayRequests();
+    $session = droppedWithProvider('dropped-hostile-'.$shape, fn (): array => [droppedMarkAtStep(-1)]);
+    Http::fake(droppedReply($shape));
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun($shape, $session, null);
+
+    Event::assertNotDispatched(ProviderCacheMarksDropped::class);
+    expect(Http::recorded()->all())->toHaveCount(1);
+})->with(['send', 'structured', 'stream']);
+
+it('keeps the good marks of a report and takes its step from them', function (): void {
+    Http::preventStrayRequests();
+    $session = droppedWithProvider('dropped-mixed', fn (): array => [droppedMarkAtStep(-1), DroppedCacheMark::breakpoint('system', 'system.1', 'over_limit')]);
+    Http::fake(droppedReply('send'));
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun('send', $session, null);
+
+    $events = Event::dispatched(ProviderCacheMarksDropped::class);
+    expect($events)->toHaveCount(1)
+        ->and($events[0][0]->marks)->toBe([['origin' => 'system', 'location' => 'system.1', 'reason' => 'over_limit', 'step' => 0]])
+        ->and($events[0][0]->step)->toBe(0);
+});
+
+it('tells the host nothing when the hook is called after its call has settled', function (string $shape): void {
+    Http::preventStrayRequests();
+    $session = droppedWithProvider('dropped-late-'.$shape, fn (): array => []);
+    Http::fake(droppedReply($shape));
+    Event::fake([ProviderCacheMarksDropped::class]);
+    callBudgetRun($shape, $session, null);
+    $request = DroppedRecordingProvider::$last;
+    expect($request)->not->toBeNull();
+
+    // Whatever still holds the request can reach its hook.
+    $hook = (new ReflectionProperty(CacheMarkLedger::class, 'hook'))->getValue($request?->cacheMarkLedger());
+    expect($hook)->toBeInstanceOf(Closure::class);
+    $hook([DroppedCacheMark::breakpoint('system', 'system.0', 'over_limit')]);
+
+    Event::assertNotDispatched(ProviderCacheMarksDropped::class);
 })->with(['send', 'structured', 'stream']);
