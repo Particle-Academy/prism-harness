@@ -175,7 +175,13 @@ final class StepDeadline
         // Measured at catch time. Accepted residual (registered): a streamed
         // step whose generator yields and is resumed by the host before the
         // failure is caught can be read at exactly elapsed == D.
-        $elapsed = max(0.0, StreamDeadline::now() - $this->startedAt);
+        $now = StreamDeadline::now();
+        $elapsed = max(0.0, $now - $this->startedAt);
+        // Whether the deadline has passed is decided against its instant
+        // (start plus D), never by subtraction: a transport stops at that
+        // instant, and (start + D) - start can come out below D for a D binary
+        // cannot represent. $elapsed is only reported.
+        $passed = $now >= $this->startedAt + $this->seconds;
         // The step catching this failure, as its stack stands NOW: a streamed
         // step's generator, or a Fiber, may be resumed from a different stack
         // than the one it started on.
@@ -206,8 +212,8 @@ final class StepDeadline
             if (($cause instanceof PrismStreamDeadlineExceededException
                     && abs($cause->deadlineSeconds - $this->seconds) < 0.000001
                     && $cause->elapsedSeconds >= $this->seconds
-                    && $elapsed >= $this->seconds)
-                || (! $streamed && $elapsed >= $this->seconds && $cause instanceof ConnectionException && self::timedOut($cause))) {
+                    && $passed)
+                || (! $streamed && $passed && $cause instanceof ConnectionException && self::timedOut($cause))) {
                 // A transport failure further along the chain must be this
                 // step's too: core reports a nested step's failure, thrown into
                 // this step's transport, as this step's deadline.

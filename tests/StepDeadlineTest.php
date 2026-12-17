@@ -1507,3 +1507,36 @@ it('fails a streamed step whose provider fell back to a non-streamed request tha
         ->and($session->run()['status'] ?? null)->toBe('failed')
         ->and($session->run())->not->toHaveKey('deadline_failure');
 });
+
+// -- the deadline is one instant, never a subtraction ----------------------------
+//
+// A transport times out at the instant its deadline falls: the step's start
+// plus D, on the same clock. For a D binary cannot represent, (start + D) -
+// start can come out below D (1000.0 + 0.3 - 1000.0 < 0.3), so a deadline
+// decided by subtraction left such a timeout as the transport's own failure.
+
+it('reads a transport timeout at exactly its deadline instant as the deadline', function (float $seconds): void {
+    Http::preventStrayRequests();
+    expect((1000.0 + $seconds) - 1000.0)->toBeLessThan($seconds);
+    $now = 1000.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    Http::fake(['*' => function () use (&$now, $seconds) {
+        $now += $seconds;
+
+        throw new ConnectionException('cURL error 28: Operation timed out');
+    }]);
+    $caught = null;
+    try {
+        deadlineSession()->withStepDeadline($seconds)->send('go');
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($caught->getPrevious())->toBeInstanceOf(ConnectionException::class);
+})->with([
+    '0.3' => [0.3],
+    '2.3' => [2.3],
+]);
