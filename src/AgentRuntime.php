@@ -3233,22 +3233,36 @@ final readonly class AgentRuntime
     }
 
     /**
-     * Record each decision a person made, as it is written (G-326).
+     * The audit event of each decision a person made (G-326), read before
+     * the decisions are written and announced only once they are: the
+     * returned closure emits them, and the session calls it after its write
+     * succeeds (G-472), so a decision that is refused (a resumer whose lease
+     * lapsed) is never announced.
      *
      * @internal Called by Session when decisions are recorded.
      *
      * @param  list<ToolApprovalResponse>  $decisions
+     * @return Closure(): void
      */
-    public function recordToolDecisions(Session $session, array $decisions): void
+    public function recordToolDecisions(Session $session, array $decisions): Closure
     {
+        $announce = [];
+        $runId = (string) ($session->run()['id'] ?? '');
         foreach ($decisions as $decision) {
             $call = $session->thread()->approvalCall($decision->approvalId);
             if ($call === null) {
                 continue;
             }
-            $this->emitToolDecision($decision->approved ? ToolApproved::class : ToolDenied::class, $session,
-                (string) ($session->run()['id'] ?? ''), $this->declaredTool($session, $call['name']), $call['name'], $call['arguments'], 'person');
+            $tool = $this->declaredTool($session, $call['name']);
+            $event = $decision->approved ? ToolApproved::class : ToolDenied::class;
+            $announce[] = fn () => $this->emitToolDecision($event, $session, $runId, $tool, $call['name'], $call['arguments'], 'person');
         }
+
+        return static function () use ($announce): void {
+            foreach ($announce as $emit) {
+                $emit();
+            }
+        };
     }
 
     /** The registered tool a stored call names, for what it declares; null when it no longer resolves. */

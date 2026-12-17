@@ -1159,7 +1159,8 @@ class Session
             static fn (ToolApprovalResponse $decision): string => $decision->approvalId, $decisions), $context);
         app(RunTrees::class)->assertDecisionsFunded($this, $context);
 
-        $this->runtime?->recordToolDecisions($this, $decisions);
+        // Announced only once written (G-472): see AgentRuntime::recordToolDecisions().
+        $announce = $this->runtime?->recordToolDecisions($this, $decisions);
         // Under the run lease the resumer holds (G-472): checked inside the
         // write's transaction, so a resumer whose lease lapsed after the
         // pending check above writes no decision.
@@ -1169,6 +1170,9 @@ class Session
             $this->thread()->record($row, $this->run()['id'] ?? null);
         } else {
             $this->thread()->recordUnderLease($row, $this->run()['id'] ?? null, $lease);
+        }
+        if ($announce !== null) {
+            $announce();
         }
 
         // A plan held on one of these approvals reads the decision from the

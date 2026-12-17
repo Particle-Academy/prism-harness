@@ -91,7 +91,7 @@ final class MessageMapper
             // whose call follows a reasoning item arrives keyed from 1,
             // and a keyed array is stored as a JSON object, which no
             // reader takes for a step's calls (G-387 round 18, N1).
-            array_values(array_map(fn (ToolCall $c): array => $c->toArray(), $message->toolCalls)),
+            array_values($message->toolCalls),
             // Encoded, not passed through: Anthropic wraps EVERY assistant
             // reply in a MessagePartWithCitations object, and a raw array
             // here comes back as an array and TypeErrors inside the
