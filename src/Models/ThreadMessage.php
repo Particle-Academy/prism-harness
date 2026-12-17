@@ -41,8 +41,11 @@ class ThreadMessage extends Model
         'payload',
     ];
 
-    /** @var array<string, bool> by connection name: whether the trust column exists */
+    /** @var array<string, true> by connection name: the trust column exists (a POSITIVE answer only) */
     private static array $trusted = [];
+
+    /** @var array<string, true> by connection name: the missing column was already reported */
+    private static array $warned = [];
 
     /**
      * Whether this connection's schema has the trust column (G-387 round 16,
@@ -51,19 +54,30 @@ class ThreadMessage extends Model
      * it carries, no run starts ({@see RunNotPermitted::notMigrated()}), and
      * a warning says so once. A run id is never a trust signal.
      *
+     * Only a column that EXISTS is remembered (round 18, A5): a missing one
+     * is read again on every call, so a worker sees the migration as soon as
+     * it has run. (A column dropped by a rollback is still remembered:
+     * restart the workers after migrating either way.)
+     *
      * @internal
      */
     public static function hasTrustColumn(?string $connection): bool
     {
         $name = $connection ?? (string) config('database.default');
-        if (! array_key_exists($name, self::$trusted)) {
-            self::$trusted[$name] = Schema::connection($connection)->hasColumn('harness_thread_messages', 'harness_written');
-            if (! self::$trusted[$name]) {
-                Log::warning('The harness_thread_messages.harness_written column is missing: run the prism-harness migrations. Until then no harness run starts, and no row is read as written by the harness.');
-            }
+        if (isset(self::$trusted[$name])) {
+            return true;
+        }
+        if (Schema::connection($connection)->hasColumn('harness_thread_messages', 'harness_written')) {
+            self::$trusted[$name] = true;
+
+            return true;
+        }
+        if (! isset(self::$warned[$name])) {
+            self::$warned[$name] = true;
+            Log::warning('The harness_thread_messages.harness_written column is missing: run the prism-harness migrations. Until then no harness run starts, and no row is read as written by the harness.');
         }
 
-        return self::$trusted[$name];
+        return false;
     }
 
     /**
@@ -75,6 +89,7 @@ class ThreadMessage extends Model
     public static function forgetSchema(): void
     {
         self::$trusted = [];
+        self::$warned = [];
     }
 
     protected static function booted(): void
