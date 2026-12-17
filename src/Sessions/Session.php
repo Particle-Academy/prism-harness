@@ -1723,7 +1723,80 @@ class Session
 
     public function failRun(string $id, string $failure): self
     {
-        return $this->finishRun($id, 'failed', ['failure' => $failure]);
+        $this->finishRun($id, 'failed', ['failure' => $failure]);
+        // Kept DURABLY by run id beside its run tree (G-500): an approval
+        // decided into this run never runs on a later resume, whatever the
+        // thread kept of the failed run's own answers.
+        $this->rememberRunFailed($id);
+
+        return $this;
+    }
+
+    /**
+     * Whether this session's run `$id` ended failed (G-500), read from the
+     * durable run record, or from the run slot while it still holds that run.
+     *
+     * @internal Read by the runtime before an approved call runs.
+     */
+    public function runEndedFailed(string $id): bool
+    {
+        if ($this->runStatus($id) === 'failed') {
+            return true;
+        }
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$id] ?? null) : null;
+
+        return is_array($entry) && ($entry['ended'] ?? null) === 'failed';
+    }
+
+    /**
+     * Whether the approvals asked in run `$askedRunId` were decided into a
+     * run that has since ended failed (G-500): the asking run itself, or a
+     * run that took up resolving them ({@see self::rememberResolving()}).
+     *
+     * @internal Read by the runtime before an approved call runs.
+     */
+    public function approvalsEndedFailed(string $askedRunId): bool
+    {
+        if ($this->runEndedFailed($askedRunId)) {
+            return true;
+        }
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        foreach (is_array($stored['runs'] ?? null) ? $stored['runs'] : [] as $entry) {
+            if (is_array($entry) && ($entry['resolves'] ?? null) === $askedRunId && ($entry['ended'] ?? null) === 'failed') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Record DURABLY, before it runs any of them, that run `$runId` is
+     * resolving the approvals asked in run `$askedRunId` (G-500): if it then
+     * ends failed, those approvals end with it.
+     *
+     * @internal Written by the runtime before an approved call runs.
+     */
+    public function rememberResolving(string $runId, string $askedRunId): void
+    {
+        $this->updateRunRecord($runId, ['resolves' => $askedRunId]);
+    }
+
+    private function rememberRunFailed(string $id): void
+    {
+        $this->updateRunRecord($id, ['ended' => 'failed']);
+    }
+
+    /** @param array<string, string> $fields */
+    private function updateRunRecord(string $id, array $fields): void
+    {
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+        $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] : 0;
+        $entry = is_array($runs[$id] ?? null) ? $runs[$id] : ['tree' => 'none', 'depth' => 0, 'seq' => $seq];
+        $runs[$id] = [...$entry, ...$fields];
+        $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $runs]);
     }
 
     /**

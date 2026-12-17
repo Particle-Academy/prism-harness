@@ -307,13 +307,37 @@ final class ApprovedTools
             $events[] = new ToolResultEvent(id: EventID::generate(), timestamp: time(), toolResult: $result,
                 messageId: EventID::generate(), success: false, error: $text);
         };
+        // The decision standing for each call, as core reads it: the call's
+        // own request, then the last response to that approval id.
+        $approvalOf = [];
+        foreach ($assistant->toolApprovalRequests as $approvalRequest) {
+            $approvalOf[$approvalRequest->toolCallId] = $approvalRequest->approvalId;
+        }
+        $decisions = [];
+        for ($i = $at + 1, $n = count($messages); $i < $n; $i++) {
+            if ($messages[$i] instanceof ToolResultMessage) {
+                foreach ($messages[$i]->toolApprovalResponses as $response) {
+                    $decisions[$response->approvalId] = $response;
+                }
+            }
+        }
         $answer($calls[$position], sprintf(CallNotAuthorized::REFUSED_RESULT, $calls[$position]->name));
         $later = [];
         foreach ($calls as $index => $call) {
-            if ($index > $position && ! $answered[$index]) {
-                $answer($call, CallNotAuthorized::LATER_CALL_RESULT);
-                $later[] = $call;
+            if ($index <= $position || $answered[$index]) {
+                continue;
             }
+            // A call the HOST denied keeps its person denial, worded as core
+            // words it: not relabelled a policy denial, and given no second
+            // tool_denied (its denial was announced when it was decided).
+            $decision = $decisions[$approvalOf[$call->id] ?? ''] ?? null;
+            if ($decision !== null && ! $decision->approved) {
+                $answer($call, $decision->reason ?? 'User denied tool execution');
+
+                continue;
+            }
+            $answer($call, CallNotAuthorized::LATER_CALL_RESULT);
+            $later[] = $call;
         }
 
         return $later;

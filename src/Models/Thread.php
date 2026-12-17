@@ -1793,6 +1793,22 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The run that took the step stored at `$position`: the run its approval
+     * requests were asked, and decided, in (G-500). Null when no step is
+     * stored there.
+     *
+     * @internal
+     */
+    public function stepRunId(int $position): ?string
+    {
+        $view = $this->view();
+        $index = $view->at[$position] ?? null;
+        $runId = $index === null ? null : ($view->rows[$index]['run_id'] ?? null);
+
+        return is_string($runId) && $runId !== '' ? $runId : null;
+    }
+
+    /**
      * The call an approval id was requested for, or null.
      *
      * @return array{name: string, arguments: mixed}|null

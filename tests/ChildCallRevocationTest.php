@@ -11,6 +11,7 @@ use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\CallNotAuthorized;
+use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
@@ -265,9 +266,10 @@ it('leaves a top-level run with a framed refusal: the parent model decides', fun
  * approves all four (resume 1). `$later` scripts the requests after it.
  *
  * @param  list<list<string>|null>  $later
+ * @param  list<string>  $hostDenies  calls the host denies rather than approves
  * @return array{threw: ?Throwable, events: list<object>, failedRunId: ?string}
  */
-function g492RefusedResume(array $later = []): array
+function g492RefusedResume(array $later = [], array $hostDenies = []): array
 {
     $names = ['alpha', 'bravo', 'charlie', 'delta'];
     config()->set('prism.providers.openai.api_key', 'synthetic-offline');
@@ -313,7 +315,9 @@ function g492RefusedResume(array $later = []): array
     $GLOBALS['g492']['events'] = [];
     $threw = null;
     try {
-        g479Child()->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $pending));
+        // Approval ids follow the step's call order: alpha, bravo, charlie, delta.
+        g479Child()->decide(array_map(fn (string $id, string $name): ToolApprovalResponse => new ToolApprovalResponse($id, ! in_array($name, $hostDenies, true)),
+            $pending, array_slice($names, 0, count($pending))));
     } catch (Throwable $e) {
         $threw = $e;
     }
@@ -443,3 +447,61 @@ it('parks re-called calls of a new turn for fresh approval, and refuses the revo
         // The first failed run is still failed, with its one terminal event.
         ->and(array_values(array_filter(g492EventsOf($failedRunId), fn (object $e): bool => $e instanceof RunFailed || $e instanceof RunFinished)))->toHaveCount(1);
 })->with(['continue' => '', 'new message' => 'next']);
+
+/*
+| G-500: the durable write of the refusal's answers FAILS. The calls stay open
+| in the thread, but each was approved into a run that has since ended
+| failed, so a later resume must still refuse to run them.
+*/
+it('never runs an approval decided into a run that ended failed, even when its answers were not recorded', function (string $prompt): void {
+    $GLOBALS['g500_fail_write'] = true;
+    ThreadMessage::saving(function (ThreadMessage $row): void {
+        if (($GLOBALS['g500_fail_write'] ?? false) && str_contains((string) json_encode($row->payload), 'is not authorized')) {
+            throw new RuntimeException('simulated store failure');
+        }
+    });
+
+    ['threw' => $threw, 'failedRunId' => $failedRunId] = g492RefusedResume([null, null]);
+    $GLOBALS['g500_fail_write'] = false;
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)->and($failedRunId)->toBeString();
+
+    // The grant stays revoked; the host continues, or sends a new message.
+    try {
+        g479Child()->send($prompt);
+    } catch (Throwable) {
+        // Whatever it says, nothing approved into the failed run may run.
+    }
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+})->with(['continue' => '', 'new message' => 'next']);
+
+/*
+| A later call the HOST denied keeps its person denial: it is not relabelled
+| a policy denial, and gets no second tool_denied.
+*/
+it('keeps a host denial of a later call, with no policy event for it', function (): void {
+    $later = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
+    ['threw' => $threw, 'events' => $events] = g492RefusedResume([], ['charlie']);
+
+    $results = [];
+    foreach (g479Child()->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[$result->toolName][] = $result->result;
+            }
+        }
+    }
+
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and($results['charlie'] ?? null)->toBe(['User denied tool execution'])
+        ->and($results['delta'] ?? null)->toBe([$later])
+        // From the host's decide() on: charlie denied by the person (at the
+        // decision), delta ended by policy, then the run's one failure.
+        ->and(array_map(fn (object $e): array => $e instanceof ToolDenied ? ['tool_denied', $e->tool, $e->decidedBy] : [$e::class],
+            $events))->toBe([
+                ['tool_denied', 'charlie', 'person'],
+                ['tool_denied', 'delta', 'policy'],
+                [RunFailed::class],
+            ]);
+});

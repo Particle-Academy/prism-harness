@@ -121,6 +121,15 @@ final readonly class AgentRuntime
     private \ArrayObject $answering;
 
     /**
+     * The asking run whose approvals each live run has recorded, durably,
+     * that it is resolving (G-500): written once per run, before its first
+     * approved call runs.
+     *
+     * @var \ArrayObject<string, string>
+     */
+    private \ArrayObject $resolving;
+
+    /**
      * What ends a runner start's own view and, when it failed before its
      * task row, puts its records back and returns its holds (G-387), by
      * run id. Called by whichever path ends the run, BEFORE that path
@@ -181,6 +190,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, int|null> $answering */
         $answering = new \ArrayObject;
         $this->answering = $answering;
+        /** @var \ArrayObject<string, string> $resolving */
+        $resolving = new \ArrayObject;
+        $this->resolving = $resolving;
         /** @var \ArrayObject<string, list<array{id: int, key: string}>> $journal */
         $journal = new \ArrayObject;
         $this->journal = $journal;
@@ -449,6 +461,9 @@ final readonly class AgentRuntime
     /** What a call the child was parked on reads when a runner start ends it (G-387). */
     private const ENDED_BY_START = 'Not run: the delegation this call was proposed under ended.';
 
+    /** What an approved call reads when the run it was approved in has since ended failed (G-500). */
+    public const FAILED_RUN_APPROVAL = 'Not run: the run this call was approved in ended failed.';
+
     /**
      * The calls of the last tool-calling step in `$history` that have no
      * result, each ENDED with a fixed result and never run (G-387): what a
@@ -558,6 +573,20 @@ final readonly class AgentRuntime
             $id = $call->id;
             $name = $call->name;
             $arguments = $call->argumentsForResult();
+
+            // An approval decided into a run that has since ended FAILED never
+            // runs (G-500): the run that asked it ended, and its approvals end
+            // with it. Read from the run's durable record, never from whether
+            // the failed run's own answers were written.
+            $asked = $thread->stepRunId($position);
+            if ($asked !== null && $session->approvalsEndedFailed($asked)) {
+                return self::FAILED_RUN_APPROVAL;
+            }
+            // And this run takes them up, durably, before it runs one.
+            if ($asked !== null && $asked !== $runId && ($this->resolving[$runId] ?? null) !== $asked) {
+                $session->rememberResolving($runId, $asked);
+                $this->resolving[$runId] = $asked;
+            }
 
             if ((bool) self::recordInRun($runId, static fn (): bool => $thread->recordStarted($runId, $position, $id, $name, $arguments))) {
                 return true;
@@ -2377,7 +2406,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
     }
