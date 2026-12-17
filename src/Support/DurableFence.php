@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Closure;
+use Illuminate\Support\Facades\DB;
+use Prism\Harness\Models\Thread;
 
 /**
  * Where a run's durable writes are fenced by its session lease.
@@ -37,7 +39,18 @@ class DurableFence
         }
         $this->beforeTransaction($lease, $storeKey);
 
-        return $write();
+        // As the thread rows are: checked inside the write's own transaction
+        // on the lease's database, at its start and again just before it
+        // commits. The check holds the lease row until the commit, so a worker
+        // taking the session waits for the write rather than landing inside
+        // it; a lapsed or taken lease refuses it, and nothing is written.
+        return DB::connection((new Thread)->getConnectionName())->transaction(static function () use ($lease, $write): mixed {
+            RunLeases::assertHeld($lease);
+            $result = $write();
+            RunLeases::assertHeld($lease);
+
+            return $result;
+        });
     }
 
     /**

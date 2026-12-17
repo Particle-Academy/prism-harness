@@ -73,6 +73,7 @@ use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\RunSettles;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\TurnAttachments;
@@ -2537,7 +2538,14 @@ final readonly class AgentRuntime
      * session: its lease is checked with its parent's at each write
      * ({@see RunLeases::nest()}). Called once its lock is held.
      */
-    private static function nestBeneathParent(Session $session, ?RunContext $context): void {}
+    private static function nestBeneathParent(Session $session, ?RunContext $context): void
+    {
+        $lease = $session->runLease();
+        $parent = $context?->parentRunId === null ? null : RunHooks::leaseOf($context->parentRunId);
+        if ($lease !== null && $parent !== null) {
+            RunLeases::nest($lease, $parent);
+        }
+    }
 
     /**
      * Answer, before the model is asked, the paused step's open calls a

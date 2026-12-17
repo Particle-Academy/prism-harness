@@ -13,6 +13,7 @@ use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
@@ -2236,7 +2237,22 @@ class Session
      */
     public function renewRunLease(): void
     {
-        // Renewal arrives with the boundary checks.
+        $lease = $this->lease;
+        if ($lease === null || $this->leaseTtl < 1) {
+            return;
+        }
+        $store = $this->ephemeral;
+        if (! $store instanceof RenewsFencedLock || ($store instanceof IndexedSessionStore && ! $store->supportsLockRenewal())) {
+            // Checked, never extended: the run keeps lock_ttl from its start,
+            // and the first step or call past it fails closed.
+            RunLeases::assertHeld($lease);
+
+            return;
+        }
+        RunLeases::renew($lease, $this->leaseTtl);
+        if (! $store->renewFencedLock($lease['key'], $lease['token'], $this->leaseTtl)) {
+            throw SessionLockLost::afterRejectedWrite($lease['key']);
+        }
     }
 
     /**
@@ -2286,16 +2302,22 @@ class Session
 
     /**
      * Drop the ephemeral half. The conversation is untouched.
+     *
+     * Under the session lock, so it never lands between a run's own writes:
+     * while a run holds the session it throws SessionLocked, dropping nothing.
      */
-    public function forget(): self
+    public function forget(int $waitSeconds = 5): self
     {
         $this->assertWritableResolution();
-        $this->ephemeral->forget($this->ephemeralKey());
-        // Pre-runtime releases stored ephemeral state at the unsuffixed key.
-        $this->ephemeral->forget($this->key());
-        $this->cachedState = null;
 
-        return $this;
+        return $this->lock(function (): self {
+            $this->ephemeral->forget($this->ephemeralKey());
+            // Pre-runtime releases stored ephemeral state at the unsuffixed key.
+            $this->ephemeral->forget($this->key());
+            $this->cachedState = null;
+
+            return $this;
+        }, waitSeconds: $waitSeconds);
     }
 
     /**
@@ -2421,14 +2443,24 @@ class Session
         // this point ends the run cancelled, even when its last step had
         // already finished, so a cancel that returned `ok` is never followed
         // by a run that reads `completed`.
-        $this->underCancelLock(function () use ($id, $run, $status, $details): void {
+        $this->underCancelLock(function () use ($id, $status, $details): void {
             if ($status !== 'cancelled' && $this->cancelRequestedFor($id)) {
                 $details = ['failure' => 'cancelled', 'ended_as' => $status];
                 $status = 'cancelled';
             }
-            $this->write('run', [
-                ...$run, ...$details, 'status' => $status, 'finished_at' => now()->toIso8601String(),
-            ]);
+            $finishedAt = now()->toIso8601String();
+            // Built from the run AS STORED at the write, never from the copy
+            // read above: a run slot dropped meanwhile stays dropped, and a
+            // field written meanwhile is kept.
+            $this->changeState(function (array $state) use ($id, $details, $status, $finishedAt): array {
+                $stored = $state['run'] ?? null;
+                if (! is_array($stored) || ($stored['id'] ?? null) !== $id) {
+                    return $state;
+                }
+                $state['run'] = [...$this->withCancel($stored), ...$details, 'status' => $status, 'finished_at' => $finishedAt];
+
+                return $state;
+            });
         });
 
         // G-360: when the run is over, the plan reads the thread it left:

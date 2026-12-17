@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\Exceptions\RunNotPermitted;
@@ -111,19 +112,54 @@ final class RunLeases
      * ({@see self::nest()}) still holds too. Locks those lease rows until
      * the transaction ends.
      *
+     * A nested lease locks every row first, by token alone, and only then
+     * reads every deadline, its own included, on one clock reading: a lease
+     * that lapsed while its holder waited on another row's lock is refused
+     * by this check, not by a later one.
+     *
      * @param  array{key: string, token: string}  $lease
      *
      * @throws SessionLockLost
      */
     public static function assertHeld(array $lease): void
     {
-        self::assertOne($lease);
-        foreach (self::$ancestors[self::id($lease['key'], $lease['token'])] ?? [] as $ancestor) {
-            self::assertOne($ancestor);
+        $ancestors = self::$ancestors[self::id($lease['key'], $lease['token'])] ?? [];
+        if ($ancestors === []) {
+            self::assertOne($lease);
+
+            return;
+        }
+        $leases = [$lease, ...$ancestors];
+        foreach ($leases as $one) {
+            $locked = self::rowOf($one)->increment('checks');
+            if ($locked !== 1) {
+                throw SessionLockLost::afterRejectedWrite($one['key']);
+            }
+        }
+        $now = self::nowMs();
+        foreach ($leases as $one) {
+            $until = self::rowOf($one)->value('lease_until');
+            if (! is_numeric($until) || (int) $until <= $now) {
+                throw SessionLockLost::afterRejectedWrite($one['key']);
+            }
         }
     }
 
     /**
+     * The lease row `$lease`'s token holds.
+     *
+     * @param  array{key: string, token: string}  $lease
+     */
+    private static function rowOf(array $lease): Builder
+    {
+        return self::connection()->table('harness_run_leases')
+            ->where('session_hash', self::hash($lease['key']))
+            ->where('token', $lease['token']);
+    }
+
+    /**
+     * One lease, checked and locked in one conditional update.
+     *
      * @param  array{key: string, token: string}  $lease
      *
      * @throws SessionLockLost
