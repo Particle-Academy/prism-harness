@@ -10,13 +10,21 @@ use Prism\Harness\Support\StoredPayload;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\Citations\CitationSourcePositionType;
 use Prism\Prism\Enums\Citations\CitationSourceType;
+use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicCitation;
+use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicMessagePartWithCitations;
+use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
+use Prism\Prism\Providers\Gemini\ValueObjects\SearchGrounding;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Citation;
+use Prism\Prism\ValueObjects\Media\Image;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolOutput;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 
 // A stored turn is replayed to the provider as it was stored: an empty JSON
@@ -230,3 +238,114 @@ it('records a tool whose output holds a value JSON cannot carry as the tool fail
         ->and($results)->toBe(["The tool's result could not be serialised, so it was not recorded."])
         ->and($sent)->not->toContain('LEAK');
 });
+
+// ONE refusal for every value a host turn holds that JSON cannot carry,
+// wherever in the turn it sits: the same code and the same sentence, and no
+// row of the turn written.
+it('refuses any host turn holding a value JSON cannot carry, with one code and one sentence, and writes none of it', function (Closure $messages): void {
+    storedSetUp();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([new UserMessage('before')]);
+    $before = $session->thread()->storedMessages()->orderBy('position')->get()->map(fn ($row): array => [$row->type, $row->payload])->all();
+
+    try {
+        $session->thread()->record($messages());
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unserialisable_value')
+        ->and($refusal?->getMessage())->toBe('A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and($session->thread()->storedMessages()->orderBy('position')->get()->map(fn ($row): array => [$row->type, $row->payload])->all())->toBe($before);
+})->with([
+    'a user turn whose attributes hold a non-finite number' => [fn (): array => [new UserMessage('u', [], ['a' => INF])]],
+    'an assistant turn whose text is not UTF-8' => [fn (): array => [new AssistantMessage("bad \xB1\x31")]],
+    'an assistant tool call whose arguments hold a non-finite number' => [fn (): array => [new AssistantMessage('', [new ToolCall('c1', 'lookup', ['x' => INF])])]],
+    'a tool result whose arguments hold a non-finite number' => [fn (): array => [
+        new AssistantMessage('', [new ToolCall('c9', 'lookup', [])]),
+        new ToolResultMessage([new ToolResult('c9', 'lookup', ['x' => INF], 'ok')]),
+    ]],
+    'a good turn before a bad one' => [fn (): array => [new UserMessage('u2'), new UserMessage('u3', [], ['a' => NAN])]],
+    'a non-finite number in additional content' => [fn (): array => [new AssistantMessage('x', [], ['k' => (object) ['f' => INF]])]],
+]);
+
+// The citation position holds citation parts and what a citation part holds,
+// and nothing else: a host cannot have the harness rebuild any other class
+// there, so a send never reads a file a stored record names.
+function storedRecord(string $class, array $props): array
+{
+    return ['__prism_class' => $class, '__prism_props' => $props];
+}
+
+it('refuses a host turn naming at the citation position anything a citation part cannot hold, before anything is written', function (Closure $citation): void {
+    $secret = sys_get_temp_dir().'/stored-payload-secret.txt';
+    file_put_contents($secret, 'STOREDSECRETBYTES');
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['citations' => [$citation($secret)]])]);
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+    @unlink($secret);
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unmappable_content')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+})->with([
+    'an image with a local path' => [fn (string $secret): array => storedRecord('Prism\Prism\ValueObjects\Media\Image', ['localPath' => $secret, 'mimeType' => 'text/plain'])],
+    'an image object' => [fn (string $secret): object => Image::fromLocalPath($secret, 'text/plain')],
+    'an enum with no backing value' => [fn (): array => storedRecord('Prism\Prism\Enums\ToolChoice', ['value' => 'auto'])],
+    'a citation enum on its own' => [fn (): array => storedRecord('Prism\Prism\Enums\Citations\CitationSourceType', ['value' => 'url'])],
+    'a message' => [fn (): array => storedRecord('Prism\Prism\ValueObjects\Messages\UserMessage', ['content' => 'x'])],
+    'an image inside a citation part' => [fn (string $secret): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x',
+        'citations' => [storedRecord('Prism\Prism\ValueObjects\Media\Image', ['localPath' => $secret, 'mimeType' => 'text/plain'])]])],
+    'a pure enum as a citation source type' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x',
+        'citations' => [storedRecord(Citation::class, ['sourceType' => storedRecord('Prism\Prism\Enums\ToolChoice', ['value' => 'auto']), 'source' => 's'])]])],
+]);
+
+it('refuses on read a stored row naming at the citation position anything a citation part cannot hold', function (string $class): void {
+    $row = ['content' => '', 'tool_calls' => [], 'tool_approval_requests' => [],
+        'additional_content' => ['citations' => [storedRecord($class, ['value' => 'auto', 'localPath' => '/etc/hosts', 'mimeType' => 'text/plain'])]]];
+
+    try {
+        MessageMapper::fromArray('assistant', StoredPayload::decode('assistant', (string) json_encode($row)));
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unmappable_content');
+})->with([
+    'Prism\Prism\Enums\ToolChoice',
+    'Prism\Prism\Enums\StructuredMode',
+    'Prism\Prism\Enums\Citations\CitationSourceType',
+    'Prism\Prism\ValueObjects\Media\Media',
+    'Prism\Prism\ValueObjects\Media\Image',
+    'Prism\Prism\ValueObjects\Messages\UserMessage',
+    'Prism\Prism\ValueObjects\Usage',
+    'Prism\Prism\Providers\Anthropic\Anthropic',
+    'App\Elsewhere',
+]);
+
+it('still rebuilds every citation part core stores, with what it holds', function (Closure $part): void {
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['citations' => [$part()]])]);
+
+    $row = $session->thread()->storedMessages()->where('type', 'assistant')->first();
+    $read = MessageMapper::fromArray('assistant', $row?->payload ?? []);
+
+    expect($read->additionalContent['citations'][0])->toEqual($part());
+})->with([
+    'a citation part' => [fn (): object => new MessagePartWithCitations('x', [new Citation(CitationSourceType::Url, 'https://a', sourcePositionType: CitationSourcePositionType::Character, sourceStartIndex: 1, sourceEndIndex: 2)])],
+    'a legacy Anthropic citation part' => [fn (): object => new LegacyAnthropicMessagePartWithCitations('x', [new LegacyAnthropicCitation('char_location', 'c', 0, 1, 0, 'Doc', 'https://a')])],
+    'a search grounding part' => [fn (): object => new MessagePartWithSearchGroundings('x', 0, 1, [new SearchGrounding('t', 'https://a', 0.5)])],
+]);
