@@ -81,7 +81,9 @@ it('g489_no_actor_records_host_never_the_original_turns_actor', function (): voi
     expect($seen->getArrayCopy())->toBe([['status' => 'done', 'completedBy' => 'host', 'toolCallId' => 'fc_w']])
         // The resumed turn acts for nobody: worker-1's claim is not held again.
         ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed)
-        ->and($session->tasks()->find($two)?->state)->toBe(TaskState::Claimed);
+        ->and($session->tasks()->find($two)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
 
 it('g489_forged_actor_in_output_payload_or_record_is_ignored', function (): void {
@@ -102,7 +104,9 @@ it('g489_forged_actor_in_output_payload_or_record_is_ignored', function (): void
     $session->completeTool(probe()->capabilities[0], json_encode(['actor' => 'worker-9', 'completed_by' => 'worker-9', 'worker' => 'worker-9']));
 
     expect($seen->getArrayCopy())->toBe([['status' => 'done', 'completedBy' => 'host', 'toolCallId' => 'fc_w']])
-        ->and($tasks->find($nine->id)?->state)->toBe(TaskState::Claimed);
+        ->and($tasks->find($nine->id)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
 
 it('g489_expiry_attributes_the_expiring_actor_or_host', function (string $how): void {
@@ -196,7 +200,9 @@ it('takes the completer only from a metadata context, never a run context carryi
     $session->completeTool(probe()->capabilities[0], 'written', fallbackContext()->withActor('worker-1'));
 
     expect(array_column($seen->getArrayCopy(), 'completedBy'))->toBe(['host'])
-        ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed);
+        ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
 
 // Second delta review of the G-489 fix.
@@ -214,7 +220,9 @@ it('never takes the reserved host value as a named actor', function (): void {
     $session->completeTool(probe()->capabilities[0], 'written', RunContext::metadata(null, 'host'));
 
     expect(array_column($seen->getArrayCopy(), 'completedBy'))->toBe(['host'])
-        ->and($tasks->find($host->id)?->state)->toBe(TaskState::Claimed);
+        ->and($tasks->find($host->id)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
 
 it('attributes a completion that arrives after the deadline to the host, and resumes as nobody', function (): void {
@@ -234,7 +242,9 @@ it('attributes a completion that arrives after the deadline to the host, and res
 
     expect($seen->getArrayCopy())->toBe([['status' => 'expired', 'completedBy' => 'host', 'toolCallId' => 'fc_w']])
         ->and($session->tasks()->find($two)?->state)->toBe(TaskState::Claimed)
-        ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed);
+        ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
 
 it('resumes as the actor that expired the last call', function (): void {
@@ -318,6 +328,8 @@ it('resumes as nobody when the completing call also expired the call settled las
     pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
     $session = pendingSession();
     $tasks = $session->tasks();
+    $one = $tasks->add('one');
+    $tasks->claim('worker-1', 3600);
     $two = $tasks->add('two');
     $tasks->claim('worker-2', 3600);
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
@@ -327,5 +339,8 @@ it('resumes as nobody when the completing call also expired the call settled las
     expect($session->completeTool(probe()->capabilities[0], 'a', RunContext::metadata(null, 'worker-2')))->toBe(CompleteOutcome::Ok);
 
     expect(array_map(fn (array $call): string => $call['status'].':'.$call['completedBy'], $seen->getArrayCopy()))->toBe(['done:worker-2', 'expired:host'])
-        ->and($tasks->find($two->id)?->state)->toBe(TaskState::Claimed);
+        ->and($tasks->find($two->id)?->state)->toBe(TaskState::Claimed)
+        ->and($tasks->find($one->id)?->state)->toBe(TaskState::Claimed)
+        // The turn did resume: a claim left alone proves whom it ran as.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });

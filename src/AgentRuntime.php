@@ -2916,6 +2916,8 @@ final readonly class AgentRuntime
     /**
      * Complete a pending call with the capability its tool was given
      * (G-391.6 A). See {@see Session::completeTool()}.
+     *
+     * @internal Called by {@see Session::completeTool()}, which alone decides the actor (G-489).
      */
     public function completeTool(Session $session, #[\SensitiveParameter] string $capability, ToolOutput|string $output, ?string $actor = null): CompleteOutcome
     {
@@ -2988,6 +2990,8 @@ final readonly class AgentRuntime
     /**
      * Settle every pending call past its deadline as expired (G-391.6 A).
      * The number settled; the turn resumes when that settles the last one.
+     *
+     * @internal Called by {@see Session::expirePendingTools()}, which alone decides the actor (G-489).
      */
     public function expirePendingTools(Session $session, ?string $actor = null): int
     {
@@ -3173,7 +3177,7 @@ final readonly class AgentRuntime
         if ($heldCancelled) {
             // The pair RunCancelRequested(ended_holding) opened closes here,
             // once the calls are settled; the run's own end was announced.
-            // Closed first: a listener of the settled events cannot keep it open.
+            // Closed whatever the settled listeners do: HeldToolsCancelled fires in the finally.
             try {
                 $announce();
             } finally {
