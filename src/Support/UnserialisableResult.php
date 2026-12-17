@@ -27,6 +27,13 @@ final class UnserialisableResult
 
     public static function output(string|ToolOutput|ToolError $output): string|ToolOutput|ToolError
     {
+        // An artifact's metadata JSON would write as something else (a
+        // closure or a private property as `{}`) is checked first, at every
+        // depth, before json_encode() runs any of its code.
+        if ($output instanceof ToolOutput && ! self::metadataCarried($output->artifacts)) {
+            return new ToolError(self::MESSAGE);
+        }
+
         $value = match (true) {
             is_string($output) => $output,
             $output instanceof ToolOutput => [$output->result, array_map(static fn (Artifact $artifact): array => $artifact->toArray(), $output->artifacts)],
@@ -34,5 +41,21 @@ final class UnserialisableResult
         };
 
         return json_encode($value) === false ? new ToolError(self::MESSAGE) : $output;
+    }
+
+    /**
+     * Whether every artifact's metadata is carried by JSON as itself.
+     *
+     * @param  array<array-key, mixed>  $artifacts
+     */
+    public static function metadataCarried(array $artifacts): bool
+    {
+        foreach ($artifacts as $artifact) {
+            if ($artifact instanceof Artifact && ! JsonCarried::holds($artifact->metadata)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

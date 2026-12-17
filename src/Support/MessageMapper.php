@@ -68,7 +68,7 @@ final class MessageMapper
             ],
             $message instanceof AssistantMessage => self::assistantToArray($message),
             $message instanceof ToolResultMessage => [
-                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
+                'tool_results' => array_values(array_map(self::storableToolResult(...), $message->toolResults)),
                 'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,
@@ -76,6 +76,23 @@ final class MessageMapper
             ],
             default => throw UnmappableContent::unknownMessageType($message::class),
         };
+    }
+
+    /**
+     * A tool result as stored. Artifact metadata JSON would write as
+     * something else (a closure or a private property as `{}`) is refused
+     * with the code, so nothing of the write happens; a tool the harness
+     * wraps has already been made the tool failing before it reaches here.
+     *
+     * @return array<string, mixed>
+     */
+    private static function storableToolResult(ToolResult $result): array
+    {
+        if (! UnserialisableResult::metadataCarried($result->artifacts)) {
+            throw UnmappableContent::unserialisableValue();
+        }
+
+        return $result->toArray();
     }
 
     /**
