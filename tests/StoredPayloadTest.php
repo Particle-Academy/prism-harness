@@ -466,7 +466,8 @@ it('refuses a flow completion whose prompt or system text is not UTF-8, before a
     $llm = $client === 'session'
         ? $session->flowTools()->llmClient('anthropic', 'claude-sonnet-5-5')
         : new PrismLlmClient('anthropic', 'claude-sonnet-5-5');
-    $leases = fn (): int => Schema::hasTable('harness_run_leases') ? DB::table('harness_run_leases')->count() : 0;
+    expect(Schema::hasTable('harness_run_leases'))->toBeTrue();
+    $leases = fn (): int => DB::table('harness_run_leases')->count();
 
     [$refusal, $code, $message] = storedUtf8Refusal(fn () => $where === 'prompt'
         ? $llm->complete("bad \xB1\x31")

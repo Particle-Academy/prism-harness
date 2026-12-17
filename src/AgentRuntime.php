@@ -32,7 +32,6 @@ use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
-use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -68,6 +67,7 @@ use Prism\Harness\Support\RunSettles;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
+use Prism\Harness\Support\Utf8Text;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Harness\Tools\ToolAuthorizer;
@@ -231,9 +231,7 @@ final readonly class AgentRuntime
      */
     private static function admitPrompt(string $prompt): void
     {
-        if (preg_match('//u', $prompt) !== 1) {
-            throw UnmappableContent::unserialisableValue();
-        }
+        Utf8Text::admit($prompt);
     }
 
     /**
