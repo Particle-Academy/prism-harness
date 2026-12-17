@@ -15,9 +15,9 @@ use Prism\Prism\PrismManager;
 use Prism\Prism\Providers\Provider;
 use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Structured\Response as StructuredResponse;
+use Prism\Prism\Support\CacheMarkLedger;
 use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Text\Response as TextResponse;
-use Prism\Prism\Support\CacheMarkLedger;
 use Prism\Prism\Tool;
 use Tests\Fixtures\CostObserver;
 use Tests\Fixtures\Participant;
@@ -296,3 +296,30 @@ it('tells the host nothing when the hook is called after its call has settled', 
 
     Event::assertNotDispatched(ProviderCacheMarksDropped::class);
 })->with(['send', 'structured', 'stream']);
+
+// Every field an event carries is a code: a value from a replayed row that is
+// not one (a newline, or text far longer than an id) never reaches a listener.
+it('tells the host only codes: a field that is not one is left out, and a mark whose origin or reason is not one is dropped', function (): void {
+    Http::preventStrayRequests();
+    $long = str_repeat('a', 129);
+    $session = droppedWithProvider('dropped-codes', fn (): array => [
+        DroppedCacheMark::toolOutput("tool_result\nINJECTED", 'toolu_1'),
+        DroppedCacheMark::toolOutput('tool_result', $long),
+        DroppedCacheMark::breakpoint("system\nINJECTED", 'system.0', 'over_limit'),
+        DroppedCacheMark::breakpoint('system', 'system.1', 'over limit'),
+        DroppedCacheMark::breakpoint('system', "system.2\nINJECTED", 'over_limit'),
+    ]);
+    Http::fake(droppedReply('send'));
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun('send', $session, null);
+
+    $events = Event::dispatched(ProviderCacheMarksDropped::class);
+    expect($events)->toHaveCount(1)
+        ->and($events[0][0]->marks)->toBe([
+            ['origin' => 'tool_output', 'reason' => 'tool_output', 'type' => null, 'id' => 'toolu_1', 'step' => 0],
+            ['origin' => 'tool_output', 'reason' => 'tool_output', 'type' => 'tool_result', 'id' => null, 'step' => 0],
+            ['origin' => 'system', 'location' => null, 'reason' => 'over_limit', 'step' => 0],
+        ])
+        ->and(json_encode($events[0][0]))->not->toContain('INJECTED');
+});
