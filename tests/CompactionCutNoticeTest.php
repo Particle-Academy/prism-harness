@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Context\CompactionOutcome;
 use Prism\Harness\Context\KeepRecentTurns;
@@ -14,6 +15,7 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Facades\Tool;
@@ -324,6 +326,23 @@ it('never points the model at a host tool that shadows the bound recall tool', f
 it('names recall when the harness\'s own recall tool is offered behind an approval gate', function (): void {
     cutNoticeOfferRecall();
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['recall_context']);
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $session = cutNoticeSession();
+    cutNoticeHistory($session);
+    $bodies = cutNoticeRecordAnthropic();
+
+    $session->send('go');
+
+    expect(collect($bodies[0]['tools'])->pluck('name')->all())->toContain('recall_context')
+        ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_RECALL]);
+});
+
+it('names recall when the harness\'s own recall tool is offered through the tool authorizer', function (): void {
+    config()->set('prism-harness.agent.authorize_tools', true);
+    app()->forgetInstance(ToolAuthorizer::class);
+    Gate::define(ToolAuthorizer::ABILITY, fn (): bool => true);
+    Gate::define(ToolAuthorizer::CALL_ABILITY, fn (): bool => true);
+    cutNoticeOfferRecall();
     app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
     $session = cutNoticeSession();
     cutNoticeHistory($session);
