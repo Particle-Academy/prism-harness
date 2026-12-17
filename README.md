@@ -882,7 +882,10 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   caller, and the turn then does not resume on its own, so resume it with `send('')`.
 - **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
   was interrupted, it may have run`: its job had started, so the model is never told it did
-  not run. It records the step and never resumes. A
+  not run. It records the step and never resumes. `RunCancelRequested` comes first and
+  `RunCancelled` last, whatever a listener throws. When another request holds the session lock,
+  the calls are settled by the next completion, expiry or request, so their `PendingToolSettled`
+  events follow `RunCancelled`. A
   later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
   step was held still blocks the session (for example, a listener of its end event threw).
   Cancel it the same way: its pending calls are settled with the same text. What is cancelled

@@ -3188,7 +3188,9 @@ final readonly class AgentRuntime
 
             return null;
         }
-        if (($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
+        // The STORED status: run() already reports a requested cancel as
+        // cancelled, so it never reads awaiting_tool here (G-489 review).
+        if ($session->runStatus($runId) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
             // A run cancelled while it waited ends cancelled, and never resumes.
             $session->cancelRun($runId);
             $announce();
