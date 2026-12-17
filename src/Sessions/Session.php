@@ -38,9 +38,11 @@ use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
@@ -102,6 +104,9 @@ class Session
      * views cloned from it.
      */
     private ?StartView $startView = null;
+
+    /** This object's step deadline (G-430); never stored. See {@see self::withStepDeadline()}. */
+    private ?float $stepDeadline = null;
 
     protected readonly SessionAddress $address;
 
@@ -707,6 +712,30 @@ class Session
         return $this->write('max_steps', max(1, $steps));
     }
 
+    /**
+     * Hold every model step of the calls made through THIS object to
+     * $seconds (G-430): from 0.001 to 86400, or null to clear it. It outranks
+     * the mode's and the app's `step_deadline`, and never the run's remaining
+     * `max_seconds`, which still cuts it.
+     *
+     * Not written to the session's state: another worker, another Session
+     * object for the same conversation, and a subagent's child never see it.
+     * A value outside the bounds, zero included, is refused here, before
+     * anything is sent.
+     */
+    public function withStepDeadline(int|float|null $seconds): self
+    {
+        $this->stepDeadline = StepDeadline::requested($seconds);
+
+        return $this;
+    }
+
+    /** The step deadline set on this object, if one was. */
+    public function stepDeadline(): ?float
+    {
+        return $this->stepDeadline;
+    }
+
     /** @return array<string, mixed>|null */
     public function capability(string $name): ?array
     {
@@ -1037,7 +1066,9 @@ class Session
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        $id = $approval instanceof ToolApprovalRequest ? $approval->approvalId : $approval;
+        // A request is read as the plain value it is stored as; one whose
+        // serialised form differs is refused before anything happens.
+        $id = $approval instanceof ToolApprovalRequest ? HostValues::request($approval)->approvalId : $approval;
 
         return $this->decide([new ToolApprovalResponse($id, $approved, $reason)], $context);
     }
@@ -1074,6 +1105,9 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('decide() needs at least one decision.');
         }
+        // Each decision as the plain value it is stored as, before any check,
+        // event or write: what is checked and announced is what is stored.
+        $decisions = HostValues::decisions($decisions);
 
         // Checked and written INSIDE the session's fenced lock, which the
         // resumed run then keeps: a session another request holds refuses with
@@ -1129,6 +1163,7 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('streamDecision() needs at least one decision.');
         }
+        $decisions = HostValues::decisions($decisions);
 
         return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions, $context): array {
             // Inside the held lock: the run state read here is the one the
@@ -1152,6 +1187,8 @@ class Session
      */
     protected function recordDecisions(array $decisions, ?RunContext $context = null): array
     {
+        // A subclass may call this directly: the same plain values.
+        $decisions = HostValues::decisions($decisions);
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
@@ -1283,7 +1320,9 @@ class Session
     {
         $status = $run['status'] ?? null;
         if ($status !== 'running' && $status !== 'cancelled' && is_string($run['id'] ?? null) && $this->cancelRequestedFor($run['id'])) {
+            // Why it ended, as for a run a cancel stopped while running.
             $run['status'] = 'cancelled';
+            $run['failure'] = 'cancelled';
         }
 
         return $run;
@@ -1703,6 +1742,13 @@ class Session
                 return 'superseded';
             }
 
+            // Approved, never started, in a run a person then cancelled: it
+            // never ran and now never will (G-285), so it is not `approved`.
+            if ($decided[$approvalId] && $this->cancelRequestedFor($runId)
+                && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)) {
+                return 'cancelled';
+            }
+
             return $decided[$approvalId] ? 'approved' : 'denied';
         }
         if ($this->cancelRequestedFor($runId)) {
@@ -1771,8 +1817,9 @@ class Session
     }
 
     /**
-     * Whether an empty-prompt turn would continue a run parked on approvals
-     * that a person cancelled (G-285). Such a turn is refused: a cancelled
+     * Whether an empty-prompt turn would continue a cancelled run (G-285):
+     * one parked on approvals of a cancelled run, or a current run a person
+     * cancelled while it ran. Such a turn is refused: a cancelled
      * run never resumes.
      *
      * @internal
@@ -1789,8 +1836,13 @@ class Session
                 return true;
             }
         }
+        // ONE rule for every cancelled run (G-285 ruling): an empty prompt
+        // continues the current run, and a run a person cancelled, parked or
+        // stopped while running, is never continued. Refused before anything
+        // begins; a new message is a new turn and runs.
+        $current = $this->run()['id'] ?? null;
 
-        return false;
+        return is_string($current) && $this->cancelRequestedFor($current);
     }
 
     /**
@@ -1817,11 +1869,17 @@ class Session
         return is_array($run) && ($run['id'] ?? null) === $id && ($run['status'] ?? null) === 'cancelled';
     }
 
-    /** Whether this run's thread rows end on approvals nobody has decided yet. */
+    /**
+     * Whether this run's thread rows end on approvals it is still parked on:
+     * ones nobody has decided yet, or decided ones no resume has acted on
+     * (the call has no outcome). Both are a run waiting on a person: a cancel
+     * settles it, or the next empty-prompt turn would run an approved call
+     * of a run the person stopped.
+     */
     private function parkedOn(string $runId): bool
     {
         $thread = $this->thread();
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
+        foreach ([...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()] as $approvalId) {
             if ($thread->approvalRunId($approvalId) === $runId) {
                 return true;
             }
@@ -1946,7 +2004,7 @@ class Session
     /**
      * @param  list<string>  $toolCalls  the NAMES of the tools this run invoked, in order
      */
-    public function completeRun(string $id, string $finishReason, array $toolCalls = []): self
+    public function completeRun(string $id, string $finishReason, array $toolCalls = [], ?string $deadlineFailure = null): self
     {
         // NAMES ONLY, and that boundary is deliberate. "Which tools did this
         // run reach for" is what an operator needs to audit a guardrail, and a
@@ -1957,12 +2015,17 @@ class Session
         return $this->finishRun($id, 'completed', [
             'finish_reason' => $finishReason,
             'tool_calls' => $toolCalls,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
     }
 
-    public function failRun(string $id, string $failure): self
+    /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
+    public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        return $this->finishRun($id, 'failed', ['failure' => $failure]);
+        return $this->finishRun($id, 'failed', [
+            'failure' => $failure,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
+        ]);
     }
 
     /**

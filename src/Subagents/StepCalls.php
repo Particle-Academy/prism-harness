@@ -10,12 +10,14 @@ use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
+use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\Events\ToolApprovalRequestEvent;
 use Prism\Prism\Streaming\StreamCollector;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
@@ -31,10 +33,14 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use Throwable;
 
 /** One-call step admission for explicit/shared trees; pricing stays in BudgetedCalls. */
 final readonly class StepCalls
 {
+    /** @param ?float $stepDeadline the requested deadline of each model step (G-430), before the run's remaining time cuts it */
+    public function __construct(private ?float $stepDeadline = null) {}
+
     /** @param Closure(TextResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
@@ -57,6 +63,7 @@ final readonly class StepCalls
                 // A person's injected messages and a skill's activated tools (G-391.4).
                 RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 $run->ledger->recordSteps(1);
                 // The resolution's reports go to THIS call's generation, and only it.
@@ -65,6 +72,8 @@ final readonly class StepCalls
                 $generating = RunHooks::generating($run);
                 try {
                     $response = $generation->asText();
+                } catch (Throwable $failure) {
+                    throw $deadline->failure($failure, $run) ?? $failure;
                 } finally {
                     $generating();
                     $approved->announce();
@@ -118,6 +127,7 @@ final readonly class StepCalls
                 // A person's injected messages and a skill's activated tools (G-391.4).
                 RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 $run->ledger->recordSteps(1);
                 // The resolution's reports go to THIS call's generation, and only it.
@@ -126,6 +136,8 @@ final readonly class StepCalls
                 $generating = RunHooks::generating($run);
                 try {
                     $response = $generation->asStructured();
+                } catch (Throwable $failure) {
+                    throw $deadline->failure($failure, $run) ?? $failure;
                 } finally {
                     $generating();
                     $approved->announce();
@@ -198,6 +210,7 @@ final readonly class StepCalls
                 // A person's injected messages and a skill's activated tools (G-391.4).
                 RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
+                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                 $request = $generation->toRequest();
                 $collected = null;
                 $approvals = [];
@@ -213,9 +226,16 @@ final readonly class StepCalls
                 // the first advance; they are sent before any event reaches the host.
                 $approved->arm();
                 $generating = RunHooks::generating($run);
+                // What this step has delivered so far, for a refusal mid-stream (G-430).
+                $partial = '';
+                $polled = -INF;
+                $stoppable = true;
                 try {
                     foreach ($collector->collect() as $event) {
                         $approved->announce();
+                        if ($event instanceof TextDeltaEvent) {
+                            $partial .= $event->delta;
+                        }
                         if ($event instanceof ErrorEvent) {
                             $failed = true;
                             $failureFinish = FinishReason::Error;
@@ -232,7 +252,15 @@ final readonly class StepCalls
                             $approvals[] = $event->approvalRequest();
                         }
                         yield $event;
+                        // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
+                        $stoppable = $stoppable && StepDeadline::stoppable($event);
+                        if ($stoppable && StepDeadline::cancelledMidStream($run, $polled)) {
+                            throw RunNotPermitted::cancelled()->withPartialText($partial);
+                        }
                     }
+                } catch (Throwable $failure) {
+                    // Built in THIS frame, the text set after: never an argument in the trace.
+                    throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
                 } finally {
                     $generating();
                 }

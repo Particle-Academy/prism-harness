@@ -30,6 +30,7 @@ use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Exceptions\StepDeadlineExceeded;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Flow\FlowToolset;
@@ -59,12 +60,14 @@ use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\RunSettles;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
@@ -196,11 +199,14 @@ final readonly class AgentRuntime
         $this->hooksOff = $hooksOff;
         $this->startSettles = new RunSettles;
         $this->enteredStarts = new WeakMap;
+        // A malformed step deadline is refused before anything runs (G-430).
+        StepDeadline::parse($config['step_deadline'] ?? null, 'prism-harness.agent');
         foreach ($agents as $agent => $options) {
             SessionAddress::validateAgent($agent);
             if (! is_array($options)) {
                 throw new \InvalidArgumentException('Agent settings must be a map.');
             }
+            StepDeadline::parse($options['step_deadline'] ?? null, sprintf('agent [%s]', $agent));
             foreach (['provider', 'model'] as $key) {
                 if (array_key_exists($key, $options) && $options[$key] !== null && (! is_string($options[$key]) || $options[$key] === '')) {
                     throw new \InvalidArgumentException('Agent provider/model defaults must be nonempty strings or null.');
@@ -679,14 +685,20 @@ final readonly class AgentRuntime
         } catch (Throwable) {
             // Unknown: ended here, which an ended run refuses harmlessly.
         }
-        $cancelled = $failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled';
+        $cancelled = $this->cancelledBy($session, $runId, $context, $failure);
         try {
             if ($cancelled) {
                 $session->cancelRun($runId);
             } else {
-                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
+                $session->failRun($runId, self::failureOf($failure, $context), self::deadlineFailure($failure, $context));
             }
         } catch (Throwable $unwritten) {
+            if ($unwritten instanceof SessionLockLost && $unwritten->isWriteRejected()) {
+                // The lease was lost meanwhile (G-414): the session is another
+                // worker's, so the end it refused is not announced either,
+                // cancelled or failed. The caller gets the lease loss.
+                throw $unwritten;
+            }
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
             try {
                 app(RunTrees::class)->finished($session, $runId);
@@ -694,7 +706,14 @@ final readonly class AgentRuntime
                 // Its holds are charged in full once they expire.
             }
         }
-        if (! $cancelled) {
+        if ($cancelled) {
+            // A run that began and was refused for a cancel (a turn that
+            // would continue a cancelled run tree) is announced like every
+            // other cancelled run: its RunCancelled, never nothing (G-285).
+            $turnId = $session->runStatus($runId) === 'cancelled' ? ($session->state()['run']['turn_id'] ?? null) : null;
+            event(new RunCancelled($session->key(), $runId, $context?->parentRunId, $context?->rootRunId() ?? $runId,
+                $session->agent(), is_string($turnId) ? $turnId : null));
+        } else {
             event(new RunFailed(
                 sessionKey: $session->key(),
                 runId: $runId,
@@ -867,14 +886,14 @@ final readonly class AgentRuntime
             // after the whole run. Core's own multi-step loop has no point
             // between steps where it could be read.
             $response = ! $run->capped()
-                ? (new StepCalls)->text($generation, $run,
+                ? (new StepCalls($this->stepDeadline($session, $mode)))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId))
-                : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
+                : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
@@ -1149,7 +1168,7 @@ final readonly class AgentRuntime
             // One model step per provider request, so the cancel flag is read
             // between steps (G-285); see send().
             $response = ! $run->capped()
-                ? (new StepCalls)->structured($generation, $run,
+                ? (new StepCalls($this->stepDeadline($session, $mode)))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer): void {
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
@@ -1157,7 +1176,7 @@ final readonly class AgentRuntime
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId))
-                : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
+                : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer): void {
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
@@ -1374,6 +1393,7 @@ final readonly class AgentRuntime
      */
     public function streamDecisionSteps(Session $session, array $decisions, Closure $record, ?RunContext $context): Generator
     {
+        $decisions = HostValues::decisions($decisions);
         // The lock FIRST, before the decisions are written or any provider is
         // called. A held session refuses here, having changed nothing.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
@@ -1536,7 +1556,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1605,7 +1625,7 @@ final readonly class AgentRuntime
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
-            yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
+            yield from $this->observed($tagger, (new StepCalls($this->stepDeadline($session, $mode)))->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $offer, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
@@ -1683,7 +1703,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1750,7 +1770,7 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
-            yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
+            yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $offer, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
@@ -1844,7 +1864,7 @@ final readonly class AgentRuntime
             return;
         }
         $session->failRun($runId, $why);
-        if ($session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) === 'cancelled') {
             $this->announceEnd($session, $runId, $run, null);
         }
     }
@@ -1853,6 +1873,33 @@ final readonly class AgentRuntime
      * End a run that threw: cancelled when a cancel stopped it, failed
      * otherwise, and announced either way.
      */
+    /**
+     * The class label a step deadline recorded on the failure it raised for
+     * THIS run (G-430): read only from a refusal StepDeadline built for $run,
+     * never from one another run's step built (a nested step's, escaping into
+     * this run) nor from one built anywhere else.
+     */
+    private static function deadlineFailure(Throwable $failure, ?RunContext $run): ?string
+    {
+        if (StepDeadline::builtFor($failure, $run) !== true) {
+            return null;
+        }
+
+        return $failure instanceof StepDeadlineExceeded || $failure instanceof RunNotPermitted ? $failure->deadlineFailure() : null;
+    }
+
+    /**
+     * What a failed run records as its failure: `budget` for this run's own
+     * refusal; a step deadline refusal built for another run (a nested step's)
+     * is recorded by its class, as any other failure.
+     */
+    private static function failureOf(Throwable $failure, ?RunContext $run): string
+    {
+        return $failure instanceof RunNotPermitted && StepDeadline::builtFor($failure, $run) !== false
+            ? 'budget'
+            : ClassLabel::of($failure);
+    }
+
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
     {
         // A runner start is settled before its end is written or announced.
@@ -1862,13 +1909,57 @@ final readonly class AgentRuntime
             // this run writes nothing more, not even its end (as closeRun).
             return;
         }
-        if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+        // Only a real cancel (G-285 R6): the code alone is not one.
+        if ($this->cancelledBy($session, $runId, $run, $failure)) {
             $session->cancelRun($runId);
         } else {
-            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
+            $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+    }
+
+    /**
+     * Plan a streamed run, which plans BEFORE it begins (G-285 R2): a turn
+     * refused for continuing a cancelled run tree still begins its run,
+     * makes no provider call, and is closed cancelled with its own
+     * RunCancelled and no RunStarted, exactly as on send().
+     *
+     * @param  array{tree: array{session: string, run: string}|'host'|'none', spends: string|null, depth: int, route: string}  $membership
+     * @param  array<string, mixed>  $facts
+     */
+    private function planStreamRun(Session $session, string $runId, RunContext $run, ?RunContext $context, string $prompt, array $membership, array $facts, string $mode, string $provider, string $model, ?string $turnId): RunContext
+    {
+        try {
+            return $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        } catch (RunNotPermitted $refused) {
+            if ($refused->code() === 'run_cancelled') {
+                $session->beginRun($runId, $mode, $provider, $model, $run->parentRunId, $run->rootRunId(), $turnId, $membership);
+                $this->endRun($session, $runId, $run, 'cancelled');
+            }
+
+            throw $refused;
+        }
+    }
+
+    /**
+     * Whether a run that threw was stopped by a cancel (G-285): the
+     * harness's own `run_cancelled` refusal AND a cancel this run really
+     * reads, its durable flag (or its tree's) or its own ledger. The code
+     * alone is no cancel: host code (a tool without error handling, a
+     * provider client) can throw the same refusal, and is never read as a
+     * person's cancel. Such a run fails, with RunFailed.
+     */
+    private function cancelledBy(Session $session, string $runId, ?RunContext $run, Throwable $failure): bool
+    {
+        if (! $failure instanceof RunNotPermitted || $failure->code() !== 'run_cancelled') {
+            return false;
+        }
+        try {
+            return $session->cancelRequestedFor($runId) || ($run !== null && $run->ledger->cancelRequested());
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     /**
@@ -1897,10 +1988,15 @@ final readonly class AgentRuntime
     /**
      * Fire the run's terminal event — or {@see RunCancelled} INSTEAD of it,
      * when the run ended cancelled (G-285). Returns whether it was cancelled.
+     *
+     * From the end this run STORED, never the cancel mask: a cancel that
+     * settled the run after its end (parked on a person) announced its own
+     * RunCancelled, so this run announces the end it wrote, and RunCancelled
+     * is announced once.
      */
     private function announceEnd(Session $session, string $runId, RunContext $run, ?HarnessEvent $event): bool
     {
-        if (! $session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) !== 'cancelled') {
             if ($event !== null) {
                 event($event);
             }
@@ -1955,9 +2051,27 @@ final readonly class AgentRuntime
         }
     }
 
-    private function budgetedCalls(RunContext $run, string $provider, string $model): BudgetedCalls
+    private function budgetedCalls(RunContext $run, string $provider, string $model, ?float $stepDeadline = null): BudgetedCalls
     {
-        return new BudgetedCalls(CallBudget::forRun($run, $provider, $model, $this->pricing));
+        return new BudgetedCalls(CallBudget::forRun($run, $provider, $model, $this->pricing), $stepDeadline);
+    }
+
+    /**
+     * The deadline each model step of this run asks for (G-430): the
+     * session object's own, else the mode's, else the named agent's or the
+     * app's `step_deadline`. The run's remaining `max_seconds` cuts it per
+     * step ({@see StepDeadline::start()}). Validated before the run began.
+     */
+    private function stepDeadline(Session $session, AgentMode $mode): ?float
+    {
+        return $session->stepDeadline() ?? $mode->stepDeadline
+            ?? StepDeadline::parse($this->agentValue($session, 'step_deadline'), 'prism-harness.agent');
+    }
+
+    /** @internal The app's step deadline, for a workflow's model calls ({@see PrismLlmClient}). */
+    public function flowStepDeadline(?Session $session): ?float
+    {
+        return StepDeadline::parse($session === null ? ($this->config['step_deadline'] ?? null) : $this->agentValue($session, 'step_deadline'), 'prism-harness.agent');
     }
 
     private function observerFor(?RunContext $run): ?CallCostObserver
@@ -2591,6 +2705,12 @@ final readonly class AgentRuntime
      *  - a call whose tool is not offered here at all (the mode does not
      *    list it, or no source supplies it; E2, carried from the release
      *    line, and G-472): NOT OFFERED, never run, whatever was decided.
+     *  - a call no person was asked about that IS gated in the session's
+     *    mode, when the resolution is not offered its tool (a host's step
+     *    stored without an offer): it needs an approval and none was
+     *    requested, so it never ran: NO APPROVAL, core's own answer for a
+     *    gated call with no approval response, never "interrupted" and
+     *    never sent unanswered.
      *
      * Stored as the call's ONE outcome (A9: decision 7, the first result
      * stands; a host records its own result before any resume). Any other
@@ -2605,12 +2725,23 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $answers = [];
-        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied]) {
+        $resolves = $thread->approvalToolScope(quiet: true)['names'] ?? [];
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'repeated' => $repeated]) {
             // A call whose tool no source supplied when its step parked never
             // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
                 $unsupplied, ! $this->offeredHere($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
+                // Gated and never asked about, in a step whose resolution is
+                // not offered its tool (a host's step stored without an
+                // offer: the resolution offers only the tools its requests
+                // name), so the resolution would send it unanswered. It
+                // needs an approval and none was requested, so it never ran:
+                // answered as core answers a gated call with no approval
+                // response, or one whose id another call of the step has, as
+                // the resolution answers that. A call whose tool the
+                // resolution IS offered is left to it (it answers the same).
+                ! $asked && ! in_array($call->name, $resolves, true) => $repeated ? Session::REPEATED_CALL_ID_REASON : Thread::NO_APPROVAL_RESULT,
                 default => null,
             };
             if ($text !== null) {
@@ -3278,7 +3409,16 @@ final readonly class AgentRuntime
             }
             $refused = $failure instanceof RunNotPermitted || $failure instanceof PlanRefused;
             $this->settleStart($runId);
-            $session->failRun($runId, $refused ? 'budget' : ClassLabel::of($failure));
+            if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+                // A turn that would continue a cancelled run tree (G-285):
+                // begun, so it is recorded, and closed cancelled with its
+                // RunCancelled, as every cancelled run is.
+                $this->endRun($session, $runId, $run, 'cancelled');
+
+                throw $failure;
+            }
+            // Before any step of this run: a step deadline refusal here is another run's.
+            $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
             if (! $refused) {
                 event(new RunFailed(
                     sessionKey: $session->key(),
@@ -3454,6 +3594,7 @@ final readonly class AgentRuntime
      */
     public function recordToolDecisions(Session $session, array $decisions): Closure
     {
+        $decisions = HostValues::decisions($decisions);
         $announce = [];
         $runId = (string) ($session->run()['id'] ?? '');
         foreach ($decisions as $decision) {
