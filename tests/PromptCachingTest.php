@@ -526,14 +526,13 @@ it('produces the reference layout for every corpus vector, the bytes the ports m
     }
 });
 
-// Defence in depth: core's OpenRouter and Requesty maps send a message's
-// cacheType as a mark. The harness has no route for a host to put one there
-// today, but should one appear, a sensitive mode refuses it as on Anthropic.
-it('refuses a host mark after a sensitive mode\'s prompt on every provider core marks messages for', function (string $provider): void {
+// The rule itself, on every position: decided by the marks, never the
+// provider's name. The runs above enter where a host enters.
+it('refuses a host mark after a sensitive mode\'s prompt whatever the provider, and allows one on tools', function (string $provider): void {
     foreach (['messages', 'last', 'auto'] as $at) {
         expect(fn () => CacheBreakpoints::refuseSensitive($provider, true, [['at' => $at, 'ttl' => '5m']]))
             ->toThrow(CachePolicyWidened::class);
     }
     CacheBreakpoints::refuseSensitive($provider, true, [['at' => 'tools', 'ttl' => '5m']]);
     CacheBreakpoints::refuseSensitive($provider, false, [['at' => 'messages', 'ttl' => '5m']]);
-})->with(['anthropic', 'openrouter', 'requesty', 'OpenRouter']);
+})->with(['anthropic', 'openrouter', 'requesty', 'OpenRouter', 'my-claude', 'openai']);
