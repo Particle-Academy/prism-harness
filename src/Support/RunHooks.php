@@ -144,6 +144,9 @@ final class RunHooks
         $boundary = $runId === null ? null : (self::$hooks[$runId]['boundary'] ?? null);
         if ($boundary !== null) {
             $boundary($generation);
+            // Proved again after a delivery: a run that lost its lease
+            // meanwhile sends nothing.
+            (self::$hooks[$runId]['fence'] ?? static function (): void {})();
         }
     }
 
