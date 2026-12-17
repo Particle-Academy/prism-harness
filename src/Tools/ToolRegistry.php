@@ -197,6 +197,33 @@ final class ToolRegistry
         return $declared;
     }
 
+    /**
+     * Whether a tool of this name could be offered: registered by name, or
+     * any provider is registered (a provider's names are known only when it
+     * runs). False only when no source could supply it.
+     *
+     * @internal
+     */
+    public function mayProvide(string $name): bool
+    {
+        return isset($this->metadata[$name]) || $this->providers !== [] || ($this->root?->mayProvide($name) ?? false);
+    }
+
+    /**
+     * `$name` resolved for `$session` exactly as the offer resolves it (G-472,
+     * E2): the same precedence, provider scopes and factory build, or null
+     * when no source supplies it. A source that fails propagates; it is never
+     * read as "not supplied".
+     *
+     * @internal
+     *
+     * @return array{tool: Tool, owner: string, source: string}|null
+     */
+    public function resolveOne(string $name, Session $session): ?array
+    {
+        return $this->resolveEntries([$name], $session, [], false)[$name] ?? null;
+    }
+
     /** @return list<string> */
     public function names(): array
     {
@@ -222,12 +249,23 @@ final class ToolRegistry
      */
     public function resolveDetailed(array $names, ?Session $session = null, array $additional = []): array
     {
+        return $this->resolveEntries($names, $session, $additional, true);
+    }
+
+    /**
+     * @param  list<string>  $names
+     * @param  array<string, array{tool: Tool, owner: string, source: string}>  $additional
+     * @param  bool  $strictNames  refuse a name an agent namespace does not register (the offer); false: leave it out
+     * @return array<string, array{tool: Tool, owner: string, source: string}>
+     */
+    private function resolveEntries(array $names, ?Session $session, array $additional, bool $strictNames): array
+    {
         if ($session instanceof Session && $session->agent() !== $this->agent) {
             if ($this->agent !== null) {
                 throw new LogicException('Harness registry/session agent mismatch.');
             }
 
-            return $this->forAgent($session->agent())->resolveDetailed($names, $session, $additional);
+            return $this->forAgent($session->agent())->resolveEntries($names, $session, $additional, $strictNames);
         }
         $provided = [];
         $metadata = $this->metadata;
@@ -273,7 +311,7 @@ final class ToolRegistry
         }
 
         $detailed = [];
-        if ($this->agent !== null && array_diff($selected, array_keys($resolved)) !== []) {
+        if ($strictNames && $this->agent !== null && array_diff($selected, array_keys($resolved)) !== []) {
             throw new LogicException('A requested tool is not registered in this agent namespace.');
         }
         foreach ($resolved as $name => $tool) {

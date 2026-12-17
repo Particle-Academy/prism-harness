@@ -574,8 +574,11 @@ it('lets a committed start that is then cancelled take no model step and record 
             return;
         }
         $armed = true;
-        // The person stops the root right after the child's run began.
-        sgAfterQuery('"status":"running"', function () use (&$root): void {
+        // The person stops the root right after the child's run began: the
+        // CHILD's running state (it names a parent run). Since round 18 the
+        // root's own row writes also store its state (the lease fence), so
+        // "running" alone would fire on the root, before the child starts.
+        sgAfterQuery('/"status":"running".*"parent_run_id":"run_|"parent_run_id":"run_.*"status":"running"/', function () use (&$root): void {
             sgRoot()->cancel((string) $root);
         });
     };
@@ -1991,6 +1994,29 @@ it('never clobbers a mode a host chose after commit (b) when it undoes a failed 
     app(ToolRegistry::class)->registerProvider(function (Session $session): array {
         if (str_contains($session->key(), '::sub::worker') && ! $session->isReadOnlyResolution()) {
             $session->usingMode('chat');
+
+            throw new RuntimeException('boom');
+        }
+
+        return [];
+    }, name: 'mode-writer');
+    G360::calls([['worker', ['task' => 'Go']]]);
+    G360::text('Handled.');
+    sgPad(3);
+
+    sgRoot()->send('Go');
+
+    expect(implode(' ', G360::outputs()))->toContain('"outcome":"failed"')
+        ->and(sgMode())->toBe('chat')
+        ->and(sgFreshChild()->mode())->toBe('chat');
+});
+
+it('never clobbers a mode ANOTHER worker chose after commit (b) when it undoes a failed start, read as stored (G-472, review R1)', function (): void {
+    app(ToolRegistry::class)->registerProvider(function (Session $session): array {
+        if (str_contains($session->key(), '::sub::worker') && ! $session->isReadOnlyResolution()) {
+            // Another worker's session object, not the start's own: the
+            // start's copy of the state never sees this write.
+            sgChild()->usingMode('chat');
 
             throw new RuntimeException('boom');
         }
