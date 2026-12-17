@@ -1831,3 +1831,25 @@ it('carries its call\'s stored form in every argument field of a call item, not 
     'a usable call' => [['text' => 'x'], '{"text":"x"}'],
     'a malformed call' => ['SECRETRAW not json {', ']'],
 ]);
+
+// The documented boundary (README, "What an assistant row's additional
+// content stores"): the three provider lists are sealed, and any other key a
+// host passes in additional_content is persisted exactly as supplied.
+it('seals the three provider lists and stores any other additional content byte for byte', function (): void {
+    $raw = 'RAWRESPONSE not json { "arguments": "SECRETRAW" ';
+    $extra = ['raw_response' => $raw, 'note' => ['nested' => [$raw, 1, true, null]]];
+    r18Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [new ToolCall('fc_m', 'echo', 'SECRETRAW not json {', 'call_m')], [
+        'output_items' => [['id' => 'fc_m', 'type' => 'function_call', 'status' => 'completed', 'call_id' => 'call_m', 'name' => 'echo', 'arguments' => 'SECRETRAW not json {']],
+        'content_blocks' => [['type' => 'tool_use', 'id' => 'fc_m', 'name' => 'echo', 'input' => 'SECRETRAW not json']],
+        'tool_calls' => [['id' => 'fc_m', 'type' => 'function', 'function' => ['name' => 'echo', 'arguments' => 'SECRETRAW chat {']]],
+        ...$extra,
+    ])]);
+    $stored = DB::table('harness_thread_messages')->where('type', 'assistant')->value('payload');
+    $content = json_decode((string) $stored, true)['additional_content'];
+
+    expect($content['output_items'][0]['arguments'])->toBe(']')
+        ->and($content['content_blocks'][0]['input'])->toBe(']')
+        ->and($content['tool_calls'][0]['function']['arguments'])->toBe(']')
+        ->and(array_diff_key($content, array_flip(['output_items', 'content_blocks', 'tool_calls'])))->toBe($extra)
+        ->and((string) $stored)->toContain((string) json_encode($extra['raw_response']));
+});

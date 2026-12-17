@@ -240,6 +240,17 @@ table is not your first problem. It matters because it sets where the boundary i
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
 
+### What an assistant row's additional content stores
+
+The provider items a step carries in `output_items`, `content_blocks` and `tool_calls` are
+stored as what ran: a tool call's arguments in those lists are stored the way the harness
+read them, and arguments it refused are stored as a marker, never as the text the model
+sent. Everything else is yours.
+
+`additional_content` beyond `output_items`, `content_blocks` and `tool_calls` is persisted
+exactly as supplied. Do not put raw provider responses there; they can carry the
+unvalidated text of refused tool calls.
+
 ## Context window
 
 A long conversation eventually costs more to replay than it is worth. The harness replays the
