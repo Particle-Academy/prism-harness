@@ -286,3 +286,46 @@ it('ends a run cancelled while it waited even when a settled listener throws', f
 
     expect($session->run()['status'])->toBe('cancelled');
 });
+
+// Third delta review of the G-489 fix.
+
+it('closes an ended run\'s held-tools cancel even when a settled listener throws', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $runId = $session->run()['id'];
+    $session->completeRun($runId, 'stop');
+    $closed = new ArrayObject;
+    Event::listen('Prism\Harness\Events\HeldToolsCancelled', function () use ($closed): void {
+        $closed[] = 'held-cancelled';
+    });
+    Event::listen('Prism\Harness\Events\PendingToolSettled', function (): void {
+        throw new RuntimeException('listener failed');
+    });
+
+    try {
+        $session->cancel($runId);
+    } catch (RuntimeException) {
+    }
+
+    expect($closed->getArrayCopy())->toBe(['held-cancelled']);
+});
+
+it('resumes as nobody when the completing call also expired the call settled last', function (): void {
+    // A finishes in time; B's deadline passed unseen. The completion settles
+    // both, the last by expiry it found, so the turn is nobody's.
+    probe()->deadlines = [900, 100];
+    pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $two = $tasks->add('two');
+    $tasks->claim('worker-2', 3600);
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    Carbon::setTestNow(Carbon::createFromTimestamp(1_800_000_500));
+    $seen = settledCalls();
+
+    expect($session->completeTool(probe()->capabilities[0], 'a', RunContext::metadata(null, 'worker-2')))->toBe(CompleteOutcome::Ok);
+
+    expect(array_map(fn (array $call): string => $call['status'].':'.$call['completedBy'], $seen->getArrayCopy()))->toBe(['done:worker-2', 'expired:host'])
+        ->and($tasks->find($two->id)?->state)->toBe(TaskState::Claimed);
+});
