@@ -152,14 +152,17 @@ final class MessageMapper
      * again when one is read, so rows stored before this rule are read the
      * same way.
      *
-     * Only the marks core would send: each block's own `cache_control`, that
-     * of each block in its `content` list, and every one inside tool output,
-     * which is a block whose type ends in `_tool_result`, in `content_blocks`
-     * or `provider_tool_results` alike. The key in any ASCII case is a mark.
-     * Nothing else changes, byte for byte: a tool's `input` is replayed
-     * exactly as the call ran, a thinking block keeps the signature its
-     * provider made over it, and an object left with no keys is still an
-     * object, as core sends it.
+     * Removed: each block's own `cache_control`; every one at any depth in
+     * a block's `content` (a list or an object); every one anywhere in a tool
+     * result (a block carrying `tool_use_id`, or whose type is `tool_result`
+     * or ends in `_tool_result`) and in every `provider_tool_results` entry,
+     * whatever it is called; and the same in a list of blocks nested in
+     * either list. The key in any ASCII case is a mark. Nothing else changes,
+     * byte for byte: a tool call's `input` (a `*_use` block's) is replayed
+     * exactly as the call ran wherever it sits, a thinking block keeps the
+     * signature its provider made over it, data outside a block's content (a
+     * citation) is kept, and an object left with no keys is still an object,
+     * as core sends it.
      *
      * @return array<array-key, mixed>
      */
@@ -172,36 +175,60 @@ final class MessageMapper
             }
         }
         if (is_array($additionalContent['provider_tool_results'] ?? null)) {
-            $additionalContent['provider_tool_results'] = array_map(self::withoutBlockMark(...), $additionalContent['provider_tool_results']);
+            // Every entry is a provider's tool result, whatever its type is called.
+            $additionalContent['provider_tool_results'] = array_map(
+                static fn (mixed $entry): mixed => is_array($entry) || $entry instanceof stdClass ? self::withoutMarks($entry) : $entry,
+                $additionalContent['provider_tool_results'],
+            );
         }
 
         return $additionalContent;
     }
 
     /**
-     * A replayed block without its own mark, and each block in its `content`
-     * list without its own (a result's blocks, whatever the result's type is
-     * called); a block whose type ends in `_tool_result` without any mark at
-     * all. A tool call's `input` is never read.
+     * A replayed block without its own mark and without any in its
+     * `content`; a tool result without any mark at all; a list of blocks
+     * nested here, each the same way. A tool call's `input` is never read.
      */
     private static function withoutBlockMark(mixed $block): mixed
     {
-        if (! is_array($block)) {
+        if (is_array($block) && array_is_list($block)) {
+            return array_map(self::withoutBlockMark(...), $block);
+        }
+        if (! is_array($block) && ! $block instanceof stdClass) {
             return $block;
         }
-        $type = $block['type'] ?? null;
-        if (is_string($type) && str_ends_with($type, '_tool_result')) {
+        $fields = $block instanceof stdClass ? get_object_vars($block) : $block;
+        $type = $fields['type'] ?? null;
+        $isResult = array_key_exists('tool_use_id', $fields)
+            || (is_string($type) && ($type === 'tool_result' || str_ends_with($type, '_tool_result')));
+        if ($isResult) {
             return self::withoutMarks($block);
         }
         $block = self::withoutOwnMark($block);
-        if (is_array($block['content'] ?? null) && array_is_list($block['content'])) {
-            $block['content'] = array_map(
-                static fn (mixed $inner): mixed => is_array($inner) || $inner instanceof stdClass ? self::withoutOwnMark($inner) : $inner,
-                $block['content'],
-            );
+        $content = $fields['content'] ?? null;
+        if (is_array($content) || $content instanceof stdClass) {
+            $content = self::withoutMarks($content);
+            if ($block instanceof stdClass) {
+                $block->content = $content;
+            } else {
+                $block['content'] = $content;
+            }
         }
 
         return $block;
+    }
+
+    /**
+     * Whether `$fields` are a tool call's: its `input` is kept as the call ran.
+     *
+     * @param  array<array-key, mixed>  $fields
+     */
+    private static function isToolCall(array $fields): bool
+    {
+        $type = $fields['type'] ?? null;
+
+        return is_string($type) && str_ends_with($type, '_use');
     }
 
     /**
@@ -272,7 +299,11 @@ final class MessageMapper
                 unset($items[$key]);
             }
         }
+        $call = ! $wasList && self::isToolCall($items);
         foreach ($items as $key => $child) {
+            if ($call && $key === 'input') {
+                continue;
+            }
             if (is_array($child) || $child instanceof stdClass) {
                 $items[$key] = self::withoutMarks($child, $open);
             }

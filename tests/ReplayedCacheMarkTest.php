@@ -180,28 +180,26 @@ function replayedRow(array $content): AssistantMessage
     return MessageMapper::fromArray('assistant', $stored);
 }
 
-it('removes a provider tool result\'s own mark and each of its content blocks\' own, whatever its type is called', function (): void {
+it('removes every mark in a provider tool result, at any depth, whatever its type is called', function (): void {
     Http::preventStrayRequests();
     $marked = ['type' => 'ephemeral'];
     $content = [
         'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_2', 'name' => 'x', 'input' => '{}']],
         'provider_tool_results' => [['type' => 'odd_result', 'tool_use_id' => 'srv_2', 'cache_control' => $marked,
-            'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data']]]]],
+            'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data', 'k' => 1]]]]],
     ];
     $kept = $content;
-    unset($kept['provider_tool_results'][0]['cache_control'], $kept['provider_tool_results'][0]['content'][0]['cache_control']);
+    unset($kept['provider_tool_results'][0]['cache_control'], $kept['provider_tool_results'][0]['content'][0]['cache_control'],
+        $kept['provider_tool_results'][0]['content'][0]['meta']['cache_control']);
 
     [$written] = replayedRoundTrip($content);
 
-    // Not tool output by its type: the block's own mark goes, and each of its
-    // content blocks' own, as every harness port removes them; data inside a
-    // block is kept.
+    // Every provider_tool_results entry is a tool result, whatever its type is
+    // called, as every harness port reads it: no mark is left in it.
     expect($written)->toBe(json_encode($kept))
-        // On the wire, the stored turn is what core sends for the kept content:
-        // no mark the provider returned, the data inside a block as it was.
+        // On the wire, the stored turn is what core sends for the kept content.
         ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $kept)))
-        ->and(replayedWire(replayedRow($content)))->not->toContain('"cache_control":{')
-        ->and(replayedWire(replayedRow($content)))->toContain('"meta":{"cache_control":"data"}');
+        ->and(replayedWire(replayedRow($content)))->not->toContain('cache_control');
 });
 
 it('keeps an object an object when its only key was a mark', function (): void {
