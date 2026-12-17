@@ -1922,12 +1922,20 @@ class Session
      * Record DURABLY the mark of the step run `$runId` parked on (G-500),
      * the same mark the step row carries.
      *
+     * Written only while `$runId` is the run in the slot, still running,
+     * into the record its begin wrote: never a record that is gone, so a
+     * lost record is never recreated with a step's mark.
+     *
      * @internal Written by the runtime when its own write parks.
      */
     public function rememberParkMark(string $runId, string $mark): void
     {
+        if ($this->runStatus($runId) !== 'running') {
+            return;
+        }
         $stored = $this->durable->get($this->runTreesKey()) ?? [];
-        if ((($stored['runs'] ?? [])[$runId]['park_mark'] ?? null) !== $mark) {
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$runId] ?? null) : null;
+        if (is_array($entry) && ($entry['park_mark'] ?? null) !== $mark) {
             $this->updateRunRecord($runId, ['park_mark' => $mark]);
         }
     }

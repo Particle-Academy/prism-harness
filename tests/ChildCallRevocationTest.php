@@ -889,6 +889,20 @@ it('R5b: never runs a consumed approval from an asking-run record recreated with
     'another mark' => [fn (): array => ['tree' => 'none', 'depth' => 0, 'seq' => 1, 'park_mark' => str_repeat('0', 32)]],
 ]);
 
+it('R5b: never recreates a lost asking-run record from the step mark', function (): void {
+    ['asked' => $asked] = g500Failed();
+    $mark = g500StepRow(g479Child())['payload'][Thread::PARK_MARK] ?? null;
+    expect($mark)->toBeString();
+    g500RunRecord(fn (array $s): ?array => null);
+
+    g479Child()->rememberParkMark($asked, (string) $mark);
+    expect(g500RunRecord())->not->toHaveKey($asked);
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+});
+
 it('refuses a step this build parked whose mark was removed, even with its record intact', function (): void {
     ['threw' => $threw] = g492RefusedResume([null], [], false, function (): void {
         g500StepPayload(function (array $payload): array {
