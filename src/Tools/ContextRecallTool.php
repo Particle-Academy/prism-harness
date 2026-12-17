@@ -62,6 +62,10 @@ final class ContextRecallTool
     /**
      * Carry the mark from a tool onto the wrapper built around it.
      *
+     * @internal For the runtime's own wrappers (the approval gate, the tool
+     *           authorizer, the cancel guard). It only copies a mark a tool
+     *           already has; it never creates one.
+     *
      * @template T of Tool
      *
      * @param  T  $wrapper

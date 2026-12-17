@@ -396,7 +396,7 @@ cache mark on them) are sent byte for byte as without a cut. Where each provider
 | Anthropic | a `system` block after the run's own blocks |
 | OpenAI (Responses and Chat Completions), Azure, DeepSeek, Groq, Mistral, Ollama, OpenRouter, Qwen, Requesty, xAI, Z | a `system` message after the run's own, directly before the first kept message |
 | Perplexity | the last paragraph of `instructions` (Prism joins system prompts) |
-| Replicate | the last paragraph of `system_prompt` (Prism joins system prompts) |
+| Replicate | text: the last paragraph of `input.system_prompt` (Prism joins system prompts). Structured and stream: Prism before 0.157 sends no system prompt there at all, the run's own included, so the notice is not sent either; 0.157 sends them |
 | Gemini, Vertex | the last part of `system_instruction`; needs `particle-academy/prism` 0.157 or later, as earlier releases refuse a second system prompt there |
 
 Turn it off with `prism-harness.context.cut_notice` set to `false` (env `HARNESS_CUT_NOTICE`).
