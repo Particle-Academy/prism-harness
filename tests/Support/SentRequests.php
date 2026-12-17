@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\Support;
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Providers\Anthropic\Maps\MessageMap as AnthropicMap;
 use Prism\Prism\Providers\OpenAI\Maps\ChatCompletionsMessageMap;
@@ -60,6 +61,149 @@ final class SentRequests
         }
 
         return [];
+    }
+
+    /**
+     * The provider item ids a request carries more than once (G-418): OpenAI
+     * Responses input item ids and function_call call_ids, Chat Completions
+     * tool call ids, Anthropic tool_use ids. Empty and missing ids are not
+     * ids. Each value with how many times it was carried.
+     *
+     * @param  array<array-key, mixed>  $request  a decoded request body
+     * @return array<string, int>
+     */
+    public static function duplicateIds(array $request): array
+    {
+        $ids = [];
+        // Each kind of id is its own namespace: an item id may equal a
+        // call_id (a provider may use one value for both).
+        $add = function (mixed $id, string $kind = '') use (&$ids): void {
+            if (is_string($id) && $id !== '') {
+                $ids[$kind.$id] = ($ids[$kind.$id] ?? 0) + 1;
+            }
+        };
+        if (is_array($request['input'] ?? null)) {
+            foreach ($request['input'] as $item) {
+                $add($item['id'] ?? null);
+                if (($item['type'] ?? null) === 'function_call') {
+                    $add($item['call_id'] ?? null, 'call_id:');
+                }
+            }
+        }
+        foreach (is_array($request['messages'] ?? null) ? $request['messages'] : [] as $message) {
+            foreach (is_array($message['tool_calls'] ?? null) ? $message['tool_calls'] : [] as $call) {
+                $add($call['id'] ?? null);
+            }
+            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
+                if (($block['type'] ?? null) === 'tool_use') {
+                    $add($block['id'] ?? null);
+                }
+            }
+        }
+
+        return array_filter($ids, fn (int $count): bool => $count > 1);
+    }
+
+    /** A call's key: id, tool name and canonical arguments (a JSON string decoded). */
+    public static function callKey(mixed $id, mixed $name, mixed $arguments): string
+    {
+        $arguments = is_string($arguments) ? json_decode($arguments, true) : $arguments;
+        $arguments = is_array($arguments) ? CanonicalJson::digest($arguments) : 'x';
+
+        return json_encode([is_scalar($id) ? (string) $id : '', is_string($name) ? $name : '', $arguments]);
+    }
+
+    /**
+     * The calls of one request sent again while an earlier occurrence of
+     * the same call (non-empty id, tool, canonical arguments) is still in
+     * flight: no answer to it was sent before the repeat (G-418's property
+     * form, round 18). A call may appear again only after an answer to its
+     * earlier occurrence; identical calls of ONE step (one run of calls)
+     * are calls. Read from the output only. OpenAI Responses `input`.
+     *
+     * @param  array<array-key, mixed>  $request  a decoded request body
+     * @return list<string>
+     */
+    public static function inFlightRepeats(array $request): array
+    {
+        $out = [];
+        // By call id: the keys of earlier steps' occurrences with no answer yet.
+        $open = [];
+        $run = [];
+        $close = function () use (&$open, &$run): void {
+            foreach ($run as [$id, $key]) {
+                $open[$id][] = $key;
+            }
+            $run = [];
+        };
+        foreach (is_array($request['input'] ?? null) ? array_values($request['input']) : [] as $item) {
+            $type = $item['type'] ?? null;
+            if ($type === 'function_call') {
+                $id = is_scalar($item['call_id'] ?? null) ? (string) $item['call_id'] : '';
+                $key = self::callKey($id, $item['name'] ?? null, $item['arguments'] ?? null);
+                if ($id !== '' && in_array($key, $open[$id] ?? [], true)) {
+                    $out[] = $key;
+                }
+                $run[] = [$id, $key];
+
+                continue;
+            }
+            $close();
+            if ($type === 'function_call_output') {
+                $id = is_scalar($item['call_id'] ?? null) ? (string) $item['call_id'] : '';
+                array_shift($open[$id]);
+            }
+        }
+
+        return $out;
+    }
+
+    /** @return list<string> every in-flight repeat ({@see self::inFlightRepeats()}) of every request recorded from the `$from`-th on */
+    public static function inFlightRepeatsSince(int $from = 0): array
+    {
+        $out = [];
+        foreach (Http::recorded() as $k => [$request]) {
+            if ($k >= $from) {
+                foreach (self::inFlightRepeats((array) json_decode((string) $request->body(), true)) as $key) {
+                    $out[] = "request {$k}: {$key}";
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /** @return list<string> every duplicate provider item id of every request recorded from the `$from`-th on, each with its number */
+    public static function duplicatesSince(int $from = 0): array
+    {
+        $out = [];
+        foreach (Http::recorded() as $k => [$request]) {
+            if ($k >= $from) {
+                foreach (self::duplicateIds((array) json_decode((string) $request->body(), true)) as $id => $count) {
+                    $out[] = "request {$k}: {$id} x{$count}";
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The duplicate provider item ids of a replay under every provider map.
+     *
+     * @param  iterable<Message>  $messages
+     * @return list<string>
+     */
+    public static function duplicatesOfReplay(iterable $messages): array
+    {
+        $out = [];
+        foreach (self::mapped($messages) as $map => $request) {
+            foreach (self::duplicateIds($request) as $id => $count) {
+                $out[] = "{$map}: {$id} x{$count}";
+            }
+        }
+
+        return $out;
     }
 
     /** @return list<string> the problems of every request recorded from the `$from`-th (0-based) on, each with its number */

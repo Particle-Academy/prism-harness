@@ -131,7 +131,16 @@ function readerRows(): array
         'hint stops at the first volatile' => [['messages' => [readerStable(readerUser('a')), readerStable(readerUser('b'), '2h'), readerUser('c')->withCacheHint(CacheStability::Volatile), readerStable(readerUser('d'))]],
             'hint placement: last Stable before the first Volatile, over 5 minutes is 1h', ['1h']],
         'replayed text block mark' => [['messages' => [readerUser('hi'), new AssistantMessage('x', [], ['content_blocks' => [['type' => 'text', 'text' => 'x', 'cache_control' => $marked]]]), readerUser('go')]],
-            'replayed content_blocks: a mark on a text block is sent', ['5m']],
+            'replayed content_blocks: a block-level mark came from upstream and is removed', []],
+        'replayed marked blocks under the own mark' => [['messages' => [readerUser('hi'), (new AssistantMessage('x', [], ['content_blocks' => [
+            ['type' => 'text', 'text' => 'x', 'cache_control' => $marked],
+            ['type' => 'text', 'text' => 'y', 'cache_control' => ['type' => 'ephemeral', 'ttl' => '1h']],
+        ]]))->withProviderOptions(['cacheType' => 'ephemeral']), readerUser('go')]],
+            'replayed content_blocks: upstream marks removed, the own cacheType placed on the last block', ['5m']],
+        'replayed provider tool call mark' => [['messages' => [readerUser('hi'), new AssistantMessage('x', [], [
+            'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => '{"q":"x"}', 'cache_control' => $marked]],
+        ]), readerUser('go')]],
+            'replayed provider tool calls: a block-level mark came from upstream and is removed', []],
         'replayed server tool result mark' => [['messages' => [readerUser('hi'), new AssistantMessage('x', [], ['content_blocks' => [
             ['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => ['q' => 'x']],
             ['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'web_search_result', 'url' => 'https://example.test', 'cache_control' => $marked]], 'cache_control' => $marked],
@@ -139,7 +148,7 @@ function readerRows(): array
         ]]), readerUser('go')]],
             'ToolOutputMarks strip: replayed *_tool_result blocks carry no mark', []],
         'replayed thinking block mark' => [['messages' => [readerUser('hi'), new AssistantMessage('x', [], ['thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 's', 'cache_control' => $marked]]]), readerUser('go')]],
-            'replayed thinking_blocks are sent as stored, mark included', ['5m']],
+            'replayed thinking_blocks are sent as stored, but for a block-level mark', []],
         'replayed provider tool result' => [['messages' => [readerUser('hi'), new AssistantMessage('x', [], [
             'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => '{"q":"x"}']],
             'provider_tool_results' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'web_search_result', 'cache_control' => $marked]], 'cache_control' => $marked]],

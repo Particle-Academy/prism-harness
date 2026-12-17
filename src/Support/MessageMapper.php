@@ -19,6 +19,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * Turns a Prism message into a storable array and back again.
@@ -67,32 +68,51 @@ final class MessageMapper
                 ),
                 'additional_attributes' => $message->additionalAttributes,
             ],
-            $message instanceof AssistantMessage => [
-                'content' => $message->content,
-                'tool_calls' => array_map(fn (ToolCall $c): array => $c->toArray(), $message->toolCalls),
-                // Encoded, not passed through: Anthropic wraps EVERY assistant
-                // reply in a MessagePartWithCitations object, and a raw array
-                // here comes back as an array and TypeErrors inside the
-                // provider's mapper on the next call.
-                //
-                // A MAP even when empty. A bare empty array is stored as `[]`,
-                // a list, where the TypeScript and Python harnesses store `{}`;
-                // prism-parity's harness-thread-rows corpus pins the shape.
-                'additional_content' => JsonMap::of(ValueObjectMapper::encode(self::withoutReplayedMarks($message->additionalContent))),
-                'tool_approval_requests' => array_map(
-                    fn (ToolApprovalRequest $r): array => $r->toArray(),
-                    $message->toolApprovalRequests,
-                ),
-            ],
+            $message instanceof AssistantMessage => self::assistantToArray($message),
             $message instanceof ToolResultMessage => [
-                'tool_results' => array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults),
-                'tool_approval_responses' => array_map(
+                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
+                'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,
-                ),
+                )),
             ],
             default => throw UnmappableContent::unknownMessageType($message::class),
         };
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function assistantToArray(AssistantMessage $message): array
+    {
+        // Unusable argument text is never stored, on any write path: each
+        // provider item's is replaced by core's marker, and the call it
+        // belongs to is stored as core stores a malformed call (G-472).
+        [$calls, $content] = UnusableArguments::sealed(
+            // A LIST, whatever keys core gave the calls: an OpenAI step
+            // whose call follows a reasoning item arrives keyed from 1,
+            // and a keyed array is stored as a JSON object, which no
+            // reader takes for a step's calls (G-387 round 18, N1).
+            array_values($message->toolCalls),
+            // Encoded, not passed through: Anthropic wraps EVERY assistant
+            // reply in a MessagePartWithCitations object, and a raw array
+            // here comes back as an array and TypeErrors inside the
+            // provider's mapper on the next call.
+            ValueObjectMapper::encode(self::withoutReplayedMarks($message->additionalContent)),
+        );
+
+        return [
+            'content' => $message->content,
+            'tool_calls' => $calls,
+            // A MAP even when empty. A bare empty array is stored as `[]`,
+            // a list, where the TypeScript and Python harnesses store `{}`;
+            // prism-parity's harness-thread-rows corpus pins the shape.
+            'additional_content' => JsonMap::of($content),
+            'tool_approval_requests' => array_values(array_map(
+                fn (ToolApprovalRequest $r): array => $r->toArray(),
+                $message->toolApprovalRequests,
+            )),
+        ];
     }
 
     /**
@@ -128,10 +148,18 @@ final class MessageMapper
      *
      * A cache mark is the caller's decision. `content_blocks`,
      * `thinking_blocks` and `provider_tool_results` are the provider's reply,
-     * replayed as stored, so a mark inside them would be a breakpoint the
-     * caller never placed, on every later turn. Removed at
-     * any depth when a turn is stored, and again when one is read, so rows
-     * stored before this rule are read the same way.
+     * replayed as stored, so a mark in them would be a breakpoint the caller
+     * never placed, on every later turn. Removed when a turn is stored, and
+     * again when one is read, so rows stored before this rule are read the
+     * same way.
+     *
+     * Only the marks core would send: each block's own `cache_control`, and
+     * every one inside tool output, which is a block whose type ends in
+     * `_tool_result`, in `content_blocks` or `provider_tool_results` alike.
+     * Nothing else changes, byte for byte: a tool's `input` is replayed
+     * exactly as the call ran, a thinking block keeps the signature its
+     * provider made over it, and an object left with no keys is still an
+     * object, as core sends it.
      *
      * `provider_tool_calls` too: core keeps each server tool's use AND its
      * result block there, as a `ProviderToolCall` whose `data` is the raw
@@ -142,39 +170,85 @@ final class MessageMapper
     private static function withoutReplayedMarks(mixed $additionalContent): array
     {
         $additionalContent = is_array($additionalContent) ? $additionalContent : [];
-        foreach (['content_blocks', 'thinking_blocks', 'provider_tool_results'] as $key) {
+        foreach (['content_blocks', 'thinking_blocks'] as $key) {
             if (is_array($additionalContent[$key] ?? null)) {
-                $additionalContent[$key] = self::withoutMarks($additionalContent[$key]);
+                $additionalContent[$key] = array_map(self::withoutBlockMark(...), $additionalContent[$key]);
             }
         }
+        if (is_array($additionalContent['provider_tool_results'] ?? null)) {
+            $additionalContent['provider_tool_results'] = array_map(self::withoutBlockMark(...), $additionalContent['provider_tool_results']);
+        }
         if (is_array($additionalContent['provider_tool_calls'] ?? null)) {
-            $additionalContent['provider_tool_calls'] = array_map(
-                static fn (mixed $call): mixed => match (true) {
-                    $call instanceof ProviderToolCall => new ProviderToolCall($call->id, $call->type, $call->status, self::withoutMarks($call->data)),
-                    is_array($call) => self::withoutMarks($call),
-                    default => $call,
-                },
-                $additionalContent['provider_tool_calls'],
-            );
+            $additionalContent['provider_tool_calls'] = array_map(self::withoutCallMark(...), $additionalContent['provider_tool_calls']);
         }
 
         return $additionalContent;
     }
 
     /**
-     * @param  array<array-key, mixed>  $value
-     * @return array<array-key, mixed>
+     * A provider tool call as core keeps it: a `ProviderToolCall` whose
+     * `data` is the raw block, read as any other block. A row stored as a
+     * plain array is read the same way.
      */
-    private static function withoutMarks(array $value): array
+    private static function withoutCallMark(mixed $call): mixed
     {
-        unset($value['cache_control']);
-        foreach ($value as $key => $child) {
-            if (is_array($child)) {
-                $value[$key] = self::withoutMarks($child);
+        if ($call instanceof ProviderToolCall) {
+            $data = self::withoutBlockMark($call->data);
+
+            return is_array($data) ? new ProviderToolCall($call->id, $call->type, $call->status, $data) : $call;
+        }
+        if (is_array($call) && is_array($call['data'] ?? null)) {
+            $call['data'] = self::withoutBlockMark($call['data']);
+        }
+
+        return self::withoutBlockMark($call);
+    }
+
+    /** A replayed block without its own mark; a tool result block without any. */
+    private static function withoutBlockMark(mixed $block): mixed
+    {
+        if (! is_array($block)) {
+            return $block;
+        }
+        $type = $block['type'] ?? null;
+        if (is_string($type) && str_ends_with($type, '_tool_result')) {
+            return self::withoutMarks($block);
+        }
+        unset($block['cache_control']);
+
+        return $block;
+    }
+
+    /**
+     * Tool output, every mark at any depth removed. An object stays an
+     * object, as core keeps it: a map that loses its last key, or is left
+     * keyed 0 to n, is still sent as `{...}`, never as a list.
+     *
+     * An object that holds itself is refused, as storing it would be.
+     *
+     * @param  array<array-key, mixed>|stdClass  $value
+     * @param  array<int, true>  $open  the objects being walked, by id
+     * @return array<array-key, mixed>|stdClass
+     */
+    private static function withoutMarks(array|stdClass $value, array $open = []): array|stdClass
+    {
+        $isObject = $value instanceof stdClass;
+        if ($isObject) {
+            if (isset($open[spl_object_id($value)])) {
+                throw UnmappableContent::unstorableObject(stdClass::class);
+            }
+            $open[spl_object_id($value)] = true;
+        }
+        $items = $isObject ? get_object_vars($value) : $value;
+        $wasList = ! $isObject && array_is_list($items);
+        unset($items['cache_control']);
+        foreach ($items as $key => $child) {
+            if (is_array($child) || $child instanceof stdClass) {
+                $items[$key] = self::withoutMarks($child, $open);
             }
         }
 
-        return $value;
+        return $isObject || (! $wasList && array_is_list($items)) ? (object) $items : $items;
     }
 
     /**

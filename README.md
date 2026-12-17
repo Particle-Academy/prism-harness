@@ -240,6 +240,17 @@ table is not your first problem. It matters because it sets where the boundary i
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
 
+### What an assistant row's additional content stores
+
+The provider items a step carries in `output_items`, `content_blocks` and `tool_calls` are
+stored as what ran: a tool call's arguments in those lists are stored the way the harness
+read them, and arguments it refused are stored as a marker, never as the text the model
+sent. Everything else is yours.
+
+`additional_content` beyond `output_items`, `content_blocks` and `tool_calls` is persisted
+exactly as supplied. Do not put raw provider responses there; they can carry the
+unvalidated text of refused tool calls.
+
 ## Context window
 
 A long conversation eventually costs more to replay than it is worth. The harness replays the
@@ -718,8 +729,10 @@ Anthropic's automatic mark for the conversation.
   `tool_result_cache_type`, `withCacheHint` on messages and system prompts, and a top-level
   `cache_control`. Core's own budget applies too: the automatic mark and hint-derived marks give
   way first.
-- A reply from the provider is stored with no cache mark in it, and a stored turn is read back
-  without one. Only you place marks; content that came back from the provider never does.
+- A reply from the provider is stored with no mark on any of its blocks and none in tool output,
+  and a stored turn is read back the same way. Only you place marks; content that came back from
+  the provider never does. Everything else in a stored block, tool input and a thinking block's
+  signature included, is kept exactly as it came back.
 - When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
@@ -1373,7 +1386,28 @@ When a row written meanwhile replaced its step it is not awaiting approval, and
 `$response->stoppedBecause` says why (`replaced`: nothing waits; `parked_elsewhere`: a newer step
 waits). When its step is still paused but every approval was decided before it returned,
 `awaitingApproval()` stays true with nothing to decide (`$response->decidedAwaitingResume`):
-send an empty prompt to act on the decisions.
+send an empty prompt to act on the decisions. So `awaiting_approval` can carry an EMPTY list of
+pending approvals: resume with an empty prompt, and a stream consumer must not wait for an item
+to appear. "Parked elsewhere" reaches you in one of two ways, and both mean a newer step waits:
+RAISED, as `RunNotPermitted` with code `parked_elsewhere`, when the run finds the newer step
+before a model step; or RETURNED, as `$response->stoppedBecause === 'parked_elsewhere'`, when it
+is found after the turn's last step. A turn lists an approval as still pending only while the
+paused step is the one that turn wrote. A resume that arrives while a turn is still running on
+the session is refused with `SessionLocked` and writes nothing: the session lock is held for the
+whole turn.
+A host that runs a tool call itself records that call's result BEFORE the next resume: at a
+resume the runtime answers each call of the paused step that nothing answered (`Tool call was
+interrupted, it may have run` for a call no approval was asked for; `Tool call was not run
+because its tool is not offered` for a tool the mode does not offer, or one it lists that no
+registered tool or provider supplies to the session), and that stored answer is the call's one
+outcome. A host step that re-carries a call the thread already holds, with the same id, tool and
+arguments, is read as a copy, whether or not that call has a result (as is one that re-carries an
+earlier step's approval or provider item ids): it is not a step, is not sent, and replaces
+nothing, so a host step never sends a call id a second time. To ask the model's question again,
+record the new call under a new id.
+Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
+paused step has no offer the runtime stored, every tool its approval requests name needs a
+person for the whole resumed run, whatever the mode or the host policy says.
 Of two results recorded for one call, the model is sent the first, the one every reader counts.
 Every harness mark, and the tool offer a parked step carries, is read only on a row the runtime
 itself wrote, recorded in the `harness_written` column (no public write sets it, and a run id is
@@ -2116,6 +2150,17 @@ wrapper, implement it. A custom store without it is refused before a run starts;
 ordinary `SessionStore::withLock()` remains available for other synchronous work.
 
 Stop and drain all old workers before upgrading, then restart them together.
+Restart every worker after running the migrations as well: a worker that started before the
+`harness_written` column existed keeps checking for it, and starts runs only once it is there.
+A run's lease is also recorded in the `harness_run_leases` table, on the thread tables'
+database, and each row the runtime writes checks it in the same transaction as the write: a run
+whose lease lapsed, or that another worker took, writes nothing. No run starts until that table
+exists (`RunNotPermitted`, code `schema_not_migrated`), so run the package migrations before
+deploying. Take a session's lock through the session, never through the store's own fenced
+lock: only the session records the run lease. Checking the lease never writes the session's
+state, and the runtime writes its own keys into the state as stored at the write (in the
+store's write step, for the bundled database and Redis stores), so a model, mode or capability
+set meanwhile is kept.
 An old worker still uses unfenced state writes and can overwrite a new worker;
 mixing the two implementations in a rolling upgrade is unsafe. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers

@@ -3,10 +3,12 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Prism\Facades\Prism;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
-use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Tests\Fixtures\Participant;
 
 // A cache mark is the caller's decision. Content that came back from the
@@ -83,7 +85,9 @@ it('drops a mark a stored turn already holds when it reads the turn back, so row
             'additional_content' => [
                 'thinking_blocks' => [['type' => 'thinking', 'thinking' => 'private', 'signature' => 'sig', 'cache_control' => $marked]],
                 'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => '{"q":"x"}']],
-                'provider_tool_results' => [['type' => 'mystery_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked]]]],
+                // A block of a type core does not read as tool output loses its
+                // own mark, as every replayed block does.
+                'provider_tool_results' => [['type' => 'mystery_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r']], 'cache_control' => $marked]],
             ]]],
     ];
     foreach ($rows as $index => $row) {
@@ -98,31 +102,127 @@ it('drops a mark a stored turn already holds when it reads the turn back, so row
         ->and($body)->not->toContain('cache_control');
 });
 
-it('removes marks from replayed provider content on write and on read, and leaves everything else as it was', function (): void {
+/**
+ * The additional content stored for `$content` and read back from a row
+ * holding `$content` as written before this rule, both as JSON text.
+ *
+ * @return array{0: string, 1: string}
+ */
+function replayedRoundTrip(array $content): array
+{
+    $written = MessageMapper::toArray(new AssistantMessage('x', [], $content));
+    $stored = json_decode((string) json_encode($written), true);
+    $read = MessageMapper::fromArray('assistant', [...$stored, 'additional_content' => $content]);
+
+    return [(string) json_encode($written['additional_content']), (string) json_encode($read->additionalContent)];
+}
+
+it('removes only the marks core would send from replayed provider content, on write and on read', function (): void {
     $marked = ['type' => 'ephemeral'];
     $content = [
-        'content_blocks' => [['type' => 'text', 'text' => 'x', 'cache_control' => $marked, 'citations' => [['cache_control' => $marked]]]],
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'x', 'cache_control' => $marked, 'citations' => [['cited_text' => 'c', 'cache_control' => $marked]]],
+            ['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => ['cache_control' => 'kept', 'q' => ['cache_control' => $marked]], 'cache_control' => $marked],
+            ['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['url' => 'u', 'cache_control' => $marked]], 'cache_control' => $marked],
+            ['type' => 'tool_use', 'id' => 'c1', 'name' => 't', 'input' => ['cache_control' => 'kept', 'q' => ['cache_control' => $marked]]],
+        ],
         'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 's', 'cache_control' => $marked]],
-        'provider_tool_results' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['cache_control' => $marked, 'url' => 'u']]]],
+        'provider_tool_results' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['url' => 'u', 'cache_control' => $marked]], 'cache_control' => $marked]],
         'stop_reason' => 'end_turn',
     ];
+    // A block's own mark goes, and every mark inside tool output. What the
+    // model sent as tool input, and data such as a citation, stay exactly as
+    // they were: the turn is replayed as it was executed.
     $clean = [
-        'content_blocks' => [['type' => 'text', 'text' => 'x', 'citations' => [[]]]],
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'x', 'citations' => [['cited_text' => 'c', 'cache_control' => $marked]]],
+            ['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => ['cache_control' => 'kept', 'q' => ['cache_control' => $marked]]],
+            ['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['url' => 'u']]],
+            ['type' => 'tool_use', 'id' => 'c1', 'name' => 't', 'input' => ['cache_control' => 'kept', 'q' => ['cache_control' => $marked]]],
+        ],
         'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 's']],
         'provider_tool_results' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['url' => 'u']]]],
         'stop_reason' => 'end_turn',
     ];
-    // Tool input is the model's data, never a replayed mark: kept as it is.
-    $message = new AssistantMessage('x', [new ToolCall('c1', 't', ['cache_control' => 'kept'])], $content);
 
-    $written = MessageMapper::toArray($message);
-    // Read back a row as stored, holding the marks a row written before this
-    // rule would hold.
-    $stored = json_decode((string) json_encode($written), true);
-    $read = MessageMapper::fromArray('assistant', [...$stored, 'additional_content' => $content]);
+    [$written, $read] = replayedRoundTrip($content);
 
-    expect(json_decode((string) json_encode($written['additional_content']), true))->toEqual($clean)
-        ->and($read)->toBeInstanceOf(AssistantMessage::class)
-        ->and($read->additionalContent)->toEqual($clean)
-        ->and($read->toolCalls[0]->arguments())->toBe(['cache_control' => 'kept']);
+    expect($written)->toBe(json_encode($clean))
+        ->and($read)->toBe(json_encode($clean));
+});
+
+it('leaves a stored thinking block byte for byte as signed, but for its mark', function (): void {
+    $block = ['type' => 'thinking', 'thinking' => "step one\nstep two", 'signature' => 'EqQBCkgIARABGAIiQL+/sig==', 'cache_control' => ['type' => 'ephemeral'], 'extra' => ['z' => 1, 'a' => 2]];
+    $expected = $block;
+    unset($expected['cache_control']);
+
+    [$written, $read] = replayedRoundTrip(['thinking_blocks' => [$block], 'content_blocks' => [$block]]);
+
+    expect($written)->toBe(json_encode(['thinking_blocks' => [$expected], 'content_blocks' => [$expected]]))
+        ->and($read)->toBe(json_encode(['thinking_blocks' => [$expected], 'content_blocks' => [$expected]]));
+});
+
+/** The assistant turn as core's Anthropic map sends it: the oracle is core's wire, not the harness's rule. */
+function replayedWire(AssistantMessage $message): string
+{
+    $pending = Prism::text()->using('anthropic', 'claude-sonnet-5-5', ['api_key' => 'offline-only'])
+        ->withMessages([new UserMessage('hi'), $message, new UserMessage('go')]);
+
+    return (string) json_encode($pending->provider()->projectPayload($pending->toRequest(), 'text')['messages'][1]);
+}
+
+/** A stored row holding $content, read back as the session reads it. */
+function replayedRow(array $content): AssistantMessage
+{
+    $written = MessageMapper::toArray(new AssistantMessage('x', [], []));
+    $stored = json_decode((string) json_encode([...$written, 'additional_content' => $content]), true);
+
+    return MessageMapper::fromArray('assistant', $stored);
+}
+
+it('treats a provider tool result as tool output only when core does, by its type', function (): void {
+    Http::preventStrayRequests();
+    $marked = ['type' => 'ephemeral'];
+    $content = [
+        'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_2', 'name' => 'x', 'input' => '{}']],
+        'provider_tool_results' => [['type' => 'odd_result', 'tool_use_id' => 'srv_2', 'cache_control' => $marked,
+            'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data']]]]],
+    ];
+    $kept = $content;
+    unset($kept['provider_tool_results'][0]['cache_control']);
+
+    [$written] = replayedRoundTrip($content);
+
+    // Not tool output by its type: only the block's own mark goes, as core sends it.
+    expect($written)->toBe(json_encode($kept))
+        ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $content)));
+});
+
+it('keeps an object an object when its only key was a mark', function (): void {
+    Http::preventStrayRequests();
+    $content = ['content_blocks' => [
+        ['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_fetch', 'input' => ['url' => 'u']],
+        ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srv_1', 'content' => ['type' => 'web_fetch_result', 'url' => 'u',
+            'content' => ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => 'd'], 'meta' => ['cache_control' => 'page-data']]]],
+    ]];
+
+    [$written] = replayedRoundTrip($content);
+    $read = replayedRow($content);
+
+    expect($written)->toContain('"meta":{}')
+        ->and($written)->not->toContain('cache_control')
+        ->and(replayedWire($read))->toBe(replayedWire(new AssistantMessage('x', [], $content)))
+        ->and(replayedWire($read))->toContain('"meta":{}')
+        // A turn read back is stored again as it was read.
+        ->and(json_encode(MessageMapper::toArray($read)['additional_content']))->toContain('"meta":{}');
+});
+
+it('refuses to store tool output holding an object that holds itself, instead of walking it without end', function (): void {
+    $loop = new stdClass;
+    $loop->self = $loop;
+    $loop->cache_control = ['type' => 'ephemeral'];
+    $content = ['content_blocks' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [$loop]]]];
+
+    expect(fn (): array => MessageMapper::toArray(new AssistantMessage('x', [], $content)))
+        ->toThrow(UnmappableContent::class);
 });
