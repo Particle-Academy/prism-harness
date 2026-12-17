@@ -16,6 +16,7 @@ use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\WorkflowBudgetExhausted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -1016,4 +1017,85 @@ it('never stops a workflow as cancelled on a run_cancelled thrown by host code',
     $elsewhere->assertAvailable();
     expect($elsewhere->context()->ledger->cancelRequested())->toBeFalse()
         ->and($elsewhere->context()->ledger->cancelled())->toBeFalse();
+});
+
+// R18 (G-414, G-472): a run whose session lease was taken over writes
+// nothing more. That holds for its cancelled end too: a cancel that reaches a
+// run after another worker took its session lands no cancel write over that
+// worker's run, and announces no RunCancelled for a run it could not end.
+it('lands no cancel write from a run whose session lease another worker took over', function (): void {
+    $other = null;
+    $first = null;
+    $this->during['search'] = function () use (&$other, &$first): void {
+        $first = g285RunId();
+        expect(g285Cancel(g285Web(), $first))->toBe(CancelOutcome::Ok);
+        // The lease lapsed (the call outlived lock_ttl): no lease row is left,
+        // and another worker takes the session and sends.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        try {
+            g285Worker()->send('A new message.');
+            $other = 'recorded';
+        } catch (Throwable $failed) {
+            $other = $failed::class.': '.$failed->getMessage();
+        }
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('Answer to the new message.');
+
+    $ended = null;
+    try {
+        g285Worker()->send('go');
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (RunNotPermitted $refused) {
+        $ended = $refused->code();
+    }
+
+    $run = g285Web()->run();
+    expect($other)->toBe('recorded')
+        ->and($ended)->toBe('lock_lost')
+        // The other worker's run stands: never overwritten by the first run's end.
+        ->and($run['id'] ?? null)->not->toBe($first)
+        ->and($run['status'] ?? null)->toBe('completed')
+        ->and(array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelled)))->toBe([])
+        ->and($this->ran['weather'])->toBe(0);
+});
+
+// The same, at the write itself: the runtime ends a cancelled run with
+// cancelRun() while it holds the session's fenced lock. When another worker
+// has taken that session (its lease lapsed) but not yet written, the end is
+// refused (lock lost) and the run row is left exactly as stored: the cancel
+// write goes through R18's fenced state write, never a plain put.
+it('refuses the cancelled end of a run whose session another worker took, writing nothing', function (): void {
+    G360::text('First.');
+    $holder = g285Worker();
+    $holder->send('go');
+    $first = g285RunId();
+    $before = g285Web()->state()['run'];
+
+    $release = $holder->holdFencedLock(30, 0);
+    $releaseTheirs = null;
+    try {
+        // The lease lapsed; another worker takes the session, writing nothing yet.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $releaseTheirs = g285Web()->holdFencedLock(30, 0);
+
+        $ended = null;
+        try {
+            $holder->cancelRun($first);
+            $ended = 'written';
+        } catch (SessionLockLost) {
+            $ended = 'lock_lost';
+        }
+    } finally {
+        if ($releaseTheirs !== null) {
+            $releaseTheirs();
+        }
+        $release();
+    }
+
+    expect($ended)->toBe('lock_lost')
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('completed');
 });
