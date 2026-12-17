@@ -1032,13 +1032,15 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
   connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
   a streamed step Prism itself reports any transport failure after its deadline as the deadline.
-  A failure counts only when it was built by this step's own request, judged by where it was
-  built, never by its class: one built while a tool ran, one built before the step (or by
-  anything that is not a step), a subagent's own step, and another step run inside this step's
-  own work (its transport, or a Fiber resumed there) are never this step's. Prism's own deadline
-  is not taken either when what it replaced came from such a step. A subagent's
-  step is judged against its own deadline, so a child stopped by it ends with the same outcome
-  a top-level run does. When a failure is relabelled, its class
+  A failure counts only when it was built under this step, judged by where it was built (its
+  trace), never by its class. These are never this step's: one built while a tool ran, one built
+  outside any step (before the run, say), and one built by another step, whether a subagent's
+  step or a step run inside this step's own work (its transport, or a Fiber resumed there).
+  Prism's own deadline is not taken either when what it replaced came from another step. Each of
+  those steps is judged against its own deadline, so a subagent stopped by it ends with the same
+  outcome a top-level run does. This is decided from the stack, not by which request built the
+  failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
+  middleware) is read as this step's. When a failure is relabelled, its class
   (never its message) is logged as a warning and written on the run row as `deadline_failure`.
 - **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
   any failed call is, so the cap fails closed on it.

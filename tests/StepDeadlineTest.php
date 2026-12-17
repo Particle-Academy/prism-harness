@@ -1167,3 +1167,66 @@ it('never takes another step\'s failure, run inside this step\'s transport, as t
     'send, the sibling in a Fiber resumed in the transport' => [false, true],
     'stream, the sibling in a Fiber resumed in the transport' => [true, true],
 ]);
+
+it('still judges a step run inside another step\'s transport against its OWN deadline', function (bool $innerStreams, bool $parentDeadline): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    $harness = app(PrismHarness::class);
+    $who = Participant::firstOrCreate(['name' => 'Deadline']);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $calls = 0;
+    $inner = null;
+    $innerRun = null;
+    Http::fake(['*' => function () use (&$calls, &$now, &$inner, &$innerRun, $harness, $who, $innerStreams) {
+        $calls++;
+        if ($calls === 1) {
+            // Inside the parent's transport: a step with its own 5 s deadline.
+            $session = $harness->for($who)->session('inner')->withStepDeadline(5);
+            try {
+                $innerStreams ? drainStream($session) : $session->send('inner');
+            } catch (Throwable $thrown) {
+                $inner = $thrown;
+            }
+            $innerRun = $session->run();
+            $now = 0.0;
+
+            return Http::response(anthropicText(), 200);
+        }
+        // The inner step's own request: a timeout, after its own 5 s.
+        $now = 1000.0;
+
+        throw new ConnectionException('cURL error 28: Operation timed out');
+    }]);
+    $parent = $harness->for($who)->session('parent');
+    $parent = $parentDeadline ? $parent->withStepDeadline(60) : $parent;
+
+    $parent->send('go');
+
+    expect($calls)->toBe(2)
+        ->and($inner)->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($innerRun['status'] ?? null)->toBe('failed')
+        ->and($innerRun['deadline_failure'] ?? null)->not->toBeNull()
+        ->and($parent->run()['status'] ?? null)->toBe('completed');
+})->with([
+    'sent, parent without a deadline' => [false, false],
+    'sent, parent with a deadline' => [false, true],
+    'streamed, parent without a deadline' => [true, false],
+    'streamed, parent with a deadline' => [true, true],
+]);
+
+it('fails closed on a cause chain longer than it reads: not the step\'s deadline', function (): void {
+    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null, function (): never {
+        $chain = new RuntimeException('root');
+        for ($i = 0; $i < 9; $i++) {
+            $chain = new RuntimeException('link '.$i, 0, $chain);
+        }
+
+        throw new ConnectionException('cURL error 28: Operation timed out', 0, $chain);
+    }, 1000.0);
+
+    expect($caught)->toBeInstanceOf(ConnectionException::class);
+});

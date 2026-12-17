@@ -94,6 +94,7 @@ final class StepDeadline
         public readonly ?string $bound,
         public readonly float $startedAt,
         private readonly int $toolDepth = 0,
+        private readonly int $stepDepth = 1,
     ) {}
 
     /**
@@ -131,7 +132,9 @@ final class StepDeadline
                 : [StreamDeadline::OPTION => $seconds, 'timeout' => $seconds]);
         }
 
-        return new self($seconds, $bound, StreamDeadline::now(), self::toolFrames(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS)));
+        $stack = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
+
+        return new self($seconds, $bound, StreamDeadline::now(), self::toolFrames($stack), self::stepGroups($stack));
     }
 
     /**
@@ -242,8 +245,10 @@ final class StepDeadline
                 return false;
             }
             if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
-                return ! self::nestedStep(array_slice($trace, $index + 1))
-                    && self::toolFrames(array_slice($trace, $index)) === $this->toolDepth;
+                $outer = array_slice($trace, $index);
+
+                return self::stepGroups($outer) === $this->stepDepth
+                    && self::toolFrames($outer) === $this->toolDepth;
             }
         }
 
@@ -251,35 +256,38 @@ final class StepDeadline
     }
 
     /**
-     * Whether the frames outside a step frame hold another step before any
-     * tool: the inner step then ran inside the outer one's own work (its
-     * transport, say, or a Fiber resumed there), not inside a tool, and its
-     * failure is not the outer step's. Step frames next to each other are one
-     * step calling itself.
+     * How many steps a stack holds before its first tool frame, read from the
+     * inside out: each run of step frames is one step, and step frames next to
+     * each other are one step calling itself. A step run inside another
+     * step's own work (its transport, or a Fiber resumed there) sits under
+     * one more than the step it ran in; a subagent's step runs inside a tool,
+     * which ends the count.
      *
-     * @param  array<int, array<string, mixed>>  $outer
+     * @param  array<int, array<string, mixed>>  $stack
      */
-    private static function nestedStep(array $outer): bool
+    private static function stepGroups(array $stack): int
     {
-        $between = false;
-        foreach ($outer as $frame) {
+        $groups = 0;
+        $inStep = false;
+        foreach ($stack as $frame) {
             if (self::toolFrame($frame)) {
-                return false;
+                break;
             }
-            if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
-                if ($between) {
-                    return true;
-                }
-
-                continue;
+            $step = in_array($frame['class'] ?? null, self::STEP_FRAMES, true);
+            if ($step && ! $inStep) {
+                $groups++;
             }
-            $between = true;
+            $inStep = $step;
         }
 
-        return false;
+        return $groups;
     }
 
-    /** Whether every transport failure along a chain was built by this step. */
+    /**
+     * Whether every transport failure along a chain was built by this step.
+     * A chain longer than the bound is not read to its end, so it fails
+     * closed: not this step's deadline.
+     */
     private function chainFromThisStep(?Throwable $cause, int $depth): bool
     {
         for (; $cause instanceof Throwable && $depth > 0; $cause = $cause->getPrevious(), $depth--) {
@@ -288,7 +296,7 @@ final class StepDeadline
             }
         }
 
-        return true;
+        return ! $cause instanceof Throwable;
     }
 
     /**
