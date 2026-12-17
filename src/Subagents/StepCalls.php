@@ -54,6 +54,8 @@ final readonly class StepCalls
                 RunHooks::beforeModelStep($run);
                 // A resolved approval may itself delegate and consume the remainder.
                 $run->ledger->assertCallAvailable($run->budget);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
                 $request = $generation->toRequest();
                 $run->ledger->recordSteps(1);
@@ -78,7 +80,8 @@ final readonly class StepCalls
                 }
                 $combined = $builder->toResponse();
                 $generation->withMessages($combined->messages->all());
-            } while ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+                || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
 
             return $combined;
@@ -112,6 +115,8 @@ final readonly class StepCalls
                 $approved->resolve($generation, $resolved, $started);
                 RunHooks::beforeModelStep($run);
                 $run->ledger->assertCallAvailable($run->budget);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
                 $request = $generation->toRequest();
                 $run->ledger->recordSteps(1);
@@ -190,6 +195,8 @@ final readonly class StepCalls
                 }
                 RunHooks::beforeModelStep($run);
                 $run->ledger->assertCallAvailable($run->budget);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1);
                 $request = $generation->toRequest();
                 $collected = null;
@@ -250,7 +257,8 @@ final readonly class StepCalls
                 $record($messages, $response);
                 $generation->withMessages([...$request->messages(), ...$messages]);
             } while ($final && ! $failed && $approvals === []
-                && $this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+                && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+                    || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } finally {
             // The resolution's reports, if its generation never took them
