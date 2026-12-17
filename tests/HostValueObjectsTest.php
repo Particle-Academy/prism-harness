@@ -206,6 +206,7 @@ it('refuses a tool call whose serialised form differs from its properties, and r
     'another tool' => [['name' => 'later'], 'call_l'],
     'another id' => [['id' => 'call_e', 'result_id' => 'call_e'], 'call_l'],
     'other arguments' => [['arguments' => ['x' => 'other']], 'call_l'],
+    'stored as unusable, a field core writes only for such a call' => [['arguments_malformed' => true], 'call_l'],
 ]);
 
 it('refuses an approval request whose serialised form differs from its properties, and records nothing', function (array $as): void {
@@ -220,6 +221,16 @@ it('refuses an approval request whose serialised form differs from its propertie
     'stored naming another call' => [['tool_call_id' => 'call_l']],
     'stored naming another call and approval' => [['tool_call_id' => 'call_l', 'approval_id' => 'apr_l']],
 ]);
+
+it('refuses an approval request stored with an arguments marker it does not carry, and records nothing', function (): void {
+    $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Do.'), new AssistantMessage('',
+        [new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l')], toolApprovalRequests: [new HostValuesStoredRequest('apr_l', 'call_l', ['arguments_format' => 1])])]));
+
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and(hostValuesRows())->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+});
 
 it('refuses a tool result whose serialised form differs from its properties, and records nothing more', function (array $as): void {
     hostValuesParkSupplied($this->ran);
