@@ -388,13 +388,18 @@ it('fences a reaped run: a worker that wakes after it was reaped writes nothing'
         // The reaper's end stands: the woken worker's terminal write was refused.
         ->and($run['status'])->toBe('failed')
         ->and($run['failure'])->toBe('reaped')
-        // The turn's thread writes are fenced by the run lease (round 18),
-        // and the reap takes that lease: the woken worker's result row is
-        // refused, so it never asks for another step.
-        ->and(Http::recorded())->toHaveCount(1)
+        // The model's tool loop runs inside the core call, so the woken
+        // worker's second request is made before any row of its step is
+        // written.
+        ->and(Http::recorded())->toHaveCount(2)
         ->and(g391Names($this->events))->toBe(['RunReaped'])
-        ->and(g391Web()->thread()->storedMessages()->where('run_id', $run['id'])->pluck('type')->all())
-        ->toBe(['user', 'assistant']);
+        // The turn's thread writes are fenced by the run lease (round 18),
+        // and the reap takes that lease: no row the woken worker writes
+        // lands. Only the call's journal, written before the reap, is there.
+        ->and(g391Web()->thread()->storedMessages()->where('run_id', $run['id'])->whereIn('type', ['user', 'assistant'])->count())->toBe(0)
+        ->and(json_encode(g391Web()->thread()->storedMessages()->pluck('payload')->all()))
+        ->not->toContain('Found it')
+        ->not->toContain('Never asked for.');
 });
 
 it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {
