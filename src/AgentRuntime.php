@@ -32,6 +32,7 @@ use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -224,6 +225,18 @@ final readonly class AgentRuntime
     }
 
     /**
+     * A prompt is stored as JSON before anything else of the turn, so text
+     * JSON cannot carry (not UTF-8) is refused here, before a run, a row or a
+     * request exists, with the same coded refusal a stored row gets.
+     */
+    private static function admitPrompt(string $prompt): void
+    {
+        if (preg_match('//u', $prompt) !== 1) {
+            throw UnmappableContent::unserialisableValue();
+        }
+    }
+
+    /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $additionalContent  media sent with the prompt; see TurnAttachments for what is refused
      */
@@ -231,6 +244,7 @@ final readonly class AgentRuntime
     {
         // Refused BEFORE the lock and before a run exists: a bad attachment is a
         // mistake in the call, and it should not cost a run row, events or budget.
+        self::admitPrompt($prompt);
         $attachments = TurnAttachments::admit($prompt, $additionalContent);
         $context = $this->executionContext($context);
         $runId = null;
@@ -1006,6 +1020,7 @@ final readonly class AgentRuntime
      */
     public function sendStructured(Session $session, string $prompt, Schema $schema, ?array $toolNames = null, ?RunContext $context = null, array $additionalContent = []): StructuredAgentResponse
     {
+        self::admitPrompt($prompt);
         $attachments = TurnAttachments::admit($prompt, $additionalContent);
         $context = $this->executionContext($context);
         $runId = null;
@@ -1465,6 +1480,7 @@ final readonly class AgentRuntime
         // First, before a run begins. A generator runs nothing until it is
         // iterated, so this refuses on the first iteration rather than at the
         // call, which is still before any run state exists.
+        self::admitPrompt($prompt);
         $attachments = TurnAttachments::admit($prompt, $additionalContent);
 
         // THE SESSION LOCK, held for the whole iteration — every path below
