@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -21,6 +22,8 @@ use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
 /*
@@ -254,4 +257,106 @@ it('leaves a top-level run with a framed refusal: the parent model decides', fun
 
     expect($GLOBALS['g479']['requests'])->toBe(2)
         ->and($GLOBALS['g479']['handlers'])->toBe(['lookup' => 0, 'other' => 1]);
+});
+
+/*
+| G-492: a step of four approved calls [alpha, bravo, charlie, delta], bravo's
+| grant revoked while the child is parked. The host resumes it, then resumes
+| it again. Only alpha (ordered before the refusal) ever runs; charlie and
+| delta are answered, never left open for a later resume to run.
+*/
+it('answers every later approved call of the step when one is refused, so no later resume runs them', function (): void {
+    $names = ['alpha', 'bravo', 'charlie', 'delta'];
+    // The ports' text, exactly (TS #122, Py #111).
+    $later = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
+    config()->set('prism.providers.openai.api_key', 'synthetic-offline');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.authorize_tools', true);
+    config()->set('prism-harness.agent.modes.policy_child', ['tools' => $names, 'requires_approval' => $names, 'max_steps' => 6]);
+    $GLOBALS['g492'] = ['granted' => true, 'handlers' => array_fill_keys($names, 0), 'requests' => 0, 'events' => []];
+    foreach ($names as $name) {
+        app(ToolRegistry::class)->register((new Tool)->as($name)->for('An inert probe.')->using(function () use ($name): string {
+            $GLOBALS['g492']['handlers'][$name]++;
+
+            return 'ran:'.$name;
+        }));
+    }
+    Gate::define(ToolAuthorizer::ABILITY, fn (mixed $user = null): bool => true);
+    Gate::define(ToolAuthorizer::CALL_ABILITY, fn (mixed $user, mixed $session, Tool $tool): bool => $tool->name() !== 'bravo' || $GLOBALS['g492']['granted']);
+    Http::fake(function () use ($names) {
+        $GLOBALS['g492']['requests']++;
+
+        return $GLOBALS['g492']['requests'] === 1
+            ? Http::response(g479Calls($names))
+            : Http::response((string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'));
+    });
+    foreach ([RunFailed::class, RunFinished::class, ToolDenied::class] as $class) {
+        Event::listen($class, function (object $event): void {
+            $GLOBALS['g492']['events'][] = $event;
+        });
+    }
+
+    g479Delegate();
+    $pending = g479Child()->thread()->pendingApprovalIds();
+    expect($pending)->toHaveCount(4)->and($GLOBALS['g492']['requests'])->toBe(1);
+
+    // Revoked while parked; then the host approves all four and resumes.
+    $GLOBALS['g492']['granted'] = false;
+    $GLOBALS['g492']['events'] = [];
+    $threw = null;
+    try {
+        g479Child()->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $pending));
+    } catch (Throwable $e) {
+        $threw = $e;
+    }
+    $events = $GLOBALS['g492']['events'];
+    $requestsAfterFirst = $GLOBALS['g492']['requests'];
+
+    // A host resuming AGAIN finds nothing approved left to run.
+    try {
+        g479Child()->send('');
+    } catch (Throwable) {
+        // Whatever it says, no handler may run.
+    }
+
+    $results = [];
+    foreach (g479Child()->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[$result->toolName][] = $result->result;
+            }
+        }
+    }
+    $denied = array_values(array_filter($events, fn (object $e): bool => $e instanceof ToolDenied && $e->decidedBy === 'policy'));
+
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)
+        ->and($threw?->code())->toBe('call_not_authorized')
+        // Ordered before the refusal, alpha ran exactly once (G-485); nothing
+        // after it ever runs, across both resumes.
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        // No provider request after the refusal.
+        ->and($requestsAfterFirst)->toBe(1)
+        ->and($results['alpha'] ?? null)->toBe(['ran:alpha'])
+        ->and($results['bravo'] ?? null)->toBe(['Not run: this call to bravo is not authorized.'])
+        ->and($results['charlie'] ?? null)->toBe([$later])
+        ->and($results['delta'] ?? null)->toBe([$later])
+        // One tool_denied (policy) for each later call, then one run.failed.
+        ->and(array_map(fn (ToolDenied $e): array => [$e->tool, $e->type(), $e->decidedBy], $denied))->toBe([
+            ['charlie', 'tool_denied', 'policy'],
+            ['delta', 'tool_denied', 'policy'],
+        ])
+        ->and(array_values(array_filter($events, fn (object $e): bool => $e instanceof RunFailed)))->toHaveCount(1)
+        ->and(array_values(array_filter($events, fn (object $e): bool => $e instanceof RunFinished)))->toBe([])
+        ->and(g479Child()->thread()->pendingApprovalIds())->toBe([]);
+
+    // The shared payload, as the ports emit it: the failed run's id, the
+    // child's session, decided by policy.
+    $failed = array_values(array_filter($events, fn (object $e): bool => $e instanceof RunFailed))[0];
+    expect(array_keys($denied[0]->toArray()))->toBe(['type', 'run_id', 'session_key', 'policy_revision', 'server', 'tool', 'args_digest', 'decided_by', 'harness_agent'])
+        ->and($denied[0]->toArray())->toMatchArray([
+            'type' => 'tool_denied', 'run_id' => $failed->runId, 'session_key' => g479Child()->key(),
+            'server' => null, 'tool' => 'charlie', 'decided_by' => 'policy', 'harness_agent' => null,
+        ])
+        ->and($denied[0]->reason)->toBeNull();
 });

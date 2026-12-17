@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Closure;
+use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\PausedStep;
@@ -120,11 +121,19 @@ final class ApprovedTools
         try {
             $this->collect($request, $announcement, $events, $answered);
         } catch (Throwable $failure) {
+            // A linked child's approved call the policy refused (G-479,
+            // G-492): the refused call and every LATER call of the step are
+            // answered, so none stays open for a later resume to run.
+            $ended = $failure instanceof CallNotAuthorized ? self::endAfterRefusal($request, $announcement, $events) : [];
             $partial = self::merged($request->messages(), $events);
             if ($partial !== null) {
                 try {
                     $record($partial);
                     $generation->withMessages($partial);
+                    // Announced only once the answers are durable.
+                    if ($failure instanceof CallNotAuthorized) {
+                        $failure->ended($ended);
+                    }
                 } catch (Throwable $unrecorded) {
                     report($unrecorded);
                 }
@@ -238,6 +247,76 @@ final class ApprovedTools
                 app()->instance(ContextStack::class, $previous);
             }
         }
+    }
+
+    /**
+     * Answer the call the policy refused, and every call ordered after it in
+     * the paused step that has no result yet (G-479, G-492): the child's run
+     * ends at the refusal, so none of them runs now or on any later resume.
+     * Calls ordered BEFORE the refused one already ran and keep their results
+     * (G-485). The texts are the ports', exactly. Appended to `$events` as
+     * failed results; returns the later calls, for their `tool_denied`.
+     *
+     * @param  list<StreamEvent>  $events
+     * @return list<ToolCall>
+     */
+    private static function endAfterRefusal(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, array &$events): array
+    {
+        $refused = null;
+        foreach (array_reverse($announcement->invocations) as $invocation) {
+            if ($invocation['result'] === null) {
+                $refused = $invocation['call'];
+
+                break;
+            }
+        }
+        $step = self::lastStep($request);
+        if (! $refused instanceof ToolCall || $step === null) {
+            return [];
+        }
+        [$assistant, $at] = $step;
+        $calls = array_values($assistant->toolCalls);
+        $rows = [];
+        $messages = $request->messages();
+        for ($i = $at + 1, $n = count($messages); $i < $n; $i++) {
+            if ($messages[$i] instanceof ToolResultMessage) {
+                $rows[] = CallPairing::ofResults($messages[$i]->toolResults);
+            }
+        }
+        $resolved = [];
+        foreach ($events as $event) {
+            if ($event instanceof ToolResultEvent) {
+                $resolved[] = $event->toolResult;
+            }
+        }
+        $rows[] = CallPairing::ofResults($resolved);
+        $answered = CallPairing::answered(CallPairing::ofCalls($calls), $rows);
+        $position = null;
+        foreach ($calls as $index => $call) {
+            if (! $answered[$index] && $call->id === $refused->id && $call->name === $refused->name) {
+                $position = $index;
+
+                break;
+            }
+        }
+        if ($position === null) {
+            return [];
+        }
+        $answer = static function (ToolCall $call, string $text) use (&$events): void {
+            $result = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId);
+            $events[] = new ToolResultEvent(id: EventID::generate(), timestamp: time(), toolResult: $result,
+                messageId: EventID::generate(), success: false, error: $text);
+        };
+        $answer($calls[$position], sprintf(CallNotAuthorized::REFUSED_RESULT, $calls[$position]->name));
+        $later = [];
+        foreach ($calls as $index => $call) {
+            if ($index > $position && ! $answered[$index]) {
+                $answer($call, CallNotAuthorized::LATER_CALL_RESULT);
+                $later[] = $call;
+            }
+        }
+
+        return $later;
     }
 
     /**

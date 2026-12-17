@@ -24,6 +24,7 @@ use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolAutoAllowed;
 use Prism\Harness\Events\ToolDecision;
 use Prism\Harness\Events\ToolDenied;
+use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -1803,6 +1804,15 @@ final readonly class AgentRuntime
             $session->cancelRun($runId);
         } else {
             $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
+        }
+        // The later calls of a step a child's refused call ended (G-492),
+        // already answered in the thread: each denied by policy, before the
+        // run's end, as the ports announce them.
+        if ($failure instanceof CallNotAuthorized) {
+            foreach ($failure->endedCalls() as $call) {
+                $this->emitToolDecision(ToolDenied::class, $session, $runId, $this->declaredTool($session, $call->name),
+                    $call->name, $call->argumentsForResult(), 'policy');
+            }
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
