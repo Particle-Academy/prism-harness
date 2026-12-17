@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\ToolDenied;
@@ -269,7 +270,7 @@ it('leaves a top-level run with a framed refusal: the parent model decides', fun
  * @param  list<string>  $hostDenies  calls the host denies rather than approves
  * @return array{threw: ?Throwable, events: list<object>, failedRunId: ?string}
  */
-function g492RefusedResume(array $later = [], array $hostDenies = []): array
+function g492RefusedResume(array $later = [], array $hostDenies = [], bool $revoke = true, ?Closure $beforeDecide = null): array
 {
     $names = ['alpha', 'bravo', 'charlie', 'delta'];
     config()->set('prism.providers.openai.api_key', 'synthetic-offline');
@@ -311,8 +312,11 @@ function g492RefusedResume(array $later = [], array $hostDenies = []): array
     expect($pending)->toHaveCount(4)->and($GLOBALS['g492']['requests'])->toBe(1);
 
     // Revoked while parked; then the host approves all four and resumes.
-    $GLOBALS['g492']['granted'] = false;
+    $GLOBALS['g492']['granted'] = ! $revoke;
     $GLOBALS['g492']['events'] = [];
+    if ($beforeDecide !== null) {
+        $beforeDecide();
+    }
     $threw = null;
     try {
         // Approval ids follow the step's call order: alpha, bravo, charlie, delta.
@@ -544,4 +548,260 @@ it('keeps a host denial of a later call, with no policy event for it', function 
                 ['tool_denied', 'delta', 'policy'],
                 [RunFailed::class],
             ]);
+});
+
+/*
+| G-500 backstop. The run record can be lost, trimmed or edited, or a run id
+| begun again. An approval whose run cannot be accounted for never runs,
+| unless the run doing the resume provably continues the run that asked it.
+*/
+
+/** The child's durable run record, edited in place when `$edit` is given. */
+function g500RunRecord(?Closure $edit = null): array
+{
+    $key = g479Child()->key().':run-trees';
+    $row = DB::table('harness_session_state')->where('key', $key)->first();
+    $stored = $row === null ? [] : (array) json_decode((string) $row->payload, true);
+    if ($edit !== null) {
+        $stored = $edit($stored);
+        if ($stored === null) {
+            DB::table('harness_session_state')->where('key', $key)->delete();
+        } else {
+            DB::table('harness_session_state')->where('key', $key)->update(['payload' => json_encode($stored)]);
+        }
+    }
+
+    return is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+}
+
+/** Fail the child's refusal with its answers unrecorded; then `$resumes` more failing resumes. */
+function g500Failed(int $resumes = 0, ?Closure $beforeDecide = null): array
+{
+    $GLOBALS['g500_fail_write'] = true;
+    ThreadMessage::saving(function (ThreadMessage $row): void {
+        if (($GLOBALS['g500_fail_write'] ?? false) && str_contains((string) json_encode($row->payload), 'Not run:')) {
+            throw new RuntimeException('simulated store failure');
+        }
+    });
+    $asked = null;
+    ['threw' => $threw, 'failedRunId' => $failed] = g492RefusedResume(array_fill(0, 40, null), [], true, function () use (&$asked, $beforeDecide): void {
+        $asked = g479Child()->run()['id'] ?? null;
+        if ($beforeDecide !== null) {
+            $beforeDecide($asked);
+        }
+    });
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)->and($failed)->toBeString()->and($asked)->toBeString();
+    for ($i = 0; $i < $resumes; $i++) {
+        try {
+            g479Child()->send('');
+        } catch (Throwable) {
+            // Each one's answers fail to record.
+        }
+    }
+    $GLOBALS['g500_fail_write'] = false;
+
+    return ['asked' => $asked, 'failed' => $failed];
+}
+
+/** The last result each tool's call reads in a session's thread. */
+function g500LastResults(?Session $session = null): array
+{
+    $results = [];
+    foreach (($session ?? g479Child())->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[$result->toolName] = $result->result;
+            }
+        }
+    }
+
+    return $results;
+}
+
+/** Continue the child once, collecting the tool_denied events of that turn. */
+function g500Continue(): array
+{
+    $GLOBALS['g492']['events'] = [];
+    try {
+        g479Child()->send('');
+    } catch (Throwable) {
+        // Whatever it says, nothing approved into the failed run may run.
+    }
+
+    return array_values(array_filter($GLOBALS['g492']['events'], fn (object $e): bool => $e instanceof ToolDenied));
+}
+
+it('never runs an approval whose run record was lost, trimmed or edited', function (Closure $edit): void {
+    ['asked' => $asked, 'failed' => $failed] = g500Failed();
+    g500RunRecord(fn (array $stored): ?array => $edit($stored, $asked, $failed));
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults()['charlie'] ?? null)->toBeIn([AgentRuntime::FAILED_RUN_APPROVAL, AgentRuntime::UNACCOUNTED_APPROVAL]);
+})->with([
+    // Q2
+    'lost record' => [fn (array $s, string $asked, string $failed): ?array => null],
+    'trimmed: the asking and the failed run gone' => [function (array $s, string $asked, string $failed): array {
+        unset($s['runs'][$asked], $s['runs'][$failed]);
+
+        return $s;
+    }],
+    'trimmed: the failed run gone' => [function (array $s, string $asked, string $failed): array {
+        unset($s['runs'][$failed]);
+
+        return $s;
+    }],
+    'removed failed mark' => [function (array $s, string $asked, string $failed): array {
+        unset($s['runs'][$failed]['ended']);
+
+        return $s;
+    }],
+    // Q1
+    'pre-upgrade rows: no ended or resolves anywhere' => [function (array $s, string $asked, string $failed): array {
+        foreach ($s['runs'] as $id => $entry) {
+            unset($s['runs'][$id]['ended'], $s['runs'][$id]['resolves']);
+        }
+
+        return $s;
+    }],
+]);
+
+it('never runs an approval once the failed run id is begun again (Q3)', function (): void {
+    ['failed' => $failed] = g500Failed();
+    g479Child()->beginRun($failed, 'policy_child', 'openai', 'gpt-4o');
+
+    // The entry is merged, never replaced: its marks survive.
+    expect(g500RunRecord()[$failed] ?? [])->toMatchArray(['ended' => 'failed']);
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+});
+
+it('still resumes the current parked run when it never had a run record', function (bool $dropAll): void {
+    ['threw' => $threw] = g492RefusedResume([null], [], false, function () use ($dropAll): void {
+        $asked = g479Child()->run()['id'] ?? null;
+        expect($asked)->toBeString();
+        // Written before the run record existed.
+        g500RunRecord(function (array $s) use ($asked, $dropAll): ?array {
+            if ($dropAll) {
+                return null;
+            }
+            unset($s['runs'][$asked]);
+
+            return $s;
+        });
+    });
+
+    expect($threw)->toBeNull()
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 1, 'charlie' => 1, 'delta' => 1]);
+})->with(['its own entry missing' => false, 'no record at all' => true]);
+
+it('refuses a parked run that never had a run record once the run resuming it does not continue it', function (): void {
+    ['asked' => $asked, 'failed' => $failed] = g500Failed(0, function (string $asked): void {
+        g500RunRecord(function (array $s) use ($asked): array {
+            unset($s['runs'][$asked]);
+
+            return $s;
+        });
+    });
+    g500RunRecord(function (array $s) use ($asked, $failed): array {
+        unset($s['runs'][$asked], $s['runs'][$failed]);
+
+        return $s;
+    });
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults()['charlie'] ?? null)->toBe(AgentRuntime::UNACCOUNTED_APPROVAL);
+});
+
+it('emits no tool_denied for a call it ends as approved into a failed run', function (): void {
+    g500Failed();
+
+    $denied = g500Continue();
+
+    // Pinned for the ports: the call reads FAILED_RUN_APPROVAL, and no
+    // tool_denied is emitted for it.
+    expect(g500LastResults()['charlie'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL)
+        ->and(g500LastResults()['delta'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL)
+        ->and($denied)->toBe([]);
+});
+
+it('keeps the pinned runs bounded however many failed resumes follow', function (): void {
+    ['asked' => $asked, 'failed' => $failed] = g500Failed(25);
+    $runs = g500RunRecord();
+    $resolvers = array_keys(array_filter($runs, fn (mixed $e): bool => is_array($e) && isset($e['resolves'])));
+
+    // Refused resumes never become resolvers: the asking run and the one run
+    // that took its approvals up are all that outlive the newest twenty.
+    expect($resolvers)->toBe([$failed])
+        ->and(count($runs))->toBeLessThanOrEqual(22)
+        ->and($runs)->toHaveKey($asked);
+});
+
+it('keeps ONE pinned failed resolver per parked run under a forged flood (Q5)', function (): void {
+    ['asked' => $asked] = g500Failed();
+    for ($i = 0; $i < 100; $i++) {
+        g479Child()->beginRun('forge_'.$i, 'policy_child', 'openai', 'gpt-4o');
+        g479Child()->failRun('forge_'.$i, 'x');
+        g479Child()->rememberResolving('forge_'.$i, $asked);
+    }
+    g479Child()->beginRun('run_after_forge', 'policy_child', 'openai', 'gpt-4o');
+    $runs = g500RunRecord();
+    $failedResolvers = array_filter($runs, fn (mixed $e): bool => is_array($e) && ($e['ended'] ?? null) === 'failed' && isset($e['resolves']));
+    $old = array_filter($runs, fn (mixed $e, string $id): bool => ! str_starts_with($id, 'forge_') && $id !== 'run_after_forge', ARRAY_FILTER_USE_BOTH);
+
+    // The newest twenty, the parked asking run, and one pinned resolver.
+    expect(count($runs))->toBeLessThanOrEqual(22)
+        ->and($runs)->toHaveKey($asked)
+        ->and(count($failedResolvers))->toBeLessThanOrEqual(21)
+        ->and(array_keys($old))->toBe([$asked]);
+});
+
+it('ends a top-level approval with a run that failed resolving it (Q7)', function (): void {
+    $names = ['alpha', 'bravo', 'charlie', 'delta'];
+    config()->set('prism.providers.openai.api_key', 'synthetic-offline');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.top', ['tools' => $names, 'requires_approval' => $names, 'max_steps' => 30]);
+    $GLOBALS['g500q7'] = ['handlers' => array_fill_keys($names, 0), 'requests' => 0, 'boom' => true];
+    foreach ($names as $name) {
+        $tool = (new Tool)->as($name)->for('An inert probe.')->using(function () use ($name): string {
+            $GLOBALS['g500q7']['handlers'][$name]++;
+            if ($name === 'bravo' && $GLOBALS['g500q7']['boom']) {
+                throw new RuntimeException('bravo exploded');
+            }
+
+            return 'ran:'.$name;
+        });
+        if ($name === 'bravo') {
+            $tool->withoutErrorHandling();
+        }
+        app(ToolRegistry::class)->register($tool);
+    }
+    Http::fake(function () use ($names) {
+        return ++$GLOBALS['g500q7']['requests'] === 1 ? Http::response(g479Calls($names))
+            : Http::response((string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'));
+    });
+    $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top')->usingMode('top');
+    $session->send('go');
+    try {
+        $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $session->thread()->pendingApprovalIds()));
+    } catch (Throwable) {
+        // bravo throws: the resuming run ends failed.
+    }
+    $GLOBALS['g500q7']['boom'] = false;
+    try {
+        $session->send('');
+    } catch (Throwable) {
+        // Whatever it says, nothing approved into the failed run may run.
+    }
+
+    // A behaviour change: before G-500 the continue ran charlie and delta.
+    expect($GLOBALS['g500q7']['handlers'])->toBe(['alpha' => 1, 'bravo' => 1, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults($session)['charlie'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL)
+        ->and(g500LastResults($session)['delta'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL);
 });

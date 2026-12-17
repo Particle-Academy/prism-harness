@@ -1795,7 +1795,8 @@ class Thread extends Model implements ThreadContract
     /**
      * The run that took the step stored at `$position`: the run its approval
      * requests were asked, and decided, in (G-500). Null when no step is
-     * stored there.
+     * stored there, or the step is a host row: a run id a host wrote is never
+     * a trust signal (G-387 round 16), so it names no run of ours.
      *
      * @internal
      */
@@ -1803,7 +1804,8 @@ class Thread extends Model implements ThreadContract
     {
         $view = $this->view();
         $index = $view->at[$position] ?? null;
-        $runId = $index === null ? null : ($view->rows[$index]['run_id'] ?? null);
+        $row = $index === null ? null : $view->rows[$index];
+        $runId = is_array($row) && ($row['harness'] ?? false) === true ? ($row['run_id'] ?? null) : null;
 
         return is_string($runId) && $runId !== '' ? $runId : null;
     }

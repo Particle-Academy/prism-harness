@@ -1288,7 +1288,12 @@ class Session
         // the ephemeral half has expired, for as long as the run id is one
         // this session remembers.
         $membership = ['tree' => $tree['tree'] ?? 'none', 'depth' => $tree['depth'] ?? 0];
-        $this->rememberRunTree($id, $membership);
+        // The run this one continues (G-500): the run the slot held, when that
+        // run had stopped. Read when an approval's run has no record left.
+        $prior = $this->storedRun();
+        $continues = is_array($prior) && ($prior['status'] ?? null) !== 'running' && is_string($prior['id'] ?? null)
+            && $prior['id'] !== $id ? $prior['id'] : null;
+        $this->rememberRunTree($id, $membership, $continues);
 
         return $this->writeAll([
             'run' => [
@@ -1613,15 +1618,19 @@ class Session
      * the thread is still parked on is never dropped: a resume that keeps
      * failing must not forget the tree it resumes.
      *
+     * An existing entry is MERGED, never replaced (G-500): a run id begun
+     * again keeps its `ended` and `resolves` marks.
+     *
      * @param  array{tree: mixed, depth: mixed}  $membership
      */
-    private function rememberRunTree(string $id, array $membership): void
+    private function rememberRunTree(string $id, array $membership, ?string $continues = null): void
     {
         $this->assertWritableResolution();
         $stored = $this->durable->get($this->runTreesKey()) ?? [];
         $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
         $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] + 1 : 1;
-        $runs[$id] = [...$membership, 'seq' => $seq];
+        $runs[$id] = [...(is_array($runs[$id] ?? null) ? $runs[$id] : []), ...$membership, 'seq' => $seq,
+            ...($continues !== null ? ['continues' => $continues] : [])];
         $parked = [];
         $thread = $this->thread();
         foreach ($thread->pausedApprovalIds() as $approvalId) {
@@ -1635,15 +1644,22 @@ class Session
             $order[(string) $runId] = is_array($entry) && is_int($entry['seq'] ?? null) ? $entry['seq'] : 0;
         }
         arsort($order, SORT_NUMERIC);
+        // One run that ended failed while resolving approvals the thread is
+        // still parked on is never dropped either (G-500), the newest, ONE per
+        // parked run however many there are: its failed mark is what keeps
+        // those approvals from running on a later resume.
+        $pinned = [];
+        foreach ($order as $runId => $unused) {
+            $entry = $runs[$runId];
+            $resolves = is_array($entry) && ($entry['ended'] ?? null) === 'failed' && is_string($entry['resolves'] ?? null)
+                ? $entry['resolves'] : null;
+            if ($resolves !== null && isset($parked[$resolves]) && ! in_array($resolves, $pinned, true)) {
+                $pinned[$runId] = $resolves;
+            }
+        }
         $kept = [];
         foreach ($order as $runId => $unused) {
-            // A run that ended failed while resolving approvals the thread is
-            // still parked on is never dropped either (G-500): its failed mark
-            // is what keeps those approvals from running on a later resume.
-            $entry = $runs[$runId];
-            $endedResolving = is_array($entry) && ($entry['ended'] ?? null) === 'failed'
-                && is_string($entry['resolves'] ?? null) && isset($parked[$entry['resolves']]);
-            if (count($kept) < self::RUN_HISTORY || isset($parked[$runId]) || $endedResolving) {
+            if (count($kept) < self::RUN_HISTORY || isset($parked[$runId]) || isset($pinned[$runId])) {
                 $kept[$runId] = $runs[$runId];
             }
         }
@@ -1787,6 +1803,31 @@ class Session
     public function rememberResolving(string $runId, string $askedRunId): void
     {
         $this->updateRunRecord($runId, ['resolves' => $askedRunId]);
+        $this->updateRunRecord($askedRunId, ['resolved_by' => $runId]);
+    }
+
+    /**
+     * Whether the approvals asked in run `$askedRunId` cannot be accounted
+     * for by run `$runId`, about to run one (G-500), so it must not: the
+     * asking run has no record left and is not the run `$runId` continues,
+     * or another run already took them up (and, the step still being open,
+     * did not finish them).
+     *
+     * @internal Read by the runtime before an approved call runs.
+     */
+    public function approvalsUnaccounted(string $askedRunId, string $runId): bool
+    {
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+        $asked = $runs[$askedRunId] ?? null;
+        if (! is_array($asked)) {
+            $current = $runs[$runId] ?? null;
+
+            return ! is_array($current) || ($current['continues'] ?? null) !== $askedRunId;
+        }
+        $by = $asked['resolved_by'] ?? null;
+
+        return is_string($by) && $by !== $runId;
     }
 
     private function rememberRunFailed(string $id): void

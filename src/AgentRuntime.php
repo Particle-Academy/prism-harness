@@ -464,6 +464,9 @@ final readonly class AgentRuntime
     /** What an approved call reads when the run it was approved in has since ended failed (G-500). */
     public const FAILED_RUN_APPROVAL = 'Not run: the run this call was approved in ended failed.';
 
+    /** What an approved call reads when the run it was approved in cannot be accounted for (G-500). */
+    public const UNACCOUNTED_APPROVAL = 'Not run: the run this call was approved in cannot be accounted for.';
+
     /**
      * The calls of the last tool-calling step in `$history` that have no
      * result, each ENDED with a fixed result and never run (G-387): what a
@@ -584,6 +587,11 @@ final readonly class AgentRuntime
             }
             // And this run takes them up, durably, before it runs one.
             if ($asked !== null && $asked !== $runId && ($this->resolving[$runId] ?? null) !== $asked) {
+                // Unless its record is lost, trimmed or edited, and this run
+                // does not provably continue the run that asked them.
+                if ($session->approvalsUnaccounted($asked, $runId)) {
+                    return self::UNACCOUNTED_APPROVAL;
+                }
                 $session->rememberResolving($runId, $asked);
                 $this->resolving[$runId] = $asked;
             }
