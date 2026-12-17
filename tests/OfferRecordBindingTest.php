@@ -251,3 +251,71 @@ it('digests the offer record canonically: key order does not matter, content doe
         ->and(Thread::offerDigest([...$a, Thread::UNSUPPLIED_AT_PARK => []]))->not->toBe(Thread::offerDigest($a))
         ->and(Thread::offerDigest([...$a, 'harness_tool_names' => ['alpha', 'later']]))->not->toBe(Thread::offerDigest($a));
 });
+
+/*
+| No public method writes a park record from values a caller passes: the
+| mark and the offer digest come only from the write that parked.
+*/
+
+it('D9: never lets a caller rewrite the offer digest of a run it continues', function (): void {
+    offerBindPark();
+    $step = offerBindStep(offerBindSession());
+    $run = (string) $step['run_id'];
+    $edited = [...$step['payload'], Thread::UNSUPPLIED_AT_PARK => []];
+    offerBindEdit(fn (array $p): array => $edited, offerBindSession());
+
+    $session = offerBindSession();
+    $session->beginRun($run, 'top', 'openai', 'gpt-4o');
+    // A caller's values reach nothing: the method takes none.
+    $session->rememberParkMark($run, $step['payload'][Thread::PARK_MARK], Thread::offerDigest($edited));
+    $session->completeRun($run, 'tool-calls');
+
+    $threw = offerBindResume();
+
+    expect($threw)->toBeInstanceOf(RunNotPermitted::class)
+        ->and($threw?->code())->toBe('offer_probe_required')
+        ->and($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and(offerBindRecord(offerBindSession(), $run)['park_offer'] ?? null)->not->toBe(Thread::offerDigest($edited));
+});
+
+it('S7: never lets a caller restore a lost park record with the row\'s own mark and digest', function (): void {
+    offerBindPark();
+    $step = offerBindStep(offerBindSession());
+    $run = (string) $step['run_id'];
+    $key = offerBindSession()->key().':run-trees';
+    $stored = json_decode((string) DB::table('harness_session_state')->where('key', $key)->value('payload'), true);
+    unset($stored['runs'][$run]);
+    DB::table('harness_session_state')->where('key', $key)->update(['payload' => json_encode($stored)]);
+
+    $session = offerBindSession();
+    $session->beginRun($run, 'top', 'openai', 'gpt-4o');
+    // A caller's values reach nothing: the method takes none.
+    $session->rememberParkMark($run, $step['payload'][Thread::PARK_MARK], Thread::offerDigest($step['payload']));
+    $session->completeRun($run, 'tool-calls');
+
+    offerBindResume();
+
+    expect($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and(offerBindRecord(offerBindSession(), $run)['park_mark'] ?? null)->toBeNull();
+});
+
+it('never lets a host-driven begin of a parked run change its park record, so an edited offer still refuses', function (): void {
+    offerBindPark();
+    $step = offerBindStep(offerBindSession());
+    $run = (string) $step['run_id'];
+    $before = offerBindRecord(offerBindSession(), $run);
+    offerBindEdit(fn (array $p): array => [...$p, Thread::UNSUPPLIED_AT_PARK => []], offerBindSession());
+
+    // A host begins the parking run again under its own id and ends it.
+    $session = offerBindSession();
+    $session->beginRun($run, 'top', 'openai', 'gpt-4o');
+    $session->completeRun($run, 'tool-calls');
+    $after = offerBindRecord(offerBindSession(), $run);
+
+    $threw = offerBindResume();
+
+    expect([$after['park_mark'] ?? null, $after['park_offer'] ?? null])->toBe([$before['park_mark'], $before['park_offer']])
+        ->and($threw)->toBeInstanceOf(RunNotPermitted::class)
+        ->and($threw?->code())->toBe('offer_probe_required')
+        ->and($GLOBALS['offerBind']['ran'])->toBe([]);
+});

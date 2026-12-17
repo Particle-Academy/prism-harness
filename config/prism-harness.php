@@ -253,6 +253,24 @@ return [
     'cost_observer' => null,
 
     /*
+     * A person's message injected into a running run (G-391.4), with
+     * Session::inject(). Delivered at the run's next step boundary, after the
+     * step's tool results; content only, never control.
+     *
+     * `max_pending`: undelivered messages a session's inbox holds (hard
+     * maximum 20). `max_bytes`: one message's size in UTF-8 bytes (hard
+     * maximum 65536). `on_turn_end`: what happens to a message the turn ends
+     * before delivering: `next_turn` (the next turn opens with it) or
+     * `continue` (the run takes one more step for it, through every budget
+     * gate, once per run).
+     */
+    'injection' => [
+        'max_pending' => 5,
+        'max_bytes' => 16384,
+        'on_turn_end' => 'next_turn',
+    ],
+
+    /*
      * One budget for a whole fancy-flow workflow run (G-348). ON BY DEFAULT.
      *
      * Counted across every node, `for_each` item, subflow level, retry,
