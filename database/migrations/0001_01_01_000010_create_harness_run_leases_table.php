@@ -20,7 +20,9 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create('harness_run_leases', function (Blueprint $table): void {
-            $table->string('session_key')->primary();
+            // sha256 of the session key, hex: fixed width and byte-exact, so
+            // a key of any length or case is its own lease on every database.
+            $table->char('session_hash', 64)->primary();
             $table->string('token', 64);
             // Epoch milliseconds, taken BEFORE the store's lock was acquired,
             // so it never outlasts the store's own lease.

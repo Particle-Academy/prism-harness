@@ -85,6 +85,21 @@ final class FencedRedisCommands
             return 1;
         }
         TestCase::assertSame(2, $keyCount);
+        if (str_contains($script, 'local current')) {
+            // The merge's compare-and-set (G-472 W2a).
+            TestCase::assertCount(7, $arguments);
+            [$lock, $state, $token, $existed, $expected, $payload, $ttl] = $arguments;
+            if ($this->read($lock) !== $token) {
+                return 0;
+            }
+            $current = $this->read($state);
+            if ($existed === '1' ? $current !== $expected : $current !== null) {
+                return -1;
+            }
+            $this->values[$state] = ['value' => $payload, 'expires' => $ttl === '' ? null : $this->clock + (int) $ttl];
+
+            return 1;
+        }
         TestCase::assertCount(5, $arguments);
         // Pin the reviewed Lua command contract as well as observing its keys,
         // arguments, TTL and lack of separate client reads/writes.

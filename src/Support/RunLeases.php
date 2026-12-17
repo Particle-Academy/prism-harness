@@ -40,10 +40,10 @@ final class RunLeases
     {
         $connection = self::connection();
         $connection->transaction(function () use ($connection, $sessionKey, $token, $untilMs): void {
-            $updated = $connection->table('harness_run_leases')->where('session_key', $sessionKey)
+            $updated = $connection->table('harness_run_leases')->where('session_hash', self::hash($sessionKey))
                 ->update(['token' => $token, 'lease_until' => $untilMs, 'checks' => 0]);
-            if ($updated === 0 && ! $connection->table('harness_run_leases')->where('session_key', $sessionKey)->exists()) {
-                $connection->table('harness_run_leases')->insert(['session_key' => $sessionKey, 'token' => $token, 'lease_until' => $untilMs, 'checks' => 0]);
+            if ($updated === 0 && ! $connection->table('harness_run_leases')->where('session_hash', self::hash($sessionKey))->exists()) {
+                $connection->table('harness_run_leases')->insert(['session_hash' => self::hash($sessionKey), 'token' => $token, 'lease_until' => $untilMs, 'checks' => 0]);
             }
         });
     }
@@ -51,7 +51,7 @@ final class RunLeases
     /** Release `$sessionKey`'s lease, only while `$token` still holds it. */
     public static function release(string $sessionKey, string $token): void
     {
-        self::connection()->table('harness_run_leases')->where('session_key', $sessionKey)->where('token', $token)->delete();
+        self::connection()->table('harness_run_leases')->where('session_hash', self::hash($sessionKey))->where('token', $token)->delete();
     }
 
     /**
@@ -65,13 +65,19 @@ final class RunLeases
     public static function assertHeld(array $lease): void
     {
         $held = self::connection()->table('harness_run_leases')
-            ->where('session_key', $lease['key'])
+            ->where('session_hash', self::hash($lease['key']))
             ->where('token', $lease['token'])
             ->where('lease_until', '>', self::nowMs())
             ->increment('checks');
         if ($held !== 1) {
             throw SessionLockLost::afterRejectedWrite($lease['key']);
         }
+    }
+
+    /** The lease row's key: sha256 of the session key, hex (fixed width, byte-exact). */
+    private static function hash(string $sessionKey): string
+    {
+        return hash('sha256', $sessionKey);
     }
 
     /** Milliseconds since the epoch, on this process's clock. */

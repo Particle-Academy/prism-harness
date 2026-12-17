@@ -12,6 +12,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
+use Prism\Harness\Contracts\MergesOwnedState;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Events\RunCancelled;
@@ -67,6 +68,15 @@ class Session
 
     /** @var (Closure(array<string, mixed>): bool)|null */
     private ?Closure $writeFence = null;
+
+    /**
+     * Under a fenced lock whose store can merge in its write step: applies a
+     * change to the state as stored, returning it, or null when the lock is
+     * no longer this holder's (G-472, W2a).
+     *
+     * @var (Closure(Closure(array<string, mixed>|null): array<string, mixed>): (array<string, mixed>|null))|null
+     */
+    private ?Closure $mergeFence = null;
 
     /**
      * The run lease of the fenced lock held here ({@see RunLeases}, G-472):
@@ -183,12 +193,12 @@ class Session
     public function usingMode(string $mode): self
     {
         // The host's own choice: no runner start's mark stands over it.
-        $this->assertWritableResolution();
-        $state = $this->stateForWrite();
-        unset($state[self::MODE_MARK]);
-        $state['mode'] = $mode;
+        return $this->changeState(static function (array $state) use ($mode): array {
+            unset($state[self::MODE_MARK]);
+            $state['mode'] = $mode;
 
-        return $this->putState($state);
+            return $state;
+        });
     }
 
     /** The mark beside a mode a runner start wrote (G-387). */
@@ -209,12 +219,17 @@ class Session
     public function usingProvisionalMode(string $mode, string $runId): self
     {
         $this->assertWritableResolution();
+        if ($this->writeFence !== null) {
+            $this->cachedState = null;
+        }
         $prior = $this->mode();
-        $state = $this->stateForWrite();
-        $state['mode'] = $mode;
-        $state[self::MODE_MARK] = ['run' => $runId, 'prior' => $prior];
 
-        return $this->putState($state);
+        return $this->changeState(static function (array $state) use ($mode, $runId, $prior): array {
+            $state['mode'] = $mode;
+            $state[self::MODE_MARK] = ['run' => $runId, 'prior' => $prior];
+
+            return $state;
+        });
     }
 
     public function model(): ?string
@@ -475,16 +490,17 @@ class Session
      */
     public function restoreModeSlot(array $slot): void
     {
-        $this->assertWritableResolution();
-        $state = $this->stateForWrite();
-        unset($state['mode'], $state[self::MODE_MARK]);
-        if ($slot[0]) {
-            $state['mode'] = $slot[1];
-        }
-        if ($slot[2]) {
-            $state[self::MODE_MARK] = $slot[3];
-        }
-        $this->putState($state);
+        $this->changeState(static function (array $state) use ($slot): array {
+            unset($state['mode'], $state[self::MODE_MARK]);
+            if ($slot[0]) {
+                $state['mode'] = $slot[1];
+            }
+            if ($slot[2]) {
+                $state[self::MODE_MARK] = $slot[3];
+            }
+
+            return $state;
+        });
     }
 
     /**
@@ -1789,20 +1805,24 @@ class Session
         // Re-read inside the lock, as fencedLock() does.
         $this->cachedState = null;
         $previous = $this->writeFence;
+        $previousMerge = $this->mergeFence;
         $previousLease = $this->lease;
         $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
+        $this->mergeFence = $store instanceof MergesOwnedState
+            ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
         $this->lease = ['key' => $key, 'token' => $token];
         $released = false;
         // Read once while held, as fencedLock() does (G-387 round 16).
         $leave = ThreadReads::enter();
 
-        return function () use ($store, $key, $token, $previous, $previousLease, &$released, $leave): void {
+        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, &$released, $leave): void {
             if ($released) {
                 return;
             }
             $released = true;
             $leave();
             $this->writeFence = $previous;
+            $this->mergeFence = $previousMerge;
             $this->lease = $previousLease;
             $this->cachedState = null;
             try {
@@ -1837,8 +1857,11 @@ class Session
             RunLeases::take($key, $token, $until);
             $this->cachedState = null;
             $previous = $this->writeFence;
+            $previousMerge = $this->mergeFence;
             $previousLease = $this->lease;
             $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
+            $this->mergeFence = $store instanceof MergesOwnedState
+                ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
             $this->lease = ['key' => $key, 'token' => $token];
             try {
                 $owned();
@@ -1848,6 +1871,7 @@ class Session
                 return ThreadReads::scoped(fn (): mixed => $callback($this));
             } finally {
                 $this->writeFence = $previous;
+                $this->mergeFence = $previousMerge;
                 $this->lease = $previousLease;
                 $this->cachedState = null;
                 RunLeases::release($key, $token);
@@ -1969,30 +1993,44 @@ class Session
     /** @param array<string, mixed> $values written together, in one store write */
     protected function writeAll(array $values): self
     {
-        $this->assertWritableResolution();
-        $state = $this->stateForWrite();
-        foreach ($values as $key => $value) {
-            $state[$key] = $value;
-        }
+        return $this->changeState(static function (array $state) use ($values): array {
+            foreach ($values as $key => $value) {
+                $state[$key] = $value;
+            }
 
-        return $this->putState($state);
+            return $state;
+        });
     }
 
     /**
-     * The state a write merges into (G-472, W2a). Under a fenced lock it is
-     * re-read from the store, so a key another worker wrote since this run
-     * read the state (a model, a mode) is merged, never overwritten by a
-     * stale copy; outside one, the state as read.
+     * Apply `$change` to the ephemeral state and write it, in one store write
+     * (G-472, W2a). Under a fenced lock the change is applied to the state AS
+     * STORED at the write, in the store's own write step where the store can
+     * ({@see MergesOwnedState}), else to a fresh read: a key another worker
+     * wrote since this run read the state (a model, a mode) is kept, never
+     * overwritten by a stale copy. Outside a fenced lock, to the state as read.
      *
-     * @return array<string, mixed>
+     * @param  Closure(array<string, mixed>): array<string, mixed>  $change  pure: it may be applied more than once
      */
-    private function stateForWrite(): array
+    private function changeState(Closure $change): self
     {
+        $this->assertWritableResolution();
+        if ($this->mergeFence !== null) {
+            // Pre-runtime releases stored the state at the unsuffixed key.
+            $state = ($this->mergeFence)(fn (?array $current): array => $change($current ?? $this->ephemeral->get($this->key()) ?? []));
+            if ($state === null) {
+                $this->cachedState = null;
+                throw SessionLockLost::afterRejectedWrite($this->key());
+            }
+            $this->cachedState = $state;
+
+            return $this;
+        }
         if ($this->writeFence !== null) {
             $this->cachedState = null;
         }
 
-        return $this->state();
+        return $this->putState($change($this->state()));
     }
 
     /** @param array<string, mixed> $state the whole ephemeral state, written in one store write */

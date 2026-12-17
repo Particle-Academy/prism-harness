@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\AgentRuntime;
@@ -1011,3 +1011,42 @@ it('keys a run lease by a fixed-width hash of the session key, so any key length
         ->and($holder['session_hash'])->toBe(hash('sha256', $session->key()))
         ->and(DB::table('harness_run_leases')->count())->toBe(0);
 });
+
+it('refuses the turn\'s write when its lease lapsed or was released while the call ran (G-472, W2b)', function (string $how): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $this->during = function () use ($how): void {
+        $how === 'lapsed'
+            ? DB::table('harness_run_leases')->update(['lease_until' => 1])
+            : DB::table('harness_run_leases')->delete();
+    };
+    G360::text('Done.');
+
+    expect(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('lock_lost')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['lapsed', 'released']);
+
+it('refuses a started row and a journal row whose lease lapsed as they were written, and runs nothing (G-472, W2b)', function (string $row): void {
+    $mark = $row === 'started' ? 'harness_started' : 'harness_journal';
+    ThreadMessage::creating(function (ThreadMessage $message) use ($mark): void {
+        if (array_key_exists($mark, (array) $message->payload)) {
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        }
+    });
+    if ($row === 'started') {
+        G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+        $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+        G360::text('Done.');
+        $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)]));
+    } else {
+        G360::calls([['echo', ['text' => 'hi'], 'call_echo']]);
+        G360::text('Done.');
+        $decided = r18Try(fn () => r18Session()->send('Echo hi.'));
+    }
+
+    expect($decided)->toBe('lock_lost')
+        ->and($this->ran)->toBe([])
+        ->and(r18Session()->thread()->storedMessages()->where('payload', 'like', '%"'.$mark.'"%')->count())->toBe(0);
+})->with(['started', 'journal']);

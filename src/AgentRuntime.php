@@ -2442,20 +2442,19 @@ final readonly class AgentRuntime
     }
 
     /**
-     * Whether a source supplies `$name` to this session now and the
-     * authorizer allows it, read-only, as the offer resolves it. No source:
-     * not supplied (its call is answered "not offered" and never runs). A
-     * session-bound factory counts as supplying it without being built here
-     * (its build failure is the offer's to handle, as before), and a source
-     * that FAILS is never read as "not supplied": the failure propagates and
-     * the run fails as it would building the offer, writing no answer.
+     * Whether `$name` is in this session's offer now: resolved read-only by
+     * the offer's own resolver (precedence, provider scopes, a session-bound
+     * factory built) and allowed by the authorizer. No source: not offered
+     * (its call is answered "not offered" and never runs). A source that
+     * FAILS is never read as "not offered": the failure propagates and the
+     * run fails as it would building the offer, writing no answer.
      */
     private function suppliedHere(Session $session, AgentMode $mode, string $name): bool
     {
         return $session->resolveReadOnly($mode->name, function (Session $view) use ($name): bool {
-            $supplier = $this->tools->supplier($name, $view);
+            $entry = $this->tools->resolveOne($name, $view);
 
-            return $supplier instanceof Tool ? $this->authorizer->allowed($view, [$name => $supplier]) !== [] : $supplier;
+            return $entry !== null && $this->authorizer->allowed($view, [$name => $entry['tool']]) !== [];
         });
     }
 
