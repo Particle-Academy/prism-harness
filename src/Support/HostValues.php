@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Exceptions\InconsistentHostValue;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -65,6 +66,31 @@ final class HostValues
         }
 
         return $message;
+    }
+
+    /**
+     * Refuse a host's tool result holding a value JSON cannot carry, in any
+     * field (its result, its arguments, its artifacts), before anything is
+     * written. A host's result is the host's value, not a tool's return:
+     * only a tool's own return, in a run, is recorded as the tool failing
+     * ({@see UnserialisableResult}).
+     *
+     * @param  list<Message>  $messages
+     *
+     * @throws UnmappableContent unserialisable_value
+     */
+    public static function assertSerialisable(array $messages): void
+    {
+        foreach ($messages as $message) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
+            }
+            foreach ($message->toolResults as $result) {
+                if (json_encode($result->toArray()) === false) {
+                    throw UnmappableContent::unserialisableValue();
+                }
+            }
+        }
     }
 
     /**

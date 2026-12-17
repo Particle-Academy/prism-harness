@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Exceptions;
 
+use Prism\Harness\Contracts\HasErrorCode;
 use RuntimeException;
 
 /**
@@ -15,8 +16,29 @@ use RuntimeException;
  * invisible at the point it happens and surfaces much later as a model that
  * has inexplicably forgotten something.
  */
-final class UnmappableContent extends RuntimeException
+final class UnmappableContent extends RuntimeException implements HasErrorCode
 {
+    private string $errorCode = 'unmappable_content';
+
+    /** A stable code for the refusal: `unserialisable_value`, or `unmappable_content` for the rest. */
+    public function code(): string
+    {
+        return $this->errorCode;
+    }
+
+    /**
+     * A message a host passed holds a value JSON cannot carry (a number that
+     * is not finite, a resource, bytes that are not UTF-8). Refused before
+     * anything of the write happens; the message names no value.
+     */
+    public static function unserialisableValue(): self
+    {
+        $refusal = new self('A value in this message cannot be stored as JSON, so the message was not recorded.');
+        $refusal->errorCode = 'unserialisable_value';
+
+        return $refusal;
+    }
+
     public static function unknownMessageType(string $type): self
     {
         return new self(
