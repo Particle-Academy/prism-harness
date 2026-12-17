@@ -147,6 +147,24 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $failure;
     }
 
+    /** The fixed text of {@see self::offerProbeRequired()}, the same in every port. */
+    public const OFFER_PROBE_REQUIRED = 'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.';
+
+    /**
+     * A resume acts on a step whose offer record (the tools its run offered,
+     * and which of its calls no source supplied) is missing, or no longer
+     * matches the digest the parking run recorded. The resuming runtime's
+     * own offer never stands in for it. Its own code, `offer_probe_required`.
+     */
+    public static function offerProbeRequired(): self
+    {
+        $failure = new self(self::OFFER_PROBE_REQUIRED);
+        $failure->errorCode = 'offer_probe_required';
+        $failure->reason = 'offer_probe_required';
+
+        return $failure;
+    }
+
     /** No run starts while the run-lease table is missing (G-472): its writes could not be fenced. */
     public static function leasesNotMigrated(): self
     {

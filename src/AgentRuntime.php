@@ -631,13 +631,17 @@ final readonly class AgentRuntime
         $context['lease'] = $session->runLease();
         /** @var Closure(): T $during */
         $during = Closure::bind(static fn (): mixed => InRunRecording::during($runId, $record, $context), null, InRunRecording::class);
+        // Whatever an earlier write that did not commit left behind.
+        Thread::takeParkedIn($runId);
         $result = $during();
         // A park this write made carries a fresh mark: the run's durable
-        // record carries the same one (G-500), so a record recreated or
-        // rewritten without it never resumes that step's approvals.
-        $mark = $session->thread()->parkMarkOf($runId);
-        if ($mark !== null) {
-            $session->rememberParkMark($runId, $mark);
+        // record carries the same one (G-500), and the digest of the offer
+        // record it parked with, both as the write made them (never read
+        // back from the row), so a record recreated or rewritten without
+        // them, or a row whose offer record changed, never resumes.
+        $parked = Thread::takeParkedIn($runId);
+        if ($parked !== null) {
+            $session->rememberParkMark($runId, $parked['mark'], $parked['offer']);
         }
 
         return $result;
@@ -2407,6 +2411,13 @@ final readonly class AgentRuntime
         if ($runId === null) {
             return $offered;
         }
+        // A resume acts only on an offer record the harness can verify: one
+        // the runtime stored with its own step, and, where the step carries
+        // the parking run's mark, the same record that run parked with. The
+        // resuming runtime's own offer never stands in for it.
+        if ((! $scope['trusted'] && ($scope['harness'] ?? false)) || $session->parkOfferChanged($session->thread()->pausedPark())) {
+            throw RunNotPermitted::offerProbeRequired();
+        }
         if ($scope['trusted']) {
             // A tool the resumed step asked a person about is gated for the
             // run that resolves it, whatever the mode now says: a step the
@@ -2416,11 +2427,10 @@ final readonly class AgentRuntime
                 ? $this->gated($session, $tool, $runId) : $tool, $offered);
         }
 
-        // A step with no trusted offer (round 18, A2): the tools it asked a
-        // person about are offered so its resolution can answer each request,
-        // and each needs a person for the WHOLE resumed run, whatever the mode
-        // or the host policy says: a tool the mode does not gate, denied by a
-        // person, never becomes callable by the model without one.
+        // A HOST step, with no offer the runtime recorded (round 18, A2): the
+        // tools it asked a person about are offered so its resolution can
+        // answer each request, and each needs a person for the WHOLE resumed
+        // run, whatever the mode or the host policy says.
         return array_map(fn (Tool $tool): Tool => $this->gated($session, $tool, $runId, person: true), $offered);
     }
 

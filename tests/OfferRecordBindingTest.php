@@ -1,0 +1,253 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Tests\Fixtures\Participant;
+
+/*
+|--------------------------------------------------------------------------
+| The offer record a step was parked with is bound to the parking run
+|--------------------------------------------------------------------------
+|
+| A step the runtime parks stores which of its calls no source supplied
+| (harness_unsupplied) and the tools its run offered (harness_tool_names).
+| The parking run's durable record keeps a digest of both beside the park
+| mark. A resume whose step row no longer matches that digest, or a step
+| with no offer the harness recorded at all, refuses to run anything
+| (offer_probe_required). The resuming runtime's own offer never decides.
+|
+| Setup: mode `top` lists alpha and later, both approval-gated. Only alpha is
+| registered when the model asks for both, so the park records `later` as
+| unsupplied and asks a person about alpha only. `later` is registered
+| before the resume.
+|
+*/
+
+/** @param list<string> $names */
+function offerBindCalls(array $names): array
+{
+    $response = json_decode((string) file_get_contents(__DIR__.'/Fixtures/openai/tool-calls.json'), true, flags: JSON_THROW_ON_ERROR);
+    $response['output'] = array_map(fn (string $name): array => [
+        'type' => 'function_call', 'id' => 'fc_'.$name, 'call_id' => 'call_'.$name, 'name' => $name, 'arguments' => '{}', 'status' => 'completed',
+    ], $names);
+
+    return $response;
+}
+
+/** The paused step's stored row. */
+function offerBindRow(Session $session): ThreadMessage
+{
+    foreach ($session->thread()->storedMessages()->get()->sortByDesc('position') as $row) {
+        if (is_array($row->payload) && ($row->payload['tool_approval_requests'] ?? []) !== []) {
+            return $row;
+        }
+    }
+    throw new LogicException('No parked step row.');
+}
+
+/** The paused step's payload, run id and harness flag. */
+function offerBindStep(Session $session): array
+{
+    $row = offerBindRow($session);
+
+    return ['payload' => $row->payload, 'run_id' => $row->run_id, 'harness' => (bool) $row->harness_written];
+}
+
+/** Edit the paused step row's payload in place. */
+function offerBindEdit(Closure $edit, Session $session): void
+{
+    $row = offerBindRow($session);
+    DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($edit($row->payload))]);
+}
+
+/** The last result each tool's call reads. */
+function offerBindResults(Session $session): array
+{
+    $results = [];
+    foreach ($session->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[$result->toolName] = $result->result;
+            }
+        }
+    }
+
+    return $results;
+}
+
+function offerBindSession(): Session
+{
+    return app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top')->usingMode('top');
+}
+
+/** Park on [alpha, later], `later` unsupplied; then register `later`. */
+function offerBindPark(): void
+{
+    config()->set('prism.providers.openai.api_key', 'synthetic-offline');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.top', ['tools' => ['alpha', 'later'], 'requires_approval' => ['alpha', 'later'], 'max_steps' => 30]);
+    $GLOBALS['offerBind'] = ['requests' => 0, 'ran' => []];
+    app(ToolRegistry::class)->register((new Tool)->as('alpha')->for('An inert probe.')->using(function (): string {
+        $GLOBALS['offerBind']['ran'][] = 'alpha';
+
+        return 'ran:alpha';
+    }));
+    Http::fake(function () {
+        $n = ++$GLOBALS['offerBind']['requests'];
+
+        return Http::response($n === 1 ? offerBindCalls(['alpha', 'later']) : (string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'));
+    });
+    offerBindSession()->send('go');
+    expect(offerBindSession()->thread()->pendingApprovalIds())->toHaveCount(1);
+    app(ToolRegistry::class)->register((new Tool)->as('later')->for('An inert probe.')->using(function (): string {
+        $GLOBALS['offerBind']['ran'][] = 'later';
+
+        return 'ran:later';
+    }));
+}
+
+/** Approve the pending request and resume; what it threw, if anything. */
+function offerBindResume(): ?Throwable
+{
+    $id = offerBindSession()->thread()->pendingApprovalIds()[0];
+    try {
+        offerBindSession()->decide([new ToolApprovalResponse($id, true)]);
+    } catch (Throwable $e) {
+        return $e;
+    }
+
+    return null;
+}
+
+/** The parking run's durable record. */
+function offerBindRecord(Session $session, string $runId): array
+{
+    $row = DB::table('harness_session_state')->where('key', $session->key().':run-trees')->first();
+
+    return $row === null ? [] : (json_decode((string) $row->payload, true)['runs'][$runId] ?? []);
+}
+
+it('V0: resumes an untouched park, runs the approved call and never the unsupplied one', function (): void {
+    offerBindPark();
+    $step = offerBindStep(offerBindSession());
+    $record = offerBindRecord(offerBindSession(), (string) $step['run_id']);
+
+    expect($record['park_mark'] ?? null)->toBe($step['payload'][Thread::PARK_MARK])
+        ->and($record['park_offer'] ?? null)->toBe(Thread::offerDigest($step['payload']));
+
+    expect(offerBindResume())->toBeNull()
+        ->and($GLOBALS['offerBind']['ran'])->toBe(['alpha'])
+        ->and($GLOBALS['offerBind']['requests'])->toBe(2)
+        ->and(offerBindResults(offerBindSession())['later'] ?? null)->toBeString()->not->toBe('ran:later');
+});
+
+it('refuses a resume whose offer record no longer matches the one the run parked with (V1, V2)', function (Closure $edit): void {
+    offerBindPark();
+    offerBindEdit($edit, offerBindSession());
+
+    $threw = offerBindResume();
+
+    expect($threw)->toBeInstanceOf(RunNotPermitted::class)
+        ->and($threw?->code())->toBe('offer_probe_required')
+        ->and($threw?->getMessage())->toBe(RunNotPermitted::OFFER_PROBE_REQUIRED)
+        ->and($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and($GLOBALS['offerBind']['requests'])->toBe(1);
+})->with([
+    'V1: unsupplied emptied' => [function (array $p): array {
+        $p[Thread::UNSUPPLIED_AT_PARK] = [];
+
+        return $p;
+    }],
+    'V1: unsupplied emptied, names widened' => [function (array $p): array {
+        $p[Thread::UNSUPPLIED_AT_PARK] = [];
+        $p['harness_tool_names'] = ['alpha', 'later'];
+
+        return $p;
+    }],
+    'V2: unsupplied removed' => [function (array $p): array {
+        unset($p[Thread::UNSUPPLIED_AT_PARK]);
+
+        return $p;
+    }],
+    'names widened' => [function (array $p): array {
+        $p['harness_tool_names'] = ['alpha', 'later'];
+
+        return $p;
+    }],
+    'names removed' => [function (array $p): array {
+        unset($p['harness_tool_names']);
+
+        return $p;
+    }],
+]);
+
+it('V3: resumes a step stripped of its mark and offer flags within its own recorded names', function (): void {
+    offerBindPark();
+    offerBindEdit(function (array $p): array {
+        unset($p[Thread::PARK_MARK], $p[Thread::UNSUPPLIED_AT_PARK]);
+
+        return $p;
+    }, offerBindSession());
+
+    expect(offerBindResume())->toBeNull()
+        ->and($GLOBALS['offerBind']['ran'])->toBe(['alpha']);
+});
+
+it('V4: refuses a step with no recorded offer at all, whatever the resuming runtime offers', function (): void {
+    offerBindPark();
+    offerBindEdit(function (array $p): array {
+        unset($p[Thread::PARK_MARK], $p[Thread::UNSUPPLIED_AT_PARK], $p['harness_tool_names']);
+
+        return $p;
+    }, offerBindSession());
+
+    $threw = offerBindResume();
+
+    expect($threw)->toBeInstanceOf(RunNotPermitted::class)
+        ->and($threw?->code())->toBe('offer_probe_required')
+        ->and($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and($GLOBALS['offerBind']['requests'])->toBe(1);
+});
+
+it('S7: keeps the mark the parking write made, never the one read back from the row', function (): void {
+    // Something rewrites the step row's mark inside the parking write.
+    ThreadMessage::saved(function (ThreadMessage $row): void {
+        if (is_array($row->payload) && array_key_exists(Thread::PARK_MARK, $row->payload)) {
+            DB::table('harness_thread_messages')->where('id', $row->id)
+                ->update(['payload' => json_encode([...$row->payload, Thread::PARK_MARK => str_repeat('e', 32)])]);
+        }
+    });
+    offerBindPark();
+    $step = offerBindStep(offerBindSession());
+    expect($step['payload'][Thread::PARK_MARK])->toBe(str_repeat('e', 32))
+        ->and(offerBindRecord(offerBindSession(), (string) $step['run_id'])['park_mark'] ?? null)->not->toBe(str_repeat('e', 32));
+
+    offerBindResume();
+
+    expect($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and(offerBindResults(offerBindSession())['alpha'] ?? null)->toBe(AgentRuntime::UNACCOUNTED_APPROVAL);
+});
+
+it('digests the offer record canonically: key order does not matter, content does', function (): void {
+    $a = [Thread::UNSUPPLIED_AT_PARK => [['tool_call_id' => 'c1', 'approval_id' => null]], 'harness_tool_names' => ['alpha']];
+    $b = ['harness_tool_names' => ['alpha'], Thread::UNSUPPLIED_AT_PARK => [['approval_id' => null, 'tool_call_id' => 'c1']]];
+
+    expect(Thread::offerDigest($a))->toBe(Thread::offerDigest($b))
+        ->and(Thread::offerDigest($a))->toBe(hash('sha256', '[[{"approval_id":null,"tool_call_id":"c1"}],["alpha"]]'))
+        ->and(Thread::offerDigest([]))->toBe(hash('sha256', '[null,null]'))
+        ->and(Thread::offerDigest([...$a, Thread::UNSUPPLIED_AT_PARK => []]))->not->toBe(Thread::offerDigest($a))
+        ->and(Thread::offerDigest([...$a, 'harness_tool_names' => ['alpha', 'later']]))->not->toBe(Thread::offerDigest($a));
+});

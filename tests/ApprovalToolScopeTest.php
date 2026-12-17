@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
@@ -63,7 +64,7 @@ final class ApprovalToolScopeTest extends TestCase
      *
      * @param  list<string>|null  $requested
      * @param  Closure(Session): void|null  $beforeResume
-     * @return array{counts: array<string, int>, offers: list<list<string>>, session: Session}
+     * @return array{counts: array<string, int>, offers: list<list<string>>, session: Session, threw: ?RunNotPermitted}
      */
     private function exercise(?array $requested, ?bool $decision, ?Closure $beforeResume = null, string $method = 'decide'): array
     {
@@ -93,11 +94,15 @@ final class ApprovalToolScopeTest extends TestCase
             self::assertSame($session->key(), $reloaded->key());
             $beforeResume?->__invoke($reloaded);
             $request = $first->pendingApprovals()[0];
-            match ($method) {
-                'approve' => $reloaded->approve($request),
-                'deny' => $reloaded->deny($request),
-                default => $reloaded->decide([new ToolApprovalResponse($request->approvalId, $decision)]),
-            };
+            try {
+                match ($method) {
+                    'approve' => $reloaded->approve($request),
+                    'deny' => $reloaded->deny($request),
+                    default => $reloaded->decide([new ToolApprovalResponse($request->approvalId, $decision)]),
+                };
+            } catch (RunNotPermitted $refused) {
+                $threw = $refused;
+            }
         }
         $offers = [];
         foreach (Http::recorded() as [$request]) {
@@ -107,7 +112,21 @@ final class ApprovalToolScopeTest extends TestCase
         }
         self::assertNotEmpty($offers);
 
-        return ['counts' => $counts, 'offers' => $offers, 'session' => $session];
+        return ['counts' => $counts, 'offers' => $offers, 'session' => $session, 'threw' => $threw ?? null];
+    }
+
+    /**
+     * A resume of a step whose recorded offer was changed or removed after
+     * its run parked: refused before any tool is offered, and nothing runs.
+     *
+     * @param  array{counts: array<string, int>, offers: list<list<string>>, threw: ?RunNotPermitted}  $row
+     */
+    private function assertOfferProbeRequired(array $row): void
+    {
+        self::assertInstanceOf(RunNotPermitted::class, $row['threw']);
+        self::assertSame('offer_probe_required', $row['threw']->code());
+        self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
+        self::assertCount(1, $row['offers']);
     }
 
     public function test_fresh_narrowed_control(): void
@@ -178,7 +197,7 @@ final class ApprovalToolScopeTest extends TestCase
         self::assertNotContains('scope_late', $row['offers'][1]);
     }
 
-    public function test_legacy_approval_offers_only_the_requested_names_with_a_constant_diagnostic(): void
+    public function test_a_step_whose_recorded_offer_was_removed_is_never_resumed_with_a_constant_diagnostic(): void
     {
         Log::spy();
         $row = $this->exercise(null, true, function (Session $session): void {
@@ -187,17 +206,12 @@ final class ApprovalToolScopeTest extends TestCase
             unset($payload['harness_tool_names']);
             $pending->update(['payload' => $payload]);
         });
-        self::assertSame(['scope_safe' => 1, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame(['scope_safe'], $row['offers'][1]);
-        Log::shouldHaveReceived('warning')->once()->with('Pending approval has no valid stored tool scope; offering the requested tools only.');
+        $this->assertOfferProbeRequired($row);
+        Log::shouldHaveReceived('warning')->once()->with('Pending approval has no valid stored tool scope.');
     }
 
-    /**
-     * Round 17: the requested tools, approved or not, so the resolution can
-     * answer the denied call (an empty offer left it with no result, a
-     * request no provider accepts). The denied call still never runs.
-     */
-    public function test_a_denied_legacy_approval_offers_only_its_requested_tool_and_runs_nothing(): void
+    /** Denied as well: the resume is refused, and nothing runs. */
+    public function test_a_denied_step_whose_recorded_offer_was_removed_is_never_resumed(): void
     {
         $row = $this->exercise(null, false, function (Session $session): void {
             $pending = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
@@ -205,8 +219,7 @@ final class ApprovalToolScopeTest extends TestCase
             unset($payload['harness_tool_names']);
             $pending->update(['payload' => $payload]);
         });
-        self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame(['scope_safe'], $row['offers'][1]);
+        $this->assertOfferProbeRequired($row);
     }
 
     public function test_a_malformed_stored_scope_cannot_restore_the_ceiling(): void
@@ -218,12 +231,11 @@ final class ApprovalToolScopeTest extends TestCase
             $pending->update(['payload' => $payload]);
             $session->thread()->record([new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('not-pending', true)])]);
         });
-        // The requested tool only (round 17), never the ceiling.
-        self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame(['scope_safe'], $row['offers'][1]);
+        // Never the ceiling, and never the requested tools in its place.
+        $this->assertOfferProbeRequired($row);
     }
 
-    public function test_an_empty_stored_scope_is_not_a_missing_scope(): void
+    public function test_a_stored_scope_emptied_after_the_park_is_never_resumed(): void
     {
         $row = $this->exercise(null, true, function (Session $session): void {
             $pending = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
@@ -231,8 +243,7 @@ final class ApprovalToolScopeTest extends TestCase
             $payload['harness_tool_names'] = [];
             $pending->update(['payload' => $payload]);
         });
-        self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame([], $row['offers'][1]);
+        $this->assertOfferProbeRequired($row);
     }
 
     public function test_a_completed_turn_does_not_restrict_a_later_turn(): void

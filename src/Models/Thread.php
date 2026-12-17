@@ -695,6 +695,10 @@ class Thread extends Model implements ThreadContract
                         // not carry the same mark is not the record of the run
                         // that parked here.
                         $payload[self::PARK_MARK] = bin2hex(random_bytes(16));
+                        // Handed to the run's record as this write made
+                        // them, never read back from the row: the mark, and
+                        // a digest of the offer record it parked with.
+                        self::$parkedIn[$inRun] = ['mark' => $payload[self::PARK_MARK], 'offer' => self::offerDigest($payload)];
                     }
                 }
                 if ($marked) {
@@ -1234,14 +1238,13 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The tool scope of the approval a resume would act on, and whether it
-     * is TRUSTED (the offer the runtime stored with its own step) or the
-     * requested-tools fallback of a step with no trusted offer (a host step,
-     * an older worker's). Round 18 (A2): every tool of an untrusted scope
-     * needs a person for the whole resumed run.
+     * is TRUSTED (the offer the runtime stored with its own step). A step
+     * with no trusted offer (a host step, an older worker's) has an empty
+     * scope, and a run may not resume it at all.
      *
      * @internal
      *
-     * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
+     * @return array{names: list<string>, trusted: bool, harness?: bool, requested: list<string>}|null
      */
     public function approvalToolScope(): ?array
     {
@@ -1273,17 +1276,18 @@ class Thread extends Model implements ThreadContract
 
         // No offer the runtime stored: an older worker did not persist it,
         // or a HOST wrote the step (round 17: the offer is run state, read
-        // only on the runtime's own step, so a host cannot widen it). Never
-        // reconstruct the whole mode: only the calls this step asked a
-        // person about are knowable. Every one of them, approved or not, so
-        // the resolution can answer each (a denial, or no response) as it
+        // only on the runtime's own step, so a host cannot widen it). On a
+        // step the runtime wrote, nothing stands in for it: a resume of it is
+        // refused with offer_probe_required (AgentRuntime). On a host step,
+        // only the calls it asked a person about are knowable: every one of
+        // them, approved or not, so the resolution can answer each as it
         // answers a step the runtime wrote; each needs a person for the
         // whole resumed run (round 18, A2).
         // Constant diagnostic: no arguments, tool names or participant ids.
-        Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        $names = $requested;
+        Log::warning('Pending approval has no valid stored tool scope.');
+        $harness = $paused['harness'];
 
-        return ['names' => $names, 'trusted' => false, 'requested' => $requested];
+        return ['names' => $harness ? [] : $requested, 'trusted' => false, 'harness' => $harness, 'requested' => $requested];
     }
 
     /**
@@ -1449,7 +1453,7 @@ class Thread extends Model implements ThreadContract
      * of its results) are only those of rows the RUNTIME wrote (round 16): a
      * run id on any other row is a host's claim and owns nothing.
      *
-     * @return array{position: int, run_id: ?string, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
+     * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
     private function pausedStep(?string $exceptStartedBy = null): ?array
     {
@@ -1459,7 +1463,7 @@ class Thread extends Model implements ThreadContract
     /**
      * {@see self::pausedStep()} over a view.
      *
-     * @return array{position: int, run_id: ?string, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
+     * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
     private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null): ?array
     {
@@ -1480,6 +1484,7 @@ class Thread extends Model implements ThreadContract
         return [
             'position' => $step['position'],
             'run_id' => ($step['harness'] ?? false) === true && is_string($step['run_id'] ?? null) && $step['run_id'] !== '' ? $step['run_id'] : null,
+            'harness' => ($step['harness'] ?? false) === true,
             'assistant' => $view->step($index),
             'results' => $view->ownedPayloads($index, $exceptStartedBy),
             'result_runs' => array_values(array_unique($runs)),
@@ -2113,22 +2118,85 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * The mark of the step this thread is paused on, when run `$runId` wrote
-     * it as its own (G-500); null otherwise.
+     * The park a run's own write made, by run id, as that write made it:
+     * the mark and the offer digest. Taken once by the runtime after the
+     * write ({@see self::takeParkedIn()}).
+     *
+     * @var array<string, array{mark: string, offer: string}>
+     */
+    private static array $parkedIn = [];
+
+    /**
+     * The mark and offer digest the last park written in run `$runId` made,
+     * removed as it is read; null when that run's writes parked nothing since.
+     *
+     * @internal Taken by the runtime around each write it makes in a run.
+     *
+     * @return array{mark: string, offer: string}|null
+     */
+    public static function takeParkedIn(string $runId): ?array
+    {
+        $parked = self::$parkedIn[$runId] ?? null;
+        unset(self::$parkedIn[$runId]);
+
+        return $parked;
+    }
+
+    /**
+     * The digest of a step's offer record: its
+     * {@see self::UNSUPPLIED_AT_PARK} and `harness_tool_names` values, each
+     * null when absent, as the JSON array `[unsupplied, tool_names]` with
+     * every object's keys sorted, no whitespace, slashes and non-ASCII
+     * unescaped; SHA-256, lowercase hex. The same in every port.
      *
      * @internal
+     *
+     * @param  array<array-key, mixed>  $payload
      */
-    public function parkMarkOf(string $runId): ?string
+    public static function offerDigest(array $payload): string
+    {
+        $json = json_encode(self::canonical([$payload[self::UNSUPPLIED_AT_PARK] ?? null, $payload['harness_tool_names'] ?? null]),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+        // A record that cannot be encoded matches no recorded digest.
+        return $json === false ? '' : hash('sha256', $json);
+    }
+
+    private static function canonical(mixed $value): mixed
+    {
+        if (! is_array($value)) {
+            return $value;
+        }
+        $value = array_map(self::canonical(...), $value);
+        if (! array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+
+        return $value;
+    }
+
+    /**
+     * The paused step's park, when the runtime wrote it and it carries a
+     * mark: the run that parked it, its mark, and the digest of its offer
+     * record as stored now. Null otherwise.
+     *
+     * @internal Read by the runtime before a resume offers any tool.
+     *
+     * @return array{run_id: string, mark: string, offer: string}|null
+     */
+    public function pausedPark(): ?array
     {
         $view = $this->view();
-        $index = $view->paused;
-        $row = $index === null ? null : $view->rows[$index];
-        if (! is_array($row) || ($row['harness'] ?? false) !== true || ($row['run_id'] ?? null) !== $runId) {
+        $row = $view->paused === null ? null : $view->rows[$view->paused];
+        if (! is_array($row) || ($row['harness'] ?? false) !== true || ! is_string($row['run_id'] ?? null)) {
             return null;
         }
         $mark = $row['payload'][self::PARK_MARK] ?? null;
+        if (! is_string($mark) || $mark === '') {
+            return null;
+        }
 
-        return is_string($mark) && $mark !== '' ? $mark : null;
+        return ['run_id' => $row['run_id'], 'mark' => $mark, 'offer' => self::offerDigest($row['payload'])];
     }
 
     /**

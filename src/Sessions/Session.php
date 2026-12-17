@@ -1340,9 +1340,9 @@ class Session
         // A run id a step the runtime wrote already names is never begun
         // again (G-500), so its record never comes back without the marks
         // that keep that step's approvals from running twice. The one
-        // exception is the parked run continued under its own id: the run
-        // the slot holds, stopped, and not failed.
-        if ($this->thread()->namesRun($id) && ! $this->continuesOwnParkedRun($id)) {
+        // exception is a stream resume continuing the stopped run the slot
+        // holds, under that run's own id, when it did not fail.
+        if ($this->thread()->namesRun($id) && ! $this->continuesStoppedSlotRun($id)) {
             throw RunNotPermitted::runIdTaken();
         }
         $history = is_array($this->state()['run_history'] ?? null) ? array_values(array_filter($this->state()['run_history'], 'is_string')) : [];
@@ -1376,11 +1376,13 @@ class Session
     }
 
     /**
-     * Whether beginning run `$id` continues the parked run under its own id
-     * (G-500): the run the slot holds, stopped without failing, and not
-     * marked failed in its durable record.
+     * Whether beginning run `$id` continues the stopped run the slot holds,
+     * under that run's own id (G-500), as a stream resume does: the slot's
+     * run, stopped without failing, and not marked failed in its durable
+     * record. Not narrowed to the writer of the paused step: a stream resume
+     * of a later step the run did not write continues the slot's run too.
      */
-    private function continuesOwnParkedRun(string $id): bool
+    private function continuesStoppedSlotRun(string $id): bool
     {
         $slot = $this->storedRun();
         if (! is_array($slot) || ($slot['id'] ?? null) !== $id || in_array($slot['status'] ?? null, ['running', 'failed'], true)) {
@@ -1920,7 +1922,9 @@ class Session
 
     /**
      * Record DURABLY the mark of the step run `$runId` parked on (G-500),
-     * the same mark the step row carries.
+     * the same mark the step row carries, and the digest of the offer record
+     * it parked with ({@see Thread::offerDigest()}), both as the parking
+     * write made them.
      *
      * Written only while `$runId` is the run in the slot, still running,
      * into the record its begin wrote: never a record that is gone, so a
@@ -1928,16 +1932,40 @@ class Session
      *
      * @internal Written by the runtime when its own write parks.
      */
-    public function rememberParkMark(string $runId, string $mark): void
+    public function rememberParkMark(string $runId, string $mark, string $offer): void
     {
         if ($this->runStatus($runId) !== 'running') {
             return;
         }
         $stored = $this->durable->get($this->runTreesKey()) ?? [];
         $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$runId] ?? null) : null;
-        if (is_array($entry) && ($entry['park_mark'] ?? null) !== $mark) {
-            $this->updateRunRecord($runId, ['park_mark' => $mark]);
+        if (is_array($entry) && (($entry['park_mark'] ?? null) !== $mark || ($entry['park_offer'] ?? null) !== $offer)) {
+            $this->updateRunRecord($runId, ['park_mark' => $mark, 'park_offer' => $offer]);
         }
+    }
+
+    /**
+     * Whether the paused step's offer record changed since its run parked:
+     * the parking run's record carries the step's mark, and a different
+     * offer digest (or none). A record that is gone, or carries another
+     * mark, is left to the per-call check ({@see self::approvalsUnaccounted()}).
+     *
+     * @internal Read by the runtime before a resume offers any tool.
+     *
+     * @param  array{run_id: string, mark: string, offer: string}|null  $park  {@see Thread::pausedPark()}
+     */
+    public function parkOfferChanged(?array $park): bool
+    {
+        if ($park === null) {
+            return false;
+        }
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$park['run_id']] ?? null) : null;
+        if (! is_array($entry) || ($entry['park_mark'] ?? null) !== $park['mark']) {
+            return false;
+        }
+
+        return ! is_string($entry['park_offer'] ?? null) || ! hash_equals($entry['park_offer'], $park['offer']);
     }
 
     private function rememberRunFailed(string $id): void
