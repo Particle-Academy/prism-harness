@@ -173,6 +173,14 @@ function recordApprovalPairingRow(array $row): array
             approvalPairingSession()->thread()->record([new ToolResultMessage([], array_map(
                 fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, false, 'Too late.'), $pending))]);
         })(),
+        // 0.8.0 (G-472, DENIAL WINS): every pending approval recorded
+        // approved, then denied, both before any resume; then one resume.
+        'denied_before_run' => (function () use ($pending): void {
+            $session = approvalPairingSession();
+            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
+            (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, false), $pending)))->call($session);
+            approvalPairingSession()->send('');
+        })(),
         // 0.6.0 (G-387 round 17, item 1): every pending approval recorded
         // approved, and WHILE the resume runs the call a host records a user
         // row (or an assistant text row); then one more turn, `later`.
