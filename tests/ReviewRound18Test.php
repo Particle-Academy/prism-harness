@@ -1098,3 +1098,145 @@ it('keeps as a provisional mode\'s prior the mode another worker set before the 
         ->and($slot[1])->toBe('wide')
         ->and($slot[3]['prior'] ?? null)->toBe('safe');
 });
+
+// ---------------------------------------------------------------------------
+// G-472 cross-port shapes (the TypeScript review's five, probed here).
+// ---------------------------------------------------------------------------
+
+it('refuses a second resume of the same run while the first still holds its lease, by either path (G-472, cross-port F1)', function (string $first, string $second): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $concurrent = null;
+    $this->during = function () use (&$concurrent, $second, $approval): void {
+        $concurrent = r18Try(fn () => $second === 'decide'
+            ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+            : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+    };
+    G360::text('Done.');
+
+    $decided = r18Try(fn () => $first === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+
+    expect($concurrent)->toBe('locked')
+        ->and($decided)->toBe('recorded')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
+        ->and($this->ran)->toBe(['Paris']);
+})->with(['decide', 'streamDecision'])->with(['decide', 'streamDecision']);
+
+it('never lets a second resumer of the same run ride the first one\'s lease once it lapsed: the first writes nothing more, the call runs once, its run state is not the stale run\'s (G-472, cross-port F1/F2)', function (string $first, string $second): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $concurrent = null;
+    $runBefore = null;
+    $this->during = function () use (&$concurrent, &$runBefore, $second, $approval): void {
+        $runBefore = r18Session()->run();
+        // The first resumer's lock and lease lapse while its call runs.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        $concurrent = r18Try(fn () => $second === 'decide'
+            ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+            : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+    };
+    G360::text('Second.');
+    G360::text('First.');
+
+    $decided = r18Try(fn () => $first === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+    $outcomes = r18Outcomes();
+    $run = r18Session()->run();
+
+    // The second resumer finds the decision already taken (the call has
+    // its started row) and resumes nothing; the first, past its lease,
+    // writes neither its result nor its end, so the run is not marked
+    // finished by a worker that no longer holds it.
+    expect($concurrent)->toBe('approval_not_pending')
+        ->and($decided)->toBe('lock_lost')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and($outcomes)->toBe([])
+        ->and(r18Session()->thread()->storedMessages()->where('type', 'assistant')->where('payload', 'like', '%First.%')->count())->toBe(0)
+        ->and($runBefore['status'] ?? null)->toBe('running')
+        ->and([$run['id'] ?? null, $run['status'] ?? null])->toBe([$runBefore['id'] ?? null, 'running']);
+
+    // The next turn answers the call once, as interrupted; it never runs again.
+    G360::text('Later.');
+    r18Session()->send('Later?');
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+        ->and($this->ran)->toBe(['Paris']);
+})->with(['decide', 'streamDecision'])->with(['decide', 'streamDecision']);
+
+it('reads a host copy of the parked or answered step as no step, whatever form its arguments take, and runs the call once (G-472, cross-port F3)', function (string $state, mixed $arguments): void {
+    r18ReasoningStep();
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    if ($state === 'answered') {
+        G360::text('Sunny.');
+        r18Session()->decide([new ToolApprovalResponse($approval, true)]);
+    }
+    // The host re-records the step as stored (its provider items included),
+    // the call's arguments in another form, under an approval of its own.
+    $thread = r18Session()->thread();
+    $payload = $thread->storedMessages()->where('type', 'assistant')->orderBy('position')->get()
+        ->first(fn (ThreadMessage $row): bool => ($row->payload['tool_calls'] ?? []) !== [])->payload;
+    unset($payload['harness_tool_names'], $payload['harness_steps_used'], $payload['harness_steps_left']);
+    $payload['tool_calls'][0]['arguments'] = $arguments;
+    $payload['tool_approval_requests'] = [['approval_id' => 'apr_copy', 'tool_call_id' => $payload['tool_calls'][0]['id']]];
+    $thread->record([MessageMapper::fromArray('assistant', $payload)]);
+
+    $copy = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_copy', true)]));
+    G360::text('Sunny.');
+    $original = $state === 'open' ? r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)])) : 'answered';
+    G360::text('Fine.');
+    r18Session()->send('Next?');
+
+    expect($copy)->toBe('approval_not_pending')
+        ->and($original)->toBe($state === 'open' ? 'recorded' : 'answered')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes())->toBe(['fc_p' => ['Sunny in Paris']])
+        ->and(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['open', 'answered'])->with([
+    'as stored' => [['city' => 'Paris']],
+    'string with whitespace' => ["{ \"city\" :\n \"Paris\" }"],
+    'string with an escaped key' => ['{"\u0063ity":"Paris"}'],
+]);
+
+it('never spreads a host call\'s string arguments into its result\'s arguments, whichever way the call ends (G-472, cross-port F4)', function (string $arguments, string $end): void {
+    r18Session()->thread()->record([new UserMessage('Weather?'),
+        new AssistantMessage('', [new ToolCall('h1', 'weather', $arguments, 'h1')], toolApprovalRequests: [new ToolApprovalRequest('apr_h', 'h1')])]);
+    G360::text('Done.');
+    G360::text('Later.');
+    $ended = r18Try(fn () => $end === 'approved' ? r18Session()->decide([new ToolApprovalResponse('apr_h', true)])
+        : ($end === 'denied' ? r18Session()->decide([new ToolApprovalResponse('apr_h', false)]) : r18Session()->send('Something else.')));
+    r18Try(fn () => r18Session()->send('Next?'));
+
+    $args = [];
+    foreach (r18Session()->thread()->storedMessages()->where('type', 'tool_result')->get() as $row) {
+        foreach ($row->payload['tool_results'] ?? [] as $entry) {
+            if ($entry['tool_call_id'] === 'h1') {
+                $args[] = $entry['args'];
+            }
+        }
+    }
+    $sent = [];
+    foreach (Http::recorded() as [$request]) {
+        $body = (array) json_decode((string) $request->body(), true);
+        foreach ($body['input'] ?? [] as $item) {
+            if (($item['type'] ?? null) === 'function_call' && ($item['call_id'] ?? $item['id'] ?? null) === 'h1') {
+                $sent[] = $item['arguments'];
+            }
+        }
+    }
+    foreach ($args as $stored) {
+        // The result's arguments are an object, here always the empty one:
+        // never the string's characters, never the string itself.
+        expect($stored)->toBe([]);
+    }
+    expect($ended)->toBe('recorded')
+        ->and($args)->not->toBe([])
+        ->and($sent)->each->toBe('{}')
+        ->and($this->ran)->toBe([])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['"Paris"', 'Paris', '[1,2]', '{"city":', '7'])->with(['approved', 'denied', 'superseded']);

@@ -2011,6 +2011,29 @@ it('never clobbers a mode a host chose after commit (b) when it undoes a failed 
         ->and(sgFreshChild()->mode())->toBe('chat');
 });
 
+it('never clobbers a mode ANOTHER worker chose after commit (b) when it undoes a failed start, read as stored (G-472, review R1)', function (): void {
+    app(ToolRegistry::class)->registerProvider(function (Session $session): array {
+        if (str_contains($session->key(), '::sub::worker') && ! $session->isReadOnlyResolution()) {
+            // Another worker's session object, not the start's own: the
+            // start's copy of the state never sees this write.
+            sgChild()->usingMode('chat');
+
+            throw new RuntimeException('boom');
+        }
+
+        return [];
+    }, name: 'mode-writer');
+    G360::calls([['worker', ['task' => 'Go']]]);
+    G360::text('Handled.');
+    sgPad(3);
+
+    sgRoot()->send('Go');
+
+    expect(implode(' ', G360::outputs()))->toContain('"outcome":"failed"')
+        ->and(sgMode())->toBe('chat')
+        ->and(sgFreshChild()->mode())->toBe('chat');
+});
+
 // ---------------------------------------------------------------------------
 // Round 11: the round-10 review findings.
 // ---------------------------------------------------------------------------
