@@ -317,7 +317,7 @@ it('leaves the run\'s system block and the request\'s cache_control byte-identic
 
 // -- tool pairing, with the cut next to a tool exchange ---------------------------
 
-it('never separates a tool call from its result, with the cut next to a tool exchange', function (string $provider, int $keep): void {
+it('never separates a tool call from its result, with the cut next to a tool exchange', function (string $provider, int $keep, bool $pairKept): void {
     config()->set("prism.providers.{$provider}.api_key", 'sk-test');
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', 'test-model');
@@ -327,8 +327,8 @@ it('never separates a tool call from its result, with the cut next to a tool exc
         new UserMessage('question 1'),
         new AssistantMessage('answer 1'),
         new UserMessage('look it up'),
-        new AssistantMessage('', [new ToolCall(id: 'call_1', name: 'lookup', arguments: ['q' => 'x'])]),
-        new ToolResultMessage([new ToolResult('call_1', 'lookup', ['q' => 'x'], 'found')]),
+        new AssistantMessage('', [new ToolCall(id: 'call_1', name: 'lookup', arguments: ['q' => 'x'], resultId: 'call_1')]),
+        new ToolResultMessage([new ToolResult('call_1', 'lookup', ['q' => 'x'], 'found', toolCallResultId: 'call_1')]),
         new AssistantMessage('it says found'),
     ]);
     $bodies = cutNoticeCaptureAndFail();
@@ -338,40 +338,58 @@ it('never separates a tool call from its result, with the cut next to a tool exc
     } catch (Throwable) {
     }
 
-    $body = $bodies[0];
-    [$list, $at] = cutNoticeFind($body, CUT_NOTICE_PLAIN) ?? [null, null];
+    [$list, $at] = cutNoticeFind($bodies[0], CUT_NOTICE_PLAIN) ?? [null, null];
     expect($list)->not->toBeNull();
-    $after = array_slice($list, $at + 1);
     // The notice directly follows the run's own system prompt and directly
     // precedes the first kept message, which is never a system message.
     expect(cutNoticeText($list[$at - 1]))->toBe(CUT_NOTICE_RUN_PROMPT)
-        ->and($after[0]['role'] ?? null)->not->toBe('system');
-    $encoded = (string) json_encode($after);
-    $calls = substr_count($encoded, 'call_1');
-    // Kept whole (the call and its result) or not at all; never one half.
-    expect($calls)->toBeIn([0, 2]);
-    if ($calls === 2) {
-        $callAt = collect($after)->search(fn ($item) => str_contains((string) json_encode($item), 'call_1'));
-        $next = $after[$callAt + 1] ?? [];
-        expect(json_encode($next))->toContain('call_1')
-            ->and(($next['role'] ?? $next['type'] ?? null))->toBeIn(['tool', 'function_call_output']);
+        ->and($list[$at + 1]['role'] ?? null)->not->toBe('system');
+
+    // Where each call and each result sits, by the id that pairs them.
+    $calls = [];
+    $results = [];
+    foreach ($list as $index => $item) {
+        if (($item['type'] ?? null) === 'function_call') {
+            $calls[$item['call_id']] = $index;
+        }
+        if (($item['type'] ?? null) === 'function_call_output') {
+            $results[$item['call_id']] = $index;
+        }
+        foreach ($item['tool_calls'] ?? [] as $call) {
+            $calls[$call['id']] = $index;
+        }
+        if (($item['role'] ?? null) === 'tool') {
+            $results[$item['tool_call_id']] = $index;
+        }
+    }
+
+    // Kept whole or cut whole, never one half; a kept pair sits after the
+    // notice with its result directly after its call.
+    expect(array_keys($calls))->toBe(array_keys($results))
+        ->and(array_keys($calls))->toBe($pairKept ? ['call_1'] : []);
+    foreach ($calls as $id => $index) {
+        expect($index)->toBeGreaterThan($at)
+            ->and($results[$id])->toBe($index + 1);
     }
 })->with([
     'openai' => ['openai'],
     'mistral' => ['mistral'],
 ])->with([
-    'the cut keeps the call and its result' => [4],
-    'the cut lands between the call and its result' => [2],
+    'the cut keeps the call and its result' => [4, true],
+    'the cut lands between the call and its result' => [2, false],
 ]);
 
 // -- every provider a turn can be sent through ------------------------------------
 
 it('places the notice where each provider puts its system prompts', function (string $provider, array $config, Closure $check): void {
+    // Perplexity's agent route takes provider/model ids only.
+    $model = $config['model'] ?? 'test-model';
+    unset($config['model']);
     foreach ($config as $key => $value) {
         config()->set("prism.providers.{$provider}.{$key}", $value);
     }
     config()->set('prism-harness.agent.provider', $provider);
-    config()->set('prism-harness.agent.model', 'test-model');
+    config()->set('prism-harness.agent.model', $model);
     app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
     $session = cutNoticeSession();
     cutNoticeHistory($session);
@@ -416,7 +434,7 @@ it('places the notice where each provider puts its system prompts', function (st
         'requesty' => ['requesty', $key, $chat],
         'xai' => ['xai', $key, $chat],
         'z' => ['z', $key, $chat],
-        'perplexity (joined into instructions)' => ['perplexity', $key, $joined(['instructions'])],
+        'perplexity (joined into instructions)' => ['perplexity', [...$key, 'model' => 'openai/gpt-5'], $joined(['instructions'])],
         'replicate (joined into system_prompt)' => ['replicate', $key, $joined(['input', 'system_prompt'])],
         // Core refuses a second system prompt on Gemini and Vertex (a core
         // defect, fixed in core 0.157.0): pinned here until that release.

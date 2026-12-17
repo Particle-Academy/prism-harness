@@ -7,6 +7,8 @@ namespace Prism\Harness;
 use Closure;
 use Generator;
 use Illuminate\Container\Container;
+use Prism\Harness\Context\CompactionOutcome;
+use Prism\Harness\Context\CutNotice;
 use Prism\Harness\Context\MemoryHooks;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
@@ -816,7 +818,8 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $prerecorded = ! $committedStart && $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $window = $session->thread()->window();
+            $history = $window->kept;
             $turn = $prompt === '' || $prerecorded ? [] : [TurnMessages::of(new UserMessage($prompt, $attachments))];
             if ($committedStart && $prompt !== '') {
                 // A runner start acts on NO recorded decision (G-387): the
@@ -847,6 +850,7 @@ final readonly class AgentRuntime
 
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            $this->noteCut($generation, $window, $tools);
             // G-391.4: activated tools, and a person's injected messages,
             // recorded with everything the run has not yet recorded.
             $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, &$history, $runId, $offer): void {
@@ -1115,7 +1119,8 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $prerecorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $window = $session->thread()->window();
+            $history = $window->kept;
             $userMessage = $prompt === '' || $prerecorded ? null : TurnMessages::of(new UserMessage($prompt, $attachments));
 
             $generation = Prism::structured()
@@ -1135,6 +1140,7 @@ final readonly class AgentRuntime
 
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            $this->noteCut($generation, $window, $tools);
             // G-391.4: activated tools only. A structured turn's transcript is
             // rebuilt from its steps, so injected input waits for a turn that
             // delivers it (the next one).
@@ -1575,7 +1581,8 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $window = $session->thread()->window();
+            $history = $window->kept;
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
                 ->withTelemetryMetadata(sessionId: $session->key());
@@ -1588,6 +1595,7 @@ final readonly class AgentRuntime
             }
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            $this->noteCut($generation, $window, $tools);
             // G-391.4: activated tools, and a person's injected messages. A
             // stream records each step as it ends, so only the prompt (when
             // no step recorded it yet) and the messages are new here.
@@ -1723,7 +1731,8 @@ final readonly class AgentRuntime
             // recorded now, with its open calls' denials, in one write.
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $window = $session->thread()->window();
+            $history = $window->kept;
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' || $recorded ? $history : [...$history, TurnMessages::of(new UserMessage($prompt, $attachments))])
                 ->withTelemetryMetadata(sessionId: $session->key());
@@ -1736,6 +1745,7 @@ final readonly class AgentRuntime
             }
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
+            $this->noteCut($generation, $window, $tools);
             // G-391.4: activated tools, and a person's injected messages. A
             // stream records each step as it ends, so only the prompt (when
             // no step recorded it yet) and the messages are new here.
@@ -1951,6 +1961,22 @@ final readonly class AgentRuntime
             $session->rememberStepSeq($runId, $tagger->seq());
         } catch (Throwable $failure) {
             report($failure);
+        }
+    }
+
+    /**
+     * Tell the model its history was cut, when the compaction evicted
+     * anything ({@see CutNotice}): one more system prompt, after the run's
+     * own, worded by whether recall_context is among the tools this request
+     * offers. Never a message, so never stored and never between a tool call
+     * and its result.
+     *
+     * @param  array<array-key, Tool>  $tools
+     */
+    private function noteCut(TextPending|StructuredPending $generation, CompactionOutcome $window, array $tools): void
+    {
+        if ($window->compacted() && CutNotice::enabled()) {
+            $generation->withSystemPrompt(CutNotice::for($tools));
         }
     }
 

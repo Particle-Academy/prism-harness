@@ -18,6 +18,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
 use LogicException;
+use Prism\Harness\Context\CompactionOutcome;
+use Prism\Harness\Context\CutNotice;
 use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
@@ -413,14 +415,24 @@ class Thread extends Model implements ThreadContract
     #[\Override]
     public function messages(): Generator
     {
+        yield from $this->window()->kept;
+    }
+
+    /**
+     * What {@see self::messages()} replays, with what the compaction evicted:
+     * the runtime reads the evicted half to tell the model a cut happened
+     * ({@see CutNotice}). The default strategy evicts nothing.
+     *
+     * @internal
+     */
+    public function window(): CompactionOutcome
+    {
         $strategy = $this->compactionStrategy();
 
         if ($strategy instanceof NoCompaction) {
             // The default: no strategy to materialise the conversation for.
             // The rows are read once and placed with their steps (round 15).
-            yield from ToolResultRuns::fold($this->replayRows());
-
-            return;
+            return CompactionOutcome::untouched(iterator_to_array(ToolResultRuns::fold($this->replayRows()), false));
         }
 
         $messages = iterator_to_array(ToolResultRuns::fold($this->replayRows()), false);
@@ -455,7 +467,7 @@ class Thread extends Model implements ThreadContract
             }
         }
 
-        yield from $outcome->kept;
+        return $outcome;
     }
 
     /**
