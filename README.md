@@ -1040,8 +1040,12 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   those steps is judged against its own deadline, so a subagent stopped by it ends with the same
   outcome a top-level run does. This is decided from the stack, not by which request built the
   failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
-  middleware) is read as this step's. When a failure is relabelled, its class
-  (never its message) is logged as a warning and written on the run row as `deadline_failure`.
+  middleware) is read as this step's. The stack is the one the step is caught on, so a streamed
+  step or a Fiber resumed elsewhere than it started is judged where it is. When a failure is
+  relabelled, its class (never its message) is logged as a warning and written on the run row
+  as `deadline_failure`; the refusal carries the run it was built for, and only that run's row
+  takes its label. A nested step's refusal that escapes into another run fails that run as a
+  plain failure of its class.
 - **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
   any failed call is, so the cap fails closed on it.
 - **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.

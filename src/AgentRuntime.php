@@ -672,7 +672,7 @@ final readonly class AgentRuntime
             if ($cancelled) {
                 $session->cancelRun($runId);
             } else {
-                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
+                $session->failRun($runId, self::failureOf($failure, $context), self::deadlineFailure($failure, $context));
             }
         } catch (Throwable $unwritten) {
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
@@ -1800,10 +1800,31 @@ final readonly class AgentRuntime
      * End a run that threw: cancelled when a cancel stopped it, failed
      * otherwise, and announced either way.
      */
-    /** The class label a step deadline recorded on the failure it raised (G-430), if any. */
-    private static function deadlineFailure(Throwable $failure): ?string
+    /**
+     * The class label a step deadline recorded on the failure it raised for
+     * THIS run (G-430): read only from a refusal StepDeadline built for $run,
+     * never from one another run's step built (a nested step's, escaping into
+     * this run) nor from one built anywhere else.
+     */
+    private static function deadlineFailure(Throwable $failure, ?RunContext $run): ?string
     {
+        if (StepDeadline::builtFor($failure, $run) !== true) {
+            return null;
+        }
+
         return $failure instanceof StepDeadlineExceeded || $failure instanceof RunNotPermitted ? $failure->deadlineFailure() : null;
+    }
+
+    /**
+     * What a failed run records as its failure: `budget` for this run's own
+     * refusal; a step deadline refusal built for another run (a nested step's)
+     * is recorded by its class, as any other failure.
+     */
+    private static function failureOf(Throwable $failure, ?RunContext $run): string
+    {
+        return $failure instanceof RunNotPermitted && StepDeadline::builtFor($failure, $run) !== false
+            ? 'budget'
+            : ClassLabel::of($failure);
     }
 
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
@@ -1813,7 +1834,7 @@ final readonly class AgentRuntime
         if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
             $session->cancelRun($runId);
         } else {
-            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
+            $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
@@ -2952,7 +2973,8 @@ final readonly class AgentRuntime
             }
             $refused = $failure instanceof RunNotPermitted || $failure instanceof PlanRefused;
             $this->settleStart($runId);
-            $session->failRun($runId, $refused ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure));
+            // Before any step of this run: a step deadline refusal here is another run's.
+            $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
             if (! $refused) {
                 event(new RunFailed(
                     sessionKey: $session->key(),

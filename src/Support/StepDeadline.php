@@ -30,6 +30,7 @@ use ReflectionClass;
 use ReflectionException;
 use ReflectionMethod;
 use Throwable;
+use WeakMap;
 
 /**
  * The deadline of one model step (G-430): how long one provider request may
@@ -93,8 +94,6 @@ final class StepDeadline
         public readonly ?float $seconds,
         public readonly ?string $bound,
         public readonly float $startedAt,
-        private readonly int $toolDepth = 0,
-        private readonly int $stepDepth = 1,
     ) {}
 
     /**
@@ -132,9 +131,7 @@ final class StepDeadline
                 : [StreamDeadline::OPTION => $seconds, 'timeout' => $seconds]);
         }
 
-        $stack = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
-
-        return new self($seconds, $bound, StreamDeadline::now(), self::toolFrames($stack), self::stepGroups($stack));
+        return new self($seconds, $bound, StreamDeadline::now());
     }
 
     /**
@@ -176,12 +173,19 @@ final class StepDeadline
             return null;
         }
         $elapsed = max(0.0, StreamDeadline::now() - $this->startedAt);
+        // The step catching this failure, as its stack stands NOW: a streamed
+        // step's generator, or a Fiber, may be resumed from a different stack
+        // than the one it started on.
+        $here = self::stepStack(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS));
+        if ($here === null) {
+            return null;
+        }
         $depth = 0;
         for ($cause = $failure; $cause instanceof Throwable && $depth < self::CAUSE_DEPTH; $cause = $cause->getPrevious(), $depth++) {
             // Only the transport's own chain is read: a tool's exception (core
             // runs ungated tools inside the step, and one may rethrow) is never
             // examined, so a deadline from the tool's own calls is not this step's.
-            if (! self::transport($cause) || ! $this->thrownByThisStep($cause)) {
+            if (! self::transport($cause) || ! self::thrownUnder($cause, $here)) {
                 return null;
             }
             // Only a failure that SAYS it was THIS step's deadline, once it has
@@ -195,15 +199,15 @@ final class StepDeadline
                 // A transport failure further along the chain must be this
                 // step's too: core reports a nested step's failure, thrown into
                 // this step's transport, as this step's deadline.
-                if (! $this->chainFromThisStep($cause->getPrevious(), self::CAUSE_DEPTH - $depth - 1)) {
+                if (! self::chainUnder($cause->getPrevious(), self::CAUSE_DEPTH - $depth - 1, $here)) {
                     return null;
                 }
                 $label = ClassLabel::of($failure);
                 Log::warning(sprintf('A model step was stopped by its %s deadline (%s).', $this->bound, $label));
 
-                return $this->bound === self::BOUND_RUN
+                return self::stamp($this->bound === self::BOUND_RUN
                     ? self::timeExhausted($run)->withDeadlineFailure($label)
-                    : (new StepDeadlineExceeded($this->seconds, $elapsed, $failure))->withDeadlineFailure($label);
+                    : (new StepDeadlineExceeded($this->seconds, $elapsed, $failure))->withDeadlineFailure($label), $run);
             }
         }
 
@@ -229,15 +233,18 @@ final class StepDeadline
     private static ?string $callsToolsFile = null;
 
     /**
-     * Whether an exception was built by THIS step's own request: decided by
-     * where it was built (its trace), never by its class. Read from the inside
-     * out, the first step frame must come before any tool frame (else a tool
-     * built it), and as many tools must surround that step as surrounded this
-     * one when it started (else it is another step's: a subagent's, run inside
-     * one of this step's tools, or a parent's). A trace that reaches no step
-     * frame at all (built in a Fiber, say) is no step's.
+     * Whether an exception was built under the step catching it: decided by
+     * where it was built (its trace), never by its class. Read from the
+     * inside out, its first step frame must come before any tool frame (else
+     * a tool built it), and from that frame outward its stack must be the
+     * catching step's own, frame for frame (else another step built it: a
+     * subagent's, run inside a tool; a sibling's, run inside this step's own
+     * transport or a Fiber resumed there; or a parent's). A trace that
+     * reaches no step frame at all is no step's.
+     *
+     * @param  list<list<mixed>>  $here
      */
-    private function thrownByThisStep(Throwable $cause): bool
+    private static function thrownUnder(Throwable $cause, array $here): bool
     {
         $trace = $cause->getTrace();
         foreach ($trace as $index => $frame) {
@@ -245,10 +252,7 @@ final class StepDeadline
                 return false;
             }
             if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
-                $outer = array_slice($trace, $index);
-
-                return self::stepGroups($outer) === $this->stepDepth
-                    && self::toolFrames($outer) === $this->toolDepth;
+                return self::signature(array_slice($trace, $index)) === $here;
             }
         }
 
@@ -256,57 +260,80 @@ final class StepDeadline
     }
 
     /**
-     * How many steps a stack holds before its first tool frame, read from the
-     * inside out: each run of step frames is one step, and step frames next to
-     * each other are one step calling itself. A step run inside another
-     * step's own work (its transport, or a Fiber resumed there) sits under
-     * one more than the step it ran in; a subagent's step runs inside a tool,
-     * which ends the count.
+     * The catching step's stack, from its innermost step frame outward, in
+     * the form {@see signature()} gives; null when no step is on it.
      *
      * @param  array<int, array<string, mixed>>  $stack
+     * @return list<list<mixed>>|null
      */
-    private static function stepGroups(array $stack): int
+    private static function stepStack(array $stack): ?array
     {
-        $groups = 0;
-        $inStep = false;
-        foreach ($stack as $frame) {
-            if (self::toolFrame($frame)) {
-                break;
+        foreach ($stack as $index => $frame) {
+            if (in_array($frame['class'] ?? null, self::STEP_FRAMES, true)) {
+                return self::signature(array_slice($stack, $index));
             }
-            $step = in_array($frame['class'] ?? null, self::STEP_FRAMES, true);
-            if ($step && ! $inStep) {
-                $groups++;
-            }
-            $inStep = $step;
         }
 
-        return $groups;
+        return null;
+    }
+
+    /**
+     * What identifies each frame of a stack: its class, function, call type,
+     * file and line, without arguments or objects.
+     *
+     * @param  array<int, array<string, mixed>>  $frames
+     * @return list<list<mixed>>
+     */
+    private static function signature(array $frames): array
+    {
+        return array_values(array_map(static fn (array $frame): array => [
+            $frame['class'] ?? null, $frame['function'] ?? null, $frame['type'] ?? null, $frame['file'] ?? null, $frame['line'] ?? null,
+        ], $frames));
+    }
+
+    /** @var WeakMap<Throwable, RunContext>|null */
+    private static ?WeakMap $owners = null;
+
+    /**
+     * Mark a refusal this class built with the run it was built for: only
+     * that run's own close reads its label, so a nested step's refusal that
+     * escapes into another run is recorded there as a plain failure.
+     */
+    private static function stamp(RunNotPermitted|StepDeadlineExceeded $refusal, RunContext $run): RunNotPermitted|StepDeadlineExceeded
+    {
+        self::$owners ??= new WeakMap;
+        self::$owners[$refusal] = $run;
+
+        return $refusal;
+    }
+
+    /**
+     * Whether a failure is a step deadline refusal built for $run: null when
+     * no step deadline built it, true or false when one did.
+     */
+    public static function builtFor(Throwable $failure, ?RunContext $run): ?bool
+    {
+        $owner = self::$owners[$failure] ?? null;
+
+        return $owner === null ? null : $owner === $run;
     }
 
     /**
      * Whether every transport failure along a chain was built by this step.
      * A chain longer than the bound is not read to its end, so it fails
      * closed: not this step's deadline.
+     *
+     * @param  list<list<mixed>>  $here
      */
-    private function chainFromThisStep(?Throwable $cause, int $depth): bool
+    private static function chainUnder(?Throwable $cause, int $depth, array $here): bool
     {
         for (; $cause instanceof Throwable && $depth > 0; $cause = $cause->getPrevious(), $depth--) {
-            if (self::transport($cause) && ! $this->thrownByThisStep($cause)) {
+            if (self::transport($cause) && ! self::thrownUnder($cause, $here)) {
                 return false;
             }
         }
 
         return ! $cause instanceof Throwable;
-    }
-
-    /**
-     * How many tool frames a stack holds.
-     *
-     * @param  array<int, array<string, mixed>>  $trace
-     */
-    private static function toolFrames(array $trace): int
-    {
-        return count(array_filter($trace, self::toolFrame(...)));
     }
 
     /**

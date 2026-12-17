@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ConnectTimeoutException;
+use GuzzleHttp\Promise\FulfilledPromise;
+use GuzzleHttp\Psr7\PumpStream;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Event;
@@ -1230,3 +1233,178 @@ it('fails closed on a cause chain longer than it reads: not the step\'s deadline
 
     expect($caught)->toBeInstanceOf(ConnectionException::class);
 });
+
+// -- G-430 review round 8: identified by run, judged by the stack at catch time --
+
+it('records a nested step\'s own deadline refusal on the parent as a plain failure, never as the parent\'s deadline', function (string $parentLimit, bool $innerRunBound): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    $harness = app(PrismHarness::class);
+    $who = Participant::firstOrCreate(['name' => 'Deadline']);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $calls = 0;
+    Http::fake(['*' => function () use (&$calls, &$now, $harness, $who, $innerRunBound) {
+        $calls++;
+        if ($calls === 1) {
+            // A step run inside the parent's transport, NOT caught: its own
+            // deadline refusal escapes into the parent's run.
+            $inner = $harness->for($who)->session('inner');
+            $innerRunBound
+                ? $inner->send('inner', context: RunContext::root('z-inner-'.uniqid(), new RunBudget(5, maxSeconds: 5)))
+                : $inner->withStepDeadline(5)->send('inner');
+        }
+        $now = 1000.0;
+
+        throw new ConnectionException('cURL error 28: Operation timed out');
+    }]);
+    $parent = $harness->for($who)->session('parent');
+    $parent = $parentLimit === 'deadline' ? $parent->withStepDeadline(60) : $parent;
+    $context = $parentLimit === 'budget' ? RunContext::root('z-parent-'.uniqid(), new RunBudget(5, maxSeconds: 3600)) : null;
+    $caught = null;
+    try {
+        $parent->send('go', context: $context);
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+    $run = $parent->run();
+
+    expect($calls)->toBe(2)
+        ->and($caught)->toBeInstanceOf($innerRunBound ? RunNotPermitted::class : StepDeadlineExceeded::class)
+        ->and($run['status'] ?? null)->toBe('failed')
+        ->and($run['failure'] ?? null)->toBe($innerRunBound ? RunNotPermitted::class : StepDeadlineExceeded::class)
+        ->and($run)->not->toHaveKey('deadline_failure');
+})->with(function (): array {
+    $cases = [];
+    foreach (['no limit' => 'none', 'a step deadline' => 'deadline', 'a run budget' => 'budget'] as $label => $limit) {
+        $cases["parent with $label, inner step-bound"] = [$limit, false];
+        $cases["parent with $label, inner run-bound"] = [$limit, true];
+    }
+
+    return $cases;
+});
+
+/** One SSE event per chunk of a lazily read body; $onChunk(i) runs inside the transport as chunk i is read. */
+function lazySse(array $deltas, Closure $onChunk): FulfilledPromise
+{
+    $events = [
+        ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
+        ['content_block_start', ['type' => 'content_block_start', 'index' => 0, 'content_block' => ['type' => 'text', 'text' => '']]],
+        ...array_map(fn (string $t): array => ['content_block_delta', ['type' => 'content_block_delta', 'index' => 0, 'delta' => ['type' => 'text_delta', 'text' => $t]]], $deltas),
+        ['content_block_stop', ['type' => 'content_block_stop', 'index' => 0]],
+        ['message_delta', ['type' => 'message_delta', 'delta' => ['stop_reason' => 'end_turn'], 'usage' => ['output_tokens' => 2]]],
+        ['message_stop', ['type' => 'message_stop']],
+    ];
+    $chunks = array_map(fn (array $e): string => 'event: '.$e[0]."\ndata: ".json_encode($e[1])."\n\n", $events);
+    $i = 0;
+    $body = new PumpStream(function () use (&$i, $chunks, $onChunk) {
+        if ($i >= count($chunks)) {
+            return false;
+        }
+        $onChunk($i);
+
+        return $chunks[$i++];
+    });
+
+    return new FulfilledPromise(new Response(200, ['Content-Type' => 'text/event-stream'], $body));
+}
+
+it('judges a streamed step started inside another step\'s transport, and read on at top level, by the stack it is caught on', function (): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    $harness = app(PrismHarness::class);
+    $who = Participant::firstOrCreate(['name' => 'Deadline']);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $route = 'q';
+    $stream = null;
+    $session = $harness->for($who)->session('p')->withStepDeadline(5);
+    $armed = false;
+    Http::fake(['*' => function () use (&$route, &$now, &$armed, &$stream, $session) {
+        if ($route === 'q') {
+            // Inside Q's transport: P's stream is started, its first event read.
+            $stream = $session->stream('go');
+            $route = 'p';
+            $stream->current();
+
+            return Http::response(anthropicText(), 200);
+        }
+
+        return lazySse(['a', 'b', 'c'], function (int $i) use (&$armed, &$now): void {
+            if ($armed && $i >= 3) {
+                // P's OWN transport times out, read at top level.
+                $now = 1000.0;
+
+                throw new ConnectionException('cURL error 28: Operation timed out');
+            }
+        });
+    }]);
+    $harness->for($who)->session('q')->send('outer');
+    $armed = true;
+    $caught = null;
+    try {
+        while ($stream->valid()) {
+            $stream->next();
+        }
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($session->run()['deadline_failure'] ?? null)->not->toBeNull();
+});
+
+it('judges a step in a Fiber started inside another step\'s transport, and resumed at top level, by the stack it is caught on', function (bool $siblingRuns): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    $harness = app(PrismHarness::class);
+    $who = Participant::firstOrCreate(['name' => 'Deadline']);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $route = 'q';
+    $session = $harness->for($who)->session('p')->withStepDeadline(5);
+    $caught = null;
+    $fiber = new Fiber(function () use ($session, &$caught): void {
+        try {
+            $session->send('go');
+        } catch (Throwable $thrown) {
+            $caught = $thrown;
+        }
+    });
+    $sibling = fn () => $harness->for($who)->session('s')->send('inner');
+    Http::fake(['*' => function () use (&$route, &$now, $fiber, $sibling, $siblingRuns) {
+        if ($route === 'q') {
+            $route = 'p';
+            $fiber->start();
+
+            return Http::response(anthropicText(), 200);
+        }
+        if ($route === 'p') {
+            Fiber::suspend();
+            if ($siblingRuns) {
+                $route = 's';
+                $sibling();
+            }
+        }
+        $now = 1000.0;
+
+        throw new ConnectionException('cURL error 28: Operation timed out');
+    }]);
+    $harness->for($who)->session('q')->send('outer');
+    $fiber->resume();
+
+    // P's own timeout is P's deadline; a sibling's, run in P's transport, is not.
+    expect($caught)->toBeInstanceOf($siblingRuns ? ConnectionException::class : StepDeadlineExceeded::class);
+})->with([
+    'P\'s own timeout' => [false],
+    'a sibling\'s timeout inside P\'s transport' => [true],
+]);
