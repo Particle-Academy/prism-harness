@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Composer\InstalledVersions;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
@@ -100,12 +101,23 @@ it('classifies only availability failures as fallback triggers', function (): vo
         ->and(AvailabilityFailure::classify(RunNotPermitted::callBudget('budget_exceeded')))->toBeNull()
         ->and(AvailabilityFailure::classify(new RuntimeException('plain')))->toBeNull()
         ->and(AvailabilityFailure::classify(new ConnectionException('cURL error 7: Failed to connect')))->toBe('connection')
-        // A deadline is never a trigger (G-430 composes): not core's stream
-        // deadline, not a transport timeout, not a wrapper carrying either.
-        ->and(AvailabilityFailure::classify(new PrismStreamDeadlineExceededException(30.0, 30.1)))->toBeNull()
+        // A deadline is never a trigger (G-430 composes): not a transport
+        // timeout, not a wrapper carrying one. Core's stream deadline: below.
         ->and(AvailabilityFailure::classify(new ConnectionException('cURL error 28: Operation timed out')))->toBeNull()
         ->and(AvailabilityFailure::classify(new RuntimeException('step', 0, new ConnectionException('cURL error 28: Operation timed out'))))->toBeNull();
 });
+
+it('never treats core\'s stream deadline as a fallback trigger', function (): void {
+    expect(AvailabilityFailure::classify(new PrismStreamDeadlineExceededException(30.0, 30.1)))->toBeNull()
+        ->and(AvailabilityFailure::classify(new RuntimeException('step', 0, new PrismStreamDeadlineExceededException(30.0, 30.1))))->toBeNull();
+})
+    // As in StreamDeadlineTest: skipped only where the class is missing AND the
+    // installed core is a numbered release before 0.156 (the prefer-lowest
+    // legs). A dev or unknown core runs the test, so a missing class fails it.
+    ->skip(fn (): bool => ! class_exists(PrismStreamDeadlineExceededException::class)
+        && preg_match('/\A[0-9]+(\.[0-9]+)*\z/', (string) InstalledVersions::getVersion('particle-academy/prism')) === 1
+        && version_compare((string) InstalledVersions::getVersion('particle-academy/prism'), '0.156.0.0', '<'),
+        'Requires core 0.156, which adds the stream deadline.');
 
 it('never calls a provider the host did not list (hostile run narrowing)', function (): void {
     wire()->reply('claude-a', 529, overloaded())->install();
