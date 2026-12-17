@@ -10,6 +10,8 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\ToolApproved;
+use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -1240,3 +1242,137 @@ it('never spreads a host call\'s string arguments into its result\'s arguments, 
         ->and($this->ran)->toBe([])
         ->and(SentRequests::since())->toBe([]);
 })->with(['"Paris"', 'Paris', '[1,2]', '{"city":', '7'])->with(['approved', 'denied', 'superseded']);
+
+// ---------------------------------------------------------------------------
+// G-472 independent review (BLOCK-1, WARNING-1), each red first.
+// ---------------------------------------------------------------------------
+
+/** @return list<array{approved: bool}> every decision row a host-side write stored for `$approval` (the runtime's own rows excluded) */
+function r18DecisionRows(string $approval): array
+{
+    $out = [];
+    foreach (DB::table('harness_thread_messages')->orderBy('position')->get() as $row) {
+        if ((bool) $row->harness_written) {
+            continue;
+        }
+        foreach ((json_decode((string) $row->payload, true)['tool_approval_responses'] ?? []) as $decision) {
+            if (($decision['approval_id'] ?? null) === $approval) {
+                $out[] = ['approved' => (bool) ($decision['approved'] ?? false)];
+            }
+        }
+    }
+
+    return $out;
+}
+
+it('writes no decision for a resumer whose lease lapsed after its pending check, while another worker decided and ran (G-472, review WARNING-1)', function (bool $firstApproves, bool $secondApproves, string $path): void {
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    $second = null;
+    $fired = false;
+    // Between the first resumer's pending check and its decision row (the
+    // decision event it emits there): its lock and lease lapse, and another
+    // worker takes the session and decides the same approval to the end.
+    $listener = function ($event) use (&$fired, &$second, $approval, $secondApproves): void {
+        if ($fired || $event->decidedBy !== 'person') {
+            return;
+        }
+        $fired = true;
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        $second = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, $secondApproves)]));
+    };
+    Event::listen(ToolApproved::class, $listener);
+    Event::listen(ToolDenied::class, $listener);
+    G360::text('Second worker done.');
+    G360::text('First worker done.');
+
+    $first = r18Try(fn () => $path === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse($approval, $firstApproves)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, $firstApproves)]), false));
+    Event::forget(ToolApproved::class);
+    Event::forget(ToolDenied::class);
+
+    expect($fired)->toBeTrue()
+        ->and($second)->toBe('recorded')
+        ->and($first)->toBe('lock_lost')
+        // ONE decision for the approval: the lapsed resumer wrote none.
+        ->and(r18DecisionRows($approval))->toBe([['approved' => $secondApproves]])
+        ->and($this->ran)->toBe($secondApproves ? ['Paris'] : []);
+})->with(['approve, then approve' => [true, true], 'approve, then deny' => [true, false], 'deny, then approve' => [false, true]])->with(['decide', 'streamDecision']);
+
+/**
+ * Every stored payload as raw text, and every call the rows hold.
+ *
+ * @return array{0: string, 1: list<array<string, mixed>>}
+ */
+function r18StoredCalls(): array
+{
+    $raw = DB::table('harness_thread_messages')->pluck('payload')->implode("\n");
+    $calls = [];
+    foreach (DB::table('harness_thread_messages')->orderBy('position')->get() as $row) {
+        foreach ((json_decode((string) $row->payload, true)['tool_calls'] ?? []) as $call) {
+            $calls[] = $call;
+        }
+    }
+
+    return [$raw, $calls];
+}
+
+it('stores a model call\'s unusable arguments as "]" with arguments_malformed, and its raw text nowhere, not in its provider items (G-472, review BLOCK-1)', function (string $arguments, string $path): void {
+    G360::raw([['id' => 'fc_m', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => 'call_m', 'name' => 'echo']]);
+    G360::text('Done.');
+    $sent = r18Try(fn () => $path === 'send' ? r18Session()->send('Go.') : iterator_to_array(r18Session()->streamSteps('Go.'), false));
+    [$raw, $calls] = r18StoredCalls();
+
+    expect($sent)->toBe('recorded')
+        ->and($this->ran)->toBe([])
+        ->and($raw)->not->toContain('SECRETRAW')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue();
+    foreach (DB::table('harness_thread_messages')->get() as $row) {
+        foreach ((json_decode((string) $row->payload, true)['tool_results'] ?? []) as $result) {
+            expect($result['args'])->toBe([]);
+        }
+    }
+    // Nothing of the raw text is sent back either.
+    foreach (Http::recorded() as [$request]) {
+        expect((string) $request->body())->not->toContain('SECRETRAW');
+    }
+})->with([
+    'not json' => ['SECRETRAW not json {'],
+    'json string' => ['"SECRETRAW"'],
+    'json list' => ['["SECRETRAW"]'],
+    'truncated' => ['{"text":"SECRETRAW'],
+])->with(['send', 'streamSteps']);
+
+it('stores a host call\'s unusable arguments as "]" with arguments_malformed, and its raw text nowhere, not in its provider items (G-472, review BLOCK-1)', function (string $arguments): void {
+    r18Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [new ToolCall('fc_h', 'echo', $arguments, 'call_h')],
+        ['output_items' => [['id' => 'fc_h', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $arguments, 'call_id' => 'call_h', 'name' => 'echo']]])]);
+    [$raw, $calls] = r18StoredCalls();
+
+    expect($raw)->not->toContain('SECRETRAW')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue();
+})->with([
+    'not json' => ['SECRETRAW not json {'],
+    'json string' => ['"SECRETRAW"'],
+    'json list' => ['["SECRETRAW"]'],
+    'truncated' => ['{"text":"SECRETRAW'],
+]);
+
+it('stores an empty arguments string as no arguments, and runs the call (G-472, review BLOCK-1)', function (): void {
+    G360::raw([['id' => 'fc_e', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '', 'call_id' => 'call_e', 'name' => 'echo']]);
+    G360::text('Done.');
+    $sent = r18Try(fn () => r18Session()->send('Echo?'));
+    [$raw, $calls] = r18StoredCalls();
+
+    // The call is usable (no arguments), so it is never stored as malformed;
+    // echo then refuses its missing parameter as a tool error, not a malformed call.
+    expect($sent)->toBe('recorded')
+        ->and($calls)->toHaveCount(1)
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeNull()
+        ->and($calls[0]['arguments'])->not->toBe(']');
+});
