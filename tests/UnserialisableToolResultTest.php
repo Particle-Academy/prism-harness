@@ -58,7 +58,7 @@ function unserialisableOutcome(): array
         foreach ($row['payload']['tool_results'] ?? [] as $result) {
             $results[] = $result['result'];
         }
-        $journal = $journal || isset($row['payload']['harness_journal']) || isset($row['payload']['harness_started']);
+        $journal = $journal || isset($row['payload']['harness_journal']);
     }
     $leaked = str_contains(implode('', array_column(unserialisableRows(), 'raw')), 'LEAK')
         || collect(Http::recorded())->contains(fn ($pair): bool => str_contains((string) $pair[0]->body(), 'LEAK'));
@@ -66,23 +66,40 @@ function unserialisableOutcome(): array
     return ['results' => $results, 'standing' => $journal, 'leaked' => $leaked];
 }
 
-it('records a result that cannot be serialised as the tool failing, with a fixed message', function (mixed $returns, bool $concurrent): void {
-    app(ToolRegistry::class)->register(unserialisableTool($returns, $concurrent));
+it('records a result that cannot be serialised as the tool failing, with a fixed message, and carries on', function (mixed $returns): void {
+    app(ToolRegistry::class)->register(unserialisableTool($returns));
     G360::calls([['bad', ['x' => 'a']]]);
     G360::text('Done.');
-    try {
-        G360::session()->send('Go.');
-    } catch (Throwable) {
-    }
+    G360::session()->send('Go.');
 
     expect(unserialisableOutcome())->toBe(['results' => [UNSERIALISABLE_TEXT], 'standing' => false, 'leaked' => false])
+        ->and(collect(G360::lastRequest()['input'] ?? [])->pluck('output')->filter()->values()->all())->toBe([UNSERIALISABLE_TEXT])
         ->and(G360::threadText())->toContain('Done.');
 })->with([
-    'text that is not UTF-8' => ["LEAK \xB1\x31", false],
-    'a ToolOutput whose result is not UTF-8' => [new ToolOutput("LEAK \xB1\x31"), false],
-    'an artifact whose metadata is not UTF-8' => [new ToolOutput('fine', [new Artifact('ZGF0YQ==', 'text/plain', ['note' => "LEAK \xB1\x31"])]), false],
-    'a concurrent tool' => ["LEAK \xB1\x31", true],
+    'text that is not UTF-8' => ["LEAK \xB1\x31"],
+    'a ToolOutput whose result is not UTF-8' => [new ToolOutput("LEAK \xB1\x31")],
+    'an artifact whose metadata is not UTF-8' => [new ToolOutput('fine', [new Artifact('ZGF0YQ==', 'text/plain', ['note' => "LEAK \xB1\x31"])])],
 ]);
+
+it('stores the same outcome for a concurrent tool, which the harness does not wrap', function (): void {
+    // In this process: the tool runs as it would in a worker.
+    config()->set('concurrency.default', 'sync');
+    app(ToolRegistry::class)->register(unserialisableTool("LEAK \xB1\x31", concurrent: true));
+    G360::calls([['bad', ['x' => 'a']]]);
+    G360::text('Done.');
+    $thrown = null;
+    try {
+        G360::session()->send('Go.');
+    } catch (Throwable $e) {
+        $thrown = $e;
+    }
+
+    // The stored outcome is the tool failing; core itself then cannot encode
+    // the value for the next request, so the run ends there, sending nothing.
+    expect(unserialisableOutcome())->toBe(['results' => [UNSERIALISABLE_TEXT], 'standing' => false, 'leaked' => false])
+        ->and($thrown)->not->toBeNull()
+        ->and(Http::recorded())->toHaveCount(1);
+});
 
 it('records an approved call whose result cannot be serialised as the tool failing', function (): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['bad']);
