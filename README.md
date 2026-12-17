@@ -1259,8 +1259,12 @@ earlier step's approval or provider item ids): it is not a step, is not sent, an
 nothing, so a host step never sends a call id a second time. To ask the model's question again,
 record the new call under a new id.
 Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
-paused step has no offer the runtime stored, every tool its approval requests name needs a
-person for the whole resumed run, whatever the mode or the host policy says.
+paused step has calls still open and no offer the runtime stored with it (a step a host recorded,
+or one parked before the trust column existed), no run resumes it: the resume is refused with
+`RunNotPermitted`, code `offer_probe_required`, before it writes anything, and none of the step's
+calls runs, whatever was decided. A new message replaces the step, as it replaces any paused
+step, and the session goes on. The same refusal applies when the offer a runtime step was parked
+with no longer matches the record its parking run kept.
 Of two results recorded for one call, the model is sent the first, the one every reader counts.
 Every harness mark, and the tool offer a parked step carries, is read only on a row the runtime
 itself wrote, recorded in the `harness_written` column (no public write sets it, and a run id is

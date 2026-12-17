@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -1120,6 +1121,7 @@ function ppRunCase(array $c): void
     $first = null;
     foreach ($batches as $batch) {
         $refused = false;
+        $sent = SentRequests::count();
         try {
             if ($c['recorder'] === 'streamDecision' && $first === null && ! $batch['refused'] && ($insert['when'] ?? null) !== 'after_decision'
                 && ($c['copy']['when'] ?? null) !== 'after_decision') {
@@ -1137,6 +1139,11 @@ function ppRunCase(array $c): void
             }
         } catch (ApprovalNotPending) {
             $refused = true;
+        } catch (RunNotPermitted $notStarted) {
+            // The streamed decision was recorded, and its resume refused to start.
+            ppRefusedResume($c, $notStarted, $sent, $approvalIds, $laterIds);
+
+            return;
         }
         ppCheck($refused === $batch['refused'], 'G-397: a decision is refused exactly when its step was superseded first, or its call already had an outcome (round 16)', ['refused' => $refused, 'expected' => $batch['refused']]);
     }
@@ -1172,7 +1179,17 @@ function ppRunCase(array $c): void
             }
         };
     }
-    $first ??= ppTurn($c, $c['resume'], '');
+    if ($first === null) {
+        $sent = SentRequests::count();
+        try {
+            $first = ppTurn($c, $c['resume'], '');
+        } catch (RunNotPermitted $notStarted) {
+            PpRan::$during = null;
+            ppRefusedResume($c, $notStarted, $sent, $approvalIds, $laterIds);
+
+            return;
+        }
+    }
     PpRan::$during = null;
     ppCheck(PpRan::$concurrent === null || PpRan::$concurrent === 'recorded',
         'round 15: a superseding host write while an approved call runs is recorded, never refused', PpRan::$concurrent);
@@ -1243,7 +1260,14 @@ function ppRunCase(array $c): void
                 }
             }
         }
-        $next = ppTurn($c, $again['path'], '');
+        $sent = SentRequests::count();
+        try {
+            $next = ppTurn($c, $again['path'], '');
+        } catch (RunNotPermitted $notStarted) {
+            ppNotStarted($c, $notStarted, $sent);
+
+            continue;
+        }
         if ($next['steps'] !== null) {
             ppCheck(array_filter($next['steps'], fn (RunStep $step): bool => $step->type === RunStep::TOOL_RESULT) === [],
                 '3: a repeat resume answers no call again');
@@ -1281,6 +1305,63 @@ function ppRunCase(array $c): void
     // tool, arguments) may appear again in a request only after an answer to
     // its earlier occurrence was sent; a copy of an IN-FLIGHT call is never
     // sent. Read from the output only (never mirroring the copy rule).
+    ppCheck(SentRequests::inFlightRepeatsSince(PpRan::$sentFrom) === [], '9: no copy of an in-flight call is sent (G-418)',
+        ['repeats' => SentRequests::inFlightRepeatsSince(PpRan::$sentFrom)]);
+}
+
+/**
+ * A resume the harness refused to start (0.10.0), checked from the output
+ * only, never from the case's shape: the refusal is offer_probe_required, the
+ * step it would act on (the newest stored step with calls) asks for approval
+ * and is NOT a row the runtime wrote, and the refused resume sent nothing.
+ */
+function ppNotStarted(array $c, RunNotPermitted $refused, int $sent): void
+{
+    ppCheck($refused->code() === 'offer_probe_required', '0.10.0: a resume is refused only as offer_probe_required', $refused->code());
+    $step = ppSession($c)->thread()->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')->get()
+        ->first(fn ($row): bool => ($row->payload['tool_calls'] ?? []) !== []);
+    ppCheck($step !== null && ($step->payload['tool_approval_requests'] ?? []) !== [] && ! (bool) $step->harness_written,
+        '0.10.0: only a resume of a step the runtime did not write is refused', $step?->payload);
+    ppCheck(SentRequests::count() === $sent, '0.10.0: a refused resume sends nothing', ['before' => $sent, 'after' => SentRequests::count()]);
+}
+
+/**
+ * The rest of an example whose resume was refused to start (0.10.0): no gated
+ * call ever runs, every further resume is refused the same way (or runs
+ * nothing), and every request that was sent still answers every call.
+ *
+ * @param  list<string>  $approvalIds
+ * @param  list<string>  $laterIds
+ */
+function ppRefusedResume(array $c, RunNotPermitted $refused, int $sent, array $approvalIds, array $laterIds): void
+{
+    ppNotStarted($c, $refused, $sent);
+    ppCheck(PpRan::$echo === [], '0.10.0: no gated call runs when its resume is refused', PpRan::$echo);
+    foreach ($c['again'] as $again) {
+        if ($again['approveAll']) {
+            foreach ([...$approvalIds, ...$laterIds] as $id) {
+                try {
+                    ppRecord($c, [new ToolApprovalResponse($id, true)]);
+                } catch (Throwable) {
+                    // Refused: nothing pending any more.
+                }
+            }
+        }
+        $sent = SentRequests::count();
+        try {
+            ppTurn($c, $again['path'], '');
+        } catch (RunNotPermitted $again) {
+            ppNotStarted($c, $again, $sent);
+        }
+    }
+    ppCheck(PpRan::$echo === [], '0.10.0: no gated call runs across any resume sequence after a refused resume', PpRan::$echo);
+    try {
+        ppTurn($c, 'send', 'One more.');
+    } catch (Throwable) {
+        // A refusal sends nothing; the requests already sent are checked.
+    }
+    ppCheck(SentRequests::since(PpRan::$sentFrom, ids: false) === [], '8: every sent request answers every call in its own step',
+        ['problems' => SentRequests::since(PpRan::$sentFrom, ids: false)]);
     ppCheck(SentRequests::inFlightRepeatsSince(PpRan::$sentFrom) === [], '9: no copy of an in-flight call is sent (G-418)',
         ['repeats' => SentRequests::inFlightRepeatsSince(PpRan::$sentFrom)]);
 }

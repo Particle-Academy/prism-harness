@@ -40,8 +40,8 @@ use Prism\Harness\Support\ReleasedTrustRows;
  *
  * Not `harness_tool_names` on a step (v0.26.11): before this column a host
  * step and the runtime's cannot be told apart, and trusting it would let a
- * row a host wrote widen what a resumed run is offered; such a step resumes
- * with the legacy scope. Not `harness_answers_step` on a row without
+ * row a host wrote widen what a resumed run is offered; such a step is never
+ * resumed (offer_probe_required), and a new message replaces it. Not `harness_answers_step` on a row without
  * `harness_started`. Every other row written before, and every row written
  * from now on that the runtime did not write, is a host row.
  */

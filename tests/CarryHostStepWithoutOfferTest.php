@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -129,6 +130,15 @@ function carryhostOfferOrphans(array $requests): array
     return $orphans;
 }
 
+/**
+ * A resume of the host's step: a host step has no offer the harness recorded,
+ * so the resume is refused to start (offer_probe_required) and runs nothing.
+ */
+function carryhostRefusedResume(Closure $resume): void
+{
+    expect($resume)->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+}
+
 /** The host's step, recorded with no tool offer. */
 function carryhostOfferRecord(string $shape): string
 {
@@ -151,7 +161,7 @@ function carryhostOfferRecord(string $shape): string
     return 'apr_host';
 }
 
-it('answers every call of a host step recorded without its tool offer', function (string $provider, string $shape, string $resume): void {
+it('never resumes a host step recorded without its tool offer, and a new message replaces it', function (string $provider, string $shape, string $resume): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
 
@@ -164,22 +174,19 @@ it('answers every call of a host step recorded without its tool offer', function
         // design. What is sent afterwards is still the property under test.
         expect(fn () => carryhostOfferSession()->approve($hostApproval))->toThrow(ApprovalNotPending::class);
     } elseif ($resume === 'approve') {
-        carryhostOfferSession()->approve($hostApproval);
-    } else {
+        carryhostRefusedResume(fn () => carryhostOfferSession()->approve($hostApproval));
+    } elseif ($shape === 'a copy of the resolved step') {
+        // Its requests are an earlier step's: nothing of it is open.
         carryhostOfferSession()->send('');
+    } else {
+        carryhostRefusedResume(fn () => carryhostOfferSession()->send(''));
     }
     carryhostOfferSession()->send('Next question.');
 
-    // Paris ran on its own approval. The host's call runs only when its own
-    // request is approved and its tool is offered; a copy never runs again.
-    // Adapted (round 18, A2): a host request for a tool the mode does not
-    // gate is answered as any request, by a person: approved, it runs once.
-    $expected = match (true) {
-        $resume !== 'approve' => ['Paris'],
-        $shape === 'a new step with its own request' => ['Paris', 'Rome'],
-        $shape === 'a step requesting a tool that takes no approval' => ['Paris', 'clock:Rome'],
-        default => ['Paris'],
-    };
+    // Paris ran on its own approval. A host step has no offer the harness
+    // recorded: its resume is refused, whatever was decided, so the host's
+    // call never runs, and the next message replaces it.
+    $expected = ['Paris'];
 
     expect(carryhostOfferOrphans($this->requests))->toBe([])
         ->and($this->rejected)->toBe(0)
@@ -193,7 +200,7 @@ it('answers every call of a host step recorded without its tool offer', function
 // G-472 (E2): a host request naming a tool the mode LISTS but no source
 // registers is not offered: its call's one outcome is the stored "not
 // offered" result, whatever is decided, and nothing can make it runnable.
-it('answers a host request naming a listed tool that is not registered as not offered, and never runs it (G-472, E2)', function (string $provider, string $resume): void {
+it('never runs a host request naming a listed tool that is not registered (G-472, E2)', function (string $provider, string $resume): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
 
@@ -201,9 +208,9 @@ it('answers a host request naming a listed tool that is not registered as not of
     carryhostOfferSession()->approve($id);
     $hostApproval = carryhostOfferRecord('a step naming a listed tool that is not registered');
     if ($resume === 'approve') {
-        carryhostOfferSession()->approve($hostApproval);
+        carryhostRefusedResume(fn () => carryhostOfferSession()->approve($hostApproval));
     } else {
-        carryhostOfferSession()->send('');
+        carryhostRefusedResume(fn () => carryhostOfferSession()->send(''));
     }
     // A tool registered under that name later still never runs this call.
     app(ToolRegistry::class)->register((new Tool)->as('phantom')->for('Phantom.')->withStringParameter('city', 'City')
@@ -220,7 +227,8 @@ it('answers a host request naming a listed tool that is not registered as not of
             $outcomes[$result['tool_call_id']][] = $result['result'];
         }
     }
-    expect($outcomes['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+    // The refused resume wrote nothing; the next message replaces the call.
+    expect($outcomes['h1'] ?? [])->toBe([Thread::SUPERSEDED_RESULT])
         ->and(carryhostOfferSession()->thread()->pendingApprovalIds())->toBe([])
         ->and(carryhostOfferOrphans($this->requests))->toBe([])
         ->and($this->rejected)->toBe(0)
@@ -292,9 +300,15 @@ it('never runs an approved call whose tool was not supplied when it parked, once
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
     carryhostUnsuppliedPark(fn (AssistantMessage $step) => carryhostOfferSession()->thread()->record([$step]), $this->ran);
     $sent = count($this->requests);
-    carryhostOfferSession()->send($then === 'resume' ? '' : 'Something else.');
+    if ($then === 'resume') {
+        // Refused before it writes anything: the call stays open, and the
+        // session is not blocked by it.
+        carryhostRefusedResume(fn () => carryhostOfferSession()->send(''));
+        expect(carryhostStoredOutcomes()['h1'] ?? [])->toBe([]);
+    }
+    carryhostOfferSession()->send('Something else.');
 
-    $text = $then === 'resume' ? Thread::NOT_OFFERED_RESULT : 'Tool call was not run because a later step replaced it';
+    $text = Thread::SUPERSEDED_RESULT;
     expect($this->ran)->toBe(['Paris'])
         ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$text])
         ->and(carryhostSentOutputs(array_slice($this->requests, $sent), 'h1'))->toBe([$text])
@@ -316,14 +330,15 @@ it('never lets what a host passes make an unsupplied-at-park call runnable (G-49
         // The host reaches the thread without its session: nothing can tell it was supplied.
         'a thread reached without its session' => fn (AssistantMessage $step) => Thread::forParticipant(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat')->record([$step]),
     }, $this->ran);
-    carryhostOfferSession()->send('');
+    carryhostRefusedResume(fn () => carryhostOfferSession()->send(''));
+    carryhostOfferSession()->send('Something else.');
 
     expect($this->ran)->toBe(['Paris'])
-        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([Thread::SUPERSEDED_RESULT])
         ->and(SentRequests::since())->toBe([]);
 })->with(['a claimed offer', 'a claimed flag', 'a thread reached without its session']);
 
-it('keeps E2 for a legacy parked step stored without the flag: run when the tool is supplied at the resume, not offered when it is not (G-493, c)', function (bool $registered): void {
+it('never resumes a legacy host step stored without the flag, whether or not its tool is supplied at the resume (G-493, c)', function (bool $registered): void {
     config()->set('prism-harness.agent.provider', 'openai');
     config()->set('prism-harness.agent.model', 'gpt-4o');
     $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
@@ -344,9 +359,10 @@ it('keeps E2 for a legacy parked step stored without the flag: run when the tool
                 return 'boo';
             }));
     }
-    carryhostOfferSession()->send('');
+    carryhostRefusedResume(fn () => carryhostOfferSession()->send(''));
+    carryhostOfferSession()->send('Something else.');
 
-    expect($this->ran)->toBe($registered ? ['Paris', 'phantom:Rome'] : ['Paris'])
-        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$registered ? 'boo' : Thread::NOT_OFFERED_RESULT])
+    expect($this->ran)->toBe(['Paris'])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([Thread::SUPERSEDED_RESULT])
         ->and(SentRequests::since())->toBe([]);
 })->with(['supplied at the resume' => true, 'not supplied at the resume' => false]);

@@ -968,14 +968,14 @@ it('writes the park mark on every park path', function (string $path): void {
     $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top')->usingMode('top');
 
     if ($path === 'host-step park') {
-        // A host step with a pending approval: the runtime's resume parks again.
+        // A host step with a pending approval: it has no offer the harness
+        // recorded, so no run resumes it, and none parks from it.
         $session->thread()->record([
             new UserMessage('hi'),
             new AssistantMessage('', [new ToolCall('call_h', 'alpha', [])], [], [new ToolApprovalRequest('apr_h', 'call_h')]),
         ], null, $names);
-        $session->decide([new ToolApprovalResponse('apr_h', true)]);
-        expect($session->thread()->pendingApprovalIds())->toHaveCount(1);
-        g500AssertMarked($session);
+        expect(fn () => $session->decide([new ToolApprovalResponse('apr_h', true)]))->toThrow(RunNotPermitted::class, 'offer_probe_required')
+            ->and($GLOBALS['g500park'])->toBe(0);
 
         return;
     }

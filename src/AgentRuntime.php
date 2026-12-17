@@ -2415,23 +2415,42 @@ final readonly class AgentRuntime
         // the runtime stored with its own step, and, where the step carries
         // the parking run's mark, the same record that run parked with. The
         // resuming runtime's own offer never stands in for it.
-        if ((! $scope['trusted'] && ($scope['harness'] ?? false)) || $session->parkOfferChanged($session->thread()->pausedPark())) {
-            throw RunNotPermitted::offerProbeRequired();
-        }
-        if ($scope['trusted']) {
-            // A tool the resumed step asked a person about is gated for the
-            // run that resolves it, whatever the mode now says: a step the
-            // runtime parked on for a tool it gated then (a person-gated one,
-            // say) is resolved by its approvals, never run ungated (A2).
-            return array_map(fn (Tool $tool): Tool => in_array($tool->name(), $scope['requested'], true) && ! $tool->hasApprovalConfigured()
-                ? $this->gated($session, $tool, $runId) : $tool, $offered);
+        if (! $scope['trusted']) {
+            // A step with no offer the harness recorded, settled: a run that
+            // would act on it was refused when it began reading
+            // ({@see self::assertVerifiableOffer()}). Nothing stands in for
+            // the record, so nothing is offered while it is the paused step.
+            return $offered;
         }
 
-        // A HOST step, with no offer the runtime recorded (round 18, A2): the
-        // tools it asked a person about are offered so its resolution can
-        // answer each request, and each needs a person for the WHOLE resumed
-        // run, whatever the mode or the host policy says.
-        return array_map(fn (Tool $tool): Tool => $this->gated($session, $tool, $runId, person: true), $offered);
+        // A tool the resumed step asked a person about is gated for the
+        // run that resolves it, whatever the mode now says: a step the
+        // runtime parked on for a tool it gated then (a person-gated one,
+        // say) is resolved by its approvals, never run ungated (A2).
+        return array_map(fn (Tool $tool): Tool => in_array($tool->name(), $scope['requested'], true) && ! $tool->hasApprovalConfigured()
+            ? $this->gated($session, $tool, $runId) : $tool, $offered);
+    }
+
+    /**
+     * Refuse, before the run writes anything, a run that would act on a
+     * paused step whose offer record the harness cannot verify: a step with
+     * calls still open (a new message already replaced them before this
+     * point) whose offer was never recorded by the runtime (a host step, or
+     * one stored without it), or whose record no longer matches the digest
+     * the parking run kept. The resuming runtime's own offer never stands in
+     * for it. A settled step (every call has its outcome) is not refused, so
+     * a session never stays blocked on it.
+     */
+    private function assertVerifiableOffer(Session $session): void
+    {
+        $thread = $session->thread();
+        $scope = $thread->approvalToolScope();
+        if ($scope === null || ! $thread->supersedes()) {
+            return;
+        }
+        if (! $scope['trusted'] || $session->parkOfferChanged($thread->pausedPark())) {
+            throw RunNotPermitted::offerProbeRequired();
+        }
     }
 
     /**
@@ -2442,6 +2461,7 @@ final readonly class AgentRuntime
     private function beginReading(Session $session, string $runId, RunContext $run): void
     {
         $thread = $session->thread();
+        $this->assertVerifiableOffer($session);
         $this->answering[$runId] = $thread->pausedStepPosition();
         $this->answerUnservedCalls($session, $runId);
         $readAt = $thread->lastPosition();

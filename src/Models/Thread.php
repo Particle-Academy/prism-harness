@@ -1244,7 +1244,7 @@ class Thread extends Model implements ThreadContract
      *
      * @internal
      *
-     * @return array{names: list<string>, trusted: bool, harness?: bool, requested: list<string>}|null
+     * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
      */
     public function approvalToolScope(): ?array
     {
@@ -1276,18 +1276,14 @@ class Thread extends Model implements ThreadContract
 
         // No offer the runtime stored: an older worker did not persist it,
         // or a HOST wrote the step (round 17: the offer is run state, read
-        // only on the runtime's own step, so a host cannot widen it). On a
-        // step the runtime wrote, nothing stands in for it: a resume of it is
-        // refused with offer_probe_required (AgentRuntime). On a host step,
-        // only the calls it asked a person about are knowable: every one of
-        // them, approved or not, so the resolution can answer each as it
-        // answers a step the runtime wrote; each needs a person for the
-        // whole resumed run (round 18, A2).
+        // only on the runtime's own step, so a host cannot widen it). Nothing
+        // stands in for it: neither the requested tools nor what the
+        // resuming runtime would offer now. A resume of it is refused with
+        // offer_probe_required (AgentRuntime).
         // Constant diagnostic: no arguments, tool names or participant ids.
         Log::warning('Pending approval has no valid stored tool scope.');
-        $harness = $paused['harness'];
 
-        return ['names' => $harness ? [] : $requested, 'trusted' => false, 'harness' => $harness, 'requested' => $requested];
+        return ['names' => [], 'trusted' => false, 'requested' => $requested];
     }
 
     /**
