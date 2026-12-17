@@ -908,6 +908,9 @@ class Thread extends Model implements ThreadContract
             }
             $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
                 self::startedPayload($callId, $toolName, $approval, $position), true);
+            // Again just before the write commits (G-472): a started row
+            // that lands is the call's licence to run.
+            self::assertLease($lease);
             $this->afterRecording();
 
             return true;

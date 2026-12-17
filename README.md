@@ -1235,8 +1235,8 @@ registered tool or provider supplies to the session), and that stored answer is 
 outcome. A host step that re-carries a call the thread already holds, with the same id, tool and
 arguments, is read as a copy, whether or not that call has a result (as is one that re-carries an
 earlier step's approval or provider item ids): it is not a step, is not sent, and replaces
-nothing, so a call id is never sent twice. To ask the model's question again, record the new
-call under a new id.
+nothing, so a host step never sends a call id a second time. To ask the model's question again,
+record the new call under a new id.
 Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
 paused step has no offer the runtime stored, every tool its approval requests name needs a
 person for the whole resumed run, whatever the mode or the host policy says.
@@ -1986,9 +1986,13 @@ Restart every worker after running the migrations as well: a worker that started
 `harness_written` column existed keeps checking for it, and starts runs only once it is there.
 A run's lease is also recorded in the `harness_run_leases` table, on the thread tables'
 database, and each row the runtime writes checks it in the same transaction as the write: a run
-whose lease lapsed, or that another worker took, writes nothing. A fenced lock is refused until
-that table exists, so run the package migrations before deploying. Checking the lease never
-writes the session's state, so a model, mode or capability set meanwhile is kept.
+whose lease lapsed, or that another worker took, writes nothing. No run starts until that table
+exists (`RunNotPermitted`, code `schema_not_migrated`), so run the package migrations before
+deploying. Take a session's lock through the session, never through the store's own fenced
+lock: only the session records the run lease. Checking the lease never writes the session's
+state, and the runtime writes its own keys into the state as stored at the write (in the
+store's write step, for the bundled database and Redis stores), so a model, mode or capability
+set meanwhile is kept.
 An old worker still uses unfenced state writes and can overwrite a new worker;
 mixing the two implementations in a rolling upgrade is unsafe. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers

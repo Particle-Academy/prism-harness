@@ -2451,11 +2451,16 @@ final readonly class AgentRuntime
      */
     private function suppliedHere(Session $session, AgentMode $mode, string $name): bool
     {
-        return $session->resolveReadOnly($mode->name, function (Session $view) use ($name): bool {
+        $offered = function (Session $view) use ($name): bool {
             $entry = $this->tools->resolveOne($name, $view);
 
             return $entry !== null && $this->authorizer->allowed($view, [$name => $entry['tool']]) !== [];
-        });
+        };
+
+        // The session each kind of offer resolves against: a named agent's
+        // read-only view ({@see self::ownedOffer()}), else the session itself
+        // ({@see self::authorizedTools()}).
+        return $session->agent() !== null ? $session->resolveReadOnly($mode->name, $offered) : $offered($session);
     }
 
     /**
