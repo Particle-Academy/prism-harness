@@ -285,7 +285,12 @@ it('ends a run cancelled while it waited even when a settled listener throws', f
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
     $runId = $session->run()['id'];
-    Event::listen('Prism\Harness\Events\PendingToolSettled', function (): void {
+    $seen = new ArrayObject;
+    Event::listen(['Prism\Harness\Events\RunCancelRequested', 'Prism\Harness\Events\RunCancelled'], function (object $event) use ($seen): void {
+        $seen[] = class_basename($event);
+    });
+    Event::listen('Prism\Harness\Events\PendingToolSettled', function () use ($seen): void {
+        $seen[] = 'PendingToolSettled';
         throw new RuntimeException('listener failed');
     });
 
@@ -294,7 +299,9 @@ it('ends a run cancelled while it waited even when a settled listener throws', f
     } catch (RuntimeException) {
     }
 
-    expect($session->run()['status'])->toBe('cancelled');
+    // The cancel is announced in full, request first, whatever the listener did.
+    expect($session->run()['status'])->toBe('cancelled')
+        ->and($seen->getArrayCopy())->toBe(['RunCancelRequested', 'PendingToolSettled', 'RunCancelled']);
 });
 
 // Third delta review of the G-489 fix.
