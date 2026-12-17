@@ -126,9 +126,10 @@ it('runs the held tool once when the parking run read its skill, approved in a f
     // The step it parked on records the skill it read, bound into its offer digest.
     $step = heldToolSession()->thread()->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')->get()
         ->first(fn ($row): bool => ($row->payload['tool_approval_requests'] ?? []) !== []);
-    expect($step->payload[Thread::SKILLS_READ] ?? null)->toBe(['travel'])
+    $travel = ['skill' => 'travel', 'declaration' => hash('sha256', '["booking"]')];
+    expect($step->payload[Thread::SKILLS_READ] ?? null)->toBe([$travel])
         ->and(Thread::offerDigest($step->payload))->toBe(hash('sha256', (string) json_encode([$step->payload[Thread::UNSUPPLIED_AT_PARK],
-            $step->payload['harness_tool_names'], ['travel']], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)));
+            $step->payload['harness_tool_names'], [['declaration' => $travel['declaration'], 'skill' => 'travel']]], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)));
     heldToolFreshProcess();
 
     heldToolSession()->approve($parked->pendingApprovals()[0]->approvalId);
@@ -144,8 +145,18 @@ it('keeps the offer digest of a step with no skills read as the two-element reco
         ->and(Thread::offerDigest([]))->toBe(hash('sha256', '[null,null]'))
         ->and(Thread::offerDigest(['harness_unsupplied' => [], 'harness_tool_names' => ['alpha']]))
         ->toBe(hash('sha256', '[[],["alpha"]]'))
-        ->and(Thread::offerDigest(['harness_unsupplied' => [], 'harness_tool_names' => ['alpha'], 'harness_skills_read' => ['travel']]))
-        ->toBe(hash('sha256', '[[],["alpha"],["travel"]]'));
+        ->and(Thread::offerDigest(['harness_unsupplied' => [], 'harness_tool_names' => ['alpha'],
+            'harness_skills_read' => [['skill' => 'travel', 'declaration' => hash('sha256', '["booking"]')]]]))
+        ->toBe(hash('sha256', '[[],["alpha"],[{"declaration":"'.hash('sha256', '["booking"]').'","skill":"travel"}]]'));
+});
+
+it('digests a skill\'s declaration as its sorted, de-duplicated tool names', function (): void {
+    expect(Thread::declarationDigest(['booking']))->toBe(hash('sha256', '["booking"]'))
+        ->and(Thread::declarationDigest(['booking']))->toBe('ff0601ab34e6419ef2e689a3c2135199e908447a7ec8ff7950147a1dadca1fcf')
+        ->and(Thread::declarationDigest(['search', 'booking', 'search']))->toBe(hash('sha256', '["booking","search"]'))
+        ->and(Thread::declarationDigest(['search', 'booking', 'search']))->toBe('69562b4a03fd8d1918f9edb5001989814ec612de2789f25a69162ff4c31f53d3')
+        ->and(Thread::declarationDigest([]))->toBe('4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945')
+        ->and(Thread::declarationDigest(['travel.book', 'Booking', 'booking']))->toBe(hash('sha256', '["Booking","booking","travel.book"]'));
 });
 
 // The executing runtime applies its OWN current offer, holds included, to
@@ -221,7 +232,7 @@ it('runs a held tool once when the executing runtime declares it under the skill
         ->and(heldToolOutcomes())->toBe(['booking done']);
 });
 
-it('refuses to resume a step whose recorded skill reads were edited in the store, and runs nothing', function (array $edited): void {
+it('refuses to resume a step whose recorded skill reads were edited in the store, and runs nothing', function (string $edit): void {
     app()->instance(SkillRegistry::class, new SkillRegistry(__DIR__.'/Fixtures/held-skills'));
     heldToolFreshProcess();
     config()->set('prism-harness.agent.modes.chat.skills', ['other']);
@@ -230,8 +241,15 @@ it('refuses to resume a step whose recorded skill reads were edited in the store
     $parked = heldToolSession()->send('go');
     $step = heldToolSession()->thread()->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')->get()
         ->first(fn ($row): bool => ($row->payload['tool_approval_requests'] ?? []) !== []);
-    expect($step->payload[Thread::SKILLS_READ] ?? null)->toBe(['other']);
-    // Edited directly in the store: claims travel was read too.
+    $booking = hash('sha256', '["booking"]');
+    expect($step->payload[Thread::SKILLS_READ] ?? null)->toBe([['skill' => 'other', 'declaration' => $booking]]);
+    // Edited directly in the store: claims travel was read, or another declaration.
+    $edited = match ($edit) {
+        'added' => [['skill' => 'other', 'declaration' => $booking], ['skill' => 'travel', 'declaration' => $booking]],
+        'swapped' => [['skill' => 'travel', 'declaration' => $booking]],
+        'redeclared' => [['skill' => 'other', 'declaration' => hash('sha256', '["booking","search"]')]],
+        'names only' => ['other', 'travel'],
+    };
     $step->forceFill(['payload' => [...$step->payload, Thread::SKILLS_READ => $edited]])->save();
     config()->set('prism-harness.agent.modes.chat.skills', ['travel']);
     heldToolFreshProcess();
@@ -248,6 +266,93 @@ it('refuses to resume a step whose recorded skill reads were edited in the store
         ->and($this->ran['booking'])->toBe(0)
         ->and(heldToolResults())->toBe([]);
 })->with([
-    'a skill added' => [['other', 'travel']],
-    'a skill swapped' => [['travel']],
+    'a skill added' => 'added',
+    'a skill swapped' => 'swapped',
+    'a declaration changed' => 'redeclared',
+    'names without declarations' => 'names only',
 ]);
+
+// A skill releases a held tool only with the declaration it had when it was
+// read: a skill of the same name declaring other tools, or one whose file
+// changed between the park and the resume, releases nothing.
+
+it('never releases a held tool by a same-name skill whose declaration at the park was different', function (): void {
+    // The parking runtime's travel declares search only: booking is not held there.
+    app()->instance(SkillRegistry::class, new SkillRegistry(__DIR__.'/Fixtures/held-skills-alt'));
+    heldToolFreshProcess();
+    G360::calls([['skill_read', ['skill' => 'travel', 'path' => 'NOTES.md']]]);
+    G360::calls([['booking', ['query' => 'Paris']]]);
+    $parked = heldToolSession()->send('go');
+    expect($parked->awaitingApproval())->toBeTrue()
+        ->and(G360::offered(0))->toContain('booking');
+
+    // The executing runtime's travel declares booking.
+    app()->instance(SkillRegistry::class, new SkillRegistry(__DIR__.'/Fixtures/held-skills'));
+    heldToolFreshProcess();
+    G360::text('Done.');
+    heldToolSession()->approve($parked->pendingApprovals()[0]->approvalId);
+
+    expect($this->ran['booking'])->toBe(0)
+        ->and(heldToolOutcomes())->toBe(['Tool call was not run because its tool is not offered'])
+        ->and(G360::offered(count(Http::recorded()) - 1))->not->toContain('booking');
+});
+
+it('never releases a held tool by a skill whose file changed between the park and the resume', function (string $change): void {
+    $dir = sys_get_temp_dir().'/held-skills-'.bin2hex(random_bytes(6));
+    mkdir($dir.'/travel', 0777, true);
+    copy(__DIR__.'/Fixtures/held-skills/travel/SKILL.md', $dir.'/travel/SKILL.md');
+    copy(__DIR__.'/Fixtures/held-skills/travel/NOTES.md', $dir.'/travel/NOTES.md');
+    try {
+        app()->instance(SkillRegistry::class, new SkillRegistry($dir));
+        heldToolFreshProcess();
+        G360::calls([['skill_read', ['skill' => 'travel', 'path' => 'NOTES.md']]]);
+        G360::calls([['booking', ['query' => 'Paris']]]);
+        $parked = heldToolSession()->send('go');
+        expect(G360::offered(1))->toContain('booking');
+
+        $skill = (string) file_get_contents($dir.'/travel/SKILL.md');
+        file_put_contents($dir.'/travel/SKILL.md', match ($change) {
+            'a tool added' => str_replace("  - booking\n", "  - booking\n  - search\n", $skill),
+            'unchanged' => $skill,
+        });
+        app()->instance(SkillRegistry::class, new SkillRegistry($dir));
+        heldToolFreshProcess();
+        G360::text('Done.');
+        heldToolSession()->approve($parked->pendingApprovals()[0]->approvalId);
+
+        expect($this->ran['booking'])->toBe($change === 'unchanged' ? 1 : 0)
+            ->and(heldToolOutcomes())->toBe([$change === 'unchanged' ? 'booking done' : 'Tool call was not run because its tool is not offered']);
+    } finally {
+        foreach (['SKILL.md', 'NOTES.md'] as $file) {
+            @unlink($dir.'/travel/'.$file);
+        }
+        @rmdir($dir.'/travel');
+        @rmdir($dir);
+    }
+})->with(['a tool added' => 'a tool added', 'the control, unchanged' => 'unchanged']);
+
+// A runtime with no holds parks on another gated call, its stored offer
+// naming booking. The executing runtime holds booking behind travel, never
+// read: the continuation never offers booking, and a call to it never runs.
+
+it('never offers or runs a tool the executing runtime holds, when a runtime with no holds parked on another call', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'booking']);
+    config()->set('prism-harness.agent.modes.chat.skills', []);
+    G360::calls([['search', ['query' => 'Paris']]]);
+    $parked = heldToolSession()->send('go');
+    expect($parked->awaitingApproval())->toBeTrue()
+        ->and(G360::offered(0))->toContain('booking');
+
+    config()->set('prism-harness.agent.modes.chat.skills', ['travel']);
+    heldToolFreshProcess();
+    G360::calls([['booking', ['query' => 'Paris']]]);
+    G360::text('Done.');
+    heldToolSession()->approve($parked->pendingApprovals()[0]->approvalId);
+
+    expect($this->ran)->toBe(['search' => 1, 'booking' => 0])
+        ->and(G360::offered(1))->toContain('search')
+        ->and(G360::offered(1))->not->toContain('booking');
+    foreach (range(1, count(Http::recorded()) - 1) as $request) {
+        expect(G360::offered($request))->not->toContain('booking');
+    }
+});

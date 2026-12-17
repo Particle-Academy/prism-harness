@@ -1268,7 +1268,8 @@ class Session
      * A paused step with no offer record the harness can verify (a host
      * step, or one an earlier version parked) can only be denied. In a
      * batch with a denial in it, each approval is recorded as denied, so the
-     * step can never be resumed into an approval; the resume then answers
+     * step can never be resumed into an approval, and so is every approval
+     * recorded earlier whose call never started; the resume then answers
      * every open call of the step, in one write, and runs none
      * ({@see AgentRuntime}). A batch with no denial is returned unchanged;
      * the runtime refuses it (offer_probe_required) before anything is
@@ -1297,9 +1298,20 @@ class Session
                 $policy[] = $decision->approvalId;
             }
         }
-
-        return array_map(static fn (ToolApprovalResponse $decision): ToolApprovalResponse => $decision->approved
+        $decisions = array_map(static fn (ToolApprovalResponse $decision): ToolApprovalResponse => $decision->approved
             ? new ToolApprovalResponse($decision->approvalId, false, self::UNVERIFIABLE_OFFER_REASON) : $decision, $decisions);
+        // An approval recorded earlier (by an earlier version) whose call
+        // never started is denied in the same write, so the step is closed
+        // whole and its resume is never refused after this write.
+        $named = array_fill_keys(array_map(static fn (ToolApprovalResponse $decision): string => $decision->approvalId, $decisions), true);
+        foreach ($this->thread()->approvedIdsAwaitingRun() as $approvalId) {
+            if (! isset($named[$approvalId])) {
+                $policy[] = $approvalId;
+                $decisions[] = new ToolApprovalResponse($approvalId, false, self::UNVERIFIABLE_OFFER_REASON);
+            }
+        }
+
+        return $decisions;
     }
 
     /**

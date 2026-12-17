@@ -25,6 +25,7 @@ use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
+use Prism\Harness\Skills\SkillRegistry;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Support\HostValues;
@@ -558,7 +559,7 @@ class Thread extends Model implements ThreadContract
      *
      * @param  iterable<Message>  $messages
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked  runtime-only: stored on the row a run parks on (G-387)
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<array{skill: string, declaration: string}>}|null  $parked  runtime-only: stored on the row a run parks on (G-387)
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart  runtime-only: the result rows a runner start ENDED calls with, never ran (G-387), each marked with the approval ids of the calls it ended
      */
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
@@ -642,7 +643,7 @@ class Thread extends Model implements ThreadContract
     /**
      * @param  list<Message>  $messages
      * @param  list<string>|null  $toolNames
-     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<array{skill: string, declaration: string}>}|null  $parked
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
@@ -979,7 +980,7 @@ class Thread extends Model implements ThreadContract
      * @internal
      *
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked  stored on the row a run parks on
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<array{skill: string, declaration: string}>}|null  $parked  stored on the row a run parks on
      * @param  list<string>|null  $endedApprovals  set when this is the row a runner start ENDED calls with: the approvals those calls were asked under
      * @return array<string, mixed>
      */
@@ -998,12 +999,12 @@ class Thread extends Model implements ThreadContract
                 $payload['harness_steps_used'] = $parked['harness_steps_used'];
                 $payload['harness_steps_left'] = $parked['harness_steps_left'];
             }
-            // The skills read in the parking run, by name: only a skill the
-            // resuming runtime itself declares for a tool it holds back
+            // The skills read in the parking run, each with the digest of
+            // its declaration then: only a skill the resuming runtime itself
+            // declares for a tool it holds back, with the same declaration,
             // releases that tool. Written only when the run read one.
-            $read = array_values(array_unique(array_filter($parked['harness_skills_read'] ?? [], static fn (string $skill): bool => $skill !== '')));
+            $read = self::skillReads($parked['harness_skills_read'] ?? []);
             if ($read !== []) {
-                sort($read, SORT_STRING);
                 $payload[self::SKILLS_READ] = $read;
             }
         }
@@ -1446,21 +1447,23 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The skills read in the run that parked the step at the transcript
-     * tail, as the runtime recorded them on it; empty when it read none, or
-     * no runtime step is paused there (a host's row carries no harness mark).
+     * tail, as the runtime recorded them on it: by skill, the digest of its
+     * declaration then. Empty when it read none, or no runtime step is
+     * paused there (a host's row carries no harness mark); an entry that is
+     * not well formed counts as not read.
      *
      * @internal
      *
-     * @return list<string>
+     * @return array<string, string>
      */
     public function pausedSkillsRead(): array
     {
-        $read = $this->pausedStep()['assistant'][self::SKILLS_READ] ?? null;
-        if (! is_array($read) || ! array_is_list($read)) {
-            return [];
+        $read = [];
+        foreach (self::skillReads($this->pausedStep()['assistant'][self::SKILLS_READ] ?? null) as $entry) {
+            $read[$entry['skill']] = $entry['declaration'];
         }
 
-        return array_values(array_unique(array_filter($read, static fn (mixed $skill): bool => is_string($skill) && $skill !== '')));
+        return $read;
     }
 
     /**
@@ -1881,11 +1884,65 @@ class Thread extends Model implements ThreadContract
     public const PARK_MARK = 'harness_park_mark';
 
     /**
-     * The skills read in the run that parked a step, sorted, on the step's
-     * row: absent when it read none. Only a skill the resuming runtime
-     * declares for a tool it holds back releases that tool.
+     * The skills read in the run that parked a step, on the step's row:
+     * one `{skill, declaration}` object per skill, sorted by skill, the
+     * declaration being the digest of the tools the skill declared then
+     * ({@see self::declarationDigest()}); absent when it read none. Only a
+     * skill the resuming runtime declares for a tool it holds back, with
+     * the same declaration, releases that tool.
      */
     public const SKILLS_READ = 'harness_skills_read';
+
+    /**
+     * The digest of a skill's declaration: the tool names it declares, as
+     * parsed ({@see SkillRegistry::parseDeclaredTools()}), de-duplicated and
+     * sorted by byte value, as a JSON array with no whitespace, slashes and
+     * non-ASCII unescaped; SHA-256 of those bytes, lowercase hex, all 64
+     * characters. The same in every port.
+     *
+     * @internal
+     *
+     * @param  list<string>  $tools
+     */
+    public static function declarationDigest(array $tools): string
+    {
+        $tools = array_values(array_unique($tools));
+        sort($tools, SORT_STRING);
+
+        return hash('sha256', (string) json_encode($tools, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    }
+
+    /**
+     * The skill reads to store: well-formed entries only (a non-empty skill
+     * name, a 64-character lowercase hex declaration), one per skill, sorted
+     * by skill. A skill named twice with different declarations is dropped.
+     *
+     * @return list<array{skill: string, declaration: string}>
+     */
+    private static function skillReads(mixed $reads): array
+    {
+        $by = [];
+        $conflicted = [];
+        foreach (is_array($reads) && array_is_list($reads) ? $reads : [] as $read) {
+            $skill = is_array($read) ? ($read['skill'] ?? null) : null;
+            $declaration = is_array($read) ? ($read['declaration'] ?? null) : null;
+            if (! is_string($skill) || $skill === '' || ! is_string($declaration) || preg_match('/\A[0-9a-f]{64}\z/', $declaration) !== 1) {
+                continue;
+            }
+            if (isset($by[$skill]) && $by[$skill] !== $declaration) {
+                $conflicted[$skill] = true;
+            }
+            $by[$skill] = $declaration;
+        }
+        $by = array_diff_key($by, $conflicted);
+        ksort($by, SORT_STRING);
+        $out = [];
+        foreach ($by as $skill => $declaration) {
+            $out[] = ['skill' => (string) $skill, 'declaration' => $declaration];
+        }
+
+        return $out;
+    }
 
     /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
     public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';

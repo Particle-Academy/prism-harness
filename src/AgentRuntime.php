@@ -143,10 +143,11 @@ final readonly class AgentRuntime
     private \ArrayObject $unservedEvents;
 
     /**
-     * Per run: the skills it read, and those read in the run that parked the
-     * step it resumes; recorded on the step it parks on.
+     * Per run: the skills it read, and those read in the parking chain of
+     * the step it resumes that still release here, each with the digest of
+     * its declaration; recorded on the step it parks on.
      *
-     * @var \ArrayObject<string, list<string>>
+     * @var \ArrayObject<string, array<string, string>>
      */
     private \ArrayObject $skillsRead;
 
@@ -229,7 +230,7 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, list<ToolResultEvent>> $unservedEvents */
         $unservedEvents = new \ArrayObject;
         $this->unservedEvents = $unservedEvents;
-        /** @var \ArrayObject<string, list<string>> $skillsRead */
+        /** @var \ArrayObject<string, array<string, string>> $skillsRead */
         $skillsRead = new \ArrayObject;
         $this->skillsRead = $skillsRead;
         /** @var \ArrayObject<string, Closure(): void> $hooksOff */
@@ -846,6 +847,7 @@ final readonly class AgentRuntime
                 if ($context->ledger->cancelRequested()) {
                     throw RunNotPermitted::cancelled();
                 }
+                $this->assertOfferUnchanged($session);
 
                 return;
             }
@@ -856,6 +858,23 @@ final readonly class AgentRuntime
         }
         if (! $onlyDenials) {
             $this->assertApprovable($session);
+        }
+        $this->assertOfferUnchanged($session);
+    }
+
+    /**
+     * Refuse a decision of a step whose offer record changed since it
+     * parked, a denial included, before anything is written: its resume is
+     * refused ({@see self::assertVerifiableOffer()}), and a decision written
+     * first would leave the step half-closed.
+     *
+     * @throws RunNotPermitted
+     */
+    private function assertOfferUnchanged(Session $session): void
+    {
+        $thread = $session->thread();
+        if ($thread->supersedes() && $session->parkOfferChanged($thread->pausedPark())) {
+            throw RunNotPermitted::offerProbeRequired();
         }
     }
 
@@ -2603,8 +2622,9 @@ final readonly class AgentRuntime
      *
      * A resume of a parked step applies THIS runtime's holds to it, whoever
      * parked it: a held-back tool is released only by one of this mode's
-     * skills declaring it that was read in the run that parked the step. The
-     * reads carry on to the step this run parks on.
+     * skills declaring it that was read in the parking chain, with the same
+     * declaration it has here. Those reads carry on to the step this run
+     * parks on.
      *
      * @param  list<Tool>  $resolved
      * @return list<Tool>
@@ -2614,12 +2634,36 @@ final readonly class AgentRuntime
         if ($offer === null) {
             return $resolved;
         }
-        $readAtPark = $scoped ? $session->thread()->pausedSkillsRead() : [];
+        $declared = $this->declaredBySkill($mode);
+        $readAtPark = $scoped ? $this->releasingReads($session, $declared) : [];
         if ($readAtPark !== []) {
-            $this->skillsRead[$runId] = array_values(array_unique([...($this->skillsRead[$runId] ?? []), ...$readAtPark]));
+            // Keyed by skill: a union, never a spread (a numeric name keeps its key).
+            $this->skillsRead[$runId] = $readAtPark + ($this->skillsRead[$runId] ?? []);
         }
 
-        return $offer->settle($resolved, $this->declaredBySkill($mode), $scoped, $readAtPark);
+        return $offer->settle($resolved, $declared, $scoped, array_map('strval', array_keys($readAtPark)));
+    }
+
+    /**
+     * The skills read in the parking chain of the paused step that this
+     * mode declares now with the same declaration (its digest equal to the
+     * one recorded at the park): by skill, that digest. A skill this mode
+     * does not declare, or declares differently, releases nothing.
+     *
+     * @param  array<string, list<string>>  $declared  by this mode's skill: the tools it declares
+     * @return array<string, string>
+     */
+    private function releasingReads(Session $session, array $declared): array
+    {
+        $releasing = [];
+        foreach ($session->thread()->pausedSkillsRead() as $skill => $declaration) {
+            $skill = (string) $skill;
+            if (isset($declared[$skill]) && hash_equals(Thread::declarationDigest($declared[$skill]), $declaration)) {
+                $releasing[$skill] = $declaration;
+            }
+        }
+
+        return $releasing;
     }
 
     /**
@@ -2639,19 +2683,21 @@ final readonly class AgentRuntime
 
     /**
      * Whether this mode's skills hold `$name` back and none of the skills
-     * declaring it was read in the run that parked the paused step: a call
-     * to it is not offered on the resume ({@see ToolOffer::settle()}).
+     * declaring it was read in the parking chain of the paused step with
+     * the declaration it has here: a call to it is not offered on the
+     * resume ({@see ToolOffer::settle()}).
      */
     private function heldAtResume(Session $session, AgentMode $mode, string $name): bool
     {
         if ($name === 'skill_read') {
             return false;
         }
-        $read = $session->thread()->pausedSkillsRead();
+        $declared = $this->declaredBySkill($mode);
+        $read = $this->releasingReads($session, $declared);
         $held = false;
-        foreach ($this->declaredBySkill($mode) as $skill => $tools) {
+        foreach ($declared as $skill => $tools) {
             if (in_array($name, $tools, true)) {
-                if (in_array($skill, $read, true)) {
+                if (isset($read[$skill])) {
                     return false;
                 }
                 $held = true;
@@ -2698,7 +2744,10 @@ final readonly class AgentRuntime
             },
             function (string $skill) use ($offer, $runId): void {
                 $offer->read($skill);
-                $this->skillsRead[$runId] = array_values(array_unique([...($this->skillsRead[$runId] ?? []), $skill]));
+                // With the declaration it has as read: what a resume compares.
+                $read = $this->skillsRead[$runId] ?? [];
+                $read[$skill] = Thread::declarationDigest($this->skills->declaredTools($skill));
+                $this->skillsRead[$runId] = $read;
             });
     }
 
@@ -3148,7 +3197,11 @@ final readonly class AgentRuntime
         $names = array_map(static fn (Tool $tool): string => $tool->name(), $tools);
         $facts = app(RunTrees::class)->parkFacts($runId);
         if (($this->skillsRead[$runId] ?? []) !== []) {
-            $facts = [...($facts ?? []), 'harness_skills_read' => $this->skillsRead[$runId]];
+            $reads = [];
+            foreach ($this->skillsRead[$runId] as $skill => $declaration) {
+                $reads[] = ['skill' => (string) $skill, 'declaration' => $declaration];
+            }
+            $facts = [...($facts ?? []), 'harness_skills_read' => $reads];
         }
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $journal = $this->journalAnswered($runId, $messages);

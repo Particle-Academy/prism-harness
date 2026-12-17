@@ -21,9 +21,10 @@ use Prism\Prism\Tool;
  * authorised for, or a padded or look-alike name, activates nothing.
  *
  * A resume of a parked step releases a held-back tool only when one of the
- * skills THIS runtime declares for it was read in the run that parked the
- * step: what the parking runtime offered never releases it by itself, and
- * neither does a skill of its own this runtime does not declare for it.
+ * skills THIS runtime declares for it was read in the parking chain, with
+ * the declaration it has here: what the parking runtime offered never
+ * releases it by itself, and neither does a skill this runtime does not
+ * declare for it, or declares differently.
  *
  * @internal
  */
@@ -50,7 +51,7 @@ final class ToolOffer
      * @param  list<Tool>  $resolved  the pipeline's output
      * @param  array<string, list<string>>  $declared  by mode skill: the names it declares
      * @param  bool  $resumed  the offer was scoped to a parked step's stored offer
-     * @param  list<string>  $readAtPark  the skills read in the run that parked that step
+     * @param  list<string>  $readAtPark  the skills read in that step's parking chain that release here
      * @return list<Tool> what the first request offers
      */
     public function settle(array $resolved, array $declared, bool $resumed, array $readAtPark = []): array
