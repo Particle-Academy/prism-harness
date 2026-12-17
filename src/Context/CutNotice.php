@@ -66,8 +66,28 @@ final class CutNotice
      */
     public static function enabled(): bool
     {
-        $value = config('prism-harness.context.cut_notice');
+        return ! self::readsAsFalse(config('prism-harness.context.cut_notice'));
+    }
 
-        return $value === null || filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) !== false;
+    /**
+     * The values PHP's boolean filter reads as false: `false`, zero, and the
+     * strings "0", "false", "off", "no" and "" (trimmed, any case). Anything
+     * else, including null, leaves the notice on.
+     */
+    private static function readsAsFalse(mixed $value): bool
+    {
+        if ($value === false) {
+            return true;
+        }
+
+        if (is_int($value) || is_float($value)) {
+            return $value == 0;
+        }
+
+        if (is_string($value)) {
+            return in_array(strtolower(trim($value)), ['0', 'false', 'off', 'no', ''], true);
+        }
+
+        return false;
     }
 }
