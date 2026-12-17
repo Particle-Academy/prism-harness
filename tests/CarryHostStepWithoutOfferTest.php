@@ -12,6 +12,7 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 use Tests\Support\SentRequests;
@@ -227,3 +228,125 @@ it('answers a host request naming a listed tool that is not registered as not of
         ->and($this->ran)->toBe(['Paris']);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
     ->with(['an empty resume' => 'empty', 'an approval' => 'approve']);
+
+// G-493 (fail closed): a call whose tool NO source supplied when its step
+// parked never runs, even once a person approved it and the tool is
+// registered before the resume. Whether it was supplied is decided by the
+// harness at the park write and stored on the step; nothing a host passes
+// (an offer it claims, a thread it reached without a session) can make it
+// runnable. A new message still supersedes the step as before.
+
+/** Park a host step asking about `phantom` (listed, unregistered), approve it with no resume, then register `phantom`. */
+function carryhostUnsuppliedPark(Closure $write, array &$ran): void
+{
+    $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    carryhostOfferSession()->approve($id);
+    $write(new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_host', 'h1')]));
+    $session = carryhostOfferSession();
+    (fn () => $this->recordDecisions([new ToolApprovalResponse('apr_host', true)]))->call($session);
+    app(ToolRegistry::class)->register((new Tool)->as('phantom')->for('Phantom.')->withStringParameter('city', 'City')
+        ->using(function (string $city) use (&$ran): string {
+            $ran[] = 'phantom:'.$city;
+
+            return 'boo';
+        }));
+}
+
+/** @return array<string, list<string>> every stored result text, by call id */
+function carryhostStoredOutcomes(): array
+{
+    $outcomes = [];
+    foreach (carryhostOfferSession()->thread()->storedMessages()->where('type', 'tool_result')->reorder('position')->get() as $row) {
+        foreach ($row->payload['tool_results'] ?? [] as $result) {
+            $outcomes[$result['tool_call_id']][] = $result['result'];
+        }
+    }
+
+    return $outcomes;
+}
+
+/** @return list<string> the outputs the model was sent for `$callId`, across every request */
+function carryhostSentOutputs(array $requests, string $callId): array
+{
+    $sent = [];
+    foreach ($requests as $body) {
+        foreach ($body['input'] ?? [] as $item) {
+            if (($item['type'] ?? null) === 'function_call_output' && ($item['call_id'] ?? null) === $callId) {
+                $sent[] = $item['output'];
+            }
+        }
+        foreach ($body['messages'] ?? [] as $message) {
+            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
+                if (($block['type'] ?? null) === 'tool_result' && ($block['tool_use_id'] ?? null) === $callId) {
+                    $sent[] = is_string($block['content']) ? $block['content'] : json_encode($block['content']);
+                }
+            }
+        }
+    }
+
+    return array_values(array_unique($sent));
+}
+
+it('never runs an approved call whose tool was not supplied when it parked, once the tool is registered before the resume (G-493, case B)', function (string $provider, string $then): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    carryhostUnsuppliedPark(fn (AssistantMessage $step) => carryhostOfferSession()->thread()->record([$step]), $this->ran);
+    $sent = count($this->requests);
+    carryhostOfferSession()->send($then === 'resume' ? '' : 'Something else.');
+
+    $text = $then === 'resume' ? Thread::NOT_OFFERED_RESULT : 'Tool call was not run because a later step replaced it';
+    expect($this->ran)->toBe(['Paris'])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$text])
+        ->and(carryhostSentOutputs(array_slice($this->requests, $sent), 'h1'))->toBe([$text])
+        ->and(carryhostOfferOrphans($this->requests))->toBe([])
+        ->and($this->rejected)->toBe(0)
+        ->and(SentRequests::since())->toBe([]);
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
+    ->with(['(i) a resume' => 'resume', '(ii) a new message' => 'new_message']);
+
+it('never lets what a host passes make an unsupplied-at-park call runnable (G-493, a)', function (string $write): void {
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    carryhostUnsuppliedPark(match ($write) {
+        // The host claims an offer that names the tool.
+        'a claimed offer' => fn (AssistantMessage $step) => carryhostOfferSession()->thread()->record([$step], toolNames: ['weather', 'clock', 'phantom']),
+        // The host claims the call was supplied, in the message's own content.
+        'a claimed flag' => fn (AssistantMessage $step) => carryhostOfferSession()->thread()->record([new AssistantMessage('', $step->toolCalls,
+            ['harness_unsupplied' => [], 'harness_supplied' => [true]], $step->toolApprovalRequests)]),
+        // The host reaches the thread without its session: nothing can tell it was supplied.
+        'a thread reached without its session' => fn (AssistantMessage $step) => Thread::forParticipant(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat')->record([$step]),
+    }, $this->ran);
+    carryhostOfferSession()->send('');
+
+    expect($this->ran)->toBe(['Paris'])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['a claimed offer', 'a claimed flag', 'a thread reached without its session']);
+
+it('keeps E2 for a legacy parked step stored without the flag: run when the tool is supplied at the resume, not offered when it is not (G-493, c)', function (bool $registered): void {
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    carryhostOfferSession()->approve($id);
+    carryhostOfferSession()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_host', 'h1')])]);
+    // The row as an earlier build stored it: no flag.
+    $row = carryhostOfferSession()->thread()->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')->first();
+    $payload = $row->payload;
+    unset($payload[Thread::UNSUPPLIED_AT_PARK]);
+    $row->forceFill(['payload' => $payload])->save();
+    $session = carryhostOfferSession();
+    (fn () => $this->recordDecisions([new ToolApprovalResponse('apr_host', true)]))->call($session);
+    if ($registered) {
+        app(ToolRegistry::class)->register((new Tool)->as('phantom')->for('Phantom.')->withStringParameter('city', 'City')
+            ->using(function (string $city): string {
+                $this->ran[] = 'phantom:'.$city;
+
+                return 'boo';
+            }));
+    }
+    carryhostOfferSession()->send('');
+
+    expect($this->ran)->toBe($registered ? ['Paris', 'phantom:Rome'] : ['Paris'])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$registered ? 'boo' : Thread::NOT_OFFERED_RESULT])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['supplied at the resume' => true, 'not supplied at the resume' => false]);

@@ -1663,3 +1663,28 @@ it('stores a host row\'s Chat Completions tool_calls function.arguments as its c
     'malformed' => ['SECRETRAW chat {', ']'],
     'usable, spaced' => ['{ "text" : "SECRET" }', '{"text":"SECRET"}'],
 ]);
+
+// G-493 (b): whether each parked call's tool was supplied is written on the
+// park row itself, inside the leased park write: a parker whose lease lapsed
+// as it wrote stores no row, so no flag and no pending approval.
+it('writes the supplied-at-park flag only with the leased park write (G-493, b)', function (bool $lapses): void {
+    if ($lapses) {
+        ThreadMessage::creating(function (ThreadMessage $message): void {
+            if ((((array) $message->payload)['tool_approval_requests'] ?? []) !== []) {
+                DB::table('harness_run_leases')->update(['lease_until' => 1]);
+            }
+        });
+    }
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $parked = r18Try(fn () => r18Session()->send('Weather in Paris?'));
+    $rows = DB::table('harness_thread_messages')->where('payload', 'like', '%"'.Thread::UNSUPPLIED_AT_PARK.'"%')->pluck('payload')->all();
+
+    expect($parked)->toBe($lapses ? 'lock_lost' : 'recorded')
+        ->and($rows)->toHaveCount($lapses ? 0 : 1)
+        ->and(r18Session()->thread()->pendingApprovalIds())->toHaveCount($lapses ? 0 : 1)
+        ->and($this->ran)->toBe([]);
+    if (! $lapses) {
+        // The parked call's tool was supplied: no position is listed.
+        expect(json_decode((string) $rows[0], true)[Thread::UNSUPPLIED_AT_PARK])->toBe([]);
+    }
+})->with(['a held lease' => false, 'a lease that lapses as the park is written' => true]);
