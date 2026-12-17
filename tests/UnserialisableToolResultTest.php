@@ -12,13 +12,20 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Artifact;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolOutput;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Support\G360;
 
 const UNSERIALISABLE_TEXT = "The tool's result could not be serialised, so it was not recorded.";
@@ -116,3 +123,26 @@ it('records an approved call whose result cannot be serialised as the tool faili
     expect(unserialisableOutcome())->toBe(['results' => [UNSERIALISABLE_TEXT], 'standing' => false, 'leaked' => false])
         ->and(G360::threadText())->toContain('Done.');
 });
+
+it('refuses a host-recorded result holding a value JSON cannot carry, and writes nothing', function (Closure $result): void {
+    $thrown = null;
+    try {
+        G360::session()->thread()->record([
+            new UserMessage('Go.'),
+            new AssistantMessage('', [new ToolCall('call_a', 'bad', ['x' => 'a'], 'call_a')]),
+            new ToolResultMessage([$result()]),
+        ]);
+    } catch (Throwable $e) {
+        $thrown = $e;
+    }
+
+    expect($thrown)->toBeInstanceOf(UnmappableContent::class)
+        ->and($thrown instanceof HasErrorCode ? $thrown->code() : null)->toBe('unserialisable_value')
+        ->and($thrown?->getMessage())->toBe('A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and(unserialisableRows())->toBe([]);
+})->with([
+    'a result that is not UTF-8' => [fn (): ToolResult => new ToolResult('call_a', 'bad', ['x' => 'a'], "LEAK \xB1\x31", 'call_a')],
+    'a result that is not finite' => [fn (): ToolResult => new ToolResult('call_a', 'bad', ['x' => 'a'], NAN, 'call_a')],
+    'arguments that are not finite' => [fn (): ToolResult => new ToolResult('call_a', 'bad', ['x' => INF], 'ok', 'call_a')],
+    'a resource in artifact metadata' => [fn (): ToolResult => new ToolResult('call_a', 'bad', ['x' => 'a'], 'ok', 'call_a', [new Artifact('ZGF0YQ==', 'text/plain', ['h' => fopen('php://memory', 'r')])])],
+]);
