@@ -165,7 +165,7 @@ function droppedOverSharingMark(): DroppedCacheMark
 
         public function atStep(int $step): DroppedCacheMark
         {
-            return new static($this->origin, $this->reason, $this->type, $this->id, $this->location, $step);
+            return new self($this->origin, $this->reason, $this->type, $this->id, $this->location, $step);
         }
 
         public function toArray(): array

@@ -1957,7 +1957,7 @@ final readonly class AgentRuntime
 
     /**
      * Pass on to the host what core drops from each request of this call
-     * ({@see ProviderCacheMarksDropped}): core's report, as it gives it, once
+     * ({@see ProviderCacheMarksDropped}): only core's keys of each mark, once
      * per report. Core calls this before the request is sent, and a hook that
      * throws would stop the send, so a listener's failure is reported and
      * the request goes on.
@@ -1967,7 +1967,7 @@ final readonly class AgentRuntime
         $sessionKey = $session->key();
         $agent = $session->agent();
         $generation->onCacheMarksDropped(static function (array $dropped) use ($sessionKey, $agent, $provider, $model, $runId): void {
-            $marks = array_map(static fn (DroppedCacheMark $mark): array => $mark->toArray(), $dropped);
+            $marks = array_map(self::droppedMarkKeys(...), $dropped);
             if ($marks === []) {
                 return;
             }
@@ -1979,6 +1979,21 @@ final readonly class AgentRuntime
                 report($listenerFailure);
             }
         });
+    }
+
+    /**
+     * One dropped mark as the host is told it: core's keys, in core's order,
+     * and nothing else. Read from the mark's own fields, never passed through
+     * from its toArray(), so a mark that says more (a provider's subclass
+     * carrying prompt text, say) cannot widen what a listener receives.
+     *
+     * @return array{origin: string, reason: string, type: string|null, id: string|null, step: int}|array{origin: string, location: string|null, reason: string, step: int}
+     */
+    private static function droppedMarkKeys(DroppedCacheMark $mark): array
+    {
+        return $mark->origin === DroppedCacheMark::ORIGIN_TOOL_OUTPUT
+            ? ['origin' => $mark->origin, 'reason' => $mark->reason, 'type' => $mark->type, 'id' => $mark->id, 'step' => $mark->step]
+            : ['origin' => $mark->origin, 'location' => $mark->location, 'reason' => $mark->reason, 'step' => $mark->step];
     }
 
     /** @param list<Message> $messages */
