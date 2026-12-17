@@ -9,6 +9,7 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Tests\Fixtures\Participant;
 
 // A cache mark is the caller's decision. Content that came back from the
@@ -368,3 +369,51 @@ it('removes every mark a replayed provider result holds, at any depth, on write 
         expect(json_encode(replayedAt(json_decode($written), 'citations')))->toBe(json_encode($content['citations']));
     }
 })->with(array_keys(json_decode((string) file_get_contents(__DIR__.'/Fixtures/replayed-mark-depth.json'), true)));
+
+it('stores no mark from a server tool\'s use or result kept in provider_tool_calls, and keeps the use\'s input', function (): void {
+    replayedSetUp();
+    Http::preventStrayRequests();
+    $marked = ['type' => 'ephemeral', 'ttl' => '1h'];
+    Http::fakeSequence()
+        ->push((string) json_encode(['id' => 'msg_fetch', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
+            'content' => [
+                ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_fetch', 'input' => ['url' => 'https://example.com/a', 'cache_control' => 'kept'], 'cache_control' => $marked],
+                ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srvtoolu_1', 'cache_control' => $marked, 'content' => [
+                    'type' => 'web_fetch_result', 'url' => 'https://example.com/a',
+                    'content' => ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => 'Fetched page text.'], 'cache_control' => $marked],
+                ]],
+                ['type' => 'text', 'text' => 'The page says hello.'],
+            ],
+            'stop_reason' => 'end_turn', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]))
+        ->push(replayedPlainReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $session->send('What does example.com/a say?');
+    $session->send('Thanks');
+
+    $stored = $session->thread()->storedMessages()->pluck('payload')->all();
+    $calls = json_encode($stored[1]['additional_content']['provider_tool_calls'] ?? null);
+    expect($calls)->toContain('Fetched page text.')
+        ->and($calls)->toContain('"cache_control":"kept"')
+        ->and(substr_count($calls, 'cache_control'))->toBe(1)
+        ->and(substr_count((string) json_encode($stored), 'ephemeral'))->toBe(0)
+        ->and(replayedBodies()[1])->not->toContain('ephemeral');
+});
+
+it('drops a mark held in a stored provider tool call when the row is read back, rows written before included', function (): void {
+    $marked = ['type' => 'ephemeral'];
+    $row = ['content' => 'x', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['provider_tool_calls' => [
+        ['__prism_class' => ProviderToolCall::class, '__prism_props' => ['id' => 'srvtoolu_1', 'type' => 'web_fetch_tool_result', 'status' => 'result_received',
+            'data' => ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srvtoolu_1', 'cache_control' => $marked, 'content' => ['type' => 'web_fetch_result', 'url' => 'u', 'content' => ['cache_control' => $marked]]]]],
+        ['type' => 'server_tool_use', 'id' => 'srvtoolu_2', 'name' => 'web_fetch', 'input' => ['cache_control' => 'kept'], 'cache_control' => $marked],
+    ]]];
+
+    $read = MessageMapper::fromArray('assistant', $row);
+    $written = json_encode(MessageMapper::toArray($read));
+
+    expect($read->additionalContent['provider_tool_calls'][0])->toBeInstanceOf(ProviderToolCall::class)
+        ->and(json_encode($read->additionalContent))->not->toContain('ephemeral')
+        ->and(json_encode($read->additionalContent))->toContain('web_fetch_result')
+        ->and(json_encode($read->additionalContent))->toContain('"cache_control":"kept"')
+        ->and($written)->not->toContain('ephemeral');
+});
