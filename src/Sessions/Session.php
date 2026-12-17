@@ -1033,7 +1033,9 @@ class Session
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        $id = $approval instanceof ToolApprovalRequest ? $approval->approvalId : $approval;
+        // A request is read as the plain value it is stored as; one whose
+        // serialised form differs is refused before anything happens.
+        $id = $approval instanceof ToolApprovalRequest ? HostValues::request($approval)->approvalId : $approval;
 
         return $this->decide([new ToolApprovalResponse($id, $approved, $reason)], $context);
     }

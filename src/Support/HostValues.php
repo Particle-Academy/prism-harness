@@ -4,25 +4,32 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolResult;
 
 /**
- * The value objects a host hands the harness, rebuilt as plain core
- * instances from the form they are stored in, before anything checks,
- * announces or writes them.
+ * The value objects a host hands the harness, checked against their own
+ * serialised form and passed on as plain core values, before anything
+ * checks, announces or writes them.
  *
  * Every check reads properties, while every write stores `toArray()`. A
- * subclass can make the two disagree, and then a check passes on one value
- * while another is stored and later read. Rebuilt from the stored form, the
- * value that is checked, announced and stored is one value.
+ * subclass can make the two disagree, and then a check would pass on one
+ * value while another is stored and later read. Each tool call, approval
+ * request, tool result and decision is compared with a plain core copy built
+ * from its properties, on the fields core defines (a subclass may add its
+ * own): when they differ it is refused ({@see InconsistentHostValue}), before
+ * anything happens; when they agree the plain copy goes on, so nothing
+ * downstream reads the subclass again.
  *
- * Steps and result rows are rebuilt through the thread's own mapper (calls,
- * approval requests, results and decisions, with unusable arguments sealed
- * as they are stored). User and system rows carry no call or decision and
- * are passed through.
+ * Nothing is mapped or sealed here: the write stores the plain values once,
+ * as it always has. User and system rows carry no call or decision and are
+ * passed through.
  *
  * @internal
  */
@@ -31,33 +38,40 @@ final class HostValues
     /**
      * @param  list<Message>  $messages
      * @return list<Message>
+     *
+     * @throws InconsistentHostValue
      */
     public static function messages(array $messages): array
     {
         return array_map(self::message(...), $messages);
     }
 
+    /** @throws InconsistentHostValue */
     public static function message(Message $message): Message
     {
-        if (! $message instanceof AssistantMessage && ! $message instanceof ToolResultMessage) {
-            return $message;
+        if ($message instanceof AssistantMessage) {
+            return new AssistantMessage(
+                $message->content,
+                array_map(self::call(...), $message->toolCalls),
+                $message->additionalContent,
+                array_map(self::request(...), $message->toolApprovalRequests),
+            );
         }
-        $json = json_encode(MessageMapper::toArray($message));
-        if ($json === false) {
-            // Not storable either: the write refuses it as it always has.
-            return $message;
+        if ($message instanceof ToolResultMessage) {
+            return new ToolResultMessage(
+                array_map(self::result(...), $message->toolResults),
+                self::decisions($message->toolApprovalResponses),
+            );
         }
-        $stored = json_decode($json, true);
 
-        return MessageMapper::fromArray(MessageMapper::typeOf($message), is_array($stored) ? $stored : []);
+        return $message;
     }
 
     /**
-     * Each decision as it is stored: its approval id, and an approval only
-     * when the stored form says `true`.
-     *
      * @param  array<array-key, mixed>  $decisions
      * @return list<ToolApprovalResponse>
+     *
+     * @throws InconsistentHostValue
      */
     public static function decisions(array $decisions): array
     {
@@ -66,14 +80,70 @@ final class HostValues
             if (! $decision instanceof ToolApprovalResponse) {
                 throw new \InvalidArgumentException('A decision must be a '.ToolApprovalResponse::class.'.');
             }
-            $stored = $decision->toArray();
-            $plain[] = new ToolApprovalResponse(
-                is_string($stored['approval_id'] ?? null) ? $stored['approval_id'] : '',
-                ($stored['approved'] ?? null) === true,
-                is_string($stored['reason'] ?? null) ? $stored['reason'] : null,
-            );
+            $plain[] = self::same('decision', $decision, new ToolApprovalResponse($decision->approvalId, $decision->approved, $decision->reason));
         }
 
         return $plain;
+    }
+
+    /** @throws InconsistentHostValue */
+    public static function request(ToolApprovalRequest $request): ToolApprovalRequest
+    {
+        return self::same('approval request', $request, new ToolApprovalRequest($request->approvalId, $request->toolCallId, $request->argumentsFormat));
+    }
+
+    /** @throws InconsistentHostValue */
+    private static function call(ToolCall $call): ToolCall
+    {
+        return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary));
+    }
+
+    /** @throws InconsistentHostValue */
+    private static function result(ToolResult $result): ToolResult
+    {
+        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts));
+    }
+
+    /**
+     * `$plain` when `$value` serialises as it does on every field core
+     * defines (those of `$plain`'s own serialised form).
+     *
+     * @template T of object
+     *
+     * @param  'tool call'|'approval request'|'tool result'|'decision'  $kind
+     * @param  T  $plain
+     * @return T
+     *
+     * @throws InconsistentHostValue
+     */
+    private static function same(string $kind, object $value, object $plain): object
+    {
+        if ($value::class === $plain::class) {
+            return $plain;
+        }
+        $expected = self::serialised($plain);
+        $actual = self::serialised($value);
+        if ($expected === null || $actual === null) {
+            throw InconsistentHostValue::of($kind);
+        }
+        foreach ($expected as $field => $form) {
+            if (! array_key_exists($field, $actual) || $actual[$field] !== $form) {
+                throw InconsistentHostValue::of($kind);
+            }
+        }
+
+        return $plain;
+    }
+
+    /** @return array<array-key, mixed>|null the value's toArray() as JSON reads it back */
+    private static function serialised(object $value): ?array
+    {
+        if (! method_exists($value, 'toArray')) {
+            return null;
+        }
+        $json = json_encode($value->toArray());
+        $read = $json === false ? null : json_decode($json, true);
+
+        return is_array($read) ? $read : null;
     }
 }
