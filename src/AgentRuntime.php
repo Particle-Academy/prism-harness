@@ -2962,11 +2962,14 @@ final readonly class AgentRuntime
             $call['status'] = $expired ? 'expired' : 'done';
             $call['output'] = $expired ? PendingTools::EXPIRED_TEXT : $text;
             // G-489: the completing call's actor, set here and only here.
-            $call['completed_by'] = $actor ?? PendingTools::HOST_ACTOR;
+            // A completion after the deadline completed nothing: its output
+            // is dropped and the call expired, so it is the host's, and the
+            // turn resumes as nobody (second delta review).
+            $call['completed_by'] = $expired ? PendingTools::HOST_ACTOR : ($actor ?? PendingTools::HOST_ACTOR);
             $record['calls'][$index] = $call;
             [$record] = $this->dueCalls($session, $record);
             if (self::allSettled($record)) {
-                $resume = $this->settleHeld($session, $record, $actor);
+                $resume = $this->settleHeld($session, $record, $expired ? null : $actor);
             } else {
                 $session->putPendingToolRecord($record);
             }
@@ -3053,10 +3056,13 @@ final readonly class AgentRuntime
         return [$record, $expired];
     }
 
-    /** The actor a completing call named (G-489): a non-empty string, or none. */
+    /**
+     * The actor a completing call named (G-489): a non-empty string, or none.
+     * The reserved host value names nobody: it is what "none" is recorded as.
+     */
     private static function completer(?string $actor): ?string
     {
-        return $actor !== null && $actor !== '' ? $actor : null;
+        return $actor !== null && $actor !== '' && $actor !== PendingTools::HOST_ACTOR ? $actor : null;
     }
 
     /** @param array<string, mixed> $record */
@@ -3143,17 +3149,27 @@ final readonly class AgentRuntime
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
         $run = $session->run();
         $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
+        $settled = [];
         foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
             if (! is_array($call) || ! in_array($call['status'] ?? null, ['done', 'expired', 'cancelled'], true)) {
                 continue;
             }
             $by = $call['completed_by'] ?? null;
-            event(new PendingToolSettled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
+            $settled[] = new PendingToolSettled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
                 is_string($call['tool_call_id'] ?? null) ? $call['tool_call_id'] : null,
                 is_string($call['tool_name'] ?? null) ? $call['tool_name'] : '',
-                $call['status'], is_string($by) && $by !== '' ? $by : PendingTools::HOST_ACTOR));
+                $call['status'], is_string($by) && $by !== '' ? $by : PendingTools::HOST_ACTOR);
         }
+        // Announced once every durable decision is made (second delta
+        // review): a listener that throws can no longer leave a cancelled run
+        // waiting. It still costs the turn its own resume; the host resumes.
+        $announce = static function () use ($settled): void {
+            foreach ($settled as $event) {
+                event($event);
+            }
+        };
         if ($heldCancelled) {
+            $announce();
             // The pair RunCancelRequested(ended_holding) opened closes here,
             // once the calls are settled; the run's own end was announced.
             event(new HeldToolsCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
@@ -3165,9 +3181,11 @@ final readonly class AgentRuntime
         if (($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
             // A run cancelled while it waited ends cancelled, and never resumes.
             $session->cancelRun($runId);
+            $announce();
 
             return null;
         }
+        $announce();
         if ($approvals || $resume === null || ($run['id'] ?? null) !== $runId || ($run['status'] ?? null) !== 'awaiting_tool'
             || ($run['parent_run_id'] ?? null) !== null || ($run['resumable'] ?? null) !== true) {
             return null;

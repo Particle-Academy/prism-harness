@@ -867,14 +867,18 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   `expirePendingTools($context)` take an optional `RunContext`, and the call is attributed to its
   `actor`: authenticate the caller and pass `RunContext::metadata(null, $worker)`. With no actor
   the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). Only a metadata
-  context names one: handing back the run's own context names nobody. It is never the actor of
+  context names one: handing back the run's own context names nobody, and so does naming `host`
+  itself. A completion that arrives after the deadline completed nothing (its output is dropped),
+  so the expired call is the host's and the turn resumes as nobody. It is never the actor of
   the turn that went pending, and never anything the output or the job says. The harness stamps
   it on the call in the session store when the call settles, beside the call's result, so the
   store is trusted for it as for the result. Calls settled by a cancel, or by a request that found them past their deadline,
   are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
   status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
   `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call,
-  holding only that actor's claims. With no actor it holds none.
+  holding only that actor's claims. With no actor it holds none. The events fire after the step,
+  the cancel and the resume decision are durable; a listener that throws reaches the completing
+  caller, and the turn then does not resume on its own, so resume it with `send('')`.
 - **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
   was interrupted, it may have run`: its job had started, so the model is never told it did
   not run. It records the step and never resumes. A

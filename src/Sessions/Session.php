@@ -899,7 +899,7 @@ class Session
         // handed back carries the actor of the turn that went pending.
         $actor = $context?->metadataOnly === true ? $context->actor : null;
 
-        return is_string($actor) && $actor !== '' ? $actor : null;
+        return is_string($actor) && $actor !== '' && $actor !== PendingTools::HOST_ACTOR ? $actor : null;
     }
 
     /**
