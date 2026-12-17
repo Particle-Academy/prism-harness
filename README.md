@@ -669,8 +669,9 @@ Anthropic's automatic mark for the conversation.
 - When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
-- Anything the harness leaves out is reported in a `CacheMarksDropped` event. A request is never
-  sent with a mark layout Anthropic would refuse.
+- Anything the harness leaves out is reported in a `CacheMarksDropped` event.
+- The harness counts the marks it can read from the request. A custom provider that adds marks only
+  inside its own request mapping is not counted against the limit, and must enforce the limit itself.
 
 **OpenAI and Mistral keys.** These providers cache automatically. The harness derives a
 `prompt_cache_key` from the provider, the model, the tool names and the mode prompt only. It
