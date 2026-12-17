@@ -1756,3 +1756,23 @@ it('never runs an unsupplied-at-park call when an earlier call of its step is a 
         ->and(r18OutputsFor('call_l'))->toBe([Thread::NOT_OFFERED_RESULT])
         ->and(SentRequests::since())->toBe([]);
 })->with(['decide', 'streamDecision']);
+
+it('fails closed on a supplied-at-park record it cannot resolve to a call of the step: nothing of the step runs (G-493, review G1)', function (mixed $record): void {
+    r18Session()->thread()->record([new UserMessage('Weather?'), new AssistantMessage('', [new ToolCall('call_w', 'weather', ['city' => 'Rome'], 'call_w')],
+        toolApprovalRequests: [new ToolApprovalRequest('apr_w', 'call_w')])]);
+    $row = ThreadMessage::query()->where('type', 'assistant')->latest('position')->first();
+    // `weather` is supplied: the harness's own record names no call.
+    expect($row->payload[Thread::UNSUPPLIED_AT_PARK])->toBe([]);
+    $row->forceFill(['payload' => [...$row->payload, Thread::UNSUPPLIED_AT_PARK => $record]])->save();
+    G360::text('Resolved.');
+    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_w', true)]));
+
+    expect($decided)->toBe('recorded')
+        ->and($this->ran)->toBe([])
+        ->and(r18OutputsFor('call_w'))->toBe([Thread::NOT_OFFERED_RESULT]);
+})->with([
+    'the positional form' => [[0]],
+    'an id no call of the step has' => [[['tool_call_id' => 'call_gone', 'approval_id' => null]]],
+    'an approval that is not the call\'s' => [[['tool_call_id' => 'call_w', 'approval_id' => 'apr_other']]],
+    'not a list' => [['tool_call_id' => 'call_w']],
+]);

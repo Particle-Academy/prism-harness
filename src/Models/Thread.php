@@ -687,7 +687,7 @@ class Thread extends Model implements ThreadContract
                     $payload = StepRows::withBoundRequests($payload);
                     // The harness's own reading of the offer at the park,
                     // never anything the writer passed (G-493).
-                    $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? array_keys(array_values($message->toolCalls));
+                    $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
                 }
                 if ($marked) {
                     // Harness metadata, beside the results: the step they
@@ -709,33 +709,105 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * For each step in `$messages` that parks (asks for approval), the
-     * positions of its calls whose tool no source supplies now (G-493), by
-     * this thread's session's offer. With no offer to ask, every call.
+     * For each step in `$messages` that parks (asks for approval), its calls
+     * whose tool no source supplies now (G-493), by this thread's session's
+     * offer, each named by its IDENTITY (never its position: a reader drops
+     * a copied call from a step, which moves every later call). With no
+     * offer to ask, every call.
      *
      * @param  list<Message>  $messages
-     * @return SplObjectStorage<AssistantMessage, list<int>>
+     * @return SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>>
      */
     private function unsuppliedAtPark(array $messages): SplObjectStorage
     {
-        /** @var SplObjectStorage<AssistantMessage, list<int>> $unsupplied */
+        /** @var SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>> $unsupplied */
         $unsupplied = new SplObjectStorage;
         $offered = [];
         foreach ($messages as $message) {
             if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
                 continue;
             }
-            $positions = [];
-            foreach (array_values($message->toolCalls) as $at => $call) {
+            $calls = [];
+            foreach (array_values($message->toolCalls) as $call) {
                 $offered[$call->name] ??= $this->offerProbe !== null && ($this->offerProbe)($call->name);
                 if (! $offered[$call->name]) {
-                    $positions[] = $at;
+                    $calls[] = $call;
                 }
             }
-            $unsupplied[$message] = $positions;
+            $unsupplied[$message] = self::unsuppliedEntries($message, $calls);
         }
 
         return $unsupplied;
+    }
+
+    /**
+     * `$calls` of `$message` as {@see self::UNSUPPLIED_AT_PARK} names them:
+     * the call's id, and the approval asked for it where there is one.
+     *
+     * @param  list<ToolCall>  $calls
+     * @return list<array{tool_call_id: string, approval_id: string|null}>
+     */
+    private static function unsuppliedEntries(AssistantMessage $message, array $calls): array
+    {
+        $entries = [];
+        foreach ($calls as $call) {
+            $approval = null;
+            foreach ($message->toolApprovalRequests as $request) {
+                if ($request->toolCallId === $call->id) {
+                    $approval = $request->approvalId;
+
+                    break;
+                }
+            }
+            $entries[] = ['tool_call_id' => $call->id, 'approval_id' => $approval];
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Which of `$calls` (the paused step as read, its copies dropped) the
+     * step's {@see self::UNSUPPLIED_AT_PARK} record names (G-493), by `true`
+     * at each call's index. No record (a step an earlier build stored): none.
+     * A record that is not a list of entries, or with an entry that names no
+     * call of the step as read (or an approval that is not that call's),
+     * fails closed: every call.
+     *
+     * @param  array<array-key, mixed>  $assistant  the paused step's payload as read
+     * @param  list<ToolCall>  $calls
+     * @return array<int, bool>
+     */
+    private static function unsuppliedIn(array $assistant, array $calls): array
+    {
+        if (! array_key_exists(self::UNSUPPLIED_AT_PARK, $assistant)) {
+            return array_fill(0, count($calls), false);
+        }
+        $record = $assistant[self::UNSUPPLIED_AT_PARK];
+        $all = array_fill(0, count($calls), true);
+        if (! is_array($record) || ! array_is_list($record)) {
+            return $all;
+        }
+        $asked = [];
+        foreach (is_array($assistant['tool_approval_requests'] ?? null) ? $assistant['tool_approval_requests'] : [] as $request) {
+            if (is_array($request) && is_string($request['approval_id'] ?? null) && is_string($request['tool_call_id'] ?? null)) {
+                $asked[$request['approval_id']][] = $request['tool_call_id'];
+            }
+        }
+        $named = [];
+        foreach ($record as $entry) {
+            $id = is_array($entry) ? ($entry['tool_call_id'] ?? null) : null;
+            $approval = is_array($entry) && array_key_exists('approval_id', $entry) ? $entry['approval_id'] : false;
+            $resolves = is_string($id)
+                && array_filter($calls, fn (ToolCall $call): bool => $call->id === $id) !== []
+                && ($approval === null || (is_string($approval) && in_array($id, $asked[$approval] ?? [], true)));
+            if (! $resolves) {
+                return $all;
+            }
+            $named[$id] = true;
+        }
+
+        // Every call under a named id: a repeated id names them all.
+        return array_map(fn (ToolCall $call): bool => isset($named[$call->id]), $calls);
     }
 
     /**
@@ -1642,10 +1714,12 @@ class Thread extends Model implements ThreadContract
     public const ENDED_BY_START = 'harness_ended_by_start';
 
     /**
-     * The payload key on a step's row listing the positions of its calls
-     * whose tool no source supplied when the step parked (G-493). Written
-     * only by the harness, with the park row; a call it lists never runs,
-     * whatever is decided or registered later. A step stored without it (an
+     * The payload key on a step's row naming the calls whose tool no source
+     * supplied when the step parked (G-493): a list of
+     * `{tool_call_id, approval_id}`, each call by its identity, never by its
+     * position. Written only by the harness, with the park row; a call it
+     * names never runs, whatever is decided or registered later, and a record
+     * the reader cannot resolve fails closed. A step stored without it (an
      * earlier build) is read as E2 reads it: by the offer at the resume.
      */
     public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
@@ -1974,7 +2048,7 @@ class Thread extends Model implements ThreadContract
      * @internal
      *
      * Each also says whether its tool was not supplied when the step parked
-     * (G-493): listed by the step's row, or the row's list is unreadable.
+     * (G-493): named by the step's row, or its record is unresolvable.
      *
      * @return list<array{call: ToolCall, asked: bool, unsupplied: bool}>
      */
@@ -1993,17 +2067,11 @@ class Thread extends Model implements ThreadContract
         }
         $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
         $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
-        $flag = array_key_exists(self::UNSUPPLIED_AT_PARK, $paused['assistant']) ? $paused['assistant'][self::UNSUPPLIED_AT_PARK] : null;
+        $unsupplied = self::unsuppliedIn($paused['assistant'], $calls);
         $open = [];
         foreach ($calls as $at => $call) {
             if (! ($step['answered'][$at] ?? true)) {
-                $unsupplied = match (true) {
-                    $flag === null => false,
-                    is_array($flag) && array_is_list($flag) => in_array($at, $flag, true),
-                    // A flag that is not a list of positions fails closed.
-                    default => true,
-                };
-                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied];
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true];
             }
         }
 
