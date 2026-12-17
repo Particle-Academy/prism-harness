@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
+use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Enums\TaskState;
 use Prism\Harness\Fallback\FallbackTimer;
@@ -299,8 +300,10 @@ it('ends a run cancelled while it waited even when a settled listener throws', f
     } catch (RuntimeException) {
     }
 
-    // The cancel is announced in full, request first, whatever the listener did.
-    expect($session->run()['status'])->toBe('cancelled')
+    // The cancel is announced in full, request first, whatever the listener
+    // did; the raw row (run() reports a requested cancel as cancelled) shows
+    // the run was really ended before the listener ran.
+    expect($session->runStatus($runId))->toBe('cancelled')
         ->and($seen->getArrayCopy())->toBe(['RunCancelRequested', 'PendingToolSettled', 'RunCancelled']);
 });
 
@@ -350,4 +353,59 @@ it('resumes as nobody when the completing call also expired the call settled las
         ->and($tasks->find($one->id)?->state)->toBe(TaskState::Claimed)
         // The turn did resume: a claim left alone proves whom it ran as.
         ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
+});
+
+// Fifth delta review of the G-489 fix.
+
+it('cancels a waiting run in full even when a cancel-request listener throws', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    $runId = $session->run()['id'];
+    $seen = new ArrayObject;
+    Event::listen('Prism\Harness\Events\RunCancelRequested', function () use ($seen): void {
+        $seen[] = 'RunCancelRequested';
+        throw new RuntimeException('listener failed');
+    });
+    Event::listen('Prism\Harness\Events\RunCancelled', function () use ($seen): void {
+        $seen[] = 'RunCancelled';
+    });
+    Event::listen('Prism\Harness\Events\PendingToolSettled', function (object $event) use ($seen): void {
+        $seen[] = 'PendingToolSettled:'.$event->status.':'.$event->completedBy;
+    });
+
+    try {
+        $session->cancel($runId);
+    } catch (RuntimeException) {
+    }
+
+    expect($session->runStatus($runId))->toBe('cancelled')
+        ->and($seen->getArrayCopy())->toBe(['RunCancelRequested', 'PendingToolSettled:cancelled:host', 'RunCancelled']);
+});
+
+it('cancels a waiting run while the session is busy, and the next completion settles it as the host\'s', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    $session = pendingSession();
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    $runId = $session->run()['id'];
+    $seen = new ArrayObject;
+    Event::listen(['Prism\Harness\Events\RunCancelRequested', 'Prism\Harness\Events\RunCancelled'], function (object $event) use ($seen): void {
+        $seen[] = class_basename($event);
+    });
+    Event::listen('Prism\Harness\Events\PendingToolSettled', function (object $event) use ($seen): void {
+        $seen[] = 'PendingToolSettled:'.$event->status.':'.$event->completedBy;
+    });
+    $release = pendingSession()->holdFencedLock(30, 0);
+
+    try {
+        expect($session->cancel($runId))->toBe(CancelOutcome::Ok);
+    } finally {
+        $release();
+    }
+    expect($seen->getArrayCopy())->toBe(['RunCancelRequested', 'RunCancelled']);
+
+    expect($session->completeTool(probe()->capabilities[0], 'late', RunContext::metadata(null, 'worker-2')))->toBe(CompleteOutcome::AlreadyDone)
+        ->and($seen->getArrayCopy())->toBe(['RunCancelRequested', 'RunCancelled', 'PendingToolSettled:cancelled:host'])
+        ->and($session->runStatus($runId))->toBe('cancelled')
+        ->and(pwire()->models())->toBe(['gpt-a']);
 });
