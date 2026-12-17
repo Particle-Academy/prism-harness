@@ -69,6 +69,8 @@ class ToolResultRuns
         $step = null;
         /** @var array<int, true> $sent by call index, the calls of `$step` this segment answered */
         $sent = [];
+        /** @var array<int, bool> $answered by call index, the calls of `$step` a row of this segment answered (the readers' state) */
+        $answered = [];
 
         foreach ($messages as $message) {
             if ($message instanceof ToolResultMessage) {
@@ -78,7 +80,7 @@ class ToolResultRuns
             }
 
             if ($run !== []) {
-                $merged = static::answering(static::unreplayed(static::merge($run), $replayed, $decided), $step, $sent);
+                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
                 if ($merged !== null) {
                     yield $merged;
                 }
@@ -91,13 +93,14 @@ class ToolResultRuns
                 $decided = [];
                 $step = $message;
                 $sent = [];
+                $answered = array_fill(0, count($message->toolCalls), false);
             }
 
             yield $message;
         }
 
         if ($run !== []) {
-            $merged = static::answering(static::unreplayed(static::merge($run), $replayed, $decided), $step, $sent);
+            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
             if ($merged !== null) {
                 yield $merged;
             }
@@ -105,48 +108,67 @@ class ToolResultRuns
     }
 
     /**
-     * `$message` with only the results that answer a call of `$step` this
-     * segment has not answered yet ({@see CallPairing::takers()}), each call
-     * once (G-387 round 17): a result answering no call of its step (one
-     * naming a call the step does not have, or a second result for a call)
-     * is never sent, because no provider accepts an output for a call that
-     * is not directly before it. It stays stored; nothing reads it as an
-     * outcome of any other step. Results before any step are sent as they are.
+     * One run of result rows, as it is sent. Before any step: merged, as
+     * before. After a step: each row's results are assigned to the step's
+     * calls by the READERS' rule ({@see CallPairing::assignRow()}, round 18
+     * A3), row by row across the segment, and only the FIRST result per call
+     * is sent, with that call's ids (round 17); a result answering no call,
+     * or a call already answered, is not sent. Each decision once per
+     * segment. Null when nothing is left.
      *
+     * @param  list<ToolResultMessage>  $run
+     * @param  array<string, int>  $replayed
+     * @param  array<string, true>  $decided
+     * @param  array<int, bool>  $answered
      * @param  array<int, true>  $sent
      */
-    protected static function answering(?ToolResultMessage $message, ?AssistantMessage $step, array &$sent): ?ToolResultMessage
+    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent): ?ToolResultMessage
     {
-        if ($message === null || $step === null || $message->toolResults === []) {
-            return $message;
+        if ($step === null) {
+            return static::unreplayed(static::merge($run), $replayed, $decided);
         }
-        $takers = CallPairing::takers(CallPairing::ofCalls(array_values($step->toolCalls)), CallPairing::ofResults($message->toolResults), $sent);
         $calls = array_values($step->toolCalls);
+        $pairs = CallPairing::ofCalls($calls);
         $results = [];
-        $changed = false;
-        foreach ($message->toolResults as $k => $result) {
-            $at = $takers[$k];
-            if ($at === null) {
-                $changed = true;
-
-                continue;
+        /** @var array<string, ToolApprovalResponse> $decisions */
+        $decisions = [];
+        $held = false;
+        foreach ($run as $message) {
+            $held = $held || $message->toolResults !== [] || $message->toolApprovalResponses !== [];
+            $takers = CallPairing::assignRow($pairs, CallPairing::ofResults($message->toolResults), $answered);
+            foreach ($message->toolResults as $k => $result) {
+                $at = $takers[$k];
+                if ($at === null || isset($sent[$at])) {
+                    continue;
+                }
+                $sent[$at] = true;
+                // Sent with the ids of the call it answers (round 17, item 4),
+                // and its tool name (round 18, A11): the readers count it as
+                // that call's outcome (the id-only last resort included), so
+                // it is sent as that call's, and a provider that pairs by name
+                // pairs it right.
+                $call = $calls[$at];
+                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $call->name) {
+                    $result = new ToolResult($call->id, $call->name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                }
+                $results[] = $result;
             }
-            $sent[$at] = true;
-            // Sent with the ids of the call it answers (item 4): a result
-            // stored without the provider's call id (a host's, say) would
-            // otherwise reach the provider with a null one.
-            $call = $calls[$at];
-            if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId) {
-                $result = new ToolResult($call->id, $result->toolName, $result->args, $result->result, $call->resultId, $result->artifacts);
-                $changed = true;
+            foreach ($message->toolApprovalResponses as $decision) {
+                $decisions[$decision->approvalId] = $decision;
             }
-            $results[] = $result;
         }
-        if (! $changed) {
-            return $message;
+        $kept = [];
+        foreach ($decisions as $id => $decision) {
+            if (! isset($decided[$id])) {
+                $decided[$id] = true;
+                $kept[] = $decision;
+            }
+        }
+        if ($results === [] && $kept === []) {
+            return $held ? null : $run[0];
         }
 
-        return $results === [] && $message->toolApprovalResponses === [] ? null : new ToolResultMessage($results, $message->toolApprovalResponses);
+        return new ToolResultMessage($results, $kept);
     }
 
     /**
