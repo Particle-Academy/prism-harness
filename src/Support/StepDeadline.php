@@ -167,11 +167,14 @@ final class StepDeadline
      * deadline ends it with {@see StepDeadlineExceeded}. Null for any other
      * failure, which is the transport's own and is rethrown as it was.
      */
-    public function failure(Throwable $failure, RunContext $run): RunNotPermitted|StepDeadlineExceeded|null
+    public function failure(Throwable $failure, RunContext $run, bool $streamed = false): RunNotPermitted|StepDeadlineExceeded|null
     {
         if ($this->seconds === null || $failure instanceof StepDeadlineExceeded || $failure instanceof RunNotPermitted) {
             return null;
         }
+        // Measured at catch time. Accepted residual (registered): a streamed
+        // step whose generator yields and is resumed by the host before the
+        // failure is caught can be read at exactly elapsed == D.
         $elapsed = max(0.0, StreamDeadline::now() - $this->startedAt);
         // The step catching this failure, as its stack stands NOW: a streamed
         // step's generator, or a Fiber, may be resumed from a different stack
@@ -193,9 +196,15 @@ final class StepDeadline
             // TIMEOUT. A refused connection or a 401 that happened to arrive
             // late is the transport's own failure, and fails the run as it
             // always did.
-            if ($elapsed >= $this->seconds && (
-                ($cause instanceof PrismStreamDeadlineExceededException && abs($cause->deadlineSeconds - $this->seconds) < 0.000001)
-                || ($cause instanceof ConnectionException && self::timedOut($cause)))) {
+            // Core's own deadline is judged by the time core measured when it
+            // built it, never by when the host let the step catch it. On a
+            // streamed step core is the authority: it reports a transport
+            // failure after its deadline as its own deadline, so a raw timeout
+            // there is one core judged to have come before it.
+            if (($cause instanceof PrismStreamDeadlineExceededException
+                    && abs($cause->deadlineSeconds - $this->seconds) < 0.000001
+                    && $cause->elapsedSeconds >= $this->seconds)
+                || (! $streamed && $elapsed >= $this->seconds && $cause instanceof ConnectionException && self::timedOut($cause))) {
                 // A transport failure further along the chain must be this
                 // step's too: core reports a nested step's failure, thrown into
                 // this step's transport, as this step's deadline.

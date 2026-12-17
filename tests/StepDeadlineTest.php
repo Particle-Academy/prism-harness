@@ -29,6 +29,7 @@ use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\StreamDeadline;
@@ -1407,4 +1408,52 @@ it('judges a step in a Fiber started inside another step\'s transport, and resum
 })->with([
     'P\'s own timeout' => [false],
     'a sibling\'s timeout inside P\'s transport' => [true],
+]);
+
+// -- G-430 review round 9: a failure is judged by when it happened, not when it was caught
+
+it('never takes a streamed timeout that came before the deadline as the deadline because the host caught it late', function (): void {
+    config()->set('prism-harness.agent.step_deadline', null);
+    config()->set('prism-harness.agent.max_seconds', null);
+    deadlineSession();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    Http::fake(['*' => fn () => lazySse(['a', 'b', 'c'], function (int $i) use (&$now): void {
+        if ($i === 3) {
+            // The step's own read times out at 4 s, before its 5 s deadline:
+            // core passes it through as the transport's failure.
+            $now = 4.0;
+
+            throw new ConnectionException('cURL error 28: Operation timed out');
+        }
+    })]);
+    $session = deadlineSession()->withStepDeadline(5);
+    $caught = null;
+    try {
+        foreach ($session->stream('go') as $event) {
+            if ($event instanceof ErrorEvent) {
+                // The host takes two seconds over the error event: the step
+                // catches the failure past its deadline.
+                $now = 6.0;
+            }
+        }
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+        ->and($session->run()['status'] ?? null)->toBe('failed')
+        ->and($session->run())->not->toHaveKey('deadline_failure');
+});
+
+it('judges core\'s deadline by the time core measured, not by when it was caught', function (float $coreElapsed, float $caughtAt, bool $relabelled): void {
+    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null,
+        fn () => throw new PrismStreamDeadlineExceededException(120.0, $coreElapsed), $caughtAt);
+
+    expect($caught)->toBeInstanceOf($relabelled ? StepDeadlineExceeded::class : PrismStreamDeadlineExceededException::class);
+})->with([
+    'core measured it past the deadline' => [120.5, 120.5, true],
+    'core measured it before the deadline, caught after' => [119.0, 200.0, false],
 ]);

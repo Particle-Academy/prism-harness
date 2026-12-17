@@ -1031,7 +1031,9 @@ $session->withStepDeadline(null);   // back to the mode's or the app's
   transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
   own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
   connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
-  a streamed step Prism itself reports any transport failure after its deadline as the deadline.
+  a streamed step Prism itself reports any transport failure after its deadline as the deadline,
+  so there only Prism's deadline counts, judged by the time Prism measured, never by when the
+  host let the step catch it.
   A failure counts only when it was built under this step, judged by where it was built (its
   trace), never by its class. These are never this step's: one built while a tool ran, one built
   outside any step (before the run, say), and one built by another step, whether a subagent's

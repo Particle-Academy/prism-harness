@@ -253,7 +253,7 @@ final readonly class StepCalls
                     }
                 } catch (Throwable $failure) {
                     // Built in THIS frame, the text set after: never an argument in the trace.
-                    throw $deadline->failure($failure, $run)?->withPartialText($partial) ?? $failure;
+                    throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
                 } finally {
                     $generating();
                 }
