@@ -162,7 +162,12 @@ it('sends two calls the model gave one id in one step under ids of their own, ea
             ->and(collect(wireOwnResults($request))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
             ->toBe([['one', ['echoed one']], ['two', ['echoed two']]]);
     }
-    expect($this->ran)->toBe(['echo:one', 'echo:two'])
+    // The same rows get the same wire ids whichever path sends them: the
+    // run's own next step, and the next run's history.
+    [, $inRun, $history] = wireRequests();
+    expect(array_slice($history['calls'], 0, count($inRun['calls'])))->toBe($inRun['calls'])
+        ->and(array_slice($history['outputs'], 0, count($inRun['outputs'])))->toBe($inRun['outputs'])
+        ->and($this->ran)->toBe(['echo:one', 'echo:two'])
         ->and(wireStoredCallIds())->toBe(['fc_1', 'fc_1']);
 });
 
