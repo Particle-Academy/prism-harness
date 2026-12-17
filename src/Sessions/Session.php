@@ -15,6 +15,7 @@ use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Enums\InjectOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunStepped;
@@ -36,6 +37,7 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\HostValues;
+use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\ThreadReads;
@@ -44,6 +46,7 @@ use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 
@@ -1491,6 +1494,151 @@ class Session
         }
 
         return $outcome;
+    }
+
+    /**
+     * Give this session's running run a person's message, delivered at its
+     * next step boundary (G-391.4), from any process.
+     *
+     * The message is written to a DURABLE, ordered inbox under the same lock
+     * a cancel takes, so a queue worker running the run sees it at its next
+     * boundary: after the step's tool results, before the next provider
+     * request. It is recorded in the thread as the PERSON'S words, never as
+     * a row the harness wrote, before the request that carries it is sent.
+     * A message the turn ends before delivering is not lost: the next turn
+     * opens with it (or, with `injection.on_turn_end` = `continue`, the run
+     * takes one more step for it).
+     *
+     * CONTENT, NEVER CONTROL. A message changes nothing but what the model
+     * reads: the run's mode, tool offer, approvals, tool policy and budgets
+     * stay those it started with. "Stop" typed here is text; stopping is
+     * {@see self::cancel()}. A run parked on an approval is `not-running`:
+     * the decision API is the only way past an approval, never chat.
+     *
+     * A HOST API, NEVER A TOOL. No tool, subagent or model output can reach
+     * it, so no prompt-injected model can forge "the person said".
+     *
+     * WHO MAY INJECT IS THE APPLICATION'S DECISION, as with cancel(): the
+     * principal that may prompt this session. Authorize before calling.
+     */
+    public function inject(string $runId, UserMessage|string $message): InjectOutcome
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime || $this->heldLocks() === null) {
+            return InjectOutcome::Unsupported;
+        }
+        if (preg_match('/\Arun_[0-9a-f]{24}\z/D', $runId) !== 1) {
+            return InjectOutcome::Refused;
+        }
+        $text = InjectedInput::textOf($message, InjectedInput::maxBytes());
+        if ($text === null) {
+            return InjectOutcome::Refused;
+        }
+
+        return $this->underCancelLock(function () use ($runId, $text): InjectOutcome {
+            // Read fresh: the run is written by whichever process executes it.
+            $this->cachedState = null;
+            $state = $this->state();
+            $run = $this->currentRun(is_array($state['run'] ?? null) ? $state['run'] : null);
+            if ($run === null || ($run['id'] ?? null) !== $runId) {
+                // An id this session never issued is refused, whoever's it is.
+                $history = is_array($state['run_history'] ?? null) ? $state['run_history'] : [];
+
+                return in_array($runId, $history, true) ? InjectOutcome::NotRunning : InjectOutcome::Refused;
+            }
+            if (($run['status'] ?? null) !== 'running' || $this->cancelRequestedFor($runId) || $this->parkedOn($runId)) {
+                return InjectOutcome::NotRunning;
+            }
+            $entries = $this->injectionEntries();
+            if (count($entries) >= InjectedInput::maxPending()) {
+                return InjectOutcome::Full;
+            }
+            $entries[] = [
+                'id' => 'inj_'.bin2hex(random_bytes(12)),
+                'run_id' => $runId,
+                'text' => $text,
+                'injected_at' => now()->toIso8601String(),
+            ];
+            $this->durable->put($this->injectKey(), ['entries' => $entries]);
+
+            return InjectOutcome::Queued;
+        });
+    }
+
+    /**
+     * The undelivered injected messages, oldest first (G-391.4).
+     *
+     * @internal Read by the runtime at a step boundary and when a run ends.
+     *
+     * @return list<array{id: string, run_id: string, text: string, injected_at: string}>
+     */
+    public function pendingInjections(): array
+    {
+        return $this->injectionEntries();
+    }
+
+    /**
+     * Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel lock:
+     * entries a delivery already recorded in the thread (a worker died
+     * before clearing them) are removed, never delivered again; the rest are
+     * handed to `$deliver`, which records them, and removed once it returns
+     * true. False: not now (they stay queued).
+     *
+     * @internal Called by the runtime at a step boundary.
+     *
+     * @param  Closure(list<array{id: string, run_id: string, text: string, injected_at: string}>): bool  $deliver
+     * @return list<array{id: string, run_id: string, text: string, injected_at: string}> what was delivered now
+     */
+    public function deliverInjections(Closure $deliver): array
+    {
+        return $this->underCancelLock(function () use ($deliver): array {
+            $entries = $this->injectionEntries();
+            if ($entries === []) {
+                return [];
+            }
+            $recorded = InjectedInput::alreadyRecorded($entries, $this->thread()->injectedRows(array_column($entries, 'id')));
+            $fresh = array_values(array_filter($entries, static fn (array $entry): bool => ! in_array($entry['id'], $recorded, true)));
+            $delivered = $fresh !== [] && $deliver($fresh);
+            $this->removeInjections([...$recorded, ...($delivered ? array_column($fresh, 'id') : [])]);
+
+            return $delivered ? $fresh : [];
+        });
+    }
+
+    /** @param list<string> $ids */
+    private function removeInjections(array $ids): void
+    {
+        if ($ids === []) {
+            return;
+        }
+        $kept = array_values(array_filter($this->injectionEntries(),
+            static fn (array $entry): bool => ! in_array($entry['id'], $ids, true)));
+        if ($kept === []) {
+            $this->durable->forget($this->injectKey());
+
+            return;
+        }
+        $this->durable->put($this->injectKey(), ['entries' => $kept]);
+    }
+
+    /** @return list<array{id: string, run_id: string, text: string, injected_at: string}> */
+    private function injectionEntries(): array
+    {
+        $record = $this->durable->get($this->injectKey());
+        $entries = [];
+        foreach (is_array($record['entries'] ?? null) ? $record['entries'] : [] as $entry) {
+            if (is_array($entry) && is_string($entry['id'] ?? null) && is_string($entry['run_id'] ?? null)
+                && is_string($entry['text'] ?? null) && is_string($entry['injected_at'] ?? null)) {
+                $entries[] = ['id' => $entry['id'], 'run_id' => $entry['run_id'], 'text' => $entry['text'], 'injected_at' => $entry['injected_at']];
+            }
+        }
+
+        return $entries;
+    }
+
+    private function injectKey(): string
+    {
+        return $this->key().':inject';
     }
 
     /**

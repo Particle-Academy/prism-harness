@@ -27,6 +27,7 @@ use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\HostValues;
+use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
@@ -586,8 +587,16 @@ class Thread extends Model implements ThreadContract
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
+        // A person's injected messages in this write (G-391.4): handed by the
+        // runtime's own call only, never by a public one.
+        $person = [];
+        foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
+            if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
+                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
+            }
+        }
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context));
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person);
     }
 
     /**
@@ -620,8 +629,9 @@ class Thread extends Model implements ThreadContract
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
      * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
+     * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = []): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -645,7 +655,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person): self {
             self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
@@ -714,9 +724,21 @@ class Thread extends Model implements ThreadContract
                     // answer, wherever the row lands (round 15).
                     $payload[StepRows::ANSWERS_STEP] = ['position' => $target];
                 }
+                // A person's injected message (G-391.4) is the PERSON'S row,
+                // even inside the run's own write: never harness-written, so
+                // no trust the harness gives its own rows reaches it.
+                $injected = null;
+                foreach ($person as $entry) {
+                    if ($entry['message'] === $message) {
+                        $injected = $entry['meta'];
+                    }
+                }
+                if ($injected !== null) {
+                    $payload[InjectedInput::ROW_KEY] = $injected;
+                }
                 // The harness's own row: the runtime's write, or a denial the
                 // harness itself gave a superseded step (round 16).
-                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $inRun !== null || $denials);
+                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $injected === null && ($inRun !== null || $denials));
                 if ($inRun !== null && $message instanceof AssistantMessage && $message->toolCalls !== []) {
                     $target = $position;
                 }
@@ -726,6 +748,31 @@ class Thread extends Model implements ThreadContract
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * The user rows that name one of these injection ids (G-391.4), as
+     * {@see InjectedInput::alreadyRecorded()} reads them.
+     *
+     * @internal
+     *
+     * @param  list<string>  $ids
+     * @return list<array{type: mixed, run_id: mixed, payload: mixed}>
+     */
+    public function injectedRows(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+
+        $rows = [];
+        $query = (new ThreadMessage)->setConnection($this->getConnectionName())->newQuery()->where('thread_id', $this->getKey())->where('type', 'user')
+            ->whereNotNull('run_id')->whereIn('payload->'.InjectedInput::ROW_KEY.'->id', $ids);
+        foreach ($query->get() as $row) {
+            $rows[] = ['type' => $row->type, 'run_id' => $row->run_id, 'payload' => $row->payload];
+        }
+
+        return $rows;
     }
 
     /**
