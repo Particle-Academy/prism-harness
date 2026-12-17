@@ -388,12 +388,13 @@ it('fences a reaped run: a worker that wakes after it was reaped writes nothing'
         // The reaper's end stands: the woken worker's terminal write was refused.
         ->and($run['status'])->toBe('failed')
         ->and($run['failure'])->toBe('reaped')
-        // MERGE NOTE (G-414, round 18): on this base a tool result row is not
-        // yet fenced, so the woken worker asks for one more step before its
-        // first fenced write refuses it. Once the turn's thread writes are
-        // fenced, the result write itself is refused: tighten this to 1.
-        ->and(Http::recorded())->toHaveCount(2)
-        ->and(g391Names($this->events))->toBe(['RunReaped']);
+        // The turn's thread writes are fenced by the run lease (round 18),
+        // and the reap takes that lease: the woken worker's result row is
+        // refused, so it never asks for another step.
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and(g391Names($this->events))->toBe(['RunReaped'])
+        ->and(g391Web()->thread()->storedMessages()->where('run_id', $run['id'])->pluck('type')->all())
+        ->toBe(['user', 'assistant']);
 });
 
 it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {
