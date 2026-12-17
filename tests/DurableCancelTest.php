@@ -1099,3 +1099,127 @@ it('refuses the cancelled end of a run whose session another worker took, writin
         ->and(g285Web()->state()['run'])->toBe($before)
         ->and($before['status'])->toBe('completed');
 });
+
+// A run closed by the path that began it (a listener of its start throws)
+// whose session another worker took meanwhile: its end is refused by the
+// fence, and nothing is announced, cancelled or failed (review P-1, Info 4).
+// The caller gets the lease loss, as on every other path (and as TS).
+it('announces nothing when a run closed after its start loses its lease, cancelled or failed', function (string $thrown): void {
+    G360::text('Never asked for.');
+    $before = null;
+    $theirs = null;
+    $once = false;
+    Event::listen(RunStarted::class, function () use (&$before, &$theirs, &$once, $thrown): void {
+        if ($once) {
+            return;
+        }
+        $once = true;
+        $runId = g285RunId();
+        if ($thrown === 'cancel') {
+            expect(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok);
+        }
+        // The lease lapsed; another worker takes the session, writing nothing yet.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $theirs = g285Web()->holdFencedLock(30, 0);
+        $before = g285Web()->state()['run'];
+        $this->events = [];
+
+        throw $thrown === 'cancel' ? RunNotPermitted::cancelled() : new RuntimeException('A listener failed.');
+    });
+
+    $ended = null;
+    try {
+        iterator_to_array(g285Worker()->streamSteps('go'), false);
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (Throwable $failed) {
+        $ended = class_basename($failed);
+    } finally {
+        if ($theirs !== null) {
+            $theirs();
+        }
+    }
+
+    expect($before)->not->toBeNull()
+        ->and($ended)->toBe('lock_lost')
+        ->and(g285EventNames($this->events))->toBe([])
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('running');
+})->with(['cancel', 'failure']);
+
+// A run that ends while parked on a person, cancelled by another process in
+// the moment between its end and its announcement: the cancel settles it and
+// announces RunCancelled; the run announces its own stored end, never a
+// second RunCancelled (review Info 3).
+it('announces RunCancelled once when a parked run is cancelled between its end and its announcement', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $outcome = null;
+    $armed = false;
+    $this->during['search'] = function () use (&$armed): void {
+        $armed = true;
+    };
+    DB::listen(function ($query) use (&$armed, &$outcome): void {
+        // Right after the run's end released its cancel lock.
+        if (! $armed || ! str_starts_with(strtolower(ltrim($query->sql)), 'delete')
+            || ! collect($query->bindings)->contains(fn ($binding): bool => is_string($binding) && str_ends_with($binding, ':cancel-lock'))) {
+            return;
+        }
+        $armed = false;
+        $outcome = g285Cancel(g285Web(), g285RunId());
+    });
+
+    $refused = null;
+    try {
+        g285Worker()->send('go');
+    } catch (RunNotPermitted $failed) {
+        $refused = $failed->code();
+    }
+
+    $cancelled = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelled));
+    expect($outcome)->toBe(CancelOutcome::Ok)
+        ->and($cancelled)->toHaveCount(1)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled', 'RunFinished'])
+        ->and($refused)->toBeNull()
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+// The same on the path that ends a run that threw (failRunOn): a run that
+// fails for a reason of its own after another worker took its session lands
+// no failed end and announces no RunFailed (review Info 4).
+it('announces no RunFailed when a run that threw lost its lease before its end', function (string $path): void {
+    $before = null;
+    $theirs = null;
+    $this->during['search'] = function () use (&$before, &$theirs): void {
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $theirs = g285Web()->holdFencedLock(30, 0);
+        $before = g285Web()->state()['run'];
+        $this->events = [];
+
+        throw new RuntimeException('The tool failed.');
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Never asked for.');
+
+    $ended = null;
+    try {
+        g285Turn($path);
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (Throwable $failed) {
+        $ended = class_basename($failed);
+    } finally {
+        if ($theirs !== null) {
+            $theirs();
+        }
+    }
+
+    expect($before)->not->toBeNull()
+        ->and($ended)->toBe('lock_lost')
+        ->and(g285EventNames($this->events))->toBe([])
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('running');
+})->with(['send', 'streamSteps']);
