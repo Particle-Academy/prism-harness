@@ -5,19 +5,27 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\UnserialisableResult;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Artifact;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolOutput;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 
 // An artifact's metadata is stored and replayed as JSON, so it holds only what
 // JSON carries as itself: null, booleans, numbers that are finite, text,
 // arrays and plain objects of those, and a JsonSerializable whose output is
-// one of those. Anything else (a closure, a resource, an object that would be
-// written as an empty or partial map) is the tool failing, with the fixed
-// text; the other calls of the step keep their own results.
+// one of those. Anything else (a closure, a resource, an enum, an object that
+// would be written as an empty or partial map) is the tool failing, with the
+// fixed text; the other calls of the step keep their own results. The value
+// is resolved once, and that copy is what is sent, stored and read back,
+// with its objects and lists as they were.
 
 final class ToolOutputMetadataPrivateState
 {
@@ -30,6 +38,44 @@ final class ToolOutputMetadataSerializable implements JsonSerializable
     {
         return ['kind' => 'serialized', 'rows' => [1, 2.5, null, true]];
     }
+}
+
+/** Clean the first time it is asked, and not after: only the first answer may count. */
+final class ToolOutputMetadataStateful implements JsonSerializable
+{
+    public static int $calls = 0;
+
+    public function jsonSerialize(): mixed
+    {
+        return ++self::$calls === 1 ? ['n' => 1] : ['n' => fn (): int => 2];
+    }
+}
+
+final class ToolOutputMetadataItself implements JsonSerializable
+{
+    public static int $calls = 0;
+
+    public function jsonSerialize(): mixed
+    {
+        self::$calls++;
+
+        return $this;
+    }
+}
+
+enum ToolOutputMetadataBacked: string
+{
+    case One = 'one';
+}
+
+enum ToolOutputMetadataPure
+{
+    case One;
+}
+
+function toolOutputMetadataSession(): Session
+{
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
 }
 
 /** @return array{0: list<array<string, mixed>>, 1: array<string, int>} the tool_result blocks of each request, and the handler runs */
@@ -70,7 +116,7 @@ function toolOutputMetadataSend(Closure $metadata, bool $concurrent = false): ar
             ['type' => 'tool_use', 'id' => 'toolu_lookup', 'name' => 'lookup', 'input' => ['q' => 'y']]], 'tool_use'))
         ->push($reply([['type' => 'text', 'text' => 'done']], 'end_turn'))
         ->push($reply([['type' => 'text', 'text' => 'again']], 'end_turn'));
-    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $session = toolOutputMetadataSession();
 
     $session->send('go');
     // The next turn replays the step from the stored thread.
@@ -92,19 +138,47 @@ function toolOutputMetadataSend(Closure $metadata, bool $concurrent = false): ar
     return [$sent, $runs];
 }
 
-/** The artifact metadata stored for the call `$id`, or null when it has no artifact. */
+/** The artifact metadata of the call `$id`, as the thread reads it back; null when it has no artifact. */
 function toolOutputMetadataStored(string $id): mixed
 {
-    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
-    foreach ($session->thread()->storedMessages()->orderBy('position')->get() as $row) {
-        foreach ($row->payload['tool_results'] ?? [] as $result) {
-            if (is_array($result) && ($result['tool_call_id'] ?? null) === $id) {
-                return $result['artifacts'][0]['metadata'] ?? null;
+    foreach (toolOutputMetadataSession()->thread()->messages() as $message) {
+        if (! $message instanceof ToolResultMessage) {
+            continue;
+        }
+        foreach ($message->toolResults as $result) {
+            if ($result->toolCallId === $id) {
+                return ($result->artifacts[0] ?? null)?->metadata;
             }
         }
     }
 
     return 'no stored result';
+}
+
+/** The artifact metadata of the call `$id`, as the stored row's JSON holds it. */
+function toolOutputMetadataStoredJson(string $id): string
+{
+    foreach (toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->get() as $row) {
+        $payload = json_decode((string) $row->getRawOriginal('payload'));
+        foreach ($payload->tool_results ?? [] as $result) {
+            if (($result->tool_call_id ?? null) === $id) {
+                return (string) json_encode($result->artifacts[0]->metadata ?? null);
+            }
+        }
+    }
+
+    return 'no stored result';
+}
+
+/** @return array<string, mixed> metadata `$levels` arrays deep, itself the first */
+function toolOutputMetadataNest(int $levels): array
+{
+    $value = [];
+    for ($level = 1; $level < $levels; $level++) {
+        $value = ['x' => $value];
+    }
+
+    return $value;
 }
 
 it('records a tool whose artifact metadata JSON cannot carry as itself as the tool failing, and its sibling keeps its result', function (Closure $metadata): void {
@@ -131,25 +205,93 @@ it('records a tool whose artifact metadata JSON cannot carry as itself as the to
             return ['inner' => fn (): int => 1];
         }
     }]],
+    'a backed enum' => [fn (): array => ['x' => ToolOutputMetadataBacked::One]],
+    'a pure enum' => [fn (): array => ['x' => ToolOutputMetadataPure::One]],
+    'a DateTime' => [fn (): array => ['x' => new DateTimeImmutable('2020-01-01T00:00:00Z')]],
+    'an ArrayObject' => [fn (): array => ['x' => new ArrayObject(['a' => 1])]],
+    'a plain object that holds itself' => [function (): array {
+        $object = new stdClass;
+        $object->self = $object;
+
+        return ['x' => $object];
+    }],
 ]);
 
-it('keeps artifact metadata JSON carries as itself, and the result it came with', function (Closure $metadata, mixed $stored): void {
+it('keeps artifact metadata JSON carries as itself, sent, stored and read back with its objects and lists as they were', function (Closure $metadata, string $json, array $read): void {
     [$sent, $runs] = toolOutputMetadataSend($metadata);
 
     $expected = ['toolu_report' => 'report text', 'toolu_lookup' => 'found'];
+    $back = toolOutputMetadataStored('toolu_report');
     expect($runs)->toBe(['report' => 1, 'lookup' => 1])
         ->and($sent[1])->toBe($expected)
         ->and($sent[2])->toBe($expected)
-        ->and(toolOutputMetadataStored('toolu_report'))->toBe($stored);
+        ->and(toolOutputMetadataStoredJson('toolu_report'))->toBe($json)
+        ->and(json_encode((new Artifact('ZGF0YQ==', 'text/plain', is_array($back) ? $back : []))->toArray()['metadata']))->toBe($json)
+        ->and($back)->toEqual($read);
 })->with([
     'plain nested arrays' => [fn (): array => ['a' => ['b' => [1, 2.5, null, true, 'text']], 'list' => []],
-        ['a' => ['b' => [1, 2.5, null, true, 'text']], 'list' => []]],
+        '{"a":{"b":[1,2.5,null,true,"text"]},"list":[]}', ['a' => (object) ['b' => [1, 2.5, null, true, 'text']], 'list' => []]],
     'a JsonSerializable' => [fn (): array => ['x' => new ToolOutputMetadataSerializable],
-        ['x' => ['kind' => 'serialized', 'rows' => [1, 2.5, null, true]]]],
-    // A plain object, as decoded JSON holds one, is carried as itself; read
-    // back, a map with keys is an array.
+        '{"x":{"kind":"serialized","rows":[1,2.5,null,true]}}', ['x' => (object) ['kind' => 'serialized', 'rows' => [1, 2.5, null, true]]]],
     'a plain object, nested' => [fn (): array => ['x' => (object) ['a' => 1, 'b' => [(object) ['c' => 'text']]]],
-        ['x' => ['a' => 1, 'b' => [['c' => 'text']]]]],
+        '{"x":{"a":1,"b":[{"c":"text"}]}}', ['x' => (object) ['a' => 1, 'b' => [(object) ['c' => 'text']]]]],
+    'an empty object' => [fn (): array => ['x' => new stdClass],
+        '{"x":{}}', ['x' => new stdClass]],
+    'an empty object and an empty list, two deep' => [fn (): array => ['x' => (object) ['y' => new stdClass, 'z' => []]],
+        '{"x":{"y":{},"z":[]}}', ['x' => (object) ['y' => new stdClass, 'z' => []]]],
+    'an object with numeric keys' => [fn (): array => ['x' => (object) ['0' => 'a', '1' => 'b']],
+        '{"x":{"0":"a","1":"b"}}', ['x' => (object) ['0' => 'a', '1' => 'b']]],
+]);
+
+it("takes a JsonSerializable's output once, and sends, stores and reads back that answer", function (): void {
+    ToolOutputMetadataStateful::$calls = 0;
+    [$sent, $runs] = toolOutputMetadataSend(fn (): array => ['x' => new ToolOutputMetadataStateful]);
+
+    $expected = ['toolu_report' => 'report text', 'toolu_lookup' => 'found'];
+    expect(ToolOutputMetadataStateful::$calls)->toBe(1)
+        ->and($runs)->toBe(['report' => 1, 'lookup' => 1])
+        ->and($sent[1])->toBe($expected)
+        ->and($sent[2])->toBe($expected)
+        ->and(toolOutputMetadataStoredJson('toolu_report'))->toBe('{"x":{"n":1}}');
+});
+
+it("takes a JsonSerializable's output once in a host's tool result, and stores that answer", function (): void {
+    ToolOutputMetadataStateful::$calls = 0;
+    toolOutputMetadataSession()->thread()->record([
+        new UserMessage('Do.'),
+        new AssistantMessage('', [new ToolCall('call_h', 'lookup', ['q' => 'h'])]),
+        new ToolResultMessage([new ToolResult('call_h', 'lookup', ['q' => 'h'], 'host', null,
+            [new Artifact('ZGF0YQ==', 'text/plain', ['x' => new ToolOutputMetadataStateful])])]),
+    ]);
+
+    expect(ToolOutputMetadataStateful::$calls)->toBe(1)
+        ->and(toolOutputMetadataStoredJson('call_h'))->toBe('{"x":{"n":1}}');
+});
+
+it('refuses a JsonSerializable that answers with itself at once, as the tool failing', function (): void {
+    ToolOutputMetadataItself::$calls = 0;
+    [$sent] = toolOutputMetadataSend(fn (): array => ['x' => new ToolOutputMetadataItself]);
+
+    expect(ToolOutputMetadataItself::$calls)->toBe(1)
+        ->and($sent[1])->toBe(['toolu_report' => UnserialisableResult::MESSAGE, 'toolu_lookup' => 'found']);
+});
+
+// The stored row holds the metadata inside its own containers, so 506 levels
+// of metadata are the most a row can store and read back; deeper is the tool
+// failing, never the whole turn refused or a stored row that cannot be read.
+it('keeps metadata as deep as the stored row can hold, and makes one level deeper the tool failing', function (int $levels, string $report): void {
+    [$sent, $runs] = toolOutputMetadataSend(fn (): array => toolOutputMetadataNest($levels));
+
+    $expected = ['toolu_report' => $report, 'toolu_lookup' => 'found'];
+    expect($runs)->toBe(['report' => 1, 'lookup' => 1])
+        ->and($sent)->toHaveCount(3)
+        ->and($sent[1])->toBe($expected)
+        ->and($sent[2])->toBe($expected)
+        ->and(toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->count())->toBe(1);
+})->with([
+    'the deepest the row holds' => [506, 'report text'],
+    'one level deeper' => [507, UnserialisableResult::MESSAGE],
+    'two levels deeper' => [508, UnserialisableResult::MESSAGE],
 ]);
 
 it('refuses with the code, and stores nothing of the step, when a tool the harness does not wrap returns such metadata', function (): void {
@@ -160,7 +302,6 @@ it('refuses with the code, and stores nothing of the step, when a tool the harne
         $refusal = $e;
     }
 
-    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
     expect($refusal?->code())->toBe('unserialisable_value')
-        ->and($session->thread()->storedMessages()->where('type', 'tool_result')->count())->toBe(0);
+        ->and(toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->count())->toBe(0);
 });
