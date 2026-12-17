@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\ProviderCacheMarksDropped;
 use Prism\Harness\PrismHarness;
@@ -322,4 +323,85 @@ it('tells the host only codes: a field that is not one is left out, and a mark w
             ['origin' => 'system', 'location' => null, 'reason' => 'over_limit', 'step' => 0],
         ])
         ->and(json_encode($events[0][0]))->not->toContain('INJECTED');
+});
+
+/** A provider that calls the request's own hook, through core's public getter, with $report while the request is being sent. */
+class DroppedHookCallingProvider extends Provider
+{
+    public function __construct(private readonly Provider $inner, private readonly mixed $report) {}
+
+    public function projectPayload(TextRequest|StructuredRequest $request, string $mode): ?array
+    {
+        return $this->inner->projectPayload($request, $mode);
+    }
+
+    public function text(TextRequest $request): TextResponse
+    {
+        $request->cacheMarksReport()?->__invoke($this->report);
+
+        return $this->inner->text($request);
+    }
+
+    public function structured(StructuredRequest $request): StructuredResponse
+    {
+        $request->cacheMarksReport()?->__invoke($this->report);
+
+        return $this->inner->structured($request);
+    }
+
+    public function stream(TextRequest $request): Generator
+    {
+        $request->cacheMarksReport()?->__invoke($this->report);
+
+        yield from $this->inner->stream($request);
+    }
+}
+
+it('sends the request and tells the host nothing when the hook is handed something that is not core\'s marks', function (string $shape, Closure $report): void {
+    Http::preventStrayRequests();
+    $session = droppedBaseSession('dropped-p1-'.$shape);
+    $inner = Prism::text()->using('anthropic', 'budget-model', ['api_key' => 'offline-only'])->provider();
+    $handed = $report();
+    app(PrismManager::class)->extend('anthropic', static fn ($app, array $config): Provider => new DroppedHookCallingProvider($inner, $handed), true);
+    Http::fake(droppedReply($shape));
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun($shape, $session, null);
+
+    Event::assertNotDispatched(ProviderCacheMarksDropped::class);
+    expect(Http::recorded()->all())->toHaveCount(1);
+})->with(['send', 'structured', 'stream'])->with([
+    'a plain object' => [fn (): array => [new stdClass]],
+    'a string' => [fn (): array => ['x']],
+    'null' => [fn (): array => [null]],
+    'an array shaped like a mark' => [fn (): array => [['origin' => 'system', 'location' => 'system.0', 'reason' => 'over_limit', 'step' => 0]]],
+]);
+
+it('takes the event\'s step as the lowest step of the marks it keeps', function (): void {
+    Http::preventStrayRequests();
+    $session = droppedWithProvider('dropped-min-step', fn (): array => [droppedMarkAtStep(2), droppedMarkAtStep(0)]);
+    Http::fake(droppedReply('send'));
+    Event::fake([ProviderCacheMarksDropped::class]);
+
+    callBudgetRun('send', $session, null);
+
+    $events = Event::dispatched(ProviderCacheMarksDropped::class);
+    expect($events)->toHaveCount(1)
+        ->and($events[0][0]->step)->toBe(0);
+});
+
+it('reports a listener that throws by its class only, never its message', function (): void {
+    Http::preventStrayRequests();
+    Exceptions::fake();
+    $session = droppedSession('dropped-label');
+    Http::fake(droppedReply('send'));
+    Event::listen(ProviderCacheMarksDropped::class, function (): void {
+        throw new RuntimeException('LISTENER-SECRET');
+    });
+
+    callBudgetRun('send', $session, null);
+
+    Exceptions::assertReported(fn (Throwable $e): bool => str_contains($e->getMessage(), 'RuntimeException'));
+    Exceptions::assertNotReported(fn (Throwable $e): bool => str_contains($e->getMessage(), 'LISTENER-SECRET'));
+    expect(Http::recorded()->all())->toHaveCount(1);
 });
