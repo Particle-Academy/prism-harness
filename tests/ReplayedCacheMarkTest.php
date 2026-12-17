@@ -9,6 +9,7 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Tests\Fixtures\Participant;
 
 // A cache mark is the caller's decision. Content that came back from the
@@ -180,22 +181,26 @@ function replayedRow(array $content): AssistantMessage
     return MessageMapper::fromArray('assistant', $stored);
 }
 
-it('treats a provider tool result as tool output only when core does, by its type', function (): void {
+it('removes every mark in a provider tool result, at any depth, whatever its type is called', function (): void {
     Http::preventStrayRequests();
     $marked = ['type' => 'ephemeral'];
     $content = [
         'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_2', 'name' => 'x', 'input' => '{}']],
         'provider_tool_results' => [['type' => 'odd_result', 'tool_use_id' => 'srv_2', 'cache_control' => $marked,
-            'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data']]]]],
+            'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data', 'k' => 1]]]]],
     ];
     $kept = $content;
-    unset($kept['provider_tool_results'][0]['cache_control']);
+    unset($kept['provider_tool_results'][0]['cache_control'], $kept['provider_tool_results'][0]['content'][0]['cache_control'],
+        $kept['provider_tool_results'][0]['content'][0]['meta']['cache_control']);
 
     [$written] = replayedRoundTrip($content);
 
-    // Not tool output by its type: only the block's own mark goes, as core sends it.
+    // Every provider_tool_results entry is a tool result, whatever its type is
+    // called, as every harness port reads it: no mark is left in it.
     expect($written)->toBe(json_encode($kept))
-        ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $content)));
+        // On the wire, the stored turn is what core sends for the kept content.
+        ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $kept)))
+        ->and(replayedWire(replayedRow($content)))->not->toContain('cache_control');
 });
 
 it('keeps an object an object when its only key was a mark', function (): void {
@@ -225,4 +230,190 @@ it('refuses to store tool output holding an object that holds itself, instead of
 
     expect(fn (): array => MessageMapper::toArray(new AssistantMessage('x', [], $content)))
         ->toThrow(UnmappableContent::class);
+});
+
+// A decoder that matches keys without regard to case reads Cache_Control as
+// the mark, so it is removed wherever the mark is. A-Z alone is folded: a key
+// holding anything else is data, and a tool call's input is never touched.
+it('removes the mark key in any ASCII case where the mark is removed, on write and on read; lookalikes and tool input are kept', function (): void {
+    $mark = ['type' => 'ephemeral'];
+    $content = [
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'a', 'Cache_Control' => $mark],
+            ['type' => 'text', 'text' => 'b', 'cache_control' => $mark, 'CACHE_CONTROL' => $mark],
+            ['type' => 'tool_result', 'tool_use_id' => 'r', 'content' => [['type' => 'text', 'text' => 'c', 'cAcHe_CoNtRoL' => $mark]]],
+            ['type' => 'tool_use', 'id' => 'tu', 'name' => 'remember', 'input' => ['Cache_Control' => 'kept']],
+            ['type' => 'text', 'text' => 'd', "cache_contro\u{212A}" => 'data', "cache_control\u{200B}" => 'data', 'cache_controls' => 'data'],
+        ],
+        'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 'sig', 'Cache_control' => $mark]],
+        'provider_tool_results' => [['type' => 'odd', 'content' => [['type' => 'document', 'CACHE_control' => $mark]]]],
+    ];
+    $expected = [
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'a'],
+            ['type' => 'text', 'text' => 'b'],
+            ['type' => 'tool_result', 'tool_use_id' => 'r', 'content' => [['type' => 'text', 'text' => 'c']]],
+            ['type' => 'tool_use', 'id' => 'tu', 'name' => 'remember', 'input' => ['Cache_Control' => 'kept']],
+            ['type' => 'text', 'text' => 'd', "cache_contro\u{212A}" => 'data', "cache_control\u{200B}" => 'data', 'cache_controls' => 'data'],
+        ],
+        'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 'sig']],
+        'provider_tool_results' => [['type' => 'odd', 'content' => [['type' => 'document']]]],
+    ];
+
+    [$written, $read] = replayedRoundTrip($content);
+
+    expect($written)->toBe(json_encode($expected))
+        ->and($read)->toBe(json_encode($expected));
+});
+
+it('removes a mark key in any ASCII case at any depth of tool output, and keeps an object an object', function (): void {
+    $content = ['content_blocks' => [
+        ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srv_1', 'CACHE_CONTROL' => ['type' => 'ephemeral'],
+            'content' => ['type' => 'web_fetch_result', 'meta' => ['Cache_Control' => 'page-data'], "cache_contro\u{212A}" => 'data']],
+    ]];
+
+    [$written, $read] = replayedRoundTrip($content);
+    $expected = json_encode(['content_blocks' => [
+        ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srv_1',
+            'content' => ['type' => 'web_fetch_result', 'meta' => new stdClass, "cache_contro\u{212A}" => 'data']],
+    ]]);
+
+    expect($written)->toBe($expected)
+        ->and($read)->toBe($expected);
+});
+
+// The same fifteen cases every harness port is checked against
+// (Fixtures/replayed-mark-depth.json). The oracle reads only the output: no
+// mark key, in any ASCII case, is left anywhere a provider's content holds
+// one, except in a tool call's `input` and in data outside a block's content
+// (a citation), which come back exactly as they were stored.
+
+/** Every path in $value holding a mark key, in any ASCII case, outside a tool call's input. */
+function replayedMarkPaths(mixed $value, string $path = '$'): array
+{
+    if ($value instanceof stdClass) {
+        $value = get_object_vars($value);
+    }
+    if (! is_array($value)) {
+        return [];
+    }
+    $isUse = is_string($value['type'] ?? null) && str_ends_with($value['type'], '_use');
+    $found = [];
+    foreach ($value as $key => $child) {
+        if ($isUse && $key === 'input') {
+            continue;
+        }
+        if (is_string($key) && strtolower($key) === 'cache_control' && strlen($key) === 13 && preg_match('/^[A-Za-z_]+$/', $key) === 1) {
+            $found[] = $path.'.'.$key;
+        }
+        $found = [...$found, ...replayedMarkPaths($child, $path.'.'.$key)];
+    }
+
+    return $found;
+}
+
+/** The value at a dotted path in decoded JSON, or the string 'missing'. */
+function replayedAt(mixed $value, string $path): mixed
+{
+    foreach (explode('.', $path) as $step) {
+        if (is_array($value) && array_key_exists($step, $value)) {
+            $value = $value[$step];
+        } elseif ($value instanceof stdClass && property_exists($value, $step)) {
+            $value = $value->{$step};
+        } else {
+            return 'missing';
+        }
+    }
+
+    return $value;
+}
+
+it('removes every mark a replayed provider result holds, at any depth, on write and on read', function (string $case): void {
+    $cases = json_decode((string) file_get_contents(__DIR__.'/Fixtures/replayed-mark-depth.json'), true);
+    $content = $cases[$case];
+
+    [$written, $read] = replayedRoundTrip($content);
+
+    // Marks the stored turn may still hold, besides a tool call's input: data
+    // outside any block's content (a citation; a field a plain block holds,
+    // `__proto__` included), which the harness never reads.
+    $allowed = '/^\$\.citations\.|^\$\.content_blocks\.\d+\.__proto__\./';
+    foreach ([$written, $read] as $json) {
+        $left = array_values(array_filter(replayedMarkPaths(json_decode($json)), fn (string $p): bool => preg_match($allowed, $p) !== 1));
+        expect($left)->toBe([]);
+    }
+
+    // What was not a mark is kept exactly: every tool call input, and the
+    // lookalike keys, which are data.
+    $original = json_decode((string) json_encode($content));
+    foreach ([$written, $read] as $json) {
+        $out = json_decode($json);
+        foreach (['content_blocks', 'provider_tool_results'] as $list) {
+            foreach (is_array($original->{$list} ?? null) ? $original->{$list} : [] as $i => $block) {
+                if ($block instanceof stdClass && is_string($block->type ?? null) && str_ends_with($block->type, '_use') && property_exists($block, 'input')) {
+                    expect(json_encode(replayedAt($out, "{$list}.{$i}.input")))->toBe(json_encode($block->input));
+                }
+            }
+        }
+    }
+    if ($case === 'c08_lookalikes_kept') {
+        expect($written)->toBe(json_encode($content))->and($read)->toBe(json_encode($content));
+    }
+    if ($case === 'c02_thinking_sig') {
+        expect(replayedAt(json_decode($written), 'thinking_blocks.0.signature'))->toBe($content['thinking_blocks'][0]['signature']);
+    }
+    if ($case === 'c11_result_containing_use') {
+        expect(json_encode(replayedAt(json_decode($written), 'content_blocks.0.content.0.input')))->toBe(json_encode($content['content_blocks'][0]['content'][0]['input']));
+    }
+    if ($case === 'c14_other_ac_keys') {
+        expect(json_encode(replayedAt(json_decode($written), 'citations')))->toBe(json_encode($content['citations']));
+    }
+})->with(array_keys(json_decode((string) file_get_contents(__DIR__.'/Fixtures/replayed-mark-depth.json'), true)));
+
+it('stores no mark from a server tool\'s use or result kept in provider_tool_calls, and keeps the use\'s input', function (): void {
+    replayedSetUp();
+    Http::preventStrayRequests();
+    $marked = ['type' => 'ephemeral', 'ttl' => '1h'];
+    Http::fakeSequence()
+        ->push((string) json_encode(['id' => 'msg_fetch', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
+            'content' => [
+                ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_fetch', 'input' => ['url' => 'https://example.com/a', 'cache_control' => 'kept'], 'cache_control' => $marked],
+                ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srvtoolu_1', 'cache_control' => $marked, 'content' => [
+                    'type' => 'web_fetch_result', 'url' => 'https://example.com/a',
+                    'content' => ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => 'Fetched page text.'], 'cache_control' => $marked],
+                ]],
+                ['type' => 'text', 'text' => 'The page says hello.'],
+            ],
+            'stop_reason' => 'end_turn', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]))
+        ->push(replayedPlainReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $session->send('What does example.com/a say?');
+    $session->send('Thanks');
+
+    $stored = $session->thread()->storedMessages()->pluck('payload')->all();
+    $calls = json_encode($stored[1]['additional_content']['provider_tool_calls'] ?? null);
+    expect($calls)->toContain('Fetched page text.')
+        ->and($calls)->toContain('"cache_control":"kept"')
+        ->and(substr_count($calls, 'cache_control'))->toBe(1)
+        ->and(substr_count((string) json_encode($stored), 'ephemeral'))->toBe(0)
+        ->and(replayedBodies()[1])->not->toContain('ephemeral');
+});
+
+it('drops a mark held in a stored provider tool call when the row is read back, rows written before included', function (): void {
+    $marked = ['type' => 'ephemeral'];
+    $row = ['content' => 'x', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['provider_tool_calls' => [
+        ['__prism_class' => ProviderToolCall::class, '__prism_props' => ['id' => 'srvtoolu_1', 'type' => 'web_fetch_tool_result', 'status' => 'result_received',
+            'data' => ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srvtoolu_1', 'cache_control' => $marked, 'content' => ['type' => 'web_fetch_result', 'url' => 'u', 'content' => ['cache_control' => $marked]]]]],
+        ['type' => 'server_tool_use', 'id' => 'srvtoolu_2', 'name' => 'web_fetch', 'input' => ['cache_control' => 'kept'], 'cache_control' => $marked],
+    ]]];
+
+    $read = MessageMapper::fromArray('assistant', $row);
+    $written = json_encode(MessageMapper::toArray($read));
+
+    expect($read->additionalContent['provider_tool_calls'][0])->toBeInstanceOf(ProviderToolCall::class)
+        ->and(json_encode($read->additionalContent))->not->toContain('ephemeral')
+        ->and(json_encode($read->additionalContent))->toContain('web_fetch_result')
+        ->and(json_encode($read->additionalContent))->toContain('"cache_control":"kept"')
+        ->and($written)->not->toContain('ephemeral');
 });

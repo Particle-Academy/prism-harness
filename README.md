@@ -729,10 +729,16 @@ Anthropic's automatic mark for the conversation.
   `tool_result_cache_type`, `withCacheHint` on messages and system prompts, and a top-level
   `cache_control`. Core's own budget applies too: the automatic mark and hint-derived marks give
   way first.
-- A reply from the provider is stored with no mark on any of its blocks and none in tool output,
-  and a stored turn is read back the same way. Only you place marks; content that came back from
-  the provider never does. Everything else in a stored block, tool input and a thinking block's
-  signature included, is kept exactly as it came back.
+- Provider content the harness stores and replays (`content_blocks`,
+  `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
+  own: a block's `cache_control`, and that of each block in a result's
+  `content` (whatever the result's type is called), is removed when the row is written and whenever it is read, so a
+  replayed step never carries a mark nobody placed. A `cache_control` key in
+  any ASCII letter case (`Cache_Control`, `CACHE_CONTROL`) on replayed content
+  is stripped the same way and never sent, because a decoder that ignores case
+  reads it as the mark. A tool call's `input` is never touched: an argument
+  named `cache_control`, in any case, is kept byte for byte, as is a thinking
+  `signature`.
 - When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
@@ -771,7 +777,9 @@ flagged `sensitive` goes further, whatever its sources declare:
 - a host cache mark after the system prompt (`provider_options.cache_control`,
   `tool_result_cache_type`, or a marked message) is refused with
   `cache_policy_widened` before anything is sent, because it would cache the
-  context and the conversation;
+  context and the conversation. This holds on Anthropic, and on OpenRouter and
+  Requesty, whose maps also send a message's mark; the harness gives a host no
+  route to put a mark on a message for those two today;
 - context never feeds the prompt-cache key, sensitive or not.
 
 ## Provider and model per mode, subagent and agent
