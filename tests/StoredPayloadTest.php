@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StoredPayload;
 use Prism\Harness\Tools\ToolRegistry;
@@ -23,6 +24,7 @@ use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolOutput;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -365,3 +367,86 @@ it('still rebuilds every citation part core stores, with what it holds', functio
     'a legacy Anthropic citation part' => [fn (): object => new LegacyAnthropicMessagePartWithCitations('x', [new LegacyAnthropicCitation('char_location', 'c', 0, 1, 0, 'Doc', 'https://a')])],
     'a search grounding part' => [fn (): object => new MessagePartWithSearchGroundings('x', 0, 1, [new SearchGrounding('t', 'https://a', 0.5)])],
 ]);
+
+// Text that is not UTF-8 has no JSON form either. Wherever a host's turn or
+// decision holds it, the write is the same coded refusal, and nothing of it is
+// stored or sent.
+function storedUtf8Refusal(Closure $act): array
+{
+    try {
+        $act();
+    } catch (Throwable $e) {
+        return [$e, $e instanceof HasErrorCode ? $e->code() : null, $e->getMessage()];
+    }
+
+    return [null, null, null];
+}
+
+function storedRows(Session $session): array
+{
+    return $session->thread()->storedMessages()->orderBy('position')->get()->map(fn ($row): array => [$row->type, $row->payload])->all();
+}
+
+it('refuses a host turn whose text is not UTF-8, wherever it sits, with nothing written and nothing sent', function (Closure $messages): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([new UserMessage('before')]);
+    $before = storedRows($session);
+
+    [$refusal, $code, $message] = storedUtf8Refusal(fn () => $session->thread()->record($messages()));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and($message)->toBe('A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and(storedRows($session))->toBe($before)
+        ->and(Http::recorded()->all())->toBe([]);
+})->with([
+    'a user turn' => [fn (): array => [new UserMessage("bad \xB1\x31")]],
+    'an assistant turn' => [fn (): array => [new AssistantMessage("bad \xB1\x31")]],
+    'an assistant turn\'s additional content' => [fn (): array => [new AssistantMessage('x', [], ['content_blocks' => [['type' => 'text', 'text' => "bad \xB1\x31"]]])]],
+]);
+
+it('refuses a send whose text is not UTF-8, with nothing written and nothing sent', function (): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    [$refusal, $code] = storedUtf8Refusal(fn () => $session->send("bad \xB1\x31"));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+});
+
+it('refuses a decision whose reason is not UTF-8, with nothing written and the approval still pending', function (string $route): void {
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('search')->for('Search.')->withStringParameter('query', 'Query')->using(fn (string $query): string => 'today at 3pm'),
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')->using(fn (string $city): string => 'sunny'),
+    ]);
+    $fixture = fn (string $name): string => (string) file_get_contents(__DIR__.'/Fixtures/openai/'.$name.'.json');
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push($fixture('tool-calls'))->push($fixture('after-tools'))->push($fixture('text-reply'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $pending = $session->send('What time is the game, and do I need a coat?')->pendingApprovals()[0];
+    $before = storedRows($session);
+    $sent = count(Http::recorded()->all());
+
+    [$refusal, $code] = storedUtf8Refusal(fn () => $route === 'deny'
+        ? $session->deny($pending, "bad \xB1\x31")
+        : $session->decide([new ToolApprovalResponse($pending->approvalId, false, "bad \xB1\x31")]));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and(storedRows($session))->toBe($before)
+        ->and(count(Http::recorded()->all()))->toBe($sent)
+        ->and($session->send('again')->pendingApprovals())->toBeArray();
+})->with(['deny', 'decide']);
