@@ -12,6 +12,7 @@ use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Support\RunLeases;
 use Throwable;
 
 /**
@@ -209,6 +210,7 @@ final class RunReaper
             return new ReapDecision($sessionKey, $runId, 'held', $reason);
         }
         $ended = null;
+        $leased = false;
         try {
             // The same order as every run: session lock, then cancel lock.
             $cancelLock = $store->acquireFencedLock($sessionKey.':cancel-lock', 10, 10);
@@ -230,6 +232,12 @@ final class RunReaper
                         'reaped' => ['reason' => $reason, 'at' => $at],
                         'finished_at' => $at,
                     ];
+                    // The run lease (round 18) is this lock's from here: the dead
+                    // run's thread writes are checked against it, so they are
+                    // refused from now on, and one already in flight finishes
+                    // before it changes hands.
+                    RunLeases::take($sessionKey, $token, RunLeases::nowMs() + 30 * 1000);
+                    $leased = true;
                     $ended = $store->putIfOwned($sessionKey, $token, $state, $this->ephemeralTtl)
                         ? ($cancelled ? 'cancelled' : 'failed') : 'held';
                     if ($ended !== 'held') {
@@ -240,7 +248,14 @@ final class RunReaper
                 $store->releaseFencedLock($sessionKey.':cancel-lock', $cancelLock);
             }
         } finally {
-            $store->releaseFencedLock($sessionKey, $token);
+            try {
+                if ($leased) {
+                    // Released, never handed back: no token holds it.
+                    RunLeases::release($sessionKey, $token);
+                }
+            } finally {
+                $store->releaseFencedLock($sessionKey, $token);
+            }
         }
         if ($ended === 'held') {
             return new ReapDecision($sessionKey, $runId, 'held', $reason);
