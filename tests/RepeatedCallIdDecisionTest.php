@@ -616,7 +616,7 @@ it('reads a 0.26.x thread with a replaced step: one outcome per call, nothing ru
  */
 function g397AsRuntime(string $runId, Closure $record): mixed
 {
-    return Closure::bind(static fn (): mixed => AgentRuntime::recordInRun($runId, $record), null, AgentRuntime::class)();
+    return Closure::bind(static fn (): mixed => AgentRuntime::recordInRun(g392HarnessSession(), $runId, $record), null, AgentRuntime::class)();
 }
 
 // A run id a CALLER passes is always outside the runs that own a step: the

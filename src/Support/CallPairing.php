@@ -46,55 +46,62 @@ final class CallPairing
     {
         $answered = array_fill(0, count($calls), false);
         foreach ($rows as $results) {
-            $taken = [];
-            foreach ($results as $result) {
-                [$id, $name] = $result;
-                $args = $result[2] ?? null;
-                // A call no earlier row answered first: a row that adds one
-                // result (an ended call, a resolved approval) adds it to a
-                // call still open, while a row that repeats every result of
-                // the step (a resume) still answers each call once.
-                $open = $taken + array_filter($answered);
-                // Its own call first: the id, the tool name AND the arguments
-                // the result records (the harness copies them from the call).
-                $at = ($args === null ? null : (self::firstFree($calls, $open, $id, $name, $args) ?? self::firstFree($calls, $taken, $id, $name, $args)))
-                    ?? self::firstFree($calls, $open, $id, $name) ?? self::firstFree($calls, $taken, $id, $name)
-                    ?? self::firstFree($calls, $open, $id, null) ?? self::firstFree($calls, $taken, $id, null);
-                if ($at !== null) {
-                    $taken[$at] = true;
-                    $answered[$at] = true;
-                }
-            }
+            self::assignRow($calls, $results, $answered);
         }
 
         return $answered;
     }
 
     /**
-     * The call each result of ONE row (a segment's results, as sent) answers,
-     * by the rule {@see self::answered()} applies to a row: its own call
-     * first (id, tool name and arguments), then id and tool name, then id;
-     * each call answered once. A result left over answers no call of the
-     * step (G-387 round 17): another call's copy, or a result naming a call
-     * the step does not have.
+     * The call each result of ONE row answers, by the readers' rule: the
+     * ONE assignment the outcome readers ({@see self::answered()}) and what
+     * is sent ({@see ToolResultRuns::fold()}) both use (G-387 round 18, A3).
+     * In three passes over the row (round 18, ruling 6): its own call
+     * (id, tool name and arguments), among the calls no earlier row
+     * answered, then among the calls this row has not taken; then the same
+     * by id and tool name; then by id. A row that repeats a result of the
+     * step therefore assigns it to the call it already answered, never to
+     * another call. Updates `$answered`.
      *
      * @param  list<array{0: string, 1: string, 2?: ?string}>  $calls  [id, tool name, args digest], in call order
      * @param  list<array{0: string, 1: string, 2?: ?string}>  $results  [id, tool name, args digest], in row order
-     * @param  array<int, true>  $taken  calls already answered (an earlier row of the segment)
-     * @return list<int|null> by result, the index of the call it answers, or null
+     * @param  array<int, bool>  $answered  by call index, whether an earlier row answered it
+     * @return list<int|null> by result, the call it answers, or null
      */
-    public static function takers(array $calls, array $results, array $taken = []): array
+    public static function assignRow(array $calls, array $results, array &$answered): array
     {
-        $out = [];
-        foreach ($results as $result) {
-            [$id, $name] = $result;
-            $args = $result[2] ?? null;
-            $at = ($args === null ? null : self::firstFree($calls, $taken, $id, $name, $args))
-                ?? self::firstFree($calls, $taken, $id, $name) ?? self::firstFree($calls, $taken, $id, null);
-            if ($at !== null) {
-                $taken[$at] = true;
+        $taken = [];
+        $out = array_fill(0, count($results), null);
+        $earlier = array_filter($answered);
+        // In passes over the whole row, strictest first: every result that
+        // carries its own call's arguments is assigned before any result
+        // falls back to id and tool name, so a result computed for other
+        // arguments never takes the call another result of this row was
+        // computed for (round 18, ruling 6). Then id and tool name; then id.
+        foreach (['args', 'name', 'id'] as $tier) {
+            foreach ($results as $r => $result) {
+                if ($out[$r] !== null) {
+                    continue;
+                }
+                [$id, $name] = $result;
+                $args = $result[2] ?? null;
+                if ($tier === 'args' && $args === null) {
+                    continue;
+                }
+                $want = $tier === 'id' ? null : $name;
+                $wantArgs = $tier === 'args' ? $args : null;
+                // A call no earlier row answered first: a row that adds one
+                // result (an ended call, a resolved approval) adds it to a
+                // call still open, while a row that repeats every result of
+                // the step (a resume) still answers each call once.
+                $at = self::firstFree($calls, $taken + $earlier, $id, $want, $wantArgs)
+                    ?? self::firstFree($calls, $taken, $id, $want, $wantArgs);
+                if ($at !== null) {
+                    $taken[$at] = true;
+                    $answered[$at] = true;
+                    $out[$r] = $at;
+                }
             }
-            $out[] = $at;
         }
 
         return $out;
@@ -182,7 +189,7 @@ final class CallPairing
             }
             $arguments = $entry[$id === 'id' ? 'arguments' : 'args'] ?? null;
             $out[] = [is_scalar($entry[$id] ?? null) ? (string) $entry[$id] : '', is_string($entry[$name] ?? null) ? $entry[$name] : '',
-                self::digest(is_string($arguments) ? json_decode($arguments, true) : $arguments)];
+                $arguments === null ? null : self::digest(ProviderItems::canonicalArguments($arguments))];
         }
 
         return $out;
