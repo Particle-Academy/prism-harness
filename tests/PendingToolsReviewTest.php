@@ -597,8 +597,10 @@ it('never falls back after an uncounted tool raised a provider-mapped 429', func
     Event::assertNotDispatched(RunFellBack::class);
 });
 
-// R3-F7: a resume acts only for the actor its run was bound to.
-it('never resumes for an actor the run was not bound to', function (): void {
+// R3-F7, superseded by G-489: the stored record names no actor a resume acts
+// for. One forged there is ignored, and the turn resumes as whoever completed
+// the call (here none, so no claims), never as the turn that went pending.
+it('ignores an actor forged into the resume record, and resumes as the completer', function (): void {
     pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'resumed'))->install();
     $session = pendingSession();
     $session->send('write', context: RunContext::metadata(null, 'worker-1'));
@@ -607,7 +609,7 @@ it('never resumes for an actor the run was not bound to', function (): void {
     $session->putPendingToolRecord($record);
 
     expect($session->completeTool(probe()->capabilities[0], 'written'))->toBe(CompleteOutcome::Ok)
-        ->and(pwire()->models())->toBe(['gpt-a'])
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a'])
         ->and(json_encode(pendingRows()))->toContain('written');
 });
 

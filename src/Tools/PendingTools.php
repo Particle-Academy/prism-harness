@@ -60,6 +60,13 @@ final class PendingTools
      */
     public const CANCELLED_TEXT = StepRows::INTERRUPTED_RESULT;
 
+    /**
+     * Who completed a held call when the completing call named no actor, or
+     * when nothing completed it (a cancel, expiry on a request): G-489. Never
+     * the actor of the turn that went pending.
+     */
+    public const HOST_ACTOR = 'host';
+
     public const MIN_DEADLINE = 1;
 
     public const MAX_DEADLINE = 86400;

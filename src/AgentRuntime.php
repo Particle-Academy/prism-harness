@@ -16,6 +16,7 @@ use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\HeldToolsCancelled;
+use Prism\Harness\Events\PendingToolSettled;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
@@ -2816,13 +2817,9 @@ final readonly class AgentRuntime
         $tree = $stored['tree'] ?? 'none';
         $own = $run->rootRunId() === $runId && $run->parentRunId === null && $run->depth === 0 && $run->fallback === null
             && ($tree === 'none' || (is_array($tree) && ($tree['run'] ?? null) === $runId)) && ($stored['provisional'] ?? null) !== true;
-        if ($own) {
-            // The run row names its actor too (review round 3): a resume acts
-            // only for the actor both agree on.
-            $session->bindRunActor($runId, $run->actor);
-        }
+        // No actor is kept for the resume (G-489): the resumed turn runs as
+        // whoever completed the call, never as the turn that went pending.
         $record['resume'] = $own ? [
-            'actor' => $run->actor,
             'steps_left' => max(0, $run->budget->maxSteps - $run->ledger->steps()),
             'cost_left' => $run->budget->maxCostUsd === null ? null
                 : max(0.0, $run->budget->maxCostUsd - $run->ledger->costUsd() - $run->ledger->reservedCostUsd()),
@@ -2915,15 +2912,16 @@ final readonly class AgentRuntime
      * Complete a pending call with the capability its tool was given
      * (G-391.6 A). See {@see Session::completeTool()}.
      */
-    public function completeTool(Session $session, #[\SensitiveParameter] string $capability, ToolOutput|string $output): CompleteOutcome
+    public function completeTool(Session $session, #[\SensitiveParameter] string $capability, ToolOutput|string $output, ?string $actor = null): CompleteOutcome
     {
+        $actor = self::completer($actor);
         // Shape first, before any read: anything else is unknown.
         if (! PendingTools::wellFormed($capability)) {
             return CompleteOutcome::Unknown;
         }
         $text = $output instanceof ToolOutput ? $output->result : $output;
         $resume = null;
-        $outcome = $session->fencedLock(function (Session $session) use ($capability, $text, &$resume): CompleteOutcome {
+        $outcome = $session->fencedLock(function (Session $session) use ($capability, $text, $actor, &$resume): CompleteOutcome {
             $record = $session->pendingToolRecord();
             if ($record === null) {
                 return CompleteOutcome::Unknown;
@@ -2958,10 +2956,12 @@ final readonly class AgentRuntime
             $expired = (is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= app(PendingTools::class)->now();
             $call['status'] = $expired ? 'expired' : 'done';
             $call['output'] = $expired ? PendingTools::EXPIRED_TEXT : $text;
+            // G-489: the completing call's actor, set here and only here.
+            $call['completed_by'] = $actor ?? PendingTools::HOST_ACTOR;
             $record['calls'][$index] = $call;
             [$record] = $this->dueCalls($session, $record);
             if (self::allSettled($record)) {
-                $resume = $this->settleHeld($session, $record);
+                $resume = $this->settleHeld($session, $record, $actor);
             } else {
                 $session->putPendingToolRecord($record);
             }
@@ -2979,20 +2979,21 @@ final readonly class AgentRuntime
      * Settle every pending call past its deadline as expired (G-391.6 A).
      * The number settled; the turn resumes when that settles the last one.
      */
-    public function expirePendingTools(Session $session): int
+    public function expirePendingTools(Session $session, ?string $actor = null): int
     {
+        $actor = self::completer($actor);
         $resume = null;
-        $count = $session->fencedLock(function (Session $session) use (&$resume): int {
+        $count = $session->fencedLock(function (Session $session) use ($actor, &$resume): int {
             $record = $session->pendingToolRecord();
             if ($record === null || ($record['held'] ?? []) === []) {
                 return 0;
             }
-            [$record, $expired] = $this->dueCalls($session, $record);
+            [$record, $expired] = $this->dueCalls($session, $record, $actor ?? PendingTools::HOST_ACTOR);
             if ($expired === 0) {
                 return 0;
             }
             if (self::allSettled($record)) {
-                $resume = $this->settleHeld($session, $record);
+                $resume = $this->settleHeld($session, $record, $actor);
             } else {
                 $session->putPendingToolRecord($record);
             }
@@ -3009,12 +3010,14 @@ final readonly class AgentRuntime
     /**
      * Settle what is due: every pending call of a cancelled run as
      * cancelled, otherwise every pending call past its deadline as expired.
-     * The record, and how many it settled.
+     * The record, and how many it settled. Each call it settles is
+     * attributed (G-489) to `$expirer` when it expires on an explicit expiry
+     * call, and otherwise (a cancel, expiry found by a request) to the host.
      *
      * @param  array<string, mixed>  $record
      * @return array{0: array<string, mixed>, 1: int}
      */
-    private function dueCalls(Session $session, array $record): array
+    private function dueCalls(Session $session, array $record, string $expirer = PendingTools::HOST_ACTOR): array
     {
         $now = app(PendingTools::class)->now();
         $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
@@ -3029,9 +3032,11 @@ final readonly class AgentRuntime
             if ($cancelled) {
                 $call['status'] = 'cancelled';
                 $call['output'] = PendingTools::CANCELLED_TEXT;
+                $call['completed_by'] = PendingTools::HOST_ACTOR;
             } elseif ((is_int($call['deadline_at'] ?? null) ? $call['deadline_at'] : 0) <= $now) {
                 $call['status'] = 'expired';
                 $call['output'] = PendingTools::EXPIRED_TEXT;
+                $call['completed_by'] = $expirer;
             } else {
                 continue;
             }
@@ -3041,6 +3046,12 @@ final readonly class AgentRuntime
         $record['calls'] = $calls;
 
         return [$record, $expired];
+    }
+
+    /** The actor a completing call named (G-489): a non-empty string, or none. */
+    private static function completer(?string $actor): ?string
+    {
+        return $actor !== null && $actor !== '' ? $actor : null;
     }
 
     /** @param array<string, mixed> $record */
@@ -3061,12 +3072,17 @@ final readonly class AgentRuntime
      * their workers; remove the record. Whether the turn should resume on
      * its own: not when the step also asked for approval (the session now
      * waits on that, as usual), nor when the run was cancelled, nor for a
-     * child run (its parent decides).
+     * child run (its parent decides). It resumes as `$completer`, the actor
+     * of the call that settled the last one (G-489), or as none.
+     *
+     * Fires {@see PendingToolSettled} once per held call, naming who completed
+     * it: the attribution the harness stamped when the call settled, and the
+     * host for anything else.
      *
      * @param  array<string, mixed>  $record
      * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null what the turn resumes with; null: it does not
      */
-    private function settleHeld(Session $session, array $record): ?array
+    private function settleHeld(Session $session, array $record, ?string $completer = null): ?array
     {
         $runId = is_string($record['run_id'] ?? null) ? $record['run_id'] : '';
         $outputs = [];
@@ -3121,10 +3137,20 @@ final readonly class AgentRuntime
         $resume = is_array($record['resume'] ?? null) ? $record['resume'] : null;
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
         $run = $session->run();
+        $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
+        foreach (is_array($record['calls'] ?? null) ? $record['calls'] : [] as $call) {
+            if (! is_array($call) || ! in_array($call['status'] ?? null, ['done', 'expired', 'cancelled'], true)) {
+                continue;
+            }
+            $by = $call['completed_by'] ?? null;
+            event(new PendingToolSettled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
+                is_string($call['tool_call_id'] ?? null) ? $call['tool_call_id'] : null,
+                is_string($call['tool_name'] ?? null) ? $call['tool_name'] : '',
+                $call['status'], is_string($by) && $by !== '' ? $by : PendingTools::HOST_ACTOR));
+        }
         if ($heldCancelled) {
             // The pair RunCancelRequested(ended_holding) opened closes here,
             // once the calls are settled; the run's own end was announced.
-            $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
             event(new HeldToolsCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
                 array_values(array_filter(array_map(static fn (mixed $call): mixed => is_array($call) && ($call['status'] ?? null) === 'cancelled' ? ($call['tool_call_id'] ?? null) : null,
                     is_array($record['calls'] ?? null) ? $record['calls'] : []), 'is_string'))));
@@ -3141,10 +3167,6 @@ final readonly class AgentRuntime
             || ($run['parent_run_id'] ?? null) !== null) {
             return null;
         }
-        $actor = is_string($resume['actor'] ?? null) ? $resume['actor'] : null;
-        if (! array_key_exists('resume_actor', $run) || $run['resume_actor'] !== $actor) {
-            return null;
-        }
         $steps = is_int($resume['steps_left'] ?? null) ? $resume['steps_left'] : 0;
         $cost = $resume['cost_left'] ?? null;
         $cost = is_int($cost) || is_float($cost) ? (float) $cost : null;
@@ -3153,7 +3175,7 @@ final readonly class AgentRuntime
             return null;
         }
 
-        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $actor];
+        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $completer];
     }
 
     /**

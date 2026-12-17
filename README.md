@@ -863,6 +863,16 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   completes the same configuration, or resume the turn itself.
 - **Completion takes the session lock.** A job that finishes while its run is still in the
   model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
+- **Who completed it is yours to say.** `completeTool($capability, $output, $context)` and
+  `expirePendingTools($context)` take an optional `RunContext`, and the call is attributed to its
+  `actor`: authenticate the caller and pass `RunContext::metadata(null, $worker)`. With no actor
+  the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). It is never the
+  actor of the turn that went pending, and never anything the output, the job or the stored
+  record says. Calls settled by a cancel, or by a request that found them past their deadline,
+  are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
+  status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
+  `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call,
+  holding only that actor's claims. With no actor it holds none.
 - **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
   was interrupted, it may have run`: its job had started, so the model is never told it did
   not run. It records the step and never resumes. A

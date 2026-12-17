@@ -855,30 +855,49 @@ class Session
      * the result stays recorded. Waits for the session lock as a send does:
      * a completion that arrives while the run is still in its step may meet
      * `SessionLocked`, and is then sent again.
+     *
+     * WHO completed the call (G-489) is the actor `$context` names, and only
+     * that: the host authenticates whoever calls this and says so here. With
+     * none, the completion is the host's (`PendingTools::HOST_ACTOR`), never
+     * the actor of the turn that went pending, and never anything the output,
+     * the job or the stored record asserts. The resumed turn runs as that
+     * actor (no actor when none was named).
      */
-    public function completeTool(#[\SensitiveParameter] string $capability, ToolOutput|string $output): CompleteOutcome
+    public function completeTool(#[\SensitiveParameter] string $capability, ToolOutput|string $output, ?RunContext $context = null): CompleteOutcome
     {
         $this->assertWritableResolution();
         if (! $this->runtime instanceof AgentRuntime) {
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        return $this->runtime->completeTool($this, $capability, $output);
+        return $this->runtime->completeTool($this, $capability, $output, self::completingActor($context));
     }
 
     /**
      * Settle every pending call whose deadline has passed with the deadline
      * error (G-391.6 A), and resume the turn once none is left. How many it
-     * settled.
+     * settled. The calls it settles are attributed as `completeTool()`'s are
+     * (G-489): to the actor `$context` names, else the host.
      */
-    public function expirePendingTools(): int
+    public function expirePendingTools(?RunContext $context = null): int
     {
         $this->assertWritableResolution();
         if (! $this->runtime instanceof AgentRuntime) {
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        return $this->runtime->expirePendingTools($this);
+        return $this->runtime->expirePendingTools($this, self::completingActor($context));
+    }
+
+    /**
+     * The actor a completing call names (G-489): the host's, from its run
+     * context, and only as a non-empty string. Null when it named none.
+     */
+    private static function completingActor(?RunContext $context): ?string
+    {
+        $actor = $context?->actor;
+
+        return is_string($actor) && $actor !== '' ? $actor : null;
     }
 
     /**
@@ -1935,23 +1954,6 @@ class Session
     private function heldCancelKey(): string
     {
         return $this->key().':held-cancel';
-    }
-
-    /**
-     * The actor a run that may resume after its pending tools acts for
-     * (G-391.6 review round 3): a resume runs only when its record names
-     * the same one.
-     *
-     * @internal
-     */
-    public function bindRunActor(string $id, ?string $actor): self
-    {
-        $run = $this->storedRun();
-        if (! is_array($run) || ($run['id'] ?? null) !== $id) {
-            return $this;
-        }
-
-        return $this->write('run', [...$run, 'resume_actor' => $actor]);
     }
 
     /**
