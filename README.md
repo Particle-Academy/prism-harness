@@ -1170,9 +1170,13 @@ tools: [booking]
   A skill declaring a tool the run was not authorised for, outside the mode or narrowed away
   by the caller, never brings it in. A declared name must be EXACTLY a tool name (letters,
   digits, `_ . : -`, at most 128); a padded or look-alike name is dropped, never normalised.
-- An activated gated tool stays gated, and the tool policy applies to it unchanged. The
-  offer stored beside a pending approval is the step's, activations included, so a resume
-  offers exactly what was offered when it asked.
+- An activated gated tool stays gated, and the tool policy applies to it unchanged.
+- A parked call runs only if the runtime that executes it would offer it now; a tool a skill
+  holds back runs only if that skill was read in the run that parked it. The step a run parks
+  on records the skills that run read; a resume releases a held-back tool only when one of ITS
+  OWN mode's skills declaring that tool is among them, whichever runtime parked the step. A
+  call it does not release is answered `Tool call was not run because its tool is not offered`
+  and never runs.
 - The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
 - Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
 - `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,

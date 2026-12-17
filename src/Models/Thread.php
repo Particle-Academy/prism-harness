@@ -556,7 +556,7 @@ class Thread extends Model implements ThreadContract
      *
      * @param  iterable<Message>  $messages
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked  runtime-only: stored on the row a run parks on (G-387)
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked  runtime-only: stored on the row a run parks on (G-387)
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart  runtime-only: the result rows a runner start ENDED calls with, never ran (G-387), each marked with the approval ids of the calls it ended
      */
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
@@ -621,7 +621,7 @@ class Thread extends Model implements ThreadContract
     /**
      * @param  list<Message>  $messages
      * @param  list<string>|null  $toolNames
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
@@ -900,7 +900,7 @@ class Thread extends Model implements ThreadContract
      * @internal
      *
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked  stored on the row a run parks on
+     * @param  array{harness_steps_used?: int, harness_steps_left?: int, harness_skills_read?: list<string>}|null  $parked  stored on the row a run parks on
      * @param  list<string>|null  $endedApprovals  set when this is the row a runner start ENDED calls with: the approvals those calls were asked under
      * @return array<string, mixed>
      */
@@ -915,8 +915,18 @@ class Thread extends Model implements ThreadContract
         if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== [] && $parked !== null) {
             // The steps the parked run used, its children included, and
             // what it had left: the count its resume continues (G-387).
-            $payload['harness_steps_used'] = $parked['harness_steps_used'];
-            $payload['harness_steps_left'] = $parked['harness_steps_left'];
+            if (isset($parked['harness_steps_used'], $parked['harness_steps_left'])) {
+                $payload['harness_steps_used'] = $parked['harness_steps_used'];
+                $payload['harness_steps_left'] = $parked['harness_steps_left'];
+            }
+            // The skills read in the parking run, by name: only a skill the
+            // resuming runtime itself declares for a tool it holds back
+            // releases that tool. Written only when the run read one.
+            $read = array_values(array_unique(array_filter($parked['harness_skills_read'] ?? [], static fn (string $skill): bool => $skill !== '')));
+            if ($read !== []) {
+                sort($read, SORT_STRING);
+                $payload[self::SKILLS_READ] = $read;
+            }
         }
         if ($message instanceof ToolResultMessage && $endedApprovals !== null) {
             // Harness metadata, beside (never inside) the results: these
@@ -1353,6 +1363,25 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The skills read in the run that parked the step at the transcript
+     * tail, as the runtime recorded them on it; empty when it read none, or
+     * no runtime step is paused there (a host's row carries no harness mark).
+     *
+     * @internal
+     *
+     * @return list<string>
+     */
+    public function pausedSkillsRead(): array
+    {
+        $read = $this->pausedStep()['assistant'][self::SKILLS_READ] ?? null;
+        if (! is_array($read) || ! array_is_list($read)) {
+            return [];
+        }
+
+        return array_values(array_unique(array_filter($read, static fn (mixed $skill): bool => is_string($skill) && $skill !== '')));
+    }
+
+    /**
      * The model steps the run paused at the transcript tail has already
      * taken, or null when nothing at the tail is waiting on an approval.
      *
@@ -1768,6 +1797,13 @@ class Thread extends Model implements ThreadContract
      * this build or later and lost it: it is never read as legacy.
      */
     public const PARK_MARK = 'harness_park_mark';
+
+    /**
+     * The skills read in the run that parked a step, sorted, on the step's
+     * row: absent when it read none. Only a skill the resuming runtime
+     * declares for a tool it holds back releases that tool.
+     */
+    public const SKILLS_READ = 'harness_skills_read';
 
     /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
     public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
@@ -2222,9 +2258,11 @@ class Thread extends Model implements ThreadContract
     /**
      * The digest of a step's offer record: its
      * {@see self::UNSUPPLIED_AT_PARK} and `harness_tool_names` values, each
-     * null when absent, as the JSON array `[unsupplied, tool_names]` with
-     * every object's keys sorted, no whitespace, slashes and non-ASCII
-     * unescaped; SHA-256, lowercase hex. The same in every port.
+     * null when absent, as the JSON array `[unsupplied, tool_names]`, or
+     * `[unsupplied, tool_names, skills_read]` when the step carries
+     * {@see self::SKILLS_READ}, with every object's keys sorted, no
+     * whitespace, slashes and non-ASCII unescaped; SHA-256, lowercase hex.
+     * The same in every port.
      *
      * @internal
      *
@@ -2232,7 +2270,11 @@ class Thread extends Model implements ThreadContract
      */
     public static function offerDigest(array $payload): string
     {
-        $json = json_encode(self::canonical([$payload[self::UNSUPPLIED_AT_PARK] ?? null, $payload['harness_tool_names'] ?? null]),
+        $record = [$payload[self::UNSUPPLIED_AT_PARK] ?? null, $payload['harness_tool_names'] ?? null];
+        if (array_key_exists(self::SKILLS_READ, $payload)) {
+            $record[] = $payload[self::SKILLS_READ];
+        }
+        $json = json_encode(self::canonical($record),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 
         // A record that cannot be encoded matches no recorded digest.

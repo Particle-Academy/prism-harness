@@ -74,7 +74,10 @@ final class StepRows
         // Run state a parked step carries (round 17, item 2): the tools its
         // run offered. Read only on the runtime's own step; a host step
         // resumes with the legacy scope (its approved requests' tools).
-        'harness_tool_names'];
+        'harness_tool_names',
+        // The skills read in the run that parked the step: what releases a
+        // tool a skill holds back when the step is resumed.
+        'harness_skills_read'];
 
     /**
      * The calls of an assistant row: the OBJECT entries of its `tool_calls`

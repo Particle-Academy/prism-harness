@@ -142,6 +142,14 @@ final readonly class AgentRuntime
     private \ArrayObject $unservedEvents;
 
     /**
+     * Per run: the skills it read, and those read in the run that parked the
+     * step it resumes; recorded on the step it parks on.
+     *
+     * @var \ArrayObject<string, list<string>>
+     */
+    private \ArrayObject $skillsRead;
+
+    /**
      * The asking run whose approvals each live run has recorded, durably,
      * that it is resolving (G-500): written once per run, before its first
      * approved call runs.
@@ -220,6 +228,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, list<ToolResultEvent>> $unservedEvents */
         $unservedEvents = new \ArrayObject;
         $this->unservedEvents = $unservedEvents;
+        /** @var \ArrayObject<string, list<string>> $skillsRead */
+        $skillsRead = new \ArrayObject;
+        $this->skillsRead = $skillsRead;
         /** @var \ArrayObject<string, Closure(): void> $hooksOff */
         $hooksOff = new \ArrayObject;
         $this->hooksOff = $hooksOff;
@@ -2524,7 +2535,7 @@ final readonly class AgentRuntime
     {
         $scoped = false;
         if ($session->agent() !== null) {
-            return $this->heldBack($offer, $mode,
+            return $this->heldBack($offer, $mode, $session, $runId,
                 $this->cancelGuarded($this->approvalScopedOffer($session, $this->ownedOffer($mode, $session, $toolNames, $run, $runId)['tools'], $runId, $scoped), $run, $runId), $scoped);
         }
         $names = $this->toolNamesFor($mode, $toolNames);
@@ -2557,7 +2568,7 @@ final readonly class AgentRuntime
             $resolved[$name] = $tool;
         }
 
-        return $this->heldBack($offer, $mode,
+        return $this->heldBack($offer, $mode, $session, $runId,
             $this->cancelGuarded($this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved), $runId, $scoped), $run, $runId), $scoped);
     }
 
@@ -2588,20 +2599,64 @@ final readonly class AgentRuntime
      * skill brings in at the next step. Only names the pipeline already
      * produced can be held back, so only those can ever be activated.
      *
+     * A resume of a parked step applies THIS runtime's holds to it, whoever
+     * parked it: a held-back tool is released only by one of this mode's
+     * skills declaring it that was read in the run that parked the step. The
+     * reads carry on to the step this run parks on.
+     *
      * @param  list<Tool>  $resolved
      * @return list<Tool>
      */
-    private function heldBack(?ToolOffer $offer, AgentMode $mode, array $resolved, bool $scoped): array
+    private function heldBack(?ToolOffer $offer, AgentMode $mode, Session $session, string $runId, array $resolved, bool $scoped): array
     {
         if ($offer === null) {
             return $resolved;
         }
+        $readAtPark = $scoped ? $session->thread()->pausedSkillsRead() : [];
+        if ($readAtPark !== []) {
+            $this->skillsRead[$runId] = array_values(array_unique([...($this->skillsRead[$runId] ?? []), ...$readAtPark]));
+        }
+
+        return $offer->settle($resolved, $this->declaredBySkill($mode), $scoped, $readAtPark);
+    }
+
+    /**
+     * By this mode's skill: the tools it declares.
+     *
+     * @return array<string, list<string>>
+     */
+    private function declaredBySkill(AgentMode $mode): array
+    {
         $declared = [];
         foreach ($mode->skills as $skill) {
             $declared[$skill] = $this->skills->declaredTools($skill);
         }
 
-        return $offer->settle($resolved, $declared, $scoped);
+        return $declared;
+    }
+
+    /**
+     * Whether this mode's skills hold `$name` back and none of the skills
+     * declaring it was read in the run that parked the paused step: a call
+     * to it is not offered on the resume ({@see ToolOffer::settle()}).
+     */
+    private function heldAtResume(Session $session, AgentMode $mode, string $name): bool
+    {
+        if ($name === 'skill_read') {
+            return false;
+        }
+        $read = $session->thread()->pausedSkillsRead();
+        $held = false;
+        foreach ($this->declaredBySkill($mode) as $skill => $tools) {
+            if (in_array($name, $tools, true)) {
+                if (in_array($skill, $read, true)) {
+                    return false;
+                }
+                $held = true;
+            }
+        }
+
+        return $held;
     }
 
     /**
@@ -2639,8 +2694,9 @@ final readonly class AgentRuntime
 
                 return true;
             },
-            static function (string $skill) use ($offer): void {
+            function (string $skill) use ($offer, $runId): void {
                 $offer->read($skill);
+                $this->skillsRead[$runId] = array_values(array_unique([...($this->skillsRead[$runId] ?? []), $skill]));
             });
     }
 
@@ -2869,7 +2925,9 @@ final readonly class AgentRuntime
             // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
                 $repeats => Session::REPEATED_CALL_ID_REASON,
-                $unsupplied, ! $this->offeredHere($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
+                // Held back by a skill of this runtime's that the parking run
+                // never read: not offered here, whoever parked the step.
+                $unsupplied, ! $this->offeredHere($session, $mode, $call->name), $this->heldAtResume($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
                 // Its denial; left undecided beside a denial, as core denies
                 // an unanswered request; a call no request asked about, not offered.
@@ -2979,7 +3037,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->unservedEvents[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->unservedEvents[$runId], $this->skillsRead[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
     }
@@ -3069,6 +3127,9 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         $names = array_map(static fn (Tool $tool): string => $tool->name(), $tools);
         $facts = app(RunTrees::class)->parkFacts($runId);
+        if (($this->skillsRead[$runId] ?? []) !== []) {
+            $facts = [...($facts ?? []), 'harness_skills_read' => $this->skillsRead[$runId]];
+        }
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $journal = $this->journalAnswered($runId, $messages);
         $removed = array_column($journal, 'id');
