@@ -746,7 +746,11 @@ class Session
     {
         $this->assertWritableResolution();
 
-        return Thread::forAddress($this->address);
+        // The thread asks this session's offer which tools a step it parks
+        // can be served by (G-493).
+        $runtime = $this->runtime ?? app(AgentRuntime::class);
+
+        return Thread::forAddress($this->address)->withOfferProbe(fn (string $name): bool => $runtime->offersNow($this, $name));
     }
 
     /**

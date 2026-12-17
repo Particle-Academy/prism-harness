@@ -2417,16 +2417,11 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $answers = [];
-        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked]) {
-            // Offered here at all: a tool the harness itself adds, or one the
-            // mode lists (by name or under `*`) that a source actually
-            // supplies and the authorizer allows (G-472, E2: a listed tool
-            // no source registers is NOT offered, so its call gets its one
-            // outcome here instead of going out unanswered).
-            $offered = $this->harnessMayOffer($session, $mode, $call->name)
-                || ((in_array($call->name, $mode->tools, true) || in_array('*', $mode->tools, true)) && $this->suppliedHere($session, $mode, $call->name));
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied]) {
+            // A call whose tool no source supplied when its step parked never
+            // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
-                ! $offered => Thread::NOT_OFFERED_RESULT,
+                $unsupplied, ! $this->offeredHere($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
                 default => null,
             };
@@ -2439,6 +2434,30 @@ final readonly class AgentRuntime
         }
         $message = new ToolResultMessage($answers);
         self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId), ['answers' => $position]);
+    }
+
+    /**
+     * Whether `$name` is in this session's offer now (G-493): what a step's
+     * park write records for each of its calls.
+     *
+     * @internal Asked by the thread the session hands out, as it parks a step.
+     */
+    public function offersNow(Session $session, string $name): bool
+    {
+        return $this->offeredHere($session, $this->modes->forAgent($session->agent())->resolve($session->mode()), $name);
+    }
+
+    /**
+     * Offered here at all: a tool the harness itself adds, or one the mode
+     * lists (by name or under `*`) that a source actually supplies and the
+     * authorizer allows (G-472, E2: a listed tool no source registers is NOT
+     * offered, so its call gets its one outcome instead of going out
+     * unanswered).
+     */
+    private function offeredHere(Session $session, AgentMode $mode, string $name): bool
+    {
+        return $this->harnessMayOffer($session, $mode, $name)
+            || ((in_array($name, $mode->tools, true) || in_array('*', $mode->tools, true)) && $this->suppliedHere($session, $mode, $name));
     }
 
     /**

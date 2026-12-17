@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Models;
 
+use Closure;
 use Generator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
@@ -42,6 +43,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use SplObjectStorage;
 use Throwable;
 
 /**
@@ -90,6 +92,29 @@ class Thread extends Model implements ThreadContract
         'title',
         'metadata',
     ];
+
+    /**
+     * Whether a tool is in this thread's session's offer now (G-493): set by
+     * the session that hands the thread out, so a step's park write can
+     * record which of its calls no source supplied. A thread reached any
+     * other way has none, and every call of a step it parks counts as not
+     * supplied (fail closed).
+     *
+     * @var (Closure(string): bool)|null
+     */
+    private ?Closure $offerProbe = null;
+
+    /**
+     * @internal Set by the session that hands this thread out.
+     *
+     * @param  Closure(string): bool  $offered
+     */
+    public function withOfferProbe(Closure $offered): self
+    {
+        $this->offerProbe = $offered;
+
+        return $this;
+    }
 
     protected static function booted(): void
     {
@@ -578,6 +603,11 @@ class Thread extends Model implements ThreadContract
      */
     private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null): self
     {
+        // Which calls of each step this write parks no source supplies now
+        // (G-493), decided before the write and stored with it, so the flag
+        // lands only with the park row, under the same lease check.
+        $unsupplied = $this->unsuppliedAtPark($messages);
+
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
         // Reading the high-water mark and then inserting is a read-modify-write:
@@ -595,7 +625,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied): self {
             self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
@@ -655,6 +685,9 @@ class Thread extends Model implements ThreadContract
                 if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
                     // Each request bound to the exact call it asks about (round 15).
                     $payload = StepRows::withBoundRequests($payload);
+                    // The harness's own reading of the offer at the park,
+                    // never anything the writer passed (G-493).
+                    $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? array_keys(array_values($message->toolCalls));
                 }
                 if ($marked) {
                     // Harness metadata, beside the results: the step they
@@ -673,6 +706,36 @@ class Thread extends Model implements ThreadContract
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * For each step in `$messages` that parks (asks for approval), the
+     * positions of its calls whose tool no source supplies now (G-493), by
+     * this thread's session's offer. With no offer to ask, every call.
+     *
+     * @param  list<Message>  $messages
+     * @return SplObjectStorage<AssistantMessage, list<int>>
+     */
+    private function unsuppliedAtPark(array $messages): SplObjectStorage
+    {
+        /** @var SplObjectStorage<AssistantMessage, list<int>> $unsupplied */
+        $unsupplied = new SplObjectStorage;
+        $offered = [];
+        foreach ($messages as $message) {
+            if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
+                continue;
+            }
+            $positions = [];
+            foreach (array_values($message->toolCalls) as $at => $call) {
+                $offered[$call->name] ??= $this->offerProbe !== null && ($this->offerProbe)($call->name);
+                if (! $offered[$call->name]) {
+                    $positions[] = $at;
+                }
+            }
+            $unsupplied[$message] = $positions;
+        }
+
+        return $unsupplied;
     }
 
     /**
@@ -1578,6 +1641,15 @@ class Thread extends Model implements ThreadContract
     /** The payload key marking a result row a runner start ended calls with (G-387). */
     public const ENDED_BY_START = 'harness_ended_by_start';
 
+    /**
+     * The payload key on a step's row listing the positions of its calls
+     * whose tool no source supplied when the step parked (G-493). Written
+     * only by the harness, with the park row; a call it lists never runs,
+     * whatever is decided or registered later. A step stored without it (an
+     * earlier build) is read as E2 reads it: by the offer at the resume.
+     */
+    public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
+
     /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
     public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
 
@@ -1901,7 +1973,10 @@ class Thread extends Model implements ThreadContract
      *
      * @internal
      *
-     * @return list<array{call: ToolCall, asked: bool}>
+     * Each also says whether its tool was not supplied when the step parked
+     * (G-493): listed by the step's row, or the row's list is unreadable.
+     *
+     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool}>
      */
     public function pausedOpenCalls(): array
     {
@@ -1918,10 +1993,17 @@ class Thread extends Model implements ThreadContract
         }
         $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
         $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
+        $flag = array_key_exists(self::UNSUPPLIED_AT_PARK, $paused['assistant']) ? $paused['assistant'][self::UNSUPPLIED_AT_PARK] : null;
         $open = [];
         foreach ($calls as $at => $call) {
             if (! ($step['answered'][$at] ?? true)) {
-                $open[] = ['call' => $call, 'asked' => isset($asked[$at])];
+                $unsupplied = match (true) {
+                    $flag === null => false,
+                    is_array($flag) && array_is_list($flag) => in_array($at, $flag, true),
+                    // A flag that is not a list of positions fails closed.
+                    default => true,
+                };
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied];
             }
         }
 
