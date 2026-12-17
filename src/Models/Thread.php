@@ -22,6 +22,7 @@ use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\EvictionSink;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
@@ -38,6 +39,7 @@ use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Support\UnsuppliedAtPark;
+use Prism\Harness\Support\WireIds;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
@@ -502,6 +504,27 @@ class Thread extends Model implements ThreadContract
     public static function placedRows(array $rows): array
     {
         return ThreadView::of($rows)->placed();
+    }
+
+    /**
+     * The rows as a request sends them: placed ({@see self::placedRows()}),
+     * folded, and every call under its wire id ({@see WireIds}). Pure: the
+     * thread-rows corpus reads it. Unlike {@see self::messages()}, which a
+     * run reads to know each call by its stored id, this is what the
+     * provider is sent.
+     *
+     * @internal
+     *
+     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows  oldest first
+     * @return list<Message>
+     *
+     * @throws DuplicateToolCallId
+     */
+    public static function requestView(array $rows): array
+    {
+        $placed = array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']), self::placedRows($rows));
+
+        return WireIds::messages(iterator_to_array(ToolResultRuns::fold($placed), false));
     }
 
     /**

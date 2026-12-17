@@ -12,6 +12,7 @@ use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\BudgetedCalls;
+use Prism\Harness\Support\WireRequest;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Tool;
 use Throwable;
@@ -175,7 +176,8 @@ final class PrismLlmClient implements LlmClient
         if ($this->session instanceof Session) {
             // The durable conversation. Everything before this turn travels
             // with it, which is what a checkpointed run resumes into.
-            $pending->withThread($this->session->thread());
+            // With every call under its wire id.
+            $pending->withThread(WireRequest::thread($this->session->thread()));
         }
 
         $pending->withPrompt($prompt);

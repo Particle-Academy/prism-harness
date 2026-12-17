@@ -11,6 +11,7 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\WireRequest;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Streaming\Events\ErrorEvent;
@@ -64,7 +65,7 @@ final readonly class StepCalls
                 // Core runs the step's ungated calls inside it (their journal, round 16).
                 $generating = RunHooks::generating($run);
                 try {
-                    $response = $generation->asText();
+                    $response = WireRequest::text($generation, static fn (): TextResponse => $generation->asText());
                 } finally {
                     $generating();
                     $approved->announce();
@@ -125,7 +126,7 @@ final readonly class StepCalls
                 // Core runs the step's ungated calls inside it (their journal, round 16).
                 $generating = RunHooks::generating($run);
                 try {
-                    $response = $generation->asStructured();
+                    $response = WireRequest::structured($generation, static fn (): StructuredResponse => $generation->asStructured());
                 } finally {
                     $generating();
                     $approved->announce();
@@ -205,7 +206,7 @@ final readonly class StepCalls
                 $failed = false;
                 $failureFinish = null;
                 $run->ledger->recordSteps(1);
-                $collector = new StreamCollector($generation->asStream(), null,
+                $collector = new StreamCollector(WireRequest::stream($generation, static fn (): Generator => $generation->asStream()), null,
                     function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                         $collected = ['messages' => $messages->all(), 'response' => $response];
                     });
