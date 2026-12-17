@@ -1076,17 +1076,17 @@ it('keeps as a provisional mode\'s prior the mode another worker set before the 
     $run = r18Session();
     $run->usingMode('chat');
     $fired = false;
-    // Another worker writes outside the start's own write (whose lock would
-    // make it wait): at the first read of the state after the start begins.
-    DB::listen(function ($query) use (&$fired): void {
-        if ($fired || DB::transactionLevel() > 0 || ! str_contains($query->sql, 'harness_session_state')
-            || ! str_starts_with(strtolower(ltrim($query->sql)), 'select')) {
+    $release = $run->holdFencedLock(30, 0);
+    // Another worker's mode lands just before the start's write opens its
+    // transaction: after anything the start read before writing.
+    $outside = DB::transactionLevel();
+    DB::beforeExecuting(function () use (&$fired, $outside): void {
+        if ($fired || DB::transactionLevel() <= $outside) {
             return;
         }
         $fired = true;
         G360::session('Ada')->usingMode('safe');
     });
-    $release = $run->holdFencedLock(30, 0);
     try {
         $run->usingProvisionalMode('wide', 'run_1');
     } finally {
@@ -1094,6 +1094,7 @@ it('keeps as a provisional mode\'s prior the mode another worker set before the 
     }
     $slot = r18Session()->modeSlot();
 
-    expect($slot[1])->toBe('wide')
+    expect($fired)->toBeTrue()
+        ->and($slot[1])->toBe('wide')
         ->and($slot[3]['prior'] ?? null)->toBe('safe');
 });
