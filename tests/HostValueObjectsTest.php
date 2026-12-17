@@ -2,11 +2,12 @@
 
 declare(strict_types=1);
 
-// The value objects a host passes (calls, approval requests, results and
-// decisions) are checked, announced and stored as ONE value: the form they
-// are stored in. A subclass whose properties say one thing and whose
-// toArray() says another is read as what it stores, everywhere.
-// Output-only checks: which handlers ran, which events fired, what is stored.
+// The value objects a host passes (tool calls, approval requests, tool
+// results and decisions) are checked against their own serialised form. One
+// whose properties say one thing and whose toArray() says another, on a field
+// core defines, is refused before anything happens: nothing is recorded, no
+// handler runs and no event fires. A subclass that only adds fields of its own
+// passes. Output-only checks: handlers, events, stored rows.
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -33,7 +34,7 @@ use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
-/** A call stored with other fields than its properties. */
+/** A call stored with other fields than its properties (or only extra ones). */
 class HostValuesStoredCall extends ToolCall
 {
     /** @var array<string, mixed> */
@@ -180,33 +181,92 @@ function hostValuesStoredDecisions(): array
     return $decisions;
 }
 
-it('reads a call by the tool it is stored under when it checks whether that tool was supplied', function (): void {
-    $call = new HostValuesStoredCall('call_l', 'echo', ['x' => 'boom'], 'call_l');
-    $call->as = ['name' => 'later'];
-    hostValuesParkAndApprove([$call], [new ToolApprovalRequest('apr_l', 'call_l')], ['apr_l'], $this->ran);
+const HOST_VALUES_REFUSAL = 'Prism\Harness\Exceptions\InconsistentHostValue';
 
-    expect($this->ran)->toBe([]);
-});
+/** @return list<array{type: string, payload: array<array-key, mixed>}> every stored row */
+function hostValuesRows(): array
+{
+    return DB::table('harness_thread_messages')->orderBy('position')->get()
+        ->map(fn ($row): array => ['type' => $row->type, 'payload' => json_decode((string) $row->payload, true)])->all();
+}
 
-it('reads a call by the id it is stored under when it records which calls were not supplied', function (): void {
-    $later = new HostValuesStoredCall('call_e', 'later', ['x' => 'boom'], 'call_e');
-    $later->as = ['id' => 'call_l', 'result_id' => 'call_l'];
-    $echo = new HostValuesStoredCall('call_l', 'echo', ['x' => 'e'], 'call_l');
-    $echo->as = ['id' => 'call_e', 'result_id' => 'call_e'];
-    hostValuesParkAndApprove([$later, $echo], [new ToolApprovalRequest('apr_l', 'call_l'), new ToolApprovalRequest('apr_e', 'call_e')], ['apr_l', 'apr_e'], $this->ran);
+it('refuses a tool call whose serialised form differs from its properties, and records nothing', function (array $as, string $id): void {
+    $call = new HostValuesStoredCall($id, 'echo', ['x' => 'boom'], $id);
+    $call->as = $as;
+    app(ToolRegistry::class)->register(hostValuesTool('later', $this->ran));
+    $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Do.'), new AssistantMessage('', [$call], toolApprovalRequests: [new ToolApprovalRequest('apr_l', $id)])]));
+    $decided = hostValuesTry(fn () => hostValuesSession()->decide([new ToolApprovalResponse('apr_l', true)]));
 
-    expect($this->ran)->not->toContain('later:boom');
-});
-
-it('reads an approval request by the ids it is stored under', function (array $as): void {
-    hostValuesParkAndApprove([new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l')],
-        [new HostValuesStoredRequest('apr_x', 'call_x', $as)], [$as['approval_id'] ?? 'apr_x'], $this->ran);
-
-    expect($this->ran)->toBe([]);
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and($decided)->toBe(ApprovalNotPending::class)
+        ->and(hostValuesRows())->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
 })->with([
-    'stored naming the call' => [['tool_call_id' => 'call_l']],
-    'stored naming the call and an approval' => [['tool_call_id' => 'call_l', 'approval_id' => 'apr_l']],
+    'another tool' => [['name' => 'later'], 'call_l'],
+    'another id' => [['id' => 'call_e', 'result_id' => 'call_e'], 'call_l'],
+    'other arguments' => [['arguments' => ['x' => 'other']], 'call_l'],
 ]);
+
+it('refuses an approval request whose serialised form differs from its properties, and records nothing', function (array $as): void {
+    $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Do.'), new AssistantMessage('',
+        [new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l')], toolApprovalRequests: [new HostValuesStoredRequest('apr_x', 'call_x', $as)])]));
+
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and(hostValuesRows())->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+})->with([
+    'stored naming another call' => [['tool_call_id' => 'call_l']],
+    'stored naming another call and approval' => [['tool_call_id' => 'call_l', 'approval_id' => 'apr_l']],
+]);
+
+it('refuses a tool result whose serialised form differs from its properties, and records nothing more', function (array $as): void {
+    hostValuesParkSupplied($this->ran);
+    $before = hostValuesRows();
+    $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new ToolResultMessage([
+        new HostValuesStoredResult('call_zz', 'echo', ['x' => 'zz'], 'host', 'call_zz', $as),
+    ])]));
+
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and(hostValuesRows())->toBe($before)
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+})->with([
+    'stored for another call' => [['tool_call_id' => 'call_b', 'tool_name' => 'later', 'args' => ['x' => 'b'], 'tool_call_result_id' => 'call_b']],
+    'stored with another result' => [['result' => 'other']],
+]);
+
+it('refuses a decision whose serialised form differs from its properties, before anything happens', function (string $how, array $decisions): void {
+    hostValuesParkSupplied($this->ran);
+    $before = hostValuesRows();
+    G360::text('Resolved.');
+    $out = hostValuesTry(fn () => $how === 'stream' ? hostValuesSession()->streamDecision($decisions) : hostValuesSession()->decide($decisions));
+
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and(hostValuesRows())->toBe($before)
+        ->and(hostValuesSession()->thread()->pendingApprovalIds())->toBe(['apr_a', 'apr_b'])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+})->with([
+    'a denial stored as an approval' => ['decide', [new HostValuesStoredDecision('apr_b', false, ['approved' => true]), new ToolApprovalResponse('apr_a', false)]],
+    'an approval stored as a denial' => ['decide', [new HostValuesStoredDecision('apr_b', true, ['approved' => false]), new ToolApprovalResponse('apr_a', false)]],
+    'stored for another approval' => ['decide', [new HostValuesStoredDecision('apr_a', true, ['approval_id' => 'apr_b'])]],
+    'stored for an approval never issued' => ['decide', [new HostValuesStoredDecision('apr_a', true, ['approval_id' => 'apr_zz']), new ToolApprovalResponse('apr_b', false)]],
+    'streamed, an approval stored as a denial' => ['stream', [new HostValuesStoredDecision('apr_b', true, ['approved' => false]), new ToolApprovalResponse('apr_a', false)]],
+]);
+
+it('refuses a request passed to approve() whose serialised form names another approval', function (): void {
+    hostValuesParkSupplied($this->ran);
+    $before = hostValuesRows();
+    G360::text('Resolved.');
+    $out = hostValuesTry(fn () => hostValuesSession()->approve(new HostValuesStoredRequest('apr_a', 'call_a', ['approval_id' => 'apr_b'])));
+
+    expect($out)->toBe(HOST_VALUES_REFUSAL)
+        ->and(hostValuesRows())->toBe($before)
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+});
 
 it('runs a call whose tool was supplied when it parked, once approved', function (): void {
     app(ToolRegistry::class)->register(hostValuesTool('later', $this->ran));
@@ -215,84 +275,39 @@ it('runs a call whose tool was supplied when it parked, once approved', function
     expect($this->ran)->toBe(['later:boom']);
 });
 
-it('checks, announces and stores a decision as the one value it is stored as', function (): void {
-    hostValuesParkSupplied($this->ran);
+it('accepts a subclass that only adds fields of its own, and stores it as core does', function (): void {
+    app(ToolRegistry::class)->register(hostValuesTool('later', $this->ran));
+    $call = new HostValuesStoredCall('call_l', 'later', ['x' => 'boom'], 'call_l');
+    $call->as = ['host_note' => 'kept out'];
+    $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Do.'), new AssistantMessage('', [$call],
+        toolApprovalRequests: [new HostValuesStoredRequest('apr_l', 'call_l', ['host_note' => 'x'])])]));
     G360::text('Resolved.');
-    hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_b', false, ['approved' => true]), new ToolApprovalResponse('apr_a', false)]));
+    $decided = hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_l', true, ['host_note' => 'y'])]));
+    $step = collect(hostValuesRows())->firstWhere('type', 'assistant')['payload'];
 
-    // Stored as an approval of apr_b: checked and announced as one too, and
-    // run once, as that approval says.
-    $stored = hostValuesStoredDecisions();
-    expect($stored)->toBe([['approval_id' => 'apr_b', 'approved' => true], ['approval_id' => 'apr_a', 'approved' => false]])
-        ->and($this->events)->toBe(['approved', 'denied'])
-        ->and($this->ran)->toBe(['later:b']);
+    expect($out)->toBe('recorded')
+        ->and($decided)->toBe('recorded')
+        ->and($this->ran)->toBe(['later:boom'])
+        ->and($this->events)->toBe(['approved'])
+        ->and(json_encode($step))->not->toContain('host_note');
 });
 
-it('never runs a call through a decision announced for it but stored as a denial', function (): void {
-    hostValuesParkSupplied($this->ran);
-    G360::text('Resolved.');
-    hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_b', true, ['approved' => false]), new ToolApprovalResponse('apr_a', false)]));
+it('stores and runs a usable call as checked when an item also names a refused call: the row is sealed once', function (): void {
+    $first = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [
+        new ToolCall('fc_v', 'echo', '{"x":"hi"}', 'call_v'),
+        new ToolCall('fc_m', 'echo', 'RAW not json', 'call_m'),
+    ], additionalContent: ['output_items' => [
+        ['type' => 'function_call', 'id' => 'fc_m', 'call_id' => 'call_v', 'name' => 'echo', 'arguments' => '{"x":"hi"}'],
+        ['type' => 'function_call', 'id' => 'fc_x', 'call_id' => 'call_m', 'name' => 'echo', 'arguments' => 'RAW twin'],
+    ]], toolApprovalRequests: [new ToolApprovalRequest('apr_v', 'fc_v'), new ToolApprovalRequest('apr_m', 'fc_m')])]));
+    G360::text('Done.');
+    hostValuesTry(fn () => hostValuesSession()->decide([new ToolApprovalResponse('apr_v', true), new ToolApprovalResponse('apr_m', true)]));
+    $step = collect(hostValuesRows())->firstWhere('type', 'assistant')['payload'];
 
-    expect($this->ran)->toBe([])
-        ->and($this->events)->not->toContain('approved')
-        ->and(hostValuesStoredDecisions())->toBe([['approval_id' => 'apr_b', 'approved' => false], ['approval_id' => 'apr_a', 'approved' => false]]);
-});
-
-it('checks a decision against the approval it is stored for, never another', function (): void {
-    hostValuesParkSupplied($this->ran);
-    hostValuesSession()->thread()->record([new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('apr_b', false)])]);
-    G360::text('Resolved.');
-    $out = hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_a', true, ['approval_id' => 'apr_b'])]));
-
-    // Stored for apr_b, which is already decided: refused, nothing recorded or run.
-    expect($out)->toBe(ApprovalNotPending::class)
-        ->and($this->ran)->toBe([])
-        ->and($this->events)->toBe([])
-        ->and(hostValuesStoredDecisions())->toBe([['approval_id' => 'apr_b', 'approved' => false]]);
-});
-
-it('refuses a decision stored for an approval never issued, and consumes no other', function (): void {
-    hostValuesParkSupplied($this->ran);
-    G360::text('Resolved.');
-    G360::text('Again.');
-    $out = hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_a', true, ['approval_id' => 'apr_zz']), new ToolApprovalResponse('apr_b', false)]));
-
-    expect($out)->toBe(ApprovalNotPending::class)
-        ->and($this->ran)->toBe([])
-        ->and($this->events)->toBe([])
-        ->and(hostValuesStoredDecisions())->toBe([])
-        ->and(hostValuesSession()->thread()->pendingApprovalIds())->toBe(['apr_a', 'apr_b']);
-});
-
-it('never runs a call through a streamed decision announced as an approval but stored as a denial', function (): void {
-    hostValuesParkSupplied($this->ran);
-    G360::text('Resolved.');
-    hostValuesTry(fn () => hostValuesSession()->streamDecision([new HostValuesStoredDecision('apr_b', true, ['approved' => false]), new ToolApprovalResponse('apr_a', false)]));
-
-    expect($this->ran)->toBe([])
-        ->and($this->events)->not->toContain('approved');
-});
-
-it('counts a call answered by the host result stored for it, whatever its properties', function (): void {
-    hostValuesParkSupplied($this->ran);
-    hostValuesSession()->thread()->record([new ToolResultMessage([
-        new HostValuesStoredResult('call_zz', 'echo', ['x' => 'zz'], 'host', 'call_zz', ['tool_call_id' => 'call_b', 'tool_name' => 'later', 'args' => ['x' => 'b'], 'tool_call_result_id' => 'call_b']),
-    ])]);
-    G360::text('Resolved.');
-    hostValuesTry(fn () => hostValuesSession()->decide([new ToolApprovalResponse('apr_b', true), new ToolApprovalResponse('apr_a', false)]));
-
-    expect($this->ran)->not->toContain('later:b');
-});
-
-it('never runs a call twice when a host result is stored for another call', function (): void {
-    hostValuesParkSupplied($this->ran);
-    hostValuesSession()->thread()->record([new ToolResultMessage([
-        new HostValuesStoredResult('call_b', 'later', ['x' => 'b'], 'host', 'call_b', ['tool_call_id' => 'call_zz', 'tool_call_result_id' => 'call_zz']),
-    ])]);
-    G360::text('Resolved.');
-    G360::text('Again.');
-    hostValuesTry(fn () => hostValuesSession()->decide([new ToolApprovalResponse('apr_b', true), new ToolApprovalResponse('apr_a', false)]));
-    hostValuesTry(fn () => hostValuesSession()->send('Next.'));
-
-    expect(array_count_values($this->ran)['later:b'] ?? 0)->toBeLessThanOrEqual(1);
+    expect($first)->toBe('recorded')
+        ->and($step['tool_calls'][0]['arguments'])->toBe(['x' => 'hi'])
+        ->and($step['tool_calls'][0])->not->toHaveKey('arguments_malformed')
+        ->and($step['tool_calls'][1]['arguments'])->toBe(']')
+        ->and(json_encode(hostValuesRows()))->not->toContain('RAW')
+        ->and($this->ran)->toBe(['echo:hi']);
 });
