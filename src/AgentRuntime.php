@@ -2403,6 +2403,12 @@ final readonly class AgentRuntime
      *  - a call whose tool is not offered here at all (the mode does not
      *    list it, or no source supplies it; E2, carried from the release
      *    line, and G-472): NOT OFFERED, never run, whatever was decided.
+     *  - a call no person was asked about that IS gated in the session's
+     *    mode, when the resolution is not offered its tool (a host's step
+     *    stored without an offer): it needs an approval and none was
+     *    requested, so it never ran: NO APPROVAL, core's own answer for a
+     *    gated call with no approval response, never "interrupted" and
+     *    never sent unanswered.
      *
      * Stored as the call's ONE outcome (A9: decision 7, the first result
      * stands; a host records its own result before any resume). Any other
@@ -2417,12 +2423,23 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $answers = [];
-        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied]) {
+        $resolves = $thread->approvalToolScope(quiet: true)['names'] ?? [];
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'repeated' => $repeated]) {
             // A call whose tool no source supplied when its step parked never
             // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
                 $unsupplied, ! $this->offeredHere($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
+                // Gated and never asked about, in a step whose resolution is
+                // not offered its tool (a host's step stored without an
+                // offer: the resolution offers only the tools its requests
+                // name), so the resolution would send it unanswered. It
+                // needs an approval and none was requested, so it never ran:
+                // answered as core answers a gated call with no approval
+                // response, or one whose id another call of the step has, as
+                // the resolution answers that. A call whose tool the
+                // resolution IS offered is left to it (it answers the same).
+                ! $asked && ! in_array($call->name, $resolves, true) => $repeated ? Session::REPEATED_CALL_ID_REASON : Thread::NO_APPROVAL_RESULT,
                 default => null,
             };
             if ($text !== null) {

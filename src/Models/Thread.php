@@ -42,6 +42,7 @@ use Prism\Prism\Contracts\Thread as ThreadContract;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use SplObjectStorage;
@@ -1292,9 +1293,10 @@ class Thread extends Model implements ThreadContract
      *
      * @internal
      *
+     * @param  bool  $quiet  read it without the diagnostic (a second read in one resume)
      * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
      */
-    public function approvalToolScope(): ?array
+    public function approvalToolScope(bool $quiet = false): ?array
     {
         $paused = $this->pausedStep();
         if ($paused === null) {
@@ -1331,7 +1333,9 @@ class Thread extends Model implements ThreadContract
         // answers a step the runtime wrote; each needs a person for the
         // whole resumed run (round 18, A2).
         // Constant diagnostic: no arguments, tool names or participant ids.
-        Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
+        if (! $quiet) {
+            Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
+        }
         $names = $requested;
 
         return ['names' => $names, 'trusted' => false, 'requested' => $requested];
@@ -1751,6 +1755,14 @@ class Thread extends Model implements ThreadContract
     public const SUPERSEDED_RESULT = 'Tool call was not run because a later step replaced it';
 
     /**
+     * What a gated call no person was asked about is answered when its step
+     * is resumed: it needs an approval and none was requested, so it never
+     * ran. Core's own answer for a gated call with no approval response, so
+     * the model reads one sentence for one case, whoever answers it.
+     */
+    public const NO_APPROVAL_RESULT = 'No approval response provided';
+
+    /**
      * The result of an approved call whose start the decision that stands
      * refused (G-387 round 17, Py run21 I3): a denial recorded while it had
      * no outcome stands over the approval (G-401, denial wins), so it never
@@ -2062,9 +2074,11 @@ class Thread extends Model implements ThreadContract
      * @internal
      *
      * Each also says whether its tool was not supplied when the step parked
-     * (G-493): named by the step's row, or its record is unresolvable.
+     * (G-493): named by the step's row, or its record is unresolvable; and
+     * whether the step as read repeats a call id, a request's call id or an
+     * approval id (core then denies every gated call of the step).
      *
-     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool}>
+     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool, repeated: bool}>
      */
     public function pausedOpenCalls(): array
     {
@@ -2082,10 +2096,17 @@ class Thread extends Model implements ThreadContract
         $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
         $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
         $unsupplied = app(UnsuppliedAtPark::class)->named($paused['assistant'], $calls, $paused['position']);
+        // As core decides it for the whole step: its call ids, its requests'
+        // call ids or its requests' approval ids repeat.
+        $requests = $message instanceof AssistantMessage ? $message->toolApprovalRequests : [];
+        $repeats = static fn (array $ids): bool => count($ids) !== count(array_unique($ids, SORT_STRING));
+        $repeated = $repeats(array_map(static fn (ToolCall $call): string => $call->id, $calls))
+            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $requests))
+            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $requests));
         $open = [];
         foreach ($calls as $at => $call) {
             if (! ($step['answered'][$at] ?? true)) {
-                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true];
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true, 'repeated' => $repeated];
             }
         }
 
