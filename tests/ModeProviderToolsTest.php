@@ -367,4 +367,5 @@ it('caps the refused name at 128 characters and escapes control characters, so a
     'a 10 KB name' => [str_repeat('a', 10240), str_repeat('a', 128)],
     'capped before it is escaped' => [str_repeat('a', 127)."\n".str_repeat('b', 10), str_repeat('a', 127).'\u000a'],
     'counted in characters, not bytes' => [str_repeat('é', 200), str_repeat('é', 128)],
+    'astral characters count once' => [str_repeat("\u{1F600}", 200), str_repeat("\u{1F600}", 128)],
 ]);
