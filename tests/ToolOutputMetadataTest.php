@@ -123,6 +123,7 @@ it('records a tool whose artifact metadata JSON cannot carry as itself as the to
     'a closure nested in arrays' => [fn (): array => ['a' => ['b' => ['c' => [1, fn (): int => 1]]]]],
     'an object nested in arrays' => [fn (): array => ['a' => [['b' => new ToolOutputMetadataPrivateState]]]],
     'a number that is not finite, nested' => [fn (): array => ['a' => ['b' => NAN]]],
+    'a closure in a plain object' => [fn (): array => ['x' => (object) ['a' => (object) ['b' => fn (): int => 1]]]],
     'a JsonSerializable whose output holds a closure' => [fn (): array => ['x' => new class implements JsonSerializable
     {
         public function jsonSerialize(): mixed
@@ -145,6 +146,10 @@ it('keeps artifact metadata JSON carries as itself, and the result it came with'
         ['a' => ['b' => [1, 2.5, null, true, 'text']], 'list' => []]],
     'a JsonSerializable' => [fn (): array => ['x' => new ToolOutputMetadataSerializable],
         ['x' => ['kind' => 'serialized', 'rows' => [1, 2.5, null, true]]]],
+    // A plain object, as decoded JSON holds one, is carried as itself; read
+    // back, a map with keys is an array.
+    'a plain object, nested' => [fn (): array => ['x' => (object) ['a' => 1, 'b' => [(object) ['c' => 'text']]]],
+        ['x' => ['a' => 1, 'b' => [['c' => 'text']]]]],
 ]);
 
 it('refuses with the code, and stores nothing of the step, when a tool the harness does not wrap returns such metadata', function (): void {
