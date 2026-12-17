@@ -963,8 +963,12 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   that is already running is **not interrupted**: it finishes, its result is recorded, and the
   next tool or step is refused with `Not run: the run was cancelled.` The run then ends
   `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
-  `run_cancelled`. A cancel that lands during the run's last model call still ends the run
-  `cancelled`; the answer that call produced is kept in the thread. Three kinds of tool are
+  `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
+  250 ms, so a Stop ends it within a chunk of the next read, while it has produced no tool call;
+  what it had delivered is on the refusal as `partialText()` and is not recorded in the thread.
+  A step that has produced a tool call always finishes and is recorded. A cancel that lands during the
+  run's last non-streamed model call still ends the run `cancelled`; the answer that call
+  produced is kept in the thread. Three kinds of tool are
   not checked one by one inside a step, and are stopped by the check before the next model
   step instead: tools marked `concurrent()` (they start together), Laravel MCP tools, and a
   `Tool` subclass that overrides any of `Tool`'s methods other than `handle()` or declares
@@ -996,6 +1000,71 @@ question only your application can answer. Authorize before calling, as for `app
 **One model step per provider request.** So that the flag can be read between steps, every
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
+
+## Step deadlines
+
+How long one model step (one provider request, from sending it to the last byte of its body)
+may take:
+
+```php
+// config/prism-harness.php: for every run, or per mode
+'agent' => [
+    'step_deadline' => 120,
+    'modes' => ['documents' => [/* ... */ 'step_deadline' => 840]],
+],
+
+// For the calls made through this Session object only; never stored.
+$session->withStepDeadline(840)->sendStructured($prompt, $schema);
+$session->withStepDeadline(null);   // back to the mode's or the app's
+```
+
+- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
+  then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
+- **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
+  the run tree has left. With no deadline set, that remaining time only ever LOWERS Prism's own
+  `PRISM_STREAM_DEADLINE` (300 s by default) and `PRISM_REQUEST_TIMEOUT`: a run with ten minutes
+  left still stops a silent request at the operator's 30 s, and when that bound fires it fails
+  the run as it always did. Only a deadline you set replaces them. With neither, nothing is set.
+- **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
+  options, so a streamed step and a non-streamed one are both held to it.
+- **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
+  at most three decimals. Zero, negative, non-finite and malformed values are refused with an
+  `InvalidArgumentException` naming `step_deadline`, before anything is sent: by
+  `withStepDeadline()` itself, or when the mode or config is read.
+- **When it runs out.** A step's own deadline ends the run failed with `StepDeadlineExceeded`
+  (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
+  as a spent time budget does between steps: `RunNotPermitted`, reason
+  `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
+  step had delivered is on the exception (`partialText()`) for a closing call of your own, and
+  none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
+  never an argument in the exception's trace.
+- **Only a deadline is relabelled.** A failure counts as the step's deadline only when its
+  transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
+  own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
+  connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
+  a streamed step that goes through Prism's built-in streaming transport, Prism itself reports
+  any transport failure after its deadline as the deadline, so there only Prism's deadline
+  counts, judged by the time Prism measured (and once the step's own clock agrees), never by when
+  the host let the step catch it. A provider's non-streamed fallback inside a streamed step (Azure
+  falls back when a stream sends nothing), or a provider without Prism's middleware, has no
+  Prism deadline: a timeout there fails the run as a plain connection failure.
+  A failure counts only when it was built under this step, judged by where it was built (its
+  trace), never by its class. These are never this step's: one built while a tool ran, one built
+  outside any step (before the run, say), and one built by another step, whether a subagent's
+  step or a step run inside this step's own work (its transport, or a Fiber resumed there).
+  Prism's own deadline is not taken either when what it replaced came from another step. Each of
+  those steps is judged against its own deadline, so a subagent stopped by it ends with the same
+  outcome a top-level run does. This is decided from the stack, not by which request built the
+  failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
+  middleware) is read as this step's. The stack is the one the step is caught on, so a streamed
+  step or a Fiber resumed elsewhere than it started is judged where it is. When a failure is
+  relabelled, its class (never its message) is logged as a warning and written on the run row
+  as `deadline_failure`; the refusal carries the run it was built for, and only that run's row
+  takes its label. A nested step's refusal that escapes into another run fails that run as a
+  plain failure of its class.
+- **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
+  any failed call is, so the cap fails closed on it.
+- **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
 
 ## A person's message while the run works
 

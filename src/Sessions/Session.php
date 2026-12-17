@@ -39,6 +39,7 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
@@ -100,6 +101,9 @@ class Session
      * views cloned from it.
      */
     private ?StartView $startView = null;
+
+    /** This object's step deadline (G-430); never stored. See {@see self::withStepDeadline()}. */
+    private ?float $stepDeadline = null;
 
     protected readonly SessionAddress $address;
 
@@ -703,6 +707,30 @@ class Session
     public function usingMaxSteps(int $steps): self
     {
         return $this->write('max_steps', max(1, $steps));
+    }
+
+    /**
+     * Hold every model step of the calls made through THIS object to
+     * $seconds (G-430): from 0.001 to 86400, or null to clear it. It outranks
+     * the mode's and the app's `step_deadline`, and never the run's remaining
+     * `max_seconds`, which still cuts it.
+     *
+     * Not written to the session's state: another worker, another Session
+     * object for the same conversation, and a subagent's child never see it.
+     * A value outside the bounds, zero included, is refused here, before
+     * anything is sent.
+     */
+    public function withStepDeadline(int|float|null $seconds): self
+    {
+        $this->stepDeadline = StepDeadline::requested($seconds);
+
+        return $this;
+    }
+
+    /** The step deadline set on this object, if one was. */
+    public function stepDeadline(): ?float
+    {
+        return $this->stepDeadline;
     }
 
     /** @return array<string, mixed>|null */
@@ -1911,7 +1939,7 @@ class Session
     /**
      * @param  list<string>  $toolCalls  the NAMES of the tools this run invoked, in order
      */
-    public function completeRun(string $id, string $finishReason, array $toolCalls = []): self
+    public function completeRun(string $id, string $finishReason, array $toolCalls = [], ?string $deadlineFailure = null): self
     {
         // NAMES ONLY, and that boundary is deliberate. "Which tools did this
         // run reach for" is what an operator needs to audit a guardrail, and a
@@ -1922,12 +1950,17 @@ class Session
         return $this->finishRun($id, 'completed', [
             'finish_reason' => $finishReason,
             'tool_calls' => $toolCalls,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
     }
 
-    public function failRun(string $id, string $failure): self
+    /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
+    public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        return $this->finishRun($id, 'failed', ['failure' => $failure]);
+        return $this->finishRun($id, 'failed', [
+            'failure' => $failure,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
+        ]);
     }
 
     /**
