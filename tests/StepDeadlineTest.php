@@ -59,7 +59,7 @@ function deadlineSession(): Session
     return app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Deadline']))->session('chat');
 }
 
-function anthropicSse(array $deltas = ['done']): string
+function deadlineAnthropicSse(array $deltas = ['done']): string
 {
     $events = [
         ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
@@ -73,7 +73,7 @@ function anthropicSse(array $deltas = ['done']): string
     return implode('', array_map(fn (array $e): string => 'event: '.$e[0]."\ndata: ".json_encode($e[1])."\n\n", $events));
 }
 
-function anthropicText(string $text = 'done'): string
+function deadlineAnthropicText(string $text = 'done'): string
 {
     return (string) json_encode(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
         'content' => [['type' => 'text', 'text' => $text]], 'stop_reason' => 'end_turn', 'usage' => ['input_tokens' => 5, 'output_tokens' => 2]]);
@@ -84,7 +84,7 @@ function anthropicText(string $text = 'done'): string
  *
  * @param  ArrayObject<int, array<string, mixed>>  $seen
  */
-function recordTransport(ArrayObject $seen, bool $stream, ?Closure $during = null, array $deltas = ['done']): void
+function deadlineRecordTransport(ArrayObject $seen, bool $stream, ?Closure $during = null, array $deltas = ['done']): void
 {
     Http::fake(['*' => function (HttpRequest $request, array $options) use ($seen, $stream, $during, $deltas) {
         $seen[] = $options;
@@ -93,12 +93,12 @@ function recordTransport(ArrayObject $seen, bool $stream, ?Closure $during = nul
         }
 
         return $stream
-            ? Http::response(anthropicSse($deltas), 200, ['Content-Type' => 'text/event-stream'])
-            : Http::response(anthropicText(), 200);
+            ? Http::response(deadlineAnthropicSse($deltas), 200, ['Content-Type' => 'text/event-stream'])
+            : Http::response(deadlineAnthropicText(), 200);
     }]);
 }
 
-function drainStream(Session $session, ?RunContext $context = null): void
+function deadlineDrainStream(Session $session, ?RunContext $context = null): void
 {
     foreach ($session->stream('go', context: $context) as $event) {
     }
@@ -107,7 +107,7 @@ function drainStream(Session $session, ?RunContext $context = null): void
 it('sends a mode\'s step deadline to the transport on send()', function (): void {
     config()->set('prism-harness.agent.modes.chat.step_deadline', 840);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: false);
+    deadlineRecordTransport($seen, stream: false);
 
     deadlineSession()->send('go');
 
@@ -119,9 +119,9 @@ it('sends a mode\'s step deadline to the transport on send()', function (): void
 it('sends the per-call deadline to a streamed step, past the app-wide 300 s', function (): void {
     config()->set('prism.stream_deadline', 300);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession()->withStepDeadline(840));
+    deadlineDrainStream(deadlineSession()->withStepDeadline(840));
 
     expect($seen)->toHaveCount(1)
         ->and($seen[0]['stream_deadline'])->toEqual(840)
@@ -135,7 +135,7 @@ it('sends the app-wide harness step deadline on sendStructured()', function (): 
     Http::fake(['*' => function (HttpRequest $request, array $options) use ($seen) {
         $seen[] = $options;
 
-        return Http::response(anthropicText('{"ok":true}'), 200);
+        return Http::response(deadlineAnthropicText('{"ok":true}'), 200);
     }]);
 
     deadlineSession()->sendStructured('go', new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']));
@@ -147,7 +147,7 @@ it('lets the per-call override outrank the mode, and the mode outrank the app', 
     config()->set('prism-harness.agent.step_deadline', 100);
     config()->set('prism-harness.agent.modes.chat.step_deadline', 200);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: false);
+    deadlineRecordTransport($seen, stream: false);
 
     $session = deadlineSession();
     $session->send('mode');
@@ -160,9 +160,9 @@ it('lets the per-call override outrank the mode, and the mode outrank the app', 
 it('never lets a step outlive the run: a caller deadline above the remaining max_seconds is cut to it', function (): void {
     config()->set('prism-harness.agent.max_seconds', 60);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession()->withStepDeadline(840));
+    deadlineDrainStream(deadlineSession()->withStepDeadline(840));
 
     expect($seen)->toHaveCount(1)
         ->and((float) $seen[0]['stream_deadline'])->toBeLessThanOrEqual(60.0)->toBeGreaterThan(55.0)
@@ -174,9 +174,9 @@ it('falls back to the run\'s remaining max_seconds when nobody set a deadline', 
     config()->set('prism.stream_deadline', 0);
     config()->set('prism-harness.agent.max_seconds', 840);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession());
+    deadlineDrainStream(deadlineSession());
 
     expect((float) $seen[0]['stream_deadline'])->toBeLessThanOrEqual(840.0)->toBeGreaterThan(835.0);
 });
@@ -185,16 +185,16 @@ it('holds a huge run budget fallback to core\'s one-day maximum rather than hand
     config()->set('prism.stream_deadline', 0);
     config()->set('prism-harness.agent.max_seconds', 10_000_000);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession());
+    deadlineDrainStream(deadlineSession());
 
     expect($seen[0]['stream_deadline'])->toEqual(86400);
 });
 
 it('sets nothing when there is no deadline and no run time budget, leaving core\'s defaults as they were', function (): void {
     $seen = new ArrayObject;
-    recordTransport($seen, stream: false);
+    deadlineRecordTransport($seen, stream: false);
 
     deadlineSession()->send('go');
 
@@ -264,7 +264,7 @@ it('refuses a malformed mode or app deadline before any provider call or run row
 it('treats an empty HARNESS_STEP_DEADLINE as unset', function (): void {
     config()->set('prism-harness.agent.step_deadline', '');
     $seen = new ArrayObject;
-    recordTransport($seen, stream: false);
+    deadlineRecordTransport($seen, stream: false);
 
     deadlineSession()->send('go');
 
@@ -275,9 +275,9 @@ it('bounds a step by its own deadline when the app-wide PRISM_STREAM_DEADLINE is
     config()->set('prism.stream_deadline', 'abc');
     config()->set('prism-harness.agent.modes.chat.step_deadline', 120);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession());
+    deadlineDrainStream(deadlineSession());
 
     expect($seen)->toHaveCount(1)->and($seen[0]['stream_deadline'])->toEqual(120);
 });
@@ -285,11 +285,11 @@ it('bounds a step by its own deadline when the app-wide PRISM_STREAM_DEADLINE is
 it('fails closed, never unbounded, on a malformed PRISM_STREAM_DEADLINE with no step deadline', function (): void {
     config()->set('prism.stream_deadline', 'abc');
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
     $caught = null;
     try {
-        drainStream(deadlineSession());
+        deadlineDrainStream(deadlineSession());
     } catch (Throwable $failure) {
         $caught = $failure;
     }
@@ -309,14 +309,14 @@ it('ends a streamed step that passed its deadline with step_deadline_exceeded, a
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, during: function () use (&$now): void {
+    deadlineRecordTransport($seen, stream: true, during: function () use (&$now): void {
         $now = 121.0;
     });
     $session = deadlineSession();
 
     $caught = null;
     try {
-        drainStream($session);
+        deadlineDrainStream($session);
     } catch (Throwable $failure) {
         $caught = $failure;
     }
@@ -371,9 +371,9 @@ it('takes the config key on its own, with HARNESS_STEP_DEADLINE unset (Moic ship
         ->and(config('prism-harness.agent.step_deadline'))->toBeNull();
     config()->set($key, 840);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession());
+    deadlineDrainStream(deadlineSession());
 
     expect($seen[0]['stream_deadline'])->toEqual(840);
 })->with(['app' => 'prism-harness.agent.step_deadline', 'mode' => 'prism-harness.agent.modes.chat.step_deadline']);
@@ -384,7 +384,7 @@ it('takes the config key on its own, with HARNESS_STEP_DEADLINE unset (Moic ship
  * @param  array<int, float>  $at
  * @return array{0: ?Throwable, 1: list<string>}
  */
-function streamWithClock(Session $session, ?RunContext $context, array $at, float &$now, ?Closure $onDelta = null): array
+function deadlineStreamWithClock(Session $session, ?RunContext $context, array $at, float &$now, ?Closure $onDelta = null): array
 {
     $texts = [];
     $caught = null;
@@ -417,7 +417,7 @@ it('ends a run whose remaining max_seconds runs out mid-stream EXACTLY as a spen
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['The answer ', 'so far', ' never arrives']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['The answer ', 'so far', ' never arrives']);
     $failed = [];
     Event::listen(RunFailed::class, function ($event) use (&$failed): void {
         $failed[] = $event;
@@ -425,7 +425,7 @@ it('ends a run whose remaining max_seconds runs out mid-stream EXACTLY as a spen
     $session = deadlineSession()->withStepDeadline(840);
 
     // The step asked for 840 s; the run has 60 s left, so the run's time is what bounds it.
-    [$caught, $texts] = streamWithClock($session, RunContext::root('time-root', new RunBudget(10, maxSeconds: 60)), [2 => 61.0], $now);
+    [$caught, $texts] = deadlineStreamWithClock($session, RunContext::root('time-root', new RunBudget(10, maxSeconds: 60)), [2 => 61.0], $now);
 
     expect($caught)->toBeInstanceOf(RunNotPermitted::class)
         ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
@@ -452,7 +452,7 @@ it('ends a run as the between-steps time check does: the same refusal, status an
     $root = RunContext::root('spent-root', new RunBudget(10, maxSeconds: 0));
     $caught = null;
     try {
-        drainStream($session, $root);
+        deadlineDrainStream($session, $root);
     } catch (Throwable $failure) {
         $caught = $failure;
     }
@@ -469,10 +469,10 @@ it('ends a step whose OWN deadline ran out mid-stream with step_deadline_exceede
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['partial ', 'text', ' lost']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['partial ', 'text', ' lost']);
     $session = deadlineSession()->withStepDeadline(120);
 
-    [$caught, $texts] = streamWithClock($session, RunContext::root('own-root', new RunBudget(10, maxSeconds: 3600)), [2 => 121.0], $now);
+    [$caught, $texts] = deadlineStreamWithClock($session, RunContext::root('own-root', new RunBudget(10, maxSeconds: 3600)), [2 => 121.0], $now);
 
     expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
         ->and($caught->code())->toBe('step_deadline_exceeded')
@@ -486,7 +486,7 @@ it('reads the cancel flag at most once per 250 ms of the injected clock while a 
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: array_fill(0, 12, 'x'));
+    deadlineRecordTransport($seen, stream: true, deltas: array_fill(0, 12, 'x'));
     $root = RunContext::root('poll-root', new RunBudget(10));
     $reads = 0;
     $root->ledger->watchCancel(function () use (&$reads): bool {
@@ -498,7 +498,7 @@ it('reads the cancel flag at most once per 250 ms of the injected clock while a 
     $session = deadlineSession();
 
     // Every chunk of the step inside 250 ms: one read, between its first event and its last chunk.
-    [$caught] = streamWithClock($session, $root, [], $now, function (int $n) use (&$reads, &$at): void {
+    [$caught] = deadlineStreamWithClock($session, $root, [], $now, function (int $n) use (&$reads, &$at): void {
         $at[$n] = $reads;
     });
     expect($caught)->toBeNull()->and($at[12] - $at[0])->toBe(1);
@@ -506,7 +506,7 @@ it('reads the cancel flag at most once per 250 ms of the injected clock while a 
     // The same chunks 300 ms apart: a read after each.
     $now = 0.0;
     $at = [];
-    [$caught] = streamWithClock($session, $root, array_combine(range(1, 12), array_map(fn (int $i): float => $i * 0.3, range(1, 12))), $now,
+    [$caught] = deadlineStreamWithClock($session, $root, array_combine(range(1, 12), array_map(fn (int $i): float => $i * 0.3, range(1, 12))), $now,
         function (int $n) use (&$reads, &$at): void {
             $at[$n] = $reads;
         });
@@ -519,7 +519,7 @@ it('stops a streamed step within one chunk after the next cancel read', function
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['a', 'b', 'c', 'd', 'e', 'f']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['a', 'b', 'c', 'd', 'e', 'f']);
     $runId = null;
     Event::listen(RunStarted::class, function (RunStarted $event) use (&$runId): void {
         $runId = $event->runId;
@@ -531,7 +531,7 @@ it('stops a streamed step within one chunk after the next cancel read', function
     });
 
     // Stop at chunk 2; the clock reaches the next read at chunk 3.
-    [$caught, $texts] = streamWithClock($session, null, [3 => 0.3], $now, function (int $n) use (&$runId, $session): void {
+    [$caught, $texts] = deadlineStreamWithClock($session, null, [3 => 0.3], $now, function (int $n) use (&$runId, $session): void {
         if ($n === 2) {
             expect($session->cancel((string) $runId)->value)->toBe('ok');
         }
@@ -553,7 +553,7 @@ it('stops a streamSteps() step cancelled while it was being asked for, at its fi
     $session = deadlineSession();
     $outcome = null;
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, during: function () use (&$runId, &$outcome, $session): void {
+    deadlineRecordTransport($seen, stream: true, during: function () use (&$runId, &$outcome, $session): void {
         $outcome = $session->cancel((string) $runId);
     }, deltas: ['never ', 'kept']);
 
@@ -579,9 +579,9 @@ it('labels a step the one-day cap bound as the step\'s own deadline, not the run
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['a', 'b']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['a', 'b']);
 
-    [$caught] = streamWithClock(deadlineSession(), RunContext::root('cap-root', new RunBudget(10, maxSeconds: 10_000_000)), [1 => 86401.0], $now);
+    [$caught] = deadlineStreamWithClock(deadlineSession(), RunContext::root('cap-root', new RunBudget(10, maxSeconds: 10_000_000)), [1 => 86401.0], $now);
 
     expect($seen[0]['stream_deadline'])->toEqual(86400)
         ->and($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
@@ -593,11 +593,11 @@ it('keeps partial text out of the refusal\'s trace arguments, on both bounds', f
         return $now;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['SECRETPART', 'XY', ' lost']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['SECRETPART', 'XY', ' lost']);
     $session = deadlineSession()->withStepDeadline($bound === 'step' ? 120 : 840);
     $budget = $bound === 'step' ? 3600 : 60;
 
-    [$caught] = streamWithClock($session, RunContext::root('trace-'.$bound, new RunBudget(10, maxSeconds: $budget)), [2 => 900.0], $now);
+    [$caught] = deadlineStreamWithClock($session, RunContext::root('trace-'.$bound, new RunBudget(10, maxSeconds: $budget)), [2 => 900.0], $now);
 
     expect($caught)->not->toBeNull()->and($caught->partialText())->toBe('SECRETPARTXY');
     $arguments = [];
@@ -622,7 +622,7 @@ it('never discards a completed streamed step: a cancel read after its stream end
         $runId = $event->runId;
     });
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true, deltas: ['kept ', 'answer']);
+    deadlineRecordTransport($seen, stream: true, deltas: ['kept ', 'answer']);
     $session = deadlineSession();
 
     $caught = null;
@@ -645,7 +645,7 @@ it('never discards a completed streamed step: a cancel read after its stream end
 // -- G-430 review: only a deadline is relabelled -------------------------------
 
 /** @return array{0: ?Throwable, 1: list<object>} */
-function sendFailingLate(Session $session, ?RunContext $context, Closure $failure, float $at): array
+function deadlineSendFailingLate(Session $session, ?RunContext $context, Closure $failure, float $at): array
 {
     $now = 0.0;
     StreamDeadline::useClock(function () use (&$now): float {
@@ -674,7 +674,7 @@ it('fails the run on a late transport failure that is not a timeout', function (
     $session = deadlineSession()->withStepDeadline($requested);
     $context = $maxSeconds === null ? null : RunContext::root('late-'.$requested, new RunBudget(10, maxSeconds: $maxSeconds));
 
-    [$caught, $failed] = sendFailingLate($session, $context, $failure, 1000.0);
+    [$caught, $failed] = deadlineSendFailingLate($session, $context, $failure, 1000.0);
 
     expect($caught)->not->toBeNull()
         ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
@@ -696,7 +696,7 @@ it('records the replaced failure\'s class on the run row and in a warning, never
     $session = deadlineSession()->withStepDeadline($requested);
     $context = $maxSeconds === null ? null : RunContext::root('label-'.$requested, new RunBudget(10, maxSeconds: $maxSeconds));
 
-    [$caught] = sendFailingLate($session, $context, fn () => throw new ConnectionException($secret), 1000.0);
+    [$caught] = deadlineSendFailingLate($session, $context, fn () => throw new ConnectionException($secret), 1000.0);
 
     expect($caught)->toBeInstanceOf($requested === 120 ? StepDeadlineExceeded::class : RunNotPermitted::class)
         ->and($session->run()['status'] ?? null)->toBe($status)
@@ -803,7 +803,7 @@ it('never reads a deadline out of a tool\'s exception chain', function (int $req
     $session = deadlineSession()->withStepDeadline($requested);
     $context = $maxSeconds === null ? null : RunContext::root('tool-'.$requested.'-'.$at, new RunBudget(10, maxSeconds: $maxSeconds));
 
-    [$caught, $failed] = sendFailingLate($session, $context, $failure, $at);
+    [$caught, $failed] = deadlineSendFailingLate($session, $context, $failure, $at);
 
     expect($caught)->toBeInstanceOf(RuntimeException::class)
         ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
@@ -823,7 +823,7 @@ it('never reads a deadline out of a tool\'s exception chain', function (int $req
 ]);
 
 it('reads core\'s deadline as this step\'s only when it is this step\'s and has passed', function (float $deadline, float $at, bool $relabelled): void {
-    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null,
+    [$caught] = deadlineSendFailingLate(deadlineSession()->withStepDeadline(120), null,
         fn () => throw new PrismStreamDeadlineExceededException($deadline, $at), $at);
 
     expect($caught)->toBeInstanceOf($relabelled ? StepDeadlineExceeded::class : PrismStreamDeadlineExceededException::class);
@@ -873,7 +873,7 @@ it('refuses a zero or out-of-range deadline handed straight to a step, so core\'
 // -- G-430 review round 4: a tool's own failure is never the step's deadline ---
 
 /** @return array{0: ?Throwable, 1: ?array<string, mixed>} */
-function runWithFailingTool(bool $stream, ?int $maxSeconds, int $deadline, Closure $toolFailure): array
+function deadlineRunWithFailingTool(bool $stream, ?int $maxSeconds, int $deadline, Closure $toolFailure): array
 {
     $now = 0.0;
     StreamDeadline::useClock(function () use (&$now): float {
@@ -923,7 +923,7 @@ function runWithFailingTool(bool $stream, ?int $maxSeconds, int $deadline, Closu
 }
 
 it('never relabels a real tool\'s own transport failure as the step\'s deadline', function (bool $stream, ?int $maxSeconds, int $deadline, Closure $toolFailure, ?string $class): void {
-    [$caught, $run] = runWithFailingTool($stream, $maxSeconds, $deadline, $toolFailure);
+    [$caught, $run] = deadlineRunWithFailingTool($stream, $maxSeconds, $deadline, $toolFailure);
 
     // A raw transport failure escapes the tool and fails the run as itself;
     // core answers a Prism exception from a tool as the tool's result. Either
@@ -961,9 +961,9 @@ it('only ever lowers the operator\'s bounds with the run\'s remaining time', fun
     config()->set('prism.request_timeout', $requestTimeout);
     config()->set('prism-harness.agent.max_seconds', $maxSeconds);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: $stream);
+    deadlineRecordTransport($seen, stream: $stream);
 
-    $stream ? drainStream(deadlineSession()) : deadlineSession()->send('go');
+    $stream ? deadlineDrainStream(deadlineSession()) : deadlineSession()->send('go');
 
     expect($seen)->toHaveCount(1);
     foreach ($expected as $option => [$low, $high]) {
@@ -983,16 +983,16 @@ it('only ever lowers the operator\'s bounds with the run\'s remaining time', fun
 it('lets a deadline the caller asked for replace the operator\'s bounds', function (): void {
     config()->set('prism-harness.agent.max_seconds', 3600);
     $seen = new ArrayObject;
-    recordTransport($seen, stream: true);
+    deadlineRecordTransport($seen, stream: true);
 
-    drainStream(deadlineSession()->withStepDeadline(600));
+    deadlineDrainStream(deadlineSession()->withStepDeadline(600));
 
     expect((float) $seen[0]['stream_deadline'])->toEqual(600.0)
         ->and((float) $seen[0]['timeout'])->toEqual(600.0);
 });
 
 it('leaves the operator\'s own bound firing as the failure it is, not the run\'s time', function (Closure $failure, float $at, string $class): void {
-    [$caught, $failed] = sendFailingLate(deadlineSession(), RunContext::root('op-'.$at, new RunBudget(10, maxSeconds: 600)), $failure, $at);
+    [$caught, $failed] = deadlineSendFailingLate(deadlineSession(), RunContext::root('op-'.$at, new RunBudget(10, maxSeconds: 600)), $failure, $at);
 
     expect($caught)->toBeInstanceOf($class)
         ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
@@ -1013,7 +1013,7 @@ it('never reads a deadline out of an exception built where no step was sending (
         ? (new Fiber(fn () => Fiber::suspend(new ConnectionException('cURL error 28: Operation timed out'))))->start()
         : new ConnectionException('cURL error 28: Operation timed out');
 
-    [$caught, $failed] = sendFailingLate($session, $context, fn () => throw $built, 1000.0);
+    [$caught, $failed] = deadlineSendFailingLate($session, $context, fn () => throw $built, 1000.0);
 
     expect($caught)->toBeInstanceOf(ConnectionException::class)
         ->and($failed)->toHaveCount(1)
@@ -1027,7 +1027,7 @@ it('never reads a deadline out of an exception built where no step was sending (
 ]);
 
 /** @return array{0: ?Throwable, 1: array<string, mixed>, 2: int} */
-function runWithTimingOutChild(bool $stream, ?int $maxSeconds, ?int $childDeadline): array
+function deadlineRunWithTimingOutChild(bool $stream, ?int $maxSeconds, ?int $childDeadline): array
 {
     config()->set('prism.providers.anthropic.api_key', 'synthetic-test-key');
     config()->set('prism-harness.agent.provider', 'anthropic');
@@ -1074,8 +1074,8 @@ function runWithTimingOutChild(bool $stream, ?int $maxSeconds, ?int $childDeadli
         }
 
         return $stream
-            ? Http::response(anthropicSse(['parent done']), 200, ['Content-Type' => 'text/event-stream'])
-            : Http::response(anthropicText('parent done'), 200);
+            ? Http::response(deadlineAnthropicSse(['parent done']), 200, ['Content-Type' => 'text/event-stream'])
+            : Http::response(deadlineAnthropicText('parent done'), 200);
     });
     $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Deadline']))->session('deadline-child');
     $context = $maxSeconds === null ? null : RunContext::root('child-'.($stream ? 's' : 'n').$maxSeconds, new RunBudget(20, maxSeconds: $maxSeconds));
@@ -1099,7 +1099,7 @@ function runWithTimingOutChild(bool $stream, ?int $maxSeconds, ?int $childDeadli
 it('recognises a subagent child\'s own deadline, though the child runs inside its parent\'s tool', function (bool $stream, ?int $maxSeconds, ?int $childDeadline, string $outcome, string $reason): void {
     Log::spy();
 
-    [$caught, $toolResult, $requests] = runWithTimingOutChild($stream, $maxSeconds, $childDeadline);
+    [$caught, $toolResult, $requests] = deadlineRunWithTimingOutChild($stream, $maxSeconds, $childDeadline);
 
     // The child ended by ITS deadline: its step's own one, or the tree's time.
     Log::shouldHaveReceived('warning')->withArgs(fn (string $message): bool => str_contains($message, 'stopped by its '.($childDeadline === null ? 'run' : 'step').' deadline'))->once();
@@ -1155,7 +1155,7 @@ it('never takes another step\'s failure, run inside this step\'s transport, as t
     $session = $harness->for($who)->session('parent')->withStepDeadline(5);
     $caught = null;
     try {
-        $stream ? drainStream($session) : $session->send('go');
+        $stream ? deadlineDrainStream($session) : $session->send('go');
     } catch (Throwable $thrown) {
         $caught = $thrown;
     }
@@ -1192,14 +1192,14 @@ it('still judges a step run inside another step\'s transport against its OWN dea
             // Inside the parent's transport: a step with its own 5 s deadline.
             $session = $harness->for($who)->session('inner')->withStepDeadline(5);
             try {
-                $innerStreams ? drainStream($session) : $session->send('inner');
+                $innerStreams ? deadlineDrainStream($session) : $session->send('inner');
             } catch (Throwable $thrown) {
                 $inner = $thrown;
             }
             $innerRun = $session->run();
             $now = 0.0;
 
-            return Http::response(anthropicText(), 200);
+            return Http::response(deadlineAnthropicText(), 200);
         }
         // The inner step's own request: a timeout, after its own 5 s.
         $now = 1000.0;
@@ -1224,7 +1224,7 @@ it('still judges a step run inside another step\'s transport against its OWN dea
 ]);
 
 it('fails closed on a cause chain longer than it reads: not the step\'s deadline', function (): void {
-    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null, function (): never {
+    [$caught] = deadlineSendFailingLate(deadlineSession()->withStepDeadline(120), null, function (): never {
         $chain = new RuntimeException('root');
         for ($i = 0; $i < 9; $i++) {
             $chain = new RuntimeException('link '.$i, 0, $chain);
@@ -1290,7 +1290,7 @@ it('records a nested step\'s own deadline refusal on the parent as a plain failu
 });
 
 /** One SSE event per chunk of a lazily read body; $onChunk(i) runs inside the transport as chunk i is read. */
-function lazySse(array $deltas, Closure $onChunk): FulfilledPromise
+function deadlineLazySse(array $deltas, Closure $onChunk): FulfilledPromise
 {
     $events = [
         ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
@@ -1335,10 +1335,10 @@ it('judges a streamed step started inside another step\'s transport, and read on
             $route = 'p';
             $stream->current();
 
-            return Http::response(anthropicText(), 200);
+            return Http::response(deadlineAnthropicText(), 200);
         }
 
-        return lazySse(['a', 'b', 'c'], function (int $i) use (&$armed, &$now): void {
+        return deadlineLazySse(['a', 'b', 'c'], function (int $i) use (&$armed, &$now): void {
             if ($armed && $i >= 3) {
                 // P's OWN transport times out, read at top level.
                 $now = 1000.0;
@@ -1388,7 +1388,7 @@ it('judges a step in a Fiber started inside another step\'s transport, and resum
             $route = 'p';
             $fiber->start();
 
-            return Http::response(anthropicText(), 200);
+            return Http::response(deadlineAnthropicText(), 200);
         }
         if ($route === 'p') {
             Fiber::suspend();
@@ -1421,7 +1421,7 @@ it('never takes a streamed timeout that came before the deadline as the deadline
     StreamDeadline::useClock(function () use (&$now): float {
         return $now;
     });
-    Http::fake(['*' => fn () => lazySse(['a', 'b', 'c'], function (int $i) use (&$now): void {
+    Http::fake(['*' => fn () => deadlineLazySse(['a', 'b', 'c'], function (int $i) use (&$now): void {
         if ($i === 3) {
             // The step's own read times out at 4 s, before its 5 s deadline:
             // core passes it through as the transport's failure.
@@ -1450,7 +1450,7 @@ it('never takes a streamed timeout that came before the deadline as the deadline
 });
 
 it('judges core\'s deadline by the time core measured, not by when it was caught', function (float $coreElapsed, float $caughtAt, bool $relabelled): void {
-    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(120), null,
+    [$caught] = deadlineSendFailingLate(deadlineSession()->withStepDeadline(120), null,
         fn () => throw new PrismStreamDeadlineExceededException(120.0, $coreElapsed), $caughtAt);
 
     expect($caught)->toBeInstanceOf($relabelled ? StepDeadlineExceeded::class : PrismStreamDeadlineExceededException::class);
@@ -1463,7 +1463,7 @@ it('judges core\'s deadline by the time core measured, not by when it was caught
 
 it('never believes a core deadline whose own elapsed contradicts the harness clock', function (): void {
     // Thrown at harness elapsed 0, reporting 999 s of its own.
-    [$caught] = sendFailingLate(deadlineSession()->withStepDeadline(5), null,
+    [$caught] = deadlineSendFailingLate(deadlineSession()->withStepDeadline(5), null,
         fn () => throw new PrismStreamDeadlineExceededException(5.0, 999.0), 0.0);
 
     expect($caught)->toBeInstanceOf(PrismStreamDeadlineExceededException::class);
