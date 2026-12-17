@@ -282,3 +282,91 @@ it('removes a mark key in any ASCII case at any depth of tool output, and keeps 
     expect($written)->toBe($expected)
         ->and($read)->toBe($expected);
 });
+
+// The same fifteen cases every harness port is checked against
+// (Fixtures/replayed-mark-depth.json). The oracle reads only the output: no
+// mark key, in any ASCII case, is left anywhere a provider's content holds
+// one, except in a tool call's `input` and in data outside a block's content
+// (a citation), which come back exactly as they were stored.
+
+/** Every path in $value holding a mark key, in any ASCII case, outside a tool call's input. */
+function replayedMarkPaths(mixed $value, string $path = '$'): array
+{
+    if ($value instanceof stdClass) {
+        $value = get_object_vars($value);
+    }
+    if (! is_array($value)) {
+        return [];
+    }
+    $isUse = is_string($value['type'] ?? null) && str_ends_with($value['type'], '_use');
+    $found = [];
+    foreach ($value as $key => $child) {
+        if ($isUse && $key === 'input') {
+            continue;
+        }
+        if (is_string($key) && strtolower($key) === 'cache_control' && strlen($key) === 13 && preg_match('/^[A-Za-z_]+$/', $key) === 1) {
+            $found[] = $path.'.'.$key;
+        }
+        $found = [...$found, ...replayedMarkPaths($child, $path.'.'.$key)];
+    }
+
+    return $found;
+}
+
+/** The value at a dotted path in decoded JSON, or the string 'missing'. */
+function replayedAt(mixed $value, string $path): mixed
+{
+    foreach (explode('.', $path) as $step) {
+        if (is_array($value) && array_key_exists($step, $value)) {
+            $value = $value[$step];
+        } elseif ($value instanceof stdClass && property_exists($value, $step)) {
+            $value = $value->{$step};
+        } else {
+            return 'missing';
+        }
+    }
+
+    return $value;
+}
+
+it('removes every mark a replayed provider result holds, at any depth, on write and on read', function (string $case): void {
+    $cases = json_decode((string) file_get_contents(__DIR__.'/Fixtures/replayed-mark-depth.json'), true);
+    $content = $cases[$case];
+
+    [$written, $read] = replayedRoundTrip($content);
+
+    // Marks the stored turn may still hold, besides a tool call's input: data
+    // outside any block's content (a citation; a field a plain block holds,
+    // `__proto__` included), which the harness never reads.
+    $allowed = '/^\$\.citations\.|^\$\.content_blocks\.\d+\.__proto__\./';
+    foreach ([$written, $read] as $json) {
+        $left = array_values(array_filter(replayedMarkPaths(json_decode($json)), fn (string $p): bool => preg_match($allowed, $p) !== 1));
+        expect($left)->toBe([]);
+    }
+
+    // What was not a mark is kept exactly: every tool call input, and the
+    // lookalike keys, which are data.
+    $original = json_decode((string) json_encode($content));
+    foreach ([$written, $read] as $json) {
+        $out = json_decode($json);
+        foreach (['content_blocks', 'provider_tool_results'] as $list) {
+            foreach (is_array($original->{$list} ?? null) ? $original->{$list} : [] as $i => $block) {
+                if ($block instanceof stdClass && is_string($block->type ?? null) && str_ends_with($block->type, '_use') && property_exists($block, 'input')) {
+                    expect(json_encode(replayedAt($out, "{$list}.{$i}.input")))->toBe(json_encode($block->input));
+                }
+            }
+        }
+    }
+    if ($case === 'c08_lookalikes_kept') {
+        expect($written)->toBe(json_encode($content))->and($read)->toBe(json_encode($content));
+    }
+    if ($case === 'c02_thinking_sig') {
+        expect(replayedAt(json_decode($written), 'thinking_blocks.0.signature'))->toBe($content['thinking_blocks'][0]['signature']);
+    }
+    if ($case === 'c11_result_containing_use') {
+        expect(json_encode(replayedAt(json_decode($written), 'content_blocks.0.content.0.input')))->toBe(json_encode($content['content_blocks'][0]['content'][0]['input']));
+    }
+    if ($case === 'c14_other_ac_keys') {
+        expect(json_encode(replayedAt(json_decode($written), 'citations')))->toBe(json_encode($content['citations']));
+    }
+})->with(array_keys(json_decode((string) file_get_contents(__DIR__.'/Fixtures/replayed-mark-depth.json'), true)));
