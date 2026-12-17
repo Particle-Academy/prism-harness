@@ -348,3 +348,23 @@ it('drops a mark held in a stored provider tool call when the row is read back, 
         ->and(json_encode($read->additionalContent))->toContain('web_fetch_result')
         ->and(json_encode($written))->not->toContain('cache_control');
 });
+
+it('caps the refused name at 128 characters and escapes control characters, so a host\'s name cannot forge a log line', function (string $name, string $shown): void {
+    ptSetUp(['provider_tools' => [PT_WEB_FETCH]]);
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat')->usingProviderTools([$name]);
+
+    try {
+        $session->send('Hello');
+        $this->fail('An undeclared provider tool was sent.');
+    } catch (ProviderToolUndeclared $refused) {
+        // Exact, never a substring: the whole 10 KB name would contain the cap.
+        expect($refused->getMessage())->toBe("The provider tool [{$shown}] is not declared by this mode. A run may narrow its mode's provider tools, never add one.");
+    }
+})->with([
+    'a newline' => ["web_fetch\nINFO forged", 'web_fetch\u000aINFO forged'],
+    'a bidi override' => ["web_fetch\u{202E}hcte", 'web_fetch\u202ehcte'],
+    'DEL, C1, separators, isolates and a BOM' => ["a\u{7F}b\u{85}c\u{2028}d\u{2029}e\u{2066}f\u{200F}g\u{FEFF}h", 'a\u007fb\u0085c\u2028d\u2029e\u2066f\u200fg\ufeffh'],
+    'a 10 KB name' => [str_repeat('a', 10240), str_repeat('a', 128)],
+    'capped before it is escaped' => [str_repeat('a', 127)."\n".str_repeat('b', 10), str_repeat('a', 127).'\u000a'],
+    'counted in characters, not bytes' => [str_repeat('é', 200), str_repeat('é', 128)],
+]);
