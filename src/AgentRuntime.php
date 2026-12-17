@@ -582,15 +582,15 @@ final readonly class AgentRuntime
      */
     private static function recordInRun(Session $session, string $runId, Closure $record, array $context = []): mixed
     {
-        // FENCED BY THE LEASE (G-414, round 18 A1): a run that lost its
-        // session lease (a call outlived lock_ttl and another worker took the
-        // session) writes no row of its turn, before the write and never
-        // after another worker's rows. It fails with session_lock_lost and
-        // no failure cleanup; a call it started keeps its started row, read
-        // and replayed as interrupted, its one outcome.
-        if (! $session->holdsLease()) {
-            throw SessionLockLost::afterRejectedWrite($session->key());
-        }
+        // FENCED BY THE LEASE (G-414, round 18 A1; atomic since G-472 W2b):
+        // a run that lost its session lease (a call outlived lock_ttl, or
+        // another worker took the session) writes no row of its turn. The
+        // write checks the lease INSIDE its own transaction, at its start and
+        // just before it commits ({@see RunLeases}), so no lapse or takeover
+        // lands between a check and the write. It fails with
+        // session_lock_lost and no failure cleanup; a call it started keeps
+        // its started row, read and replayed as interrupted, its one outcome.
+        $context['lease'] = $session->runLease();
         /** @var Closure(): T $during */
         $during = Closure::bind(static fn (): mixed => InRunRecording::during($runId, $record, $context), null, InRunRecording::class);
 
@@ -2443,17 +2443,20 @@ final readonly class AgentRuntime
 
     /**
      * Whether a source supplies `$name` to this session now and the
-     * authorizer allows it: resolved read-only, as the offer resolves it. A
-     * name nothing resolves, or one whose resolution fails, is not supplied
-     * (refusal-safe: its call is answered "not offered" and never runs).
+     * authorizer allows it, read-only, as the offer resolves it. No source:
+     * not supplied (its call is answered "not offered" and never runs). A
+     * session-bound factory counts as supplying it without being built here
+     * (its build failure is the offer's to handle, as before), and a source
+     * that FAILS is never read as "not supplied": the failure propagates and
+     * the run fails as it would building the offer, writing no answer.
      */
     private function suppliedHere(Session $session, AgentMode $mode, string $name): bool
     {
-        try {
-            return $session->resolveReadOnly($mode->name, fn (Session $view): bool => $this->authorizer->allowed($view, $this->tools->resolve([$name], $view)) !== []);
-        } catch (Throwable) {
-            return false;
-        }
+        return $session->resolveReadOnly($mode->name, function (Session $view) use ($name): bool {
+            $supplier = $this->tools->supplier($name, $view);
+
+            return $supplier instanceof Tool ? $this->authorizer->allowed($view, [$name => $supplier]) !== [] : $supplier;
+        });
     }
 
     /**

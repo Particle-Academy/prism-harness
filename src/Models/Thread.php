@@ -29,6 +29,7 @@ use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\ProviderItems;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
@@ -544,7 +545,7 @@ class Thread extends Model implements ThreadContract
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal);
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context));
     }
 
     /**
@@ -554,8 +555,9 @@ class Thread extends Model implements ThreadContract
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
+     * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = []): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null): self
     {
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
@@ -574,7 +576,8 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease): self {
+            self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
             // cannot exercise this and why the guarantee lives in the database.
@@ -646,9 +649,38 @@ class Thread extends Model implements ThreadContract
                     $target = $position;
                 }
             }
+            // Again just before the write commits (G-472).
+            self::assertLease($lease);
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * The run lease the runtime handed its record call, if any (G-472).
+     *
+     * @param  array<string, mixed>|null  $context
+     * @return array{key: string, token: string}|null
+     */
+    private static function leaseOf(?array $context): ?array
+    {
+        $lease = $context['lease'] ?? null;
+
+        return is_array($lease) && is_string($lease['key'] ?? null) && is_string($lease['token'] ?? null)
+            ? ['key' => $lease['key'], 'token' => $lease['token']] : null;
+    }
+
+    /**
+     * Inside a write's transaction: refuse the write unless the runtime's run
+     * lease still holds (G-472, W2b). No lease: not a fenced write.
+     *
+     * @param  array{key: string, token: string}|null  $lease
+     */
+    private static function assertLease(?array $lease): void
+    {
+        if ($lease !== null) {
+            RunLeases::assertHeld($lease);
+        }
     }
 
     /**
@@ -816,13 +848,16 @@ class Thread extends Model implements ThreadContract
      */
     public function recordStarted(string $runId, int $position, string $callId, string $toolName, mixed $arguments): bool
     {
-        if (InRunRecording::take($runId) === null) {
+        $context = InRunRecording::take($runId);
+        if ($context === null) {
             throw new LogicException('Only the harness runtime records a started row.');
         }
+        $lease = self::leaseOf($context);
 
         $this->startRefusal = null;
 
-        return DB::transaction(function () use ($runId, $position, $callId, $toolName, $arguments): bool {
+        return DB::transaction(function () use ($runId, $position, $callId, $toolName, $arguments, $lease): bool {
+            self::assertLease($lease);
             static::query()->whereKey($this->getKey())->lockForUpdate()->first();
             // The start gate decides on the STORE (round 17, PHP run19 Info
             // 5b): what this operation kept of the step's rows is checked
@@ -909,14 +944,18 @@ class Thread extends Model implements ThreadContract
      */
     public function recordJournal(string $runId, string $toolName, array $arguments): int
     {
-        if (InRunRecording::take($runId) === null) {
+        $context = InRunRecording::take($runId);
+        if ($context === null) {
             throw new LogicException('Only the harness runtime records a journal row.');
         }
+        $lease = self::leaseOf($context);
 
-        return DB::transaction(function () use ($runId, $toolName, $arguments): int {
+        return DB::transaction(function () use ($runId, $toolName, $arguments, $lease): int {
+            self::assertLease($lease);
             static::query()->whereKey($this->getKey())->lockForUpdate()->first();
             $row = $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
                 self::journalPayload($toolName, $arguments), true);
+            self::assertLease($lease);
             $this->afterRecording();
 
             return (int) $row->getKey();

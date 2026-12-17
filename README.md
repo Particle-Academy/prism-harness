@@ -1230,10 +1230,13 @@ whole turn.
 A host that runs a tool call itself records that call's result BEFORE the next resume: at a
 resume the runtime answers each call of the paused step that nothing answered (`Tool call was
 interrupted, it may have run` for a call no approval was asked for; `Tool call was not run
-because its tool is not offered` for a tool the mode does not offer), and that stored answer is
-the call's one outcome. A host step that re-carries a call the thread already holds, with the
-same id, tool and arguments, while that call has no result (or that re-carries its approval or
-provider item ids), is read as a copy: it is not a step, is not sent, and replaces nothing.
+because its tool is not offered` for a tool the mode does not offer, or one it lists that no
+registered tool or provider supplies to the session), and that stored answer is the call's one
+outcome. A host step that re-carries a call the thread already holds, with the same id, tool and
+arguments, is read as a copy, whether or not that call has a result (as is one that re-carries an
+earlier step's approval or provider item ids): it is not a step, is not sent, and replaces
+nothing, so a call id is never sent twice. To ask the model's question again, record the new
+call under a new id.
 Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
 paused step has no offer the runtime stored, every tool its approval requests name needs a
 person for the whole resumed run, whatever the mode or the host policy says.
@@ -1981,6 +1984,11 @@ ordinary `SessionStore::withLock()` remains available for other synchronous work
 Stop and drain all old workers before upgrading, then restart them together.
 Restart every worker after running the migrations as well: a worker that started before the
 `harness_written` column existed keeps checking for it, and starts runs only once it is there.
+A run's lease is also recorded in the `harness_run_leases` table, on the thread tables'
+database, and each row the runtime writes checks it in the same transaction as the write: a run
+whose lease lapsed, or that another worker took, writes nothing. A fenced lock is refused until
+that table exists, so run the package migrations before deploying. Checking the lease never
+writes the session's state, so a model, mode or capability set meanwhile is kept.
 An old worker still uses unfenced state writes and can overwrite a new worker;
 mixing the two implementations in a rolling upgrade is unsafe. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers

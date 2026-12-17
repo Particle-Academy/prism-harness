@@ -21,6 +21,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
@@ -949,4 +950,22 @@ it('never sends again a call a host step re-asks under its id after its answer, 
         // The call id is sent once in every request, and every request is valid.
         ->and(SentRequests::duplicatesSince())->toBe([])
         ->and(SentRequests::since())->toBe([]);
+});
+
+it('refuses a fenced run while the run-lease table is missing, writing nothing (G-472, W2b)', function (): void {
+    $leases = r18Migration('0001_01_01_000010_create_harness_run_leases_table.php');
+    $leases->down();
+    RunLeases::forgetSchema();
+    try {
+        $before = r18Session()->thread()->storedMessages()->count();
+        $sent = r18Try(fn () => r18Session()->send('Hi?'));
+        expect($sent)->toContain('harness_run_leases')
+            ->and(r18Session()->thread()->storedMessages()->count())->toBe($before)
+            ->and(SentRequests::since())->toBe([]);
+    } finally {
+        $leases->up();
+        RunLeases::forgetSchema();
+    }
+    G360::text('Hello.');
+    expect(r18Try(fn () => r18Session()->send('Hi?')))->toBe('recorded');
 });

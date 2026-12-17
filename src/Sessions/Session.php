@@ -35,6 +35,7 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
@@ -68,13 +69,13 @@ class Session
     private ?Closure $writeFence = null;
 
     /**
-     * Asserts, writing nothing, that the fenced lock held here is still this
-     * holder's (throws SessionLockLost otherwise); null where only the write
-     * fence can say (a held streaming lock).
+     * The run lease of the fenced lock held here ({@see RunLeases}, G-472):
+     * every row the runtime writes is checked against it inside the write's
+     * own transaction. Null when no fenced lock is held here.
      *
-     * @var (Closure(): void)|null
+     * @var array{key: string, token: string}|null
      */
-    private ?Closure $leaseCheck = null;
+    private ?array $lease = null;
 
     private bool $resolutionOnly = false;
 
@@ -183,7 +184,7 @@ class Session
     {
         // The host's own choice: no runner start's mark stands over it.
         $this->assertWritableResolution();
-        $state = $this->state();
+        $state = $this->stateForWrite();
         unset($state[self::MODE_MARK]);
         $state['mode'] = $mode;
 
@@ -209,7 +210,7 @@ class Session
     {
         $this->assertWritableResolution();
         $prior = $this->mode();
-        $state = $this->state();
+        $state = $this->stateForWrite();
         $state['mode'] = $mode;
         $state[self::MODE_MARK] = ['run' => $runId, 'prior' => $prior];
 
@@ -475,7 +476,7 @@ class Session
     public function restoreModeSlot(array $slot): void
     {
         $this->assertWritableResolution();
-        $state = $this->state();
+        $state = $this->stateForWrite();
         unset($state['mode'], $state[self::MODE_MARK]);
         if ($slot[0]) {
             $state['mode'] = $slot[1];
@@ -1774,28 +1775,41 @@ class Session
         }
         $store = $this->ephemeral;
         $key = $this->key();
+        // Taken BEFORE the store's lock, so the run lease never outlasts it.
+        $until = RunLeases::nowMs() + $ttlSeconds * 1000;
         $token = $store->acquireFencedLock($key, $ttlSeconds, $waitSeconds);
+        try {
+            RunLeases::take($key, $token, $until);
+        } catch (\Throwable $failed) {
+            $store->releaseFencedLock($key, $token);
+
+            throw $failed;
+        }
 
         // Re-read inside the lock, as fencedLock() does.
         $this->cachedState = null;
         $previous = $this->writeFence;
-        $previousCheck = $this->leaseCheck;
+        $previousLease = $this->lease;
         $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
-        $this->leaseCheck = null;
+        $this->lease = ['key' => $key, 'token' => $token];
         $released = false;
         // Read once while held, as fencedLock() does (G-387 round 16).
         $leave = ThreadReads::enter();
 
-        return function () use ($store, $key, $token, $previous, $previousCheck, &$released, $leave): void {
+        return function () use ($store, $key, $token, $previous, $previousLease, &$released, $leave): void {
             if ($released) {
                 return;
             }
             $released = true;
             $leave();
             $this->writeFence = $previous;
-            $this->leaseCheck = $previousCheck;
+            $this->lease = $previousLease;
             $this->cachedState = null;
-            $store->releaseFencedLock($key, $token);
+            try {
+                RunLeases::release($key, $token);
+            } finally {
+                $store->releaseFencedLock($key, $token);
+            }
         };
     }
 
@@ -1815,13 +1829,17 @@ class Session
             throw new \LogicException('Agent runs require the ephemeral store to implement FencedSessionStore.');
         }
         $store = $this->ephemeral;
+        // Taken BEFORE the store's lock, so the run lease never outlasts it.
+        $until = RunLeases::nowMs() + $ttlSeconds * 1000;
 
-        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store): mixed {
+        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store, $until): mixed {
+            $key = $this->key();
+            RunLeases::take($key, $token, $until);
             $this->cachedState = null;
             $previous = $this->writeFence;
-            $previousCheck = $this->leaseCheck;
-            $this->writeFence = fn (array $state): bool => $store->putIfOwned($this->key(), $token, $state, $this->ttlSeconds);
-            $this->leaseCheck = $owned;
+            $previousLease = $this->lease;
+            $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
+            $this->lease = ['key' => $key, 'token' => $token];
             try {
                 $owned();
 
@@ -1830,47 +1848,27 @@ class Session
                 return ThreadReads::scoped(fn (): mixed => $callback($this));
             } finally {
                 $this->writeFence = $previous;
-                $this->leaseCheck = $previousCheck;
+                $this->lease = $previousLease;
                 $this->cachedState = null;
+                RunLeases::release($key, $token);
             }
         }, $ttlSeconds, $waitSeconds);
     }
 
     /**
-     * Whether the run that holds this session's fenced lock still holds it
-     * (G-414, round 18 A1). Under fencedLock() the store's own ownership
-     * check answers, writing nothing. Under a held streaming lock (no such
-     * check in that contract) the state as just read is written back under
-     * the lock's token, which only the holder can do. Neither renews the
-     * lease. A check, not a lock: a lease that lapses between it and the
-     * thread write that follows still lets that one write land. True when no
-     * fenced lock is held here (nothing to fence).
+     * The run lease of the fenced lock held here, or null when none is held
+     * (G-472, W2b): the runtime hands it to each of its thread writes, which
+     * check it inside their own transaction ({@see RunLeases::assertHeld()}).
+     * Reading it writes nothing, and the session state is never written back
+     * to check a lease (W2a).
      *
      * @internal Called by the runtime before each of its own thread writes.
+     *
+     * @return array{key: string, token: string}|null
      */
-    public function holdsLease(): bool
+    public function runLease(): ?array
     {
-        if ($this->writeFence === null) {
-            return true;
-        }
-        if ($this->leaseCheck !== null) {
-            try {
-                ($this->leaseCheck)();
-
-                return true;
-            } catch (SessionLockLost) {
-                return false;
-            }
-        }
-        $this->cachedState = null;
-        $state = $this->state();
-        if (! ($this->writeFence)($state)) {
-            $this->cachedState = null;
-
-            return false;
-        }
-
-        return true;
+        return $this->lease;
     }
 
     /**
@@ -1972,12 +1970,29 @@ class Session
     protected function writeAll(array $values): self
     {
         $this->assertWritableResolution();
-        $state = $this->state();
+        $state = $this->stateForWrite();
         foreach ($values as $key => $value) {
             $state[$key] = $value;
         }
 
         return $this->putState($state);
+    }
+
+    /**
+     * The state a write merges into (G-472, W2a). Under a fenced lock it is
+     * re-read from the store, so a key another worker wrote since this run
+     * read the state (a model, a mode) is merged, never overwritten by a
+     * stale copy; outside one, the state as read.
+     *
+     * @return array<string, mixed>
+     */
+    private function stateForWrite(): array
+    {
+        if ($this->writeFence !== null) {
+            $this->cachedState = null;
+        }
+
+        return $this->state();
     }
 
     /** @param array<string, mixed> $state the whole ephemeral state, written in one store write */

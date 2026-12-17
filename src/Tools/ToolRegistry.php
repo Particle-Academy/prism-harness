@@ -209,6 +209,41 @@ final class ToolRegistry
         return isset($this->metadata[$name]) || $this->providers !== [] || ($this->root?->mayProvide($name) ?? false);
     }
 
+    /**
+     * What supplies `$name` to `$session`, as the offer resolves it (G-472,
+     * E2): the tool, when one is at hand (registered, or from a provider);
+     * true for a session-bound factory (not built here: a build failure is
+     * the offer's to handle); false when no source supplies it. A provider's
+     * failure propagates; it is never read as "not supplied".
+     *
+     * @internal
+     */
+    public function supplier(string $name, Session $session): Tool|bool
+    {
+        if ($session->agent() !== $this->agent) {
+            if ($this->agent !== null) {
+                throw new LogicException('Harness registry/session agent mismatch.');
+            }
+
+            return $this->forAgent($session->agent())->supplier($name, $session);
+        }
+        if (isset($this->tools[$name])) {
+            return $this->tools[$name];
+        }
+        if (isset($this->factories[$name])) {
+            return true;
+        }
+        foreach ($this->providers as $registration) {
+            foreach (($registration['provider'])($session) as $tool) {
+                if ($tool->name() === $name) {
+                    return $tool;
+                }
+            }
+        }
+
+        return false;
+    }
+
     /** @return list<string> */
     public function names(): array
     {
