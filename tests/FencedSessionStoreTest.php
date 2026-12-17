@@ -85,6 +85,21 @@ final class FencedRedisCommands
             return 1;
         }
         TestCase::assertSame(2, $keyCount);
+        if (str_contains($script, 'local current')) {
+            // The merge's compare-and-set (G-472 W2a).
+            TestCase::assertCount(7, $arguments);
+            [$lock, $state, $token, $existed, $expected, $payload, $ttl] = $arguments;
+            if ($this->read($lock) !== $token) {
+                return 0;
+            }
+            $current = $this->read($state);
+            if ($existed === '1' ? $current !== $expected : $current !== null) {
+                return -1;
+            }
+            $this->values[$state] = ['value' => $payload, 'expires' => $ttl === '' ? null : $this->clock + (int) $ttl];
+
+            return 1;
+        }
         TestCase::assertCount(5, $arguments);
         // Pin the reviewed Lua command contract as well as observing its keys,
         // arguments, TTL and lack of separate client reads/writes.
@@ -445,5 +460,55 @@ final class FencedSessionStoreTest extends TestCase
         $next = $store->acquireFencedLock('held', 10, 0);
         self::assertNotSame($token, $next);
         $store->releaseFencedLock('held', $next);
+    }
+
+    /**
+     * G-472 W2a: a run's state write merges its own keys into the state AS
+     * STORED at the write, in one store step, so a key another worker wrote
+     * after the run read the state survives. Redis: compare-and-set, retried
+     * when the state changed between the read and the write.
+     */
+    public function test_redis_merge_keeps_a_key_written_between_its_read_and_its_write(): void
+    {
+        $commands = new FencedRedisCommands;
+        $factory = Mockery::mock(RedisFactory::class);
+        $factory->shouldReceive('connection')->with('default')->andReturn($commands);
+        $store = new RedisSessionStore($factory);
+        $store->withFencedLock('merge', function (Closure $owned, string $token) use ($store, $commands): void {
+            self::assertTrue($store->putIfOwned('merge', $token, ['mode' => 'chat'], 30));
+            $calls = 0;
+            $merged = $store->mergeIfOwned('merge', $token, function (?array $current) use (&$calls, $commands): array {
+                $calls++;
+                if ($calls === 1) {
+                    // Another worker writes after this read, before the write.
+                    $commands->values['harness:merge:ephemeral']['value'] = json_encode(['mode' => 'chat', 'model' => 'gpt-other']);
+                }
+
+                return [...($current ?? []), 'run' => ['status' => 'running']];
+            }, 30);
+            self::assertSame(2, $calls);
+            self::assertSame(['mode' => 'chat', 'model' => 'gpt-other', 'run' => ['status' => 'running']], $merged);
+            self::assertSame($merged, $store->get('merge:ephemeral'));
+
+            // Not the owner: nothing is written, and the change is not asked.
+            $before = $commands->values;
+            self::assertNull($store->mergeIfOwned('merge', 'wrong', fn (?array $current): array => ['must' => 'not-write'], 30));
+            self::assertSame($before, $commands->values);
+        }, waitSeconds: 0);
+    }
+
+    public function test_database_merge_applies_to_the_stored_state_and_refuses_a_foreign_token(): void
+    {
+        $store = new DatabaseSessionStore(DB::connection());
+        $store->withFencedLock('merge', function (Closure $owned, string $token) use ($store): void {
+            self::assertTrue($store->putIfOwned('merge', $token, ['mode' => 'chat'], 30));
+            // Written after the run read the state: the merge reads it as stored.
+            $store->put('merge:ephemeral', ['mode' => 'chat', 'model' => 'gpt-other'], 30);
+            $merged = $store->mergeIfOwned('merge', $token, fn (?array $current): array => [...($current ?? []), 'run' => ['status' => 'running']], 30);
+            self::assertSame(['mode' => 'chat', 'model' => 'gpt-other', 'run' => ['status' => 'running']], $merged);
+            self::assertSame($merged, $store->get('merge:ephemeral'));
+            self::assertNull($store->mergeIfOwned('merge', 'wrong', fn (?array $current): array => ['must' => 'not-write'], 30));
+            self::assertSame($merged, $store->get('merge:ephemeral'));
+        }, waitSeconds: 0);
     }
 }
