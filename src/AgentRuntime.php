@@ -1966,7 +1966,7 @@ final readonly class AgentRuntime
      * anything still holding the request) tells the host nothing, so no
      * event names a run that is over. A mark that is not core's shape (a
      * negative step) is left out, and the event's step is read from the marks
-     * that are kept.
+     * that are kept: the lowest step among them.
      */
     private function reportProviderDrops(TextPending|StructuredPending $generation, Session $session, string $provider, string $model, string $runId): void
     {
@@ -1981,11 +1981,12 @@ final readonly class AgentRuntime
                 if ($kept === []) {
                     return;
                 }
-                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, $kept[0]->step, array_map(self::droppedMarkKeys(...), $kept), $agent));
+                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, min(array_map(static fn (DroppedCacheMark $mark): int => $mark->step, $kept)), array_map(self::droppedMarkKeys(...), $kept), $agent));
             } catch (Throwable $failure) {
                 // Observation only: a listener, or a mark, must not stop or
-                // alter the request it is watching.
-                report($failure);
+                // alter the request it is watching. Reported by its class
+                // alone: a listener's message may hold anything.
+                report(new RuntimeException('A cache-mark report could not be passed on: '.ClassLabel::of($failure).'.'));
             }
         });
     }

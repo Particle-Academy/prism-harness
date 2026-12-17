@@ -702,8 +702,8 @@ Anthropic's automatic mark for the conversation.
   `{origin, reason, type, id, step}` for a mark in tool output, or `{origin, location, reason, step}`
   for a breakpoint. It holds codes only, never the tool output itself: a `type`, `id` or
   `location` that is not a code (letters, digits, `_ . : -`, at most 128) is `null`, and a mark
-  whose origin or reason is not one, or whose step is negative, is left out. A listener that throws
-  is reported, and the request is still sent. Only while the run is running: a report after it has
+  whose origin or reason is not one, or whose step is negative, is left out. `step` is the lowest step among the marks kept. A
+  listener that throws is reported by its class only, and the request is still sent. Only while the run is running: a report after it has
   settled, from anything still holding the request, tells you nothing.
 - The harness counts the marks it can read from the request. A custom provider that adds marks only
   inside its own request mapping is not counted against the limit, and must enforce the limit itself.

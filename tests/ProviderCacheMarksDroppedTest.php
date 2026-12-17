@@ -401,7 +401,7 @@ it('reports a listener that throws by its class only, never its message', functi
 
     callBudgetRun('send', $session, null);
 
-    Exceptions::assertReported(fn (Throwable $e): bool => str_contains($e->getMessage(), 'RuntimeException'));
-    Exceptions::assertNotReported(fn (Throwable $e): bool => str_contains($e->getMessage(), 'LISTENER-SECRET'));
+    Exceptions::assertReported(fn (RuntimeException $e): bool => str_contains($e->getMessage(), 'RuntimeException'));
+    Exceptions::assertNotReported(fn (RuntimeException $e): bool => str_contains($e->getMessage(), 'LISTENER-SECRET'));
     expect(Http::recorded()->all())->toHaveCount(1);
 });
