@@ -23,6 +23,8 @@ final readonly class RunFinished extends HarnessEvent
         ?string $parentRunId = null,
         ?string $rootRunId = null,
         ?string $harnessAgent = null,
+        /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
+        public int $injectionsCarried = 0,
     ) {
         parent::__construct($sessionKey, $runId, $parentRunId, $rootRunId, $harnessAgent);
     }

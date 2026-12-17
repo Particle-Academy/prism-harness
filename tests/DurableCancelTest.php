@@ -11,9 +11,12 @@ use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunResumed;
+use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\WorkflowBudgetExhausted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -24,8 +27,10 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
@@ -88,6 +93,14 @@ function g285Web(string $name = 'Ada', bool $runtime = true): Session
     return new Session(Participant::query()->firstOrCreate(['name' => $name]), 'chat',
         new DatabaseSessionStore(DB::connection()), new DatabaseSessionStore(DB::connection()),
         runtime: $runtime ? app(AgentRuntime::class) : null);
+}
+
+/** The subagent child's session as another process reads it. */
+function g285ChildWeb(string $name = 'Ada'): Session
+{
+    return new Session(Participant::query()->firstOrCreate(['name' => $name]), 'chat::sub::run_op',
+        new DatabaseSessionStore(DB::connection()), new DatabaseSessionStore(DB::connection()),
+        runtime: app(AgentRuntime::class));
 }
 
 /** Red by assertion on a build without G-285, rather than by a missing method. */
@@ -188,20 +201,55 @@ it('ends a run cancelled when the cancel races its last step', function (string 
 
     $refused = g285Turn($path);
 
-    // The last step had already been asked for, so its answer is kept; but a
-    // cancel that returned ok is never followed by a run that reads completed.
+    // A cancel that returned ok is never followed by a run that reads completed.
     expect($outcome)->toBe(CancelOutcome::Ok)
         ->and(g285Web()->run()['status'])->toBe('cancelled')
         // The STORED record says so, not only the read of it.
         ->and(g285Web()->state()['run']['status'])->toBe('cancelled')
-        ->and(g285Web()->state()['run']['ended_as'])->toBe('completed')
-        ->and(G360::threadText())->toContain('All done.')
         ->and(Http::recorded())->toHaveCount(2)
         ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
     if ($path === 'send') {
-        expect($refused?->code())->toBe('run_cancelled');
+        // The non-streamed last step had already been asked for, so its answer is kept.
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(g285Web()->state()['run']['ended_as'])->toBe('completed')
+            ->and(G360::threadText())->toContain('All done.');
+    } else {
+        // A streamed last step reads the flag between chunks (G-430) and stops
+        // before its text is complete: none of it is recorded, the run ends
+        // cancelled, and what it had delivered is on the refusal.
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(G360::threadText())->not->toContain('All done.');
     }
-})->with(['send', 'streamSteps']);
+})->with(['send', 'streamSteps', 'stream']);
+
+it('keeps the executed tool call when a streamed step is cancelled during a tool slower than the cancel poll', function (string $path): void {
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    $outcome = null;
+    $this->during['search'] = function () use (&$outcome, &$now): void {
+        $outcome = g285Cancel(g285Web(), g285RunId());
+        // The tool took a second: well past the 250 ms poll (G-430).
+        $now += 1.0;
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('This step must never be asked for.');
+
+    try {
+        $refused = g285Turn($path);
+    } finally {
+        StreamDeadline::useClock(null);
+    }
+
+    expect($outcome)->toBe(CancelOutcome::Ok)
+        ->and($refused?->code())->toBe('run_cancelled')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and(G360::threadText())->toContain('Found it')
+        ->and(G360::threadText())->toContain('Not run: the run was cancelled.')
+        ->and(Http::recorded())->toHaveCount(1);
+})->with(['send', 'streamSteps', 'stream']);
 
 it('refuses to cancel another session’s run, and that run is untouched', function (): void {
     // Bob has a session, and a run of his own, so an id that is not his
@@ -290,6 +338,8 @@ it('settles a run parked on an approval as cancelled, and it never resumes', fun
         ->and($this->events[0]->state)->toBe('parked')
         ->and(g285Web()->approvalStatus($pending->approvalId))->toBe('cancelled')
         ->and(g285Web()->run()['status'])->toBe('cancelled')
+        // Why it ended, as for a run a cancel stopped while running.
+        ->and(g285Web()->run()['failure'] ?? null)->toBe('cancelled')
         ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning);
 
     $requests = count(Http::recorded());
@@ -475,14 +525,55 @@ it('cancels a subagent child parked on an approval when its run tree is cancelle
     $pending = $child->thread()->pendingApprovalIds();
     expect($pending)->toHaveCount(1)
         ->and($child->approvalStatus($pending[0]))->toBe('cancelled');
+    // The child's own run reads cancelled, from another process too, and
+    // says why (R5): the tree's cancel reached a run no process was running.
+    $childRunId = $child->run()['id'] ?? null;
+    expect($childRunId)->toBeString();
+    $read = g285ChildWeb()->run();
+    expect($read['id'] ?? null)->toBe($childRunId)
+        ->and($read['status'] ?? null)->toBe('cancelled')
+        ->and($read['failure'] ?? null)->toBe('cancelled');
 
     $requests = count(Http::recorded());
+    $ran = $this->ran;
     G360::text('A cancelled child must never be asked for.');
     expect(fn () => $child->approve($pending[0]))->toThrow(ApprovalNotPending::class)
         ->and(fn () => $child->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled')
         ->and(fn () => $child->send('Carry on'))->toThrow(RunNotPermitted::class, 'run_cancelled')
         ->and(Http::recorded())->toHaveCount($requests)
-        ->and($this->ran['weather'])->toBe(0);
+        // No tool of the tree runs again: none at all after the cancel.
+        ->and($this->ran)->toBe($ran)
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g285ChildWeb()->run()['status'] ?? null)->toBe('cancelled');
+});
+
+// G-502 (open): a run-tree cancel does not yet announce RunCancelled for a
+// member run parked in ANOTHER session that nothing touches afterwards. Its
+// status reads cancelled (above); the event is the gap. Kept here, skipped,
+// so the gap stays visible until G-502 lands and this is unskipped.
+it('announces RunCancelled exactly once for a subagent child parked on an approval when its run tree is cancelled', function (): void {
+    $this->markTestSkipped('G-502: a run-tree cancel does not yet emit RunCancelled for member runs in other sessions that nothing touches; their status reads cancelled.');
+
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', ['search']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::calls([['search', ['query' => 'billing']]]);
+    G360::text('Never asked for.');
+    g285Turn('send');
+
+    $childRunId = g285ChildWeb()->run()['id'] ?? null;
+    $cancelled = array_values(array_filter($this->events,
+        fn (object $event): bool => $event instanceof RunCancelled && $event->runId === $childRunId));
+    expect($cancelled)->toHaveCount(1);
 });
 
 // A plan step held on an approval whose run a person then cancels is blocked
@@ -717,3 +808,454 @@ it('gives a grandchild the tree of its own parent when a host shares one context
 
     expect($child($bob, 'chat::sub::run_op::sub::dig')->childTree())->toBe($bobTree);
 });
+
+it('settles a run whose approval was decided but never acted on, and the approved call never runs', function (): void {
+    // A person approves, the resume that would act on it never runs (a
+    // stream dropped after it recorded the decision), then the person
+    // presses Stop. The run is still parked on that decision: the cancel
+    // must settle it, or the next empty-prompt turn runs the approved call.
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $pending = g285Worker()->send('go')->pendingApprovals()[0];
+    $runId = g285RunId();
+    $stream = g285Worker()->streamDecision([new ToolApprovalResponse($pending->approvalId, true)]);
+    expect($stream->current()->type)->toBe('decision_recorded');
+    unset($stream);
+    expect(g285Web()->approvalStatus($pending->approvalId))->toBe('approved');
+    $this->events = [];
+    $requests = count(Http::recorded());
+
+    expect(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled'])
+        ->and($this->events[0]->state)->toBe('parked')
+        // It never ran, and now never will: it reads cancelled, not approved.
+        ->and(g285Web()->approvalStatus($pending->approvalId))->toBe('cancelled')
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        // Idempotent: the second Stop changes nothing and announces nothing.
+        ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
+
+    G360::text('A resumed run must never be asked for.');
+    expect(fn () => g285Worker()->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled')
+        ->and(fn () => iterator_to_array(g285Worker()->streamSteps(''), false))->toThrow(RunNotPermitted::class, 'run_cancelled')
+        ->and(fn () => g285Worker()->deny($pending->approvalId))->toThrow(ApprovalNotPending::class)
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+it('never reads a tool result or a host row as a cancel', function (): void {
+    // A tool's own result that says what a cancel refusal says is the tool's
+    // text, not a cancel: only Session::cancel() writes the flag.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'mimic']);
+    app(ToolRegistry::class)->register((new Tool)->as('mimic')->for('Mimic.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => CancelGuardedTool::REFUSAL));
+    G360::text('Bob is done.');
+    g285Worker('Bob')->send('mine');
+    $this->events = [];
+    G360::calls([['mimic', ['q' => 'x']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('Done.');
+
+    expect(g285Turn('send'))->toBeNull()
+        ->and($this->ran['weather'])->toBe(1)
+        ->and(g285Web()->run()['status'])->toBe('completed')
+        ->and(g285EventNames($this->events))->toBe(['RunFinished']);
+
+    // A host row naming Ada's run, written into BOB's thread, does not make
+    // the run Bob's: the run ids a session may cancel are its own run slot
+    // and history, never anything a row says.
+    $adaRun = g285RunId();
+    g285Web('Bob')->thread()->record([new UserMessage('cancel '.$adaRun)], $adaRun);
+    g285Web()->thread()->record([new UserMessage('cancel')], $adaRun);
+    expect(g285Cancel(g285Web('Bob'), $adaRun))->toBe(CancelOutcome::Refused)
+        ->and(g285Cancel(g285Web(), $adaRun))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Web()->run()['status'])->toBe('completed')
+        ->and(g285Web()->cancelRequestedFor($adaRun))->toBeFalse()
+        ->and(g285EventNames($this->events))->toBe(['RunFinished']);
+});
+
+it('keeps the running call\'s own result beside the refusal when a cancel races it', function (): void {
+    $this->during['search'] = function (): void {
+        expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $text = G360::threadText();
+    // The call that was running when the cancel landed finished and its
+    // result is durable; the next call has the harness's own refusal; no
+    // call reads as running or unanswered.
+    expect($text)->toContain('Found it')
+        ->and($text)->toContain(CancelGuardedTool::REFUSAL)
+        ->and(g285Web()->thread()->pendingApprovalIds())->toBe([])
+        ->and(g285Web()->thread()->decidedCallsAwaitingResult())->toBeFalse()
+        ->and(g285Web()->state()['run']['status'])->toBe('cancelled');
+});
+
+it('records a turn refused for continuing a cancelled tree as a cancelled run, and announces it', function (string $path): void {
+    // One behaviour in every language (G-285 v2 ruling): a turn that would
+    // continue a cancelled run tree begins, makes no provider call, and is
+    // closed `cancelled` with its own RunCancelled, so the attempt is in the
+    // record and a listener waiting on the run hears its end.
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', ['search']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::calls([['search', ['query' => 'billing']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $child = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+    $before = $child->run()['id'] ?? null;
+    $this->events = [];
+    Event::listen([RunStarted::class, RunResumed::class], function (object $event): void {
+        $this->events[] = $event;
+    });
+    $requests = count(Http::recorded());
+
+    // Every path: send, and the two streams (which plan the run before they begin it).
+    expect(fn () => match ($path) {
+        'send' => $child->send('Carry on'),
+        'streamSteps' => iterator_to_array($child->streamSteps('Carry on'), false),
+        'stream' => iterator_to_array($child->stream('Carry on'), false),
+    })->toThrow(RunNotPermitted::class, 'run_cancelled');
+    $run = $child->run();
+    expect($run['id'])->not->toBe($before)
+        ->and($run['status'])->toBe('cancelled')
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelled'])
+        ->and($this->events[0]->runId)->toBe($run['id']);
+})->with(['send', 'streamSteps', 'stream']);
+
+it('refuses an empty-prompt resume of a run cancelled while running, beginning nothing', function (string $path): void {
+    // One rule (G-285 ruling): an empty-prompt resume of a cancelled run,
+    // parked or stopped while running, is refused before it begins: no run,
+    // no row, no event, no provider call.
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    $rows = G360::threadText();
+    $requests = count(Http::recorded());
+    $this->events = [];
+    Event::listen([RunStarted::class, RunResumed::class], function (object $event): void {
+        $this->events[] = $event;
+    });
+    G360::text('A resumed run must never be asked for.');
+
+    expect(g285Turn($path, '')?->code())->toBe('run_cancelled')
+        ->and(g285RunId())->toBe($runId)
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and(g285Web()->run()['failure'] ?? null)->toBe('cancelled')
+        ->and(G360::threadText())->toBe($rows)
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and($this->events)->toBe([]);
+
+    // A new message is a new turn, and runs.
+    expect(g285Turn($path, 'Something else'))->toBeNull()
+        ->and(g285Web()->run()['status'])->toBe('completed');
+})->with(['send', 'streamSteps', 'stream']);
+
+it('keeps cancelled when an earlier build writes a terminal state after cancel, and leaves a new run\'s own end alone', function (): void {
+    // Mixed deploy (G-285, decision D): an earlier build does not read the
+    // cancel flag, so its process can still end the run its own way after a
+    // cancel. The cancel was recorded first, durably, so every read of this
+    // build keeps it cancelled. A new run with no cancel recorded for it reads
+    // exactly what it wrote: the rule cannot hide a genuine outcome.
+    $this->during['search'] = function (): void {
+        expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    $this->during = [];
+
+    $store = new DatabaseSessionStore(DB::connection());
+    $key = g285Web()->key().':ephemeral';
+    foreach (['failed', 'completed'] as $status) {
+        $state = $store->get($key);
+        $old = $state['run'];
+        unset($old['failure']);
+        $state['run'] = [...$old, 'status' => $status];
+        $store->put($key, $state);
+
+        $read = g285Web()->run();
+        expect($read['id'])->toBe($runId)
+            ->and($read['status'])->toBe('cancelled')
+            ->and($read['failure'])->toBe('cancelled')
+            ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning);
+    }
+
+    G360::text('Done.');
+    expect(g285Turn('send', 'Next question'))->toBeNull();
+    $completed = g285Web()->run();
+    expect($completed['id'])->not->toBe($runId)
+        ->and($completed['status'])->toBe('completed')
+        ->and($completed['failure'] ?? null)->not->toBe('cancelled');
+
+    G360::$queue[] = G360::FAIL;
+    try {
+        g285Worker()->send('And another');
+    } catch (Throwable) {
+    }
+    $failed = g285Web()->run();
+    expect($failed['id'])->not->toBe($completed['id'])
+        ->and($failed['status'])->toBe('failed')
+        ->and($failed['failure'] ?? null)->not->toBe('cancelled');
+});
+
+it('never reads a run_cancelled thrown by host code as a cancel', function (): void {
+    // A tool (host code) that throws the harness's own refusal is not a
+    // person's cancel: only the durable flag (or the run's own ledger) is.
+    // The run fails, with RunFailed, and nothing reads cancelled.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'forger']);
+    app(ToolRegistry::class)->register((new Tool)->as('forger')->for('Forger.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => throw RunNotPermitted::cancelled())->withoutErrorHandling());
+    G360::calls([['forger', ['q' => 'x']]]);
+    G360::text('Never.');
+
+    expect(g285Turn('send')?->code())->toBe('run_cancelled');
+    $runId = g285RunId();
+    expect(g285Web()->run()['status'])->toBe('failed')
+        ->and(g285Web()->cancelRequestedFor($runId))->toBeFalse()
+        ->and(g285EventNames($this->events))->toBe(['RunFailed']);
+});
+
+it('never stops a workflow as cancelled on a run_cancelled thrown by host code', function (): void {
+    // R6 for the workflow account: only a cancel the ledger really reads (a
+    // durable flag it watches) stops the whole workflow as cancelled. A
+    // host tool (no error handling) throwing the harness's own refusal fails
+    // its node; every later worker of the workflow still runs.
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'forger']);
+    app(ToolRegistry::class)->register((new Tool)->as('forger')->for('Forger.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => throw RunNotPermitted::cancelled())->withoutErrorHandling());
+    $budget = app(WorkflowBudgets::class)->open('g285-forged');
+    G360::calls([['forger', ['q' => 'x']]]);
+
+    expect(fn () => g285Worker()->send('go', context: $budget->nodeContext()))->toThrow(RunNotPermitted::class, 'run_cancelled');
+    expect(g285Web()->run()['status'])->toBe('failed')
+        ->and(g285EventNames($this->events))->toBe(['RunFailed']);
+
+    // The same refusal thrown straight through the workflow's own account.
+    $ledger = $budget->context()->ledger;
+    // It reaches the caller as it was thrown; it does not stop the workflow.
+    expect(fn () => $budget->atomically($ledger, fn () => throw RunNotPermitted::cancelled()))->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    app()->forgetInstance(WorkflowBudgets::class);
+    $elsewhere = app(WorkflowBudgets::class)->open('g285-forged');
+    $elsewhere->assertAvailable();
+    expect($elsewhere->context()->ledger->cancelRequested())->toBeFalse()
+        ->and($elsewhere->context()->ledger->cancelled())->toBeFalse();
+});
+
+// R18 (G-414, G-472): a run whose session lease was taken over writes
+// nothing more. That holds for its cancelled end too: a cancel that reaches a
+// run after another worker took its session lands no cancel write over that
+// worker's run, and announces no RunCancelled for a run it could not end.
+it('lands no cancel write from a run whose session lease another worker took over', function (): void {
+    $other = null;
+    $first = null;
+    $this->during['search'] = function () use (&$other, &$first): void {
+        $first = g285RunId();
+        expect(g285Cancel(g285Web(), $first))->toBe(CancelOutcome::Ok);
+        // The lease lapsed (the call outlived lock_ttl): no lease row is left,
+        // and another worker takes the session and sends.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        try {
+            g285Worker()->send('A new message.');
+            $other = 'recorded';
+        } catch (Throwable $failed) {
+            $other = $failed::class.': '.$failed->getMessage();
+        }
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('Answer to the new message.');
+
+    $ended = null;
+    try {
+        g285Worker()->send('go');
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (RunNotPermitted $refused) {
+        $ended = $refused->code();
+    }
+
+    $run = g285Web()->run();
+    expect($other)->toBe('recorded')
+        ->and($ended)->toBe('lock_lost')
+        // The other worker's run stands: never overwritten by the first run's end.
+        ->and($run['id'] ?? null)->not->toBe($first)
+        ->and($run['status'] ?? null)->toBe('completed')
+        ->and(array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelled)))->toBe([])
+        ->and($this->ran['weather'])->toBe(0);
+});
+
+// The same, at the write itself: the runtime ends a cancelled run with
+// cancelRun() while it holds the session's fenced lock. When another worker
+// has taken that session (its lease lapsed) but not yet written, the end is
+// refused (lock lost) and the run row is left exactly as stored: the cancel
+// write goes through R18's fenced state write, never a plain put.
+it('refuses the cancelled end of a run whose session another worker took, writing nothing', function (): void {
+    G360::text('First.');
+    $holder = g285Worker();
+    $holder->send('go');
+    $first = g285RunId();
+    $before = g285Web()->state()['run'];
+
+    $release = $holder->holdFencedLock(30, 0);
+    $releaseTheirs = null;
+    try {
+        // The lease lapsed; another worker takes the session, writing nothing yet.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $releaseTheirs = g285Web()->holdFencedLock(30, 0);
+
+        $ended = null;
+        try {
+            $holder->cancelRun($first);
+            $ended = 'written';
+        } catch (SessionLockLost) {
+            $ended = 'lock_lost';
+        }
+    } finally {
+        if ($releaseTheirs !== null) {
+            $releaseTheirs();
+        }
+        $release();
+    }
+
+    expect($ended)->toBe('lock_lost')
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('completed');
+});
+
+// A run closed by the path that began it (a listener of its start throws)
+// whose session another worker took meanwhile: its end is refused by the
+// fence, and nothing is announced, cancelled or failed (review P-1, Info 4).
+// The caller gets the lease loss, as on every other path (and as TS).
+it('announces nothing when a run closed after its start loses its lease, cancelled or failed', function (string $thrown): void {
+    G360::text('Never asked for.');
+    $before = null;
+    $theirs = null;
+    $once = false;
+    Event::listen(RunStarted::class, function () use (&$before, &$theirs, &$once, $thrown): void {
+        if ($once) {
+            return;
+        }
+        $once = true;
+        $runId = g285RunId();
+        if ($thrown === 'cancel') {
+            expect(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok);
+        }
+        // The lease lapsed; another worker takes the session, writing nothing yet.
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $theirs = g285Web()->holdFencedLock(30, 0);
+        $before = g285Web()->state()['run'];
+        $this->events = [];
+
+        throw $thrown === 'cancel' ? RunNotPermitted::cancelled() : new RuntimeException('A listener failed.');
+    });
+
+    $ended = null;
+    try {
+        iterator_to_array(g285Worker()->streamSteps('go'), false);
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (Throwable $failed) {
+        $ended = class_basename($failed);
+    } finally {
+        if ($theirs !== null) {
+            $theirs();
+        }
+    }
+
+    expect($before)->not->toBeNull()
+        ->and($ended)->toBe('lock_lost')
+        ->and(g285EventNames($this->events))->toBe([])
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('running');
+})->with(['cancel', 'failure']);
+
+// A run that ends while parked on a person, cancelled by another process in
+// the moment between its end and its announcement: the cancel settles it and
+// announces RunCancelled; the run announces its own stored end, never a
+// second RunCancelled (review Info 3).
+it('announces RunCancelled once when a parked run is cancelled between its end and its announcement', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $outcome = null;
+    $armed = false;
+    $this->during['search'] = function () use (&$armed): void {
+        $armed = true;
+    };
+    DB::listen(function ($query) use (&$armed, &$outcome): void {
+        // Right after the run's end released its cancel lock.
+        if (! $armed || ! str_starts_with(strtolower(ltrim($query->sql)), 'delete')
+            || ! collect($query->bindings)->contains(fn ($binding): bool => is_string($binding) && str_ends_with($binding, ':cancel-lock'))) {
+            return;
+        }
+        $armed = false;
+        $outcome = g285Cancel(g285Web(), g285RunId());
+    });
+
+    $refused = null;
+    try {
+        g285Worker()->send('go');
+    } catch (RunNotPermitted $failed) {
+        $refused = $failed->code();
+    }
+
+    $cancelled = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelled));
+    expect($outcome)->toBe(CancelOutcome::Ok)
+        ->and($cancelled)->toHaveCount(1)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled', 'RunFinished'])
+        ->and($refused)->toBeNull()
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+// The same on the path that ends a run that threw (failRunOn): a run that
+// fails for a reason of its own after another worker took its session lands
+// no failed end and announces no RunFailed (review Info 4).
+it('announces no RunFailed when a run that threw lost its lease before its end', function (string $path): void {
+    $before = null;
+    $theirs = null;
+    $this->during['search'] = function () use (&$before, &$theirs): void {
+        DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
+        $theirs = g285Web()->holdFencedLock(30, 0);
+        $before = g285Web()->state()['run'];
+        $this->events = [];
+
+        throw new RuntimeException('The tool failed.');
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Never asked for.');
+
+    $ended = null;
+    try {
+        g285Turn($path);
+        $ended = 'finished';
+    } catch (SessionLockLost) {
+        $ended = 'lock_lost';
+    } catch (Throwable $failed) {
+        $ended = class_basename($failed);
+    } finally {
+        if ($theirs !== null) {
+            $theirs();
+        }
+    }
+
+    expect($before)->not->toBeNull()
+        ->and($ended)->toBe('lock_lost')
+        ->and(g285EventNames($this->events))->toBe([])
+        ->and(g285Web()->state()['run'])->toBe($before)
+        ->and($before['status'])->toBe('running');
+})->with(['send', 'streamSteps']);

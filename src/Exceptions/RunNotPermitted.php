@@ -48,6 +48,46 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $this->reason;
     }
 
+    /**
+     * The text a streamed model step had already delivered when its run ran
+     * out of time or was cancelled mid-step (G-430); null when there was none.
+     *
+     * It is NOT in the thread: the step never finished, so nothing of it is
+     * recorded or replayed as an answer. It is here so a caller can use it,
+     * for example in a closing no-tools call made with time it held back.
+     * It is model output: treat it as untrusted data.
+     */
+    private ?string $partialText = null;
+
+    public function partialText(): ?string
+    {
+        return $this->partialText;
+    }
+
+    /** The class label of the transport failure a step deadline replaced (G-430), never its message. */
+    private ?string $deadlineFailure = null;
+
+    public function deadlineFailure(): ?string
+    {
+        return $this->deadlineFailure;
+    }
+
+    /** @internal Set by StepDeadline::failure(). */
+    public function withDeadlineFailure(?string $label): self
+    {
+        $this->deadlineFailure = $label;
+
+        return $this;
+    }
+
+    /** @internal Set by the step loop on the refusal it throws mid-stream. */
+    public function withPartialText(?string $text): self
+    {
+        $this->partialText = $text === '' ? null : $text;
+
+        return $this;
+    }
+
     public static function exhausted(string $reason): self
     {
         $failure = new self("This run may not proceed: {$reason}.");
@@ -143,6 +183,24 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         $failure = new self('This run may not start (run_id_taken): a stored step already names this run id.');
         $failure->errorCode = 'run_id_taken';
         $failure->reason = 'run_id_taken';
+
+        return $failure;
+    }
+
+    /** The fixed text of {@see self::offerProbeRequired()}, the same in every port. */
+    public const OFFER_PROBE_REQUIRED = 'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.';
+
+    /**
+     * A resume acts on a step whose offer record (the tools its run offered,
+     * and which of its calls no source supplied) is missing, or no longer
+     * matches the digest the parking run recorded. The resuming runtime's
+     * own offer never stands in for it. Its own code, `offer_probe_required`.
+     */
+    public static function offerProbeRequired(): self
+    {
+        $failure = new self(self::OFFER_PROBE_REQUIRED);
+        $failure->errorCode = 'offer_probe_required';
+        $failure->reason = 'offer_probe_required';
 
         return $failure;
     }

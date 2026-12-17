@@ -244,9 +244,11 @@ The session store is trusted storage in exactly the same way. It holds each sess
 records, leases, and approval and decision state, and the harness relies on what it reads
 there when it decides whether an approved tool call may still run. The harness defends
 against hosts and models; it does not defend against someone who can rewrite the session
-store. Records that are lost or partly edited are treated as unknown and refused, but a
-consistent rewrite of stored run or approval records is not detected. Keep the session store
-as closed as the thread table: only the harness writes to it.
+store. Anyone who can write the session store directly can forge the offers and approvals it
+records, and the harness does not defend against that. Records that are lost or partly
+edited are treated as unknown and refused, but a consistent rewrite of stored run or approval
+records is not detected. Keep the session store as closed as the thread table: only the
+harness writes to it.
 
 ### What an assistant row's additional content stores
 
@@ -971,8 +973,12 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   that is already running is **not interrupted**: it finishes, its result is recorded, and the
   next tool or step is refused with `Not run: the run was cancelled.` The run then ends
   `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
-  `run_cancelled`. A cancel that lands during the run's last model call still ends the run
-  `cancelled`; the answer that call produced is kept in the thread. Three kinds of tool are
+  `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
+  250 ms, so a Stop ends it within a chunk of the next read, while it has produced no tool call;
+  what it had delivered is on the refusal as `partialText()` and is not recorded in the thread.
+  A step that has produced a tool call always finishes and is recorded. A cancel that lands during the
+  run's last non-streamed model call still ends the run `cancelled`; the answer that call
+  produced is kept in the thread. Three kinds of tool are
   not checked one by one inside a step, and are stopped by the check before the next model
   step instead: tools marked `concurrent()` (they start together), Laravel MCP tools, and a
   `Tool` subclass that overrides any of `Tool`'s methods other than `handle()` or declares
@@ -980,17 +986,38 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
 - **Events.** `RunCancelRequested` fires the moment the flag is written, in the process that
   wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
   Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
-  `turnId` when the run serves an ACP turn.
+  `turnId` when the run serves an ACP turn. `RunCancelled` fires once per run. A run whose
+  session another worker took (its lock lapsed) writes no end and announces none, cancelled
+  or failed; the caller gets `SessionLockLost`.
+- **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
+  end a run. A listener should treat the first one it receives for a `run_id` as final and
+  ignore any later one for the same id. During a deploy that mixes this release with an
+  earlier one, an old process does not read the cancel flag: its run continues to its own end
+  and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first. Drain every process on an earlier release before relying on
+  cancel. Until every older harness process is drained, cancel does not stop runs on those
+  processes: their tools keep running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
-  resumes: an empty-prompt turn that would continue it throws `run_cancelled`.
+  resumes: an empty-prompt turn that would continue it throws `run_cancelled` before anything
+  begins (no run, no row, no event), whether the run was parked or stopped while running. A
+  cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
+  approvals a person already decided, but that no resume has acted on yet (a decision stream
+  dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
+  the approved call never runs, and its approval reads `cancelled`, because it never ran.
+- **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
+  handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
+  `cancelled` only when its durable flag, its tree's, or its own ledger says so.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to: its
   subagents' child runs, and the workflow it is a node of (every later node and worker is refused). A
   subagent child parked on an approval, in its own session, is cancelled with the tree: its
   approvals read `cancelled` and cannot be decided, and no later turn on the child continues
   that tree. A plan whose step turn was cancelled, or whose step is held on an approval of a
   cancelled run, is blocked with `run_cancelled`, and `resume()` continues it with a new run.
+  A turn that would continue a cancelled run tree (a later turn on one of its children, say)
+  begins, makes no provider call, and ends `cancelled` with its own `RunCancelled`, so the
+  attempt is in the record and a listener waiting on that run hears its end.
 - **The outcome.** `ok`: the flag is set. `not-running`: one of this session's runs that has
   already ended; nothing changed, and cancelling twice is `ok` then `not-running`. `no-turn`:
   the session has no run. `unsupported`: the ephemeral store cannot hold a lock outside a
@@ -1004,6 +1031,153 @@ question only your application can answer. Authorize before calling, as for `app
 **One model step per provider request.** So that the flag can be read between steps, every
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
+
+## Step deadlines
+
+How long one model step (one provider request, from sending it to the last byte of its body)
+may take:
+
+```php
+// config/prism-harness.php: for every run, or per mode
+'agent' => [
+    'step_deadline' => 120,
+    'modes' => ['documents' => [/* ... */ 'step_deadline' => 840]],
+],
+
+// For the calls made through this Session object only; never stored.
+$session->withStepDeadline(840)->sendStructured($prompt, $schema);
+$session->withStepDeadline(null);   // back to the mode's or the app's
+```
+
+- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
+  then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
+- **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
+  the run tree has left. With no deadline set, that remaining time only ever LOWERS Prism's own
+  `PRISM_STREAM_DEADLINE` (300 s by default) and `PRISM_REQUEST_TIMEOUT`: a run with ten minutes
+  left still stops a silent request at the operator's 30 s, and when that bound fires it fails
+  the run as it always did. Only a deadline you set replaces them. With neither, nothing is set.
+- **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
+  options, so a streamed step and a non-streamed one are both held to it.
+- **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
+  at most three decimals. Zero, negative, non-finite and malformed values are refused with an
+  `InvalidArgumentException` naming `step_deadline`, before anything is sent: by
+  `withStepDeadline()` itself, or when the mode or config is read.
+- **When it runs out.** A step's own deadline ends the run failed with `StepDeadlineExceeded`
+  (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
+  as a spent time budget does between steps: `RunNotPermitted`, reason
+  `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
+  step had delivered is on the exception (`partialText()`) for a closing call of your own, and
+  none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
+  never an argument in the exception's trace.
+- **Only a deadline is relabelled.** A failure counts as the step's deadline only when its
+  transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
+  own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
+  connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
+  a streamed step that goes through Prism's built-in streaming transport, Prism itself reports
+  any transport failure after its deadline as the deadline, so there only Prism's deadline
+  counts, judged by the time Prism measured (and once the step's own clock agrees), never by when
+  the host let the step catch it. A provider's non-streamed fallback inside a streamed step (Azure
+  falls back when a stream sends nothing), or a provider without Prism's middleware, has no
+  Prism deadline: a timeout there fails the run as a plain connection failure.
+  A failure counts only when it was built under this step, judged by where it was built (its
+  trace), never by its class. These are never this step's: one built while a tool ran, one built
+  outside any step (before the run, say), and one built by another step, whether a subagent's
+  step or a step run inside this step's own work (its transport, or a Fiber resumed there).
+  Prism's own deadline is not taken either when what it replaced came from another step. Each of
+  those steps is judged against its own deadline, so a subagent stopped by it ends with the same
+  outcome a top-level run does. This is decided from the stack, not by which request built the
+  failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
+  middleware) is read as this step's. The stack is the one the step is caught on, so a streamed
+  step or a Fiber resumed elsewhere than it started is judged where it is. When a failure is
+  relabelled, its class (never its message) is logged as a warning and written on the run row
+  as `deadline_failure`; the refusal carries the run it was built for, and only that run's row
+  takes its label. A nested step's refusal that escapes into another run fails that run as a
+  plain failure of its class.
+- **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
+  any failed call is, so the cap fails closed on it.
+- **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
+
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to end, or cancel
+it and lose its work. Give the running run their message:
+
+```php
+use Prism\Harness\Enums\InjectOutcome;
+
+// In the web request, after YOUR authorization check:
+$outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage with text only
+```
+
+- **Delivered at the next step boundary.** The message goes into the session's durable,
+  ordered inbox (a cancel's lock, so another process sees it). The run delivers it after the
+  step's tool results and before its next provider request, after the `tool_result` blocks,
+  the only place a provider accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row before the request
+  that carries it is sent, with `injected: {id, origin: person, injected_at, after_step}` beside
+  the message. It is NEVER a harness-written row: no trust the harness gives its own rows
+  reaches it. A worker that dies before the boundary loses nothing; the inbox still holds it.
+- **Effectively once.** Each queued message has a random id, carried on its row. A delivery
+  skips, and clears, any queued message the thread already holds under its id and text, so a
+  worker that dies between recording a message and clearing the inbox never delivers it twice.
+  A row a host writes with other words never suppresses a real message.
+- **When the turn ends first.** A message the turn finished before delivering is not lost.
+  By default (`injection.on_turn_end` = `next_turn`) the session's next turn delivers it at
+  its first request, after that turn's own input. With `continue`, the run takes one more
+  step for it, through every budget gate, at most once per run, and never for a run whose
+  cancel was requested (the cancel is read first). `AgentResponse::$injectionsCarried`
+  and `RunFinished::$injectionsCarried` say how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's mode, tool
+  offer, approvals, tool policy and budgets stay those it started with. "Stop" typed here is
+  text to the model; stopping is `cancel()`. A run parked on an approval is `not-running`:
+  the decision API is the only way past an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach it.
+- **The outcome.** `queued`. `not-running`: this session's run, but ended, cancelled or parked
+  on an approval. `refused`: the id is not one of this session's runs (also when the session has
+  no run at all, where `cancel()` says `no-turn`: an id the session never issued is refused), or the message is not
+  plain text within the cap (attachments, attributes, provider options, cache hints, invalid
+  UTF-8, blank, or over `injection.max_bytes`, default 16384, hard maximum 65536). `full`: the
+  inbox already holds `injection.max_pending` messages (default 5, hard maximum 20).
+  `unsupported`: the ephemeral store cannot hold a lock outside a callback.
+- **Event.** `RunInputInjected{runId, step}` once per message delivered, never with its text.
+- **Structured turns** do not deliver mid-turn: a structured turn's transcript is rebuilt from
+  its steps. What it leaves in the inbox, the next text or streamed turn delivers.
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may prompt this
+session. Authorize before calling.
+
+## Skills that bring tools
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a grant.
+
+- The run resolves its whole offer once, at start, through the one pipeline every tool goes
+  through: the mode's ceiling, the caller's narrowing, approval gating, authorisation, the
+  stored offer of a step being resumed, the cancel guard. The tools its mode's skills declare
+  are then **held back** from the first request.
+- A successful `skill_read` of a skill brings that skill's held-back tools into the next
+  request, and `ToolsActivated{skill, names}` fires. A read that failed, was not approved, or
+  named a skill outside the mode activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever be activated.**
+  A skill declaring a tool the run was not authorised for, outside the mode or narrowed away
+  by the caller, never brings it in. A declared name must be EXACTLY a tool name (letters,
+  digits, `_ . : -`, at most 128); a padded or look-alike name is dropped, never normalised.
+- An activated gated tool stays gated, and the tool policy applies to it unchanged. The
+  offer stored beside a pending approval is the step's, activations included, so a resume
+  offers exactly what was offered when it asked.
+- The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
+- Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
+- `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,
+  a workflow node). A read of any other registered skill is refused and activates nothing. A host
+  tool registered under the name `skill_read` is replaced by the harness's mode-scoped reader.
 
 ## Events
 

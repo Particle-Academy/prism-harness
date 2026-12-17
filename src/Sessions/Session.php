@@ -15,6 +15,7 @@ use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Enums\InjectOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunStepped;
@@ -36,14 +37,17 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\DecisionRecording;
+use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
+use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 
@@ -98,6 +102,9 @@ class Session
      * views cloned from it.
      */
     private ?StartView $startView = null;
+
+    /** This object's step deadline (G-430); never stored. See {@see self::withStepDeadline()}. */
+    private ?float $stepDeadline = null;
 
     protected readonly SessionAddress $address;
 
@@ -703,6 +710,30 @@ class Session
         return $this->write('max_steps', max(1, $steps));
     }
 
+    /**
+     * Hold every model step of the calls made through THIS object to
+     * $seconds (G-430): from 0.001 to 86400, or null to clear it. It outranks
+     * the mode's and the app's `step_deadline`, and never the run's remaining
+     * `max_seconds`, which still cuts it.
+     *
+     * Not written to the session's state: another worker, another Session
+     * object for the same conversation, and a subagent's child never see it.
+     * A value outside the bounds, zero included, is refused here, before
+     * anything is sent.
+     */
+    public function withStepDeadline(int|float|null $seconds): self
+    {
+        $this->stepDeadline = StepDeadline::requested($seconds);
+
+        return $this;
+    }
+
+    /** The step deadline set on this object, if one was. */
+    public function stepDeadline(): ?float
+    {
+        return $this->stepDeadline;
+    }
+
     /** @return array<string, mixed>|null */
     public function capability(string $name): ?array
     {
@@ -1284,7 +1315,9 @@ class Session
     {
         $status = $run['status'] ?? null;
         if ($status !== 'running' && $status !== 'cancelled' && is_string($run['id'] ?? null) && $this->cancelRequestedFor($run['id'])) {
+            // Why it ended, as for a run a cancel stopped while running.
             $run['status'] = 'cancelled';
+            $run['failure'] = 'cancelled';
         }
 
         return $run;
@@ -1346,9 +1379,9 @@ class Session
         // A run id a step the runtime wrote already names is never begun
         // again (G-500), so its record never comes back without the marks
         // that keep that step's approvals from running twice. The one
-        // exception is the parked run continued under its own id: the run
-        // the slot holds, stopped, and not failed.
-        if ($this->thread()->namesRun($id) && ! $this->continuesOwnParkedRun($id)) {
+        // exception is a stream resume continuing the stopped run the slot
+        // holds, under that run's own id, when it did not fail.
+        if ($this->thread()->namesRun($id) && ! $this->continuesStoppedSlotRun($id)) {
             throw RunNotPermitted::runIdTaken();
         }
         $history = is_array($this->state()['run_history'] ?? null) ? array_values(array_filter($this->state()['run_history'], 'is_string')) : [];
@@ -1382,11 +1415,13 @@ class Session
     }
 
     /**
-     * Whether beginning run `$id` continues the parked run under its own id
-     * (G-500): the run the slot holds, stopped without failing, and not
-     * marked failed in its durable record.
+     * Whether beginning run `$id` continues the stopped run the slot holds,
+     * under that run's own id (G-500), as a stream resume does: the slot's
+     * run, stopped without failing, and not marked failed in its durable
+     * record. Not narrowed to the writer of the paused step: a stream resume
+     * of a later step the run did not write continues the slot's run too.
      */
-    private function continuesOwnParkedRun(string $id): bool
+    private function continuesStoppedSlotRun(string $id): bool
     {
         $slot = $this->storedRun();
         if (! is_array($slot) || ($slot['id'] ?? null) !== $id || in_array($slot['status'] ?? null, ['running', 'failed'], true)) {
@@ -1519,6 +1554,151 @@ class Session
     }
 
     /**
+     * Give this session's running run a person's message, delivered at its
+     * next step boundary (G-391.4), from any process.
+     *
+     * The message is written to a DURABLE, ordered inbox under the same lock
+     * a cancel takes, so a queue worker running the run sees it at its next
+     * boundary: after the step's tool results, before the next provider
+     * request. It is recorded in the thread as the PERSON'S words, never as
+     * a row the harness wrote, before the request that carries it is sent.
+     * A message the turn ends before delivering is not lost: the next turn
+     * opens with it (or, with `injection.on_turn_end` = `continue`, the run
+     * takes one more step for it).
+     *
+     * CONTENT, NEVER CONTROL. A message changes nothing but what the model
+     * reads: the run's mode, tool offer, approvals, tool policy and budgets
+     * stay those it started with. "Stop" typed here is text; stopping is
+     * {@see self::cancel()}. A run parked on an approval is `not-running`:
+     * the decision API is the only way past an approval, never chat.
+     *
+     * A HOST API, NEVER A TOOL. No tool, subagent or model output can reach
+     * it, so no prompt-injected model can forge "the person said".
+     *
+     * WHO MAY INJECT IS THE APPLICATION'S DECISION, as with cancel(): the
+     * principal that may prompt this session. Authorize before calling.
+     */
+    public function inject(string $runId, UserMessage|string $message): InjectOutcome
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime || $this->heldLocks() === null) {
+            return InjectOutcome::Unsupported;
+        }
+        if (preg_match('/\Arun_[0-9a-f]{24}\z/D', $runId) !== 1) {
+            return InjectOutcome::Refused;
+        }
+        $text = InjectedInput::textOf($message, InjectedInput::maxBytes());
+        if ($text === null) {
+            return InjectOutcome::Refused;
+        }
+
+        return $this->underCancelLock(function () use ($runId, $text): InjectOutcome {
+            // Read fresh: the run is written by whichever process executes it.
+            $this->cachedState = null;
+            $state = $this->state();
+            $run = $this->currentRun(is_array($state['run'] ?? null) ? $state['run'] : null);
+            if ($run === null || ($run['id'] ?? null) !== $runId) {
+                // An id this session never issued is refused, whoever's it is.
+                $history = is_array($state['run_history'] ?? null) ? $state['run_history'] : [];
+
+                return in_array($runId, $history, true) ? InjectOutcome::NotRunning : InjectOutcome::Refused;
+            }
+            if (($run['status'] ?? null) !== 'running' || $this->cancelRequestedFor($runId) || $this->parkedOn($runId)) {
+                return InjectOutcome::NotRunning;
+            }
+            $entries = $this->injectionEntries();
+            if (count($entries) >= InjectedInput::maxPending()) {
+                return InjectOutcome::Full;
+            }
+            $entries[] = [
+                'id' => 'inj_'.bin2hex(random_bytes(12)),
+                'run_id' => $runId,
+                'text' => $text,
+                'injected_at' => now()->toIso8601String(),
+            ];
+            $this->durable->put($this->injectKey(), ['entries' => $entries]);
+
+            return InjectOutcome::Queued;
+        });
+    }
+
+    /**
+     * The undelivered injected messages, oldest first (G-391.4).
+     *
+     * @internal Read by the runtime at a step boundary and when a run ends.
+     *
+     * @return list<array{id: string, run_id: string, text: string, injected_at: string}>
+     */
+    public function pendingInjections(): array
+    {
+        return $this->injectionEntries();
+    }
+
+    /**
+     * Deliver the inbox EFFECTIVELY ONCE (G-391.4), under the cancel lock:
+     * entries a delivery already recorded in the thread (a worker died
+     * before clearing them) are removed, never delivered again; the rest are
+     * handed to `$deliver`, which records them, and removed once it returns
+     * true. False: not now (they stay queued).
+     *
+     * @internal Called by the runtime at a step boundary.
+     *
+     * @param  Closure(list<array{id: string, run_id: string, text: string, injected_at: string}>): bool  $deliver
+     * @return list<array{id: string, run_id: string, text: string, injected_at: string}> what was delivered now
+     */
+    public function deliverInjections(Closure $deliver): array
+    {
+        return $this->underCancelLock(function () use ($deliver): array {
+            $entries = $this->injectionEntries();
+            if ($entries === []) {
+                return [];
+            }
+            $recorded = InjectedInput::alreadyRecorded($entries, $this->thread()->injectedRows(array_column($entries, 'id')));
+            $fresh = array_values(array_filter($entries, static fn (array $entry): bool => ! in_array($entry['id'], $recorded, true)));
+            $delivered = $fresh !== [] && $deliver($fresh);
+            $this->removeInjections([...$recorded, ...($delivered ? array_column($fresh, 'id') : [])]);
+
+            return $delivered ? $fresh : [];
+        });
+    }
+
+    /** @param list<string> $ids */
+    private function removeInjections(array $ids): void
+    {
+        if ($ids === []) {
+            return;
+        }
+        $kept = array_values(array_filter($this->injectionEntries(),
+            static fn (array $entry): bool => ! in_array($entry['id'], $ids, true)));
+        if ($kept === []) {
+            $this->durable->forget($this->injectKey());
+
+            return;
+        }
+        $this->durable->put($this->injectKey(), ['entries' => $kept]);
+    }
+
+    /** @return list<array{id: string, run_id: string, text: string, injected_at: string}> */
+    private function injectionEntries(): array
+    {
+        $record = $this->durable->get($this->injectKey());
+        $entries = [];
+        foreach (is_array($record['entries'] ?? null) ? $record['entries'] : [] as $entry) {
+            if (is_array($entry) && is_string($entry['id'] ?? null) && is_string($entry['run_id'] ?? null)
+                && is_string($entry['text'] ?? null) && is_string($entry['injected_at'] ?? null)) {
+                $entries[] = ['id' => $entry['id'], 'run_id' => $entry['run_id'], 'text' => $entry['text'], 'injected_at' => $entry['injected_at']];
+            }
+        }
+
+        return $entries;
+    }
+
+    private function injectKey(): string
+    {
+        return $this->key().':inject';
+    }
+
+    /**
      * Where an approval stands (G-285): `pending`, `approved`, `denied`,
      * `cancelled` (its run was cancelled before anyone decided), `superseded`
      * (never decided, and a later turn ended it; or decided, and a subagent
@@ -1552,6 +1732,13 @@ class Session
             // it never runs (round 15).
             if ($thread->replacedWithoutOutcome($approvalId)) {
                 return 'superseded';
+            }
+
+            // Approved, never started, in a run a person then cancelled: it
+            // never ran and now never will (G-285), so it is not `approved`.
+            if ($decided[$approvalId] && $this->cancelRequestedFor($runId)
+                && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)) {
+                return 'cancelled';
             }
 
             return $decided[$approvalId] ? 'approved' : 'denied';
@@ -1622,8 +1809,9 @@ class Session
     }
 
     /**
-     * Whether an empty-prompt turn would continue a run parked on approvals
-     * that a person cancelled (G-285). Such a turn is refused: a cancelled
+     * Whether an empty-prompt turn would continue a cancelled run (G-285):
+     * one parked on approvals of a cancelled run, or a current run a person
+     * cancelled while it ran. Such a turn is refused: a cancelled
      * run never resumes.
      *
      * @internal
@@ -1640,8 +1828,13 @@ class Session
                 return true;
             }
         }
+        // ONE rule for every cancelled run (G-285 ruling): an empty prompt
+        // continues the current run, and a run a person cancelled, parked or
+        // stopped while running, is never continued. Refused before anything
+        // begins; a new message is a new turn and runs.
+        $current = $this->run()['id'] ?? null;
 
-        return false;
+        return is_string($current) && $this->cancelRequestedFor($current);
     }
 
     /**
@@ -1668,11 +1861,17 @@ class Session
         return is_array($run) && ($run['id'] ?? null) === $id && ($run['status'] ?? null) === 'cancelled';
     }
 
-    /** Whether this run's thread rows end on approvals nobody has decided yet. */
+    /**
+     * Whether this run's thread rows end on approvals it is still parked on:
+     * ones nobody has decided yet, or decided ones no resume has acted on
+     * (the call has no outcome). Both are a run waiting on a person: a cancel
+     * settles it, or the next empty-prompt turn would run an approved call
+     * of a run the person stopped.
+     */
     private function parkedOn(string $runId): bool
     {
         $thread = $this->thread();
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
+        foreach ([...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()] as $approvalId) {
             if ($thread->approvalRunId($approvalId) === $runId) {
                 return true;
             }
@@ -1814,7 +2013,7 @@ class Session
     /**
      * @param  list<string>  $toolCalls  the NAMES of the tools this run invoked, in order
      */
-    public function completeRun(string $id, string $finishReason, array $toolCalls = []): self
+    public function completeRun(string $id, string $finishReason, array $toolCalls = [], ?string $deadlineFailure = null): self
     {
         // NAMES ONLY, and that boundary is deliberate. "Which tools did this
         // run reach for" is what an operator needs to audit a guardrail, and a
@@ -1825,12 +2024,17 @@ class Session
         return $this->finishRun($id, 'completed', [
             'finish_reason' => $finishReason,
             'tool_calls' => $toolCalls,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
     }
 
-    public function failRun(string $id, string $failure): self
+    /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
+    public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        $this->finishRun($id, 'failed', ['failure' => $failure]);
+        $this->finishRun($id, 'failed', [
+            'failure' => $failure,
+            ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
+        ]);
         // Kept DURABLY by run id beside its run tree (G-500): an approval
         // decided into this run never runs on a later resume, whatever the
         // thread kept of the failed run's own answers.
@@ -1926,24 +2130,53 @@ class Session
 
     /**
      * Record DURABLY the mark of the step run `$runId` parked on (G-500),
-     * the same mark the step row carries.
+     * the same mark the step row carries, and the digest of the offer record
+     * it parked with ({@see Thread::offerDigest()}), both as the parking
+     * write made them: taken from {@see Thread::takeParkedIn()}, never from
+     * a caller. Nothing else writes either value.
      *
      * Written only while `$runId` is the run in the slot, still running,
      * into the record its begin wrote: never a record that is gone, so a
      * lost record is never recreated with a step's mark.
      *
-     * @internal Written by the runtime when its own write parks.
+     * @internal Called by the runtime after each write it makes in a run.
      */
-    public function rememberParkMark(string $runId, string $mark): void
+    public function rememberParkMark(string $runId): void
     {
-        if ($this->runStatus($runId) !== 'running') {
+        $parked = Thread::takeParkedIn($runId);
+        if ($parked === null || $this->runStatus($runId) !== 'running') {
             return;
         }
+        ['mark' => $mark, 'offer' => $offer] = $parked;
         $stored = $this->durable->get($this->runTreesKey()) ?? [];
         $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$runId] ?? null) : null;
-        if (is_array($entry) && ($entry['park_mark'] ?? null) !== $mark) {
-            $this->updateRunRecord($runId, ['park_mark' => $mark]);
+        if (is_array($entry) && (($entry['park_mark'] ?? null) !== $mark || ($entry['park_offer'] ?? null) !== $offer)) {
+            $this->updateRunRecord($runId, ['park_mark' => $mark, 'park_offer' => $offer]);
         }
+    }
+
+    /**
+     * Whether the paused step's offer record changed since its run parked:
+     * the parking run's record carries the step's mark, and a different
+     * offer digest (or none). A record that is gone, or carries another
+     * mark, is left to the per-call check ({@see self::approvalsUnaccounted()}).
+     *
+     * @internal Read by the runtime before a resume offers any tool.
+     *
+     * @param  array{run_id: string, mark: string, offer: string}|null  $park  {@see Thread::pausedPark()}
+     */
+    public function parkOfferChanged(?array $park): bool
+    {
+        if ($park === null) {
+            return false;
+        }
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$park['run_id']] ?? null) : null;
+        if (! is_array($entry) || ($entry['park_mark'] ?? null) !== $park['mark']) {
+            return false;
+        }
+
+        return ! is_string($entry['park_offer'] ?? null) || ! hash_equals($entry['park_offer'], $park['offer']);
     }
 
     private function rememberRunFailed(string $id): void

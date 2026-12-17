@@ -895,7 +895,7 @@ it('R5b: never recreates a lost asking-run record from the step mark', function 
     expect($mark)->toBeString();
     g500RunRecord(fn (array $s): ?array => null);
 
-    g479Child()->rememberParkMark($asked, (string) $mark);
+    g479Child()->rememberParkMark($asked, (string) $mark, str_repeat('0', 64));
     expect(g500RunRecord())->not->toHaveKey($asked);
 
     g500Continue();
