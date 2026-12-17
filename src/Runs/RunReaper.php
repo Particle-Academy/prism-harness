@@ -203,6 +203,10 @@ final class RunReaper
             // No fence to write through: nothing is ended.
             return new ReapDecision($sessionKey, $runId, 'unsupported', $reason);
         }
+        // Read before the lock: the run lease is taken below only while it is
+        // still this one, so a reaper that stalls past its lock never takes
+        // (and then deletes) a lease a new holder took meanwhile.
+        $prior = RunLeases::current($sessionKey);
         try {
             // Never waits: a lease still held, by the store's clock, is the run's.
             $token = $store->acquireFencedLock($sessionKey, 30, 0);
@@ -236,9 +240,8 @@ final class RunReaper
                     // run's thread writes are checked against it, so they are
                     // refused from now on, and one already in flight finishes
                     // before it changes hands.
-                    RunLeases::take($sessionKey, $token, RunLeases::nowMs() + 30 * 1000);
-                    $leased = true;
-                    $ended = $store->putIfOwned($sessionKey, $token, $state, $this->ephemeralTtl)
+                    $leased = RunLeases::takeFrom($sessionKey, $prior, $token, RunLeases::nowMs() + 30 * 1000);
+                    $ended = $leased && $store->putIfOwned($sessionKey, $token, $state, $this->ephemeralTtl)
                         ? ($cancelled ? 'cancelled' : 'failed') : 'held';
                     if ($ended !== 'held') {
                         $run = $state['run'];

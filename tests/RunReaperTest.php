@@ -372,11 +372,13 @@ it('never reaps a slow but live run, and accepts its real result', function (str
 
 it('fences a reaped run: a worker that wakes after it was reaped writes nothing', function (): void {
     $reaped = null;
-    $this->during['search'] = function () use (&$reaped): void {
+    $requestsAtReap = null;
+    $this->during['search'] = function () use (&$reaped, &$requestsAtReap): void {
         // The store's clock passes this run's lease while its tool blocks, and
         // its host's heartbeat lapses: the reaper ends it.
         g391ExpireLease(g391Web()->key());
         $reaped = g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep());
+        $requestsAtReap = count(Http::recorded());
     };
     G360::calls([['search', ['query' => 'tigers']]]);
     G360::text('Never asked for.');
@@ -388,10 +390,10 @@ it('fences a reaped run: a worker that wakes after it was reaped writes nothing'
         // The reaper's end stands: the woken worker's terminal write was refused.
         ->and($run['status'])->toBe('failed')
         ->and($run['failure'])->toBe('reaped')
-        // The model's tool loop runs inside the core call, so the woken
-        // worker's second request is made before any row of its step is
-        // written.
-        ->and(Http::recorded())->toHaveCount(2)
+        // The woken worker sends nothing more: the lease is checked before
+        // every model step, so its next request is never made.
+        ->and($requestsAtReap)->toBe(1)
+        ->and(Http::recorded())->toHaveCount(1)
         ->and(g391Names($this->events))->toBe(['RunReaped'])
         // The turn's thread writes are fenced by the run lease (round 18),
         // and the reap takes that lease: no row the woken worker writes
@@ -400,6 +402,55 @@ it('fences a reaped run: a worker that wakes after it was reaped writes nothing'
         ->and(json_encode(g391Web()->thread()->storedMessages()->pluck('payload')->all()))
         ->not->toContain('Found it')
         ->not->toContain('Never asked for.');
+});
+
+it('never takes a lease a new holder took while the reaper stalled, nor deletes it', function (): void {
+    $runId = g391Crashed();
+    $key = g391Web()->key();
+    $holder = null;
+    // The reaper stalls after taking the session lock: its lock lapses, and
+    // a new holder takes the session (and its run lease) before it resumes.
+    $stalling = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public ?Closure $onState = null;
+
+        private bool $locked = false;
+
+        public function acquireFencedLock(string $key, int $ttlSeconds, int $waitSeconds): string
+        {
+            $token = parent::acquireFencedLock($key, $ttlSeconds, $waitSeconds);
+            $this->locked = $this->locked || ! str_ends_with($key, ':cancel-lock');
+
+            return $token;
+        }
+
+        public function get(string $key): ?array
+        {
+            $value = parent::get($key);
+            if ($this->locked && $this->onState !== null && str_ends_with($key, ':ephemeral')) {
+                $stall = $this->onState;
+                $this->onState = null;
+                $stall();
+            }
+
+            return $value;
+        }
+    };
+    $stalling->onState = function () use ($key, &$holder): void {
+        g391ExpireLease($key);
+        $holder = g391Web();
+        $holder->holdFencedLock(300, 0);
+    };
+    $reaper = new RunReaper($stalling, new DatabaseSessionStore(DB::connection()), new G391Clock(G391_LATE),
+        g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+
+    expect(g391Verdicts($reaper->sweep()))->toBe(['held:host_expired']);
+    $lease = $holder->runLease();
+    expect($lease)->not->toBeNull()
+        // The new holder's lease is still the session's, unexpired.
+        ->and(DB::table('harness_run_leases')->where('session_hash', hash('sha256', $key))->value('token'))->toBe($lease['token'])
+        ->and(g391Web()->run()['id'])->toBe($runId)
+        ->and(g391Web()->run()['status'])->toBe('running');
 });
 
 it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {

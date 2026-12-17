@@ -6,6 +6,7 @@ namespace Prism\Harness\Support;
 
 use Closure;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Subagents\RunContext;
 use WeakMap;
 
@@ -33,19 +34,20 @@ final class RunHooks
     /** @var WeakMap<RunContext, string>|null */
     private static ?WeakMap $runs = null;
 
-    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, generating: int}> */
+    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, fence: Closure(): void, generating: int}> */
     private static array $hooks = [];
 
     /**
      * @param  Closure(string, array<array-key, mixed>): void  $journal
      * @param  Closure(): bool  $halted
+     * @param  Closure(): void  $fence  throws when the run no longer holds its lease
      * @return Closure(): void detaches
      */
-    public static function attach(RunContext $run, string $runId, Closure $journal, Closure $halted): Closure
+    public static function attach(RunContext $run, string $runId, Closure $journal, Closure $halted, Closure $fence): Closure
     {
         self::$runs ??= new WeakMap;
         self::$runs[$run] = $runId;
-        self::$hooks[$runId] = ['journal' => $journal, 'halted' => $halted, 'generating' => 0];
+        self::$hooks[$runId] = ['journal' => $journal, 'halted' => $halted, 'fence' => $fence, 'generating' => 0];
 
         return static function () use ($runId): void {
             unset(self::$hooks[$runId]);
@@ -54,9 +56,11 @@ final class RunHooks
 
     /**
      * Before a model step of `$run`: refused when a newer step on its
-     * session waits on approval.
+     * session waits on approval, or when the run no longer holds its lease
+     * (reaped, or the session taken), so it sends no further request.
      *
      * @throws RunNotPermitted parked_elsewhere
+     * @throws SessionLockLost
      */
     public static function beforeModelStep(RunContext $run): void
     {
@@ -64,6 +68,9 @@ final class RunHooks
         $hooks = $runId === null ? null : (self::$hooks[$runId] ?? null);
         if ($hooks !== null && ($hooks['halted'])()) {
             throw RunNotPermitted::parkedElsewhere();
+        }
+        if ($hooks !== null) {
+            ($hooks['fence'])();
         }
     }
 
