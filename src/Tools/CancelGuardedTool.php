@@ -88,7 +88,8 @@ final class CancelGuardedTool extends Tool
         // its result is durable, the thread says it ran, or may have.
         RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
 
-        return $this->inner->handle(...$args);
+        // While it runs, a successful skill_read inside it is this run's (G-391.4).
+        return RunHooks::inTool($this->runId, fn (): string|ToolOutput|ToolError => $this->inner->handle(...$args));
     }
 
     private static function guardable(Tool $tool): bool
