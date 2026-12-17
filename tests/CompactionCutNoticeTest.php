@@ -73,6 +73,16 @@ function cutNoticeHistory(Session $session, int $pairs = 3): void
     $session->thread()->record($messages);
 }
 
+/** One turn through the runtime by $mode: text, structured or stream. */
+function cutNoticeSend(Session $session, string $mode): mixed
+{
+    return match ($mode) {
+        'text' => $session->send('go'),
+        'structured' => $session->sendStructured('go', new ObjectSchema('r', 'R.', [new BooleanSchema('ok', 'Ok.')], ['ok'])),
+        'stream' => iterator_to_array($session->stream('go')),
+    };
+}
+
 function cutNoticeOfferRecall(): void
 {
     app()->instance(ContextRecall::class, new class implements ContextRecall
@@ -165,6 +175,29 @@ function cutNoticeFind(array $body, string $text): ?array
     }
 
     return null;
+}
+
+/**
+ * $body with the one list item carrying $text removed, the list reindexed.
+ *
+ * @param  array<array-key, mixed>  $body
+ * @return array<array-key, mixed>
+ */
+function cutNoticeWithout(array $body, string $text): array
+{
+    if (array_is_list($body)) {
+        $kept = array_values(array_filter($body, fn (mixed $item): bool => cutNoticeText($item) !== $text));
+        if (count($kept) !== count($body)) {
+            return $kept;
+        }
+    }
+    foreach ($body as $key => $value) {
+        if (is_array($value)) {
+            $body[$key] = cutNoticeWithout($value, $text);
+        }
+    }
+
+    return $body;
 }
 
 function cutNoticeAnywhere(ArrayObject $bodies, string $text): bool
@@ -419,6 +452,37 @@ it('leaves the run\'s system block and the request\'s cache_control byte-identic
         ->and(json_encode($with['system']))->toContain(json_encode($without['system'][0]));
 });
 
+// -- nothing else in the request changes ------------------------------------------
+
+it('changes nothing in the request but the notice itself', function (string $provider, string $mode): void {
+    config()->set("prism.providers.{$provider}.api_key", 'sk-test');
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', 'test-model');
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $bodies = cutNoticeCaptureAndFail();
+    $send = function (bool $notice) use ($mode): void {
+        config()->set('prism-harness.context.cut_notice', $notice);
+        $session = cutNoticeSession();
+        cutNoticeHistory($session);
+        try {
+            cutNoticeSend($session, $mode);
+        } catch (Throwable) {
+        }
+    };
+
+    $send(false);
+    $send(true);
+
+    [$off, $on] = [$bodies[0], $bodies[1]];
+    [$list, $at] = cutNoticeFind($on, CUT_NOTICE_PLAIN) ?? [null, null];
+    expect($list)->not->toBeNull()
+        ->and(cutNoticeAnywhere(new ArrayObject([$off]), 'out of view'))->toBeFalse();
+    // Remove the notice from the body it is in, and the rest is the body
+    // sent without it, byte for byte.
+    $without = cutNoticeWithout($on, CUT_NOTICE_PLAIN);
+    expect(json_encode($without))->toBe(json_encode($off));
+})->with(['anthropic', 'openai', 'mistral'])->with(['text', 'structured', 'stream']);
+
 // -- tool pairing, with the cut next to a tool exchange ---------------------------
 
 it('never separates a tool call from its result, with the cut next to a tool exchange', function (string $provider, int $keep, bool $pairKept): void {
@@ -485,7 +549,7 @@ it('never separates a tool call from its result, with the cut next to a tool exc
 
 // -- every provider a turn can be sent through ------------------------------------
 
-it('places the notice where each provider puts its system prompts', function (string $provider, array $config, Closure $check): void {
+it('places the notice where each provider puts its system prompts', function (string $provider, array $config, Closure $check, string $mode): void {
     // Perplexity's agent route takes provider/model ids only.
     $model = $config['model'] ?? 'test-model';
     unset($config['model']);
@@ -501,12 +565,12 @@ it('places the notice where each provider puts its system prompts', function (st
 
     $caught = null;
     try {
-        $session->send('go');
+        cutNoticeSend($session, $mode);
     } catch (Throwable $thrown) {
         $caught = $thrown;
     }
 
-    $check($bodies->getArrayCopy(), $caught);
+    $check($bodies->getArrayCopy(), $caught, $mode);
 })->with(function (): array {
     $chat = function (array $bodies, ?Throwable $caught): void {
         expect($bodies)->not->toBeEmpty();
@@ -539,7 +603,20 @@ it('places the notice where each provider puts its system prompts', function (st
         'xai' => ['xai', $key, $chat],
         'z' => ['z', $key, $chat],
         'perplexity (joined into instructions)' => ['perplexity', [...$key, 'model' => 'openai/gpt-5'], $joined(['instructions'])],
-        'replicate (joined into system_prompt)' => ['replicate', $key, $joined(['input', 'system_prompt'])],
+        // Text joins the system prompts into input.system_prompt. Core's
+        // structured and stream handlers for Replicate send no system prompt
+        // at all before 0.157.0, the run's own included: pinned here until
+        // that release.
+        'replicate (joined into system_prompt)' => ['replicate', $key, function (array $bodies, ?Throwable $caught, string $mode) use ($joined): void {
+            if ($mode === 'text') {
+                $joined(['input', 'system_prompt'])($bodies, $caught, $mode);
+
+                return;
+            }
+            expect($bodies)->not->toBeEmpty()
+                ->and(cutNoticeAnywhere(new ArrayObject($bodies), CUT_NOTICE_RUN_PROMPT))->toBeFalse()
+                ->and(cutNoticeAnywhere(new ArrayObject($bodies), 'out of view'))->toBeFalse();
+        }],
         // Core refuses a second system prompt on Gemini and Vertex (a core
         // defect, fixed in core 0.157.0): pinned here until that release.
         'gemini (core refuses a second system prompt)' => ['gemini', $key, function (array $bodies, ?Throwable $caught): void {
@@ -553,4 +630,4 @@ it('places the notice where each provider puts its system prompts', function (st
                 ->and($bodies)->toBeEmpty();
         }],
     ];
-});
+})->with(['text', 'structured', 'stream']);
