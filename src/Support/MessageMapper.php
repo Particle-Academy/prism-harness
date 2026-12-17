@@ -174,9 +174,10 @@ final class MessageMapper
 
     /**
      * An assistant turn's additional content, encoded for storage. Its
-     * `citations` are read back exactly as {@see self::storedAdditionalContent()}
-     * will read them, so a list that names anything a citation part cannot
-     * hold is refused now, before anything is written, not on a later read.
+     * `citations` and `provider_tool_calls` are read back exactly as
+     * {@see self::storedAdditionalContent()} will read them, so a list that
+     * names anything its position cannot hold is refused now, before anything
+     * is written, not on a later read.
      *
      * @param  array<array-key, mixed>  $content
      */
@@ -191,9 +192,10 @@ final class MessageMapper
     }
 
     /**
-     * An assistant turn's additional content, read back. The only position the
-     * harness stores value objects at is `citations`, a list of citation parts
-     * core builds from a reply; each is rebuilt there. Every other key is the
+     * An assistant turn's additional content, read back. The harness stores
+     * value objects at two positions, each a list core builds from a reply:
+     * `citations` (citation parts) and `provider_tool_calls` (the provider's
+     * own tool calls); each element is rebuilt there. Every other key is the
      * provider's own content, returned as data however its maps are keyed.
      *
      * @param  array<array-key, mixed>  $content
@@ -203,6 +205,9 @@ final class MessageMapper
     {
         if (is_array($content['citations'] ?? null) && array_is_list($content['citations'])) {
             $content['citations'] = array_map(ValueObjectMapper::decodeCitationPart(...), $content['citations']);
+        }
+        if (is_array($content['provider_tool_calls'] ?? null) && array_is_list($content['provider_tool_calls'])) {
+            $content['provider_tool_calls'] = array_map(ValueObjectMapper::decodeProviderToolCall(...), $content['provider_tool_calls']);
         }
 
         return $content;

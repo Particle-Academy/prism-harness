@@ -54,6 +54,14 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
         );
     }
 
+    public static function notAProviderToolCall(string $class): self
+    {
+        return new self(
+            'Cannot store or rebuild a ['.LogQuote::of($class)."] among a message's provider tool calls. Only Prism's "
+            .'ProviderToolCall is kept there.'
+        );
+    }
+
     public static function unknownMessageType(string $type): self
     {
         return new self(

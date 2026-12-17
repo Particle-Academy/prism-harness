@@ -14,6 +14,7 @@ use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
 use Prism\Prism\Providers\Gemini\ValueObjects\SearchGrounding;
 use Prism\Prism\ValueObjects\Citation;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use ReflectionClass;
 use ReflectionNamedType;
 use ReflectionParameter;
@@ -139,6 +140,15 @@ final class ValueObjectMapper
     ];
 
     /**
+     * What a message's `provider_tool_calls` list holds, and all that is
+     * rebuilt there: the provider tool calls core keeps from a reply. A call's
+     * `data` is the provider's own content, so it comes back as data.
+     *
+     * @var list<class-string>
+     */
+    private const PROVIDER_TOOL_CALL_CLASSES = [ProviderToolCall::class];
+
+    /**
      * Encode a value for storage, descending into arrays and objects.
      */
     public static function encode(mixed $value): mixed
@@ -236,8 +246,8 @@ final class ValueObjectMapper
     }
 
     /**
-     * Rebuild one element of a message's `citations` list, the only position
-     * in a message the harness stores value objects at.
+     * Rebuild one element of a message's `citations` list, one of the two
+     * positions in a message the harness stores value objects at.
      *
      * Narrower than {@see self::decode()}: the element must be a citation
      * part, and nothing but a citation part and what it holds
@@ -255,6 +265,21 @@ final class ValueObjectMapper
         }
 
         return self::decodeWithin($value, self::CITATION_CLASSES);
+    }
+
+    /**
+     * Rebuild one element of a message's `provider_tool_calls` list, the
+     * other position the harness stores value objects at.
+     *
+     * The element must be exactly a {@see ProviderToolCall}, and nothing is
+     * rebuilt inside it: its `data` is the provider's own content and comes
+     * back as data. Any other class named there is refused, on write as on
+     * read, before it is loaded. A value that is not a stored record (a call
+     * core already flattened to an array) is data, as everywhere else.
+     */
+    public static function decodeProviderToolCall(mixed $value): mixed
+    {
+        return self::decodeWithin($value, self::PROVIDER_TOOL_CALL_CLASSES);
     }
 
     /**
@@ -282,7 +307,11 @@ final class ValueObjectMapper
         // A narrowed position is checked by exact name first, so a class it
         // cannot hold is never even loaded.
         if ($only !== null && (! is_string($class) || ! in_array($class, $only, true))) {
-            throw UnmappableContent::notACitationPart(is_string($class) ? $class : gettype($class));
+            $named = is_string($class) ? $class : gettype($class);
+
+            throw $only === self::PROVIDER_TOOL_CALL_CLASSES
+                ? UnmappableContent::notAProviderToolCall($named)
+                : UnmappableContent::notACitationPart($named);
         }
 
         if (! is_string($class) || ! self::isAllowed($class) || ! class_exists($class)) {
