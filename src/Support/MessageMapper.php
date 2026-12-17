@@ -127,26 +127,55 @@ final class MessageMapper
      *
      * A cache mark is the caller's decision. `content_blocks`,
      * `thinking_blocks` and `provider_tool_results` are the provider's reply,
-     * replayed as stored, so a mark inside them would be a breakpoint the
-     * caller never placed, on every later turn. Removed at
-     * any depth when a turn is stored, and again when one is read, so rows
-     * stored before this rule are read the same way.
+     * replayed as stored, so a mark in them would be a breakpoint the caller
+     * never placed, on every later turn. Removed when a turn is stored, and
+     * again when one is read, so rows stored before this rule are read the
+     * same way.
+     *
+     * Only the marks core would send: each block's own `cache_control`, and
+     * every one inside tool output (a `*_tool_result` block, a provider tool
+     * result). Nothing else changes, byte for byte: a tool's `input` is
+     * replayed exactly as the call ran, and a thinking block keeps the
+     * signature its provider made over it.
      *
      * @return array<array-key, mixed>
      */
     private static function withoutReplayedMarks(mixed $additionalContent): array
     {
         $additionalContent = is_array($additionalContent) ? $additionalContent : [];
-        foreach (['content_blocks', 'thinking_blocks', 'provider_tool_results'] as $key) {
+        foreach (['content_blocks', 'thinking_blocks'] as $key) {
             if (is_array($additionalContent[$key] ?? null)) {
-                $additionalContent[$key] = self::withoutMarks($additionalContent[$key]);
+                $additionalContent[$key] = array_map(self::withoutBlockMark(...), $additionalContent[$key]);
             }
+        }
+        if (is_array($additionalContent['provider_tool_results'] ?? null)) {
+            $additionalContent['provider_tool_results'] = array_map(
+                static fn (mixed $result): mixed => is_array($result) ? self::withoutMarks($result) : $result,
+                $additionalContent['provider_tool_results'],
+            );
         }
 
         return $additionalContent;
     }
 
+    /** A replayed block without its own mark; a tool result block without any. */
+    private static function withoutBlockMark(mixed $block): mixed
+    {
+        if (! is_array($block)) {
+            return $block;
+        }
+        $type = $block['type'] ?? null;
+        if (is_string($type) && str_ends_with($type, '_tool_result')) {
+            return self::withoutMarks($block);
+        }
+        unset($block['cache_control']);
+
+        return $block;
+    }
+
     /**
+     * Tool output, every mark at any depth removed.
+     *
      * @param  array<array-key, mixed>  $value
      * @return array<array-key, mixed>
      */
