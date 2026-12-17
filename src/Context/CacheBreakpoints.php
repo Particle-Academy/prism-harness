@@ -48,15 +48,6 @@ final class CacheBreakpoints
     public const MARK_PROVIDERS = ['anthropic'];
 
     /**
-     * Providers core sends a host's cache mark for: Anthropic, and OpenRouter
-     * and Requesty, whose maps send a message's cacheType as a mark. A
-     * sensitive mode refuses a host mark after its prompt on each. The harness
-     * gives a host no route to a message mark on the last two today; the
-     * refusal is there should one appear.
-     */
-    public const SENSITIVE_PROVIDERS = ['anthropic', 'openrouter', 'requesty'];
-
-    /**
      * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $host  in render order
      * @return array{system: ?string, conversation: bool, dropped: list<array{mark: 'system'|'conversation', reason: string}>}
      */
@@ -124,13 +115,13 @@ final class CacheBreakpoints
     public static function optionMarks(array $options): array
     {
         // As core reads them: any value of the tool-result option, and any
-        // array as the automatic mark.
+        // value of the automatic mark that is not null, in whatever form.
         $marks = [];
         if (($options['tool_result_cache_type'] ?? null) !== null) {
             $marks[] = ['at' => 'messages', 'ttl' => '5m'];
         }
-        $automatic = $options['cache_control'] ?? null;
-        if (is_array($automatic)) {
+        $automatic = self::markControl($options['cache_control'] ?? null);
+        if ($automatic !== null) {
             $marks[] = ['at' => 'auto', 'ttl' => self::ttl($automatic['ttl'] ?? null)];
         }
 
@@ -141,7 +132,11 @@ final class CacheBreakpoints
      * A sensitive mode's context and conversation never sit before a cache
      * mark. The harness places none after the mode prompt (its conversation
      * mark is off), so a host's mark after it would cache them: refused.
-     * On every provider core sends a host mark for.
+     *
+     * Decided by the marks the request would carry, whatever the provider is
+     * called: a provider registered under another name may send them as
+     * Anthropic does, and refusing a mark a provider would ignore costs
+     * nothing. `$provider` is kept for callers and does not decide.
      *
      * @param  list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>  $hostMarks
      *
@@ -149,7 +144,7 @@ final class CacheBreakpoints
      */
     public static function refuseSensitive(string $provider, bool $sensitive, array $hostMarks): void
     {
-        if (! $sensitive || ! in_array(strtolower($provider), self::SENSITIVE_PROVIDERS, true)) {
+        if (! $sensitive) {
             return;
         }
         foreach ($hostMarks as $mark) {
@@ -194,8 +189,9 @@ final class CacheBreakpoints
         $marks = [];
         $tool = 0;
         foreach ($request->providerTools() as $providerTool) {
-            if (is_array($providerTool->options['cache_control'] ?? null)) {
-                $marks[] = ['at' => 'tools', 'path' => 'tools.'.$tool, 'kind' => 'explicit', 'control' => $providerTool->options['cache_control']];
+            $control = self::markControl($providerTool->options['cache_control'] ?? null);
+            if ($control !== null) {
+                $marks[] = ['at' => 'tools', 'path' => 'tools.'.$tool, 'kind' => 'explicit', 'control' => $control];
             }
             $tool++;
         }
@@ -208,8 +204,8 @@ final class CacheBreakpoints
         }
         array_push($marks, ...self::systemMarks($request->systemPrompts()));
         array_push($marks, ...self::messageMarks($request));
-        $automatic = $request->providerOptions('cache_control');
-        if (is_array($automatic)) {
+        $automatic = self::markControl($request->providerOptions('cache_control'));
+        if ($automatic !== null) {
             $marks[] = ['at' => 'auto', 'path' => 'cache_control', 'kind' => 'automatic', 'control' => $automatic];
         }
 
@@ -575,6 +571,31 @@ final class CacheBreakpoints
     }
 
     /** @return '5m'|'1h' */
+    /**
+     * A `cache_control` value as a mark's control, or null when there is none.
+     * Core sends any value that is not null, so an object (a decoded JSON
+     * config, say) is a mark as an array is, read for its TTL, and any other
+     * value is a mark with the default TTL: counted, never skipped.
+     *
+     * @return array<mixed>|null
+     */
+    private static function markControl(mixed $value): ?array
+    {
+        if ($value === null) {
+            return null;
+        }
+        if (is_array($value)) {
+            return $value;
+        }
+        if (is_object($value)) {
+            $ttl = $value instanceof \stdClass ? ($value->ttl ?? null) : null;
+
+            return $ttl === null ? [] : ['ttl' => $ttl];
+        }
+
+        return [];
+    }
+
     private static function ttl(mixed $ttl): string
     {
         // Anything but an explicit 1h is Anthropic's default, 5 minutes.

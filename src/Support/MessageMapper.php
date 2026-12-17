@@ -14,6 +14,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -164,6 +165,12 @@ final class MessageMapper
      * citation) is kept, and an object left with no keys is still an object,
      * as core sends it.
      *
+     * `provider_tool_calls` too: core keeps each server tool's use AND its
+     * result there, as a `ProviderToolCall` whose `data` is the raw block.
+     * Every entry loses every mark at any depth, as a `provider_tool_results`
+     * entry does: a `ProviderToolCall`'s `data`, and the whole of a row stored
+     * as a plain array. A `*_use` block's `input` is kept there too.
+     *
      * @return array<array-key, mixed>
      */
     private static function withoutReplayedMarks(mixed $additionalContent): array
@@ -174,6 +181,9 @@ final class MessageMapper
                 $additionalContent[$key] = array_map(self::withoutBlockMark(...), $additionalContent[$key]);
             }
         }
+        if (is_array($additionalContent['provider_tool_calls'] ?? null)) {
+            $additionalContent['provider_tool_calls'] = array_map(self::withoutCallMark(...), $additionalContent['provider_tool_calls']);
+        }
         if (is_array($additionalContent['provider_tool_results'] ?? null)) {
             // Every entry is a provider's tool result, whatever its type is called.
             $additionalContent['provider_tool_results'] = array_map(
@@ -183,6 +193,19 @@ final class MessageMapper
         }
 
         return $additionalContent;
+    }
+
+    /** One stored provider tool call without a mark at any depth; a `*_use` block's `input` kept. */
+    private static function withoutCallMark(mixed $call): mixed
+    {
+        if ($call instanceof ProviderToolCall) {
+            // `data` stays an array, as the value object holds it, even when no key is left.
+            $data = self::withoutMarks($call->data);
+
+            return new ProviderToolCall($call->id, $call->type, $call->status, $data instanceof stdClass ? get_object_vars($data) : $data);
+        }
+
+        return is_array($call) || $call instanceof stdClass ? self::withoutMarks($call) : $call;
     }
 
     /**
