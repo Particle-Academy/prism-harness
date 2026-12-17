@@ -262,7 +262,6 @@ it('refuses any host turn holding a value JSON cannot carry, with one code and o
 })->with([
     'a user turn whose attributes hold a non-finite number' => [fn (): array => [new UserMessage('u', [], ['a' => INF])]],
     'an assistant turn whose text is not UTF-8' => [fn (): array => [new AssistantMessage("bad \xB1\x31")]],
-    'an assistant tool call whose arguments hold a non-finite number' => [fn (): array => [new AssistantMessage('', [new ToolCall('c1', 'lookup', ['x' => INF])])]],
     'a tool result whose arguments hold a non-finite number' => [fn (): array => [
         new AssistantMessage('', [new ToolCall('c9', 'lookup', [])]),
         new ToolResultMessage([new ToolResult('c9', 'lookup', ['x' => INF], 'ok')]),
@@ -270,6 +269,20 @@ it('refuses any host turn holding a value JSON cannot carry, with one code and o
     'a good turn before a bad one' => [fn (): array => [new UserMessage('u2'), new UserMessage('u3', [], ['a' => NAN])]],
     'a non-finite number in additional content' => [fn (): array => [new AssistantMessage('x', [], ['k' => (object) ['f' => INF]])]],
 ]);
+
+// A call's arguments are the one place a value JSON cannot carry is not a
+// refusal: core reads such arguments as malformed, and the call is stored as
+// core stores a malformed call, with the value nowhere in the row.
+it('stores a host tool call whose arguments hold a non-finite number as core stores a malformed call', function (): void {
+    storedSetUp();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $session->thread()->record([new UserMessage('u'), new AssistantMessage('', [new ToolCall('c1', 'lookup', ['x' => INF])])]);
+
+    $call = $session->thread()->storedMessages()->where('type', 'assistant')->first()?->payload['tool_calls'][0] ?? null;
+    expect($call['arguments'] ?? null)->toBe(']')
+        ->and($call['arguments_malformed'] ?? null)->toBeTrue();
+});
 
 // The citation position holds citation parts and what a citation part holds,
 // and nothing else: a host cannot have the harness rebuild any other class

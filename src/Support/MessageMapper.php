@@ -68,9 +68,7 @@ final class MessageMapper
             ],
             $message instanceof AssistantMessage => self::assistantToArray($message),
             $message instanceof ToolResultMessage => [
-                // A result that cannot be serialised is stored as the tool failing,
-                // never as the value ({@see UnserialisableResult}).
-                'tool_results' => array_values(array_map(fn (ToolResult $r): array => UnserialisableResult::entry($r->toArray()), $message->toolResults)),
+                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
                 'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,
@@ -98,7 +96,7 @@ final class MessageMapper
             // reply in a MessagePartWithCitations object, and a raw array
             // here comes back as an array and TypeErrors inside the
             // provider's mapper on the next call.
-            ValueObjectMapper::encode($message->additionalContent),
+            self::storableAdditionalContent($message->additionalContent),
         );
 
         return [
@@ -175,6 +173,24 @@ final class MessageMapper
     }
 
     /**
+     * An assistant turn's additional content, encoded for storage. Its
+     * `citations` are read back exactly as {@see self::storedAdditionalContent()}
+     * will read them, so a list that names anything a citation part cannot
+     * hold is refused now, before anything is written, not on a later read.
+     *
+     * @param  array<array-key, mixed>  $content
+     */
+    private static function storableAdditionalContent(array $content): mixed
+    {
+        $encoded = ValueObjectMapper::encode($content);
+        if (is_array($encoded)) {
+            self::storedAdditionalContent($encoded);
+        }
+
+        return $encoded;
+    }
+
+    /**
      * An assistant turn's additional content, read back. The only position the
      * harness stores value objects at is `citations`, a list of citation parts
      * core builds from a reply; each is rebuilt there. Every other key is the
@@ -186,7 +202,7 @@ final class MessageMapper
     private static function storedAdditionalContent(array $content): array
     {
         if (is_array($content['citations'] ?? null) && array_is_list($content['citations'])) {
-            $content['citations'] = array_map(ValueObjectMapper::decode(...), $content['citations']);
+            $content['citations'] = array_map(ValueObjectMapper::decodeCitationPart(...), $content['citations']);
         }
 
         return $content;

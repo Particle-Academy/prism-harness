@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Prism\Harness\Models\Casts;
 
 use Illuminate\Contracts\Database\Eloquent\CastsAttributes;
-use Illuminate\Database\Eloquent\JsonEncodingException;
 use Illuminate\Database\Eloquent\Model;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Support\StoredPayload;
 
 /**
@@ -40,9 +40,12 @@ final class StoredPayloadCast implements CastsAttributes
         if ($value === null) {
             return null;
         }
+        // The one boundary every row is written through: whatever in it JSON
+        // cannot carry, wherever it sits, is the same coded refusal, thrown
+        // inside the write's transaction, so nothing of the turn is stored.
         $json = json_encode($value);
         if ($json === false) {
-            throw JsonEncodingException::forAttribute($model, $key, json_last_error_msg());
+            throw UnmappableContent::unserialisableValue();
         }
 
         return $json;

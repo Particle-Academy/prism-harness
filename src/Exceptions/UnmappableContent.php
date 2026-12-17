@@ -26,19 +26,30 @@ final class UnmappableContent extends RuntimeException
     }
 
     /**
-     * A message's additional content holds a value JSON cannot carry: a
-     * number that is not finite, or a resource. Refused before anything of
-     * the write happens.
+     * A message holds a value JSON cannot carry, wherever in it: a number
+     * that is not finite, a resource, text that is not UTF-8. Refused before
+     * anything of the write happens. One fixed sentence, the same in every
+     * port, with nothing of the value in it.
      */
-    public static function unserialisableValue(string $what): self
+    public static function unserialisableValue(): self
     {
-        $refusal = new self(
-            "Cannot store a message whose additional content holds {$what}: JSON cannot carry it, "
-            .'so the message is not recorded.'
-        );
+        $refusal = new self('A value in this message cannot be stored as JSON, so the message was not recorded.');
         $refusal->errorCode = 'unserialisable_value';
 
         return $refusal;
+    }
+
+    /**
+     * A message's citations name a class a citation part cannot hold. Only
+     * the citation parts core stores there, and the citations, groundings
+     * and backed enums inside them, are rebuilt at that position.
+     */
+    public static function notACitationPart(string $class): self
+    {
+        return new self(
+            "Cannot store or rebuild a [{$class}] among a message's citations. Only Prism's citation parts "
+            .'and what they hold are kept there.'
+        );
     }
 
     public static function unknownMessageType(string $type): self
@@ -79,6 +90,13 @@ final class UnmappableContent extends RuntimeException
         return new self(
             "Cannot rebuild a [{$class}]: the stored record has no value for the required property "
             ."[{$property}]. The value object's shape has changed since this row was written."
+        );
+    }
+
+    public static function malformedStoredRecord(string $class): self
+    {
+        return new self(
+            "Cannot rebuild a [{$class}]: a stored value is not of the type the class takes."
         );
     }
 

@@ -6,13 +6,19 @@ namespace Prism\Harness\Support;
 
 use BackedEnum;
 use Prism\Harness\Exceptions\UnmappableContent;
+use Prism\Prism\Enums\Citations\CitationSourcePositionType;
+use Prism\Prism\Enums\Citations\CitationSourceType;
+use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicCitation;
 use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicMessagePartWithCitations;
 use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
+use Prism\Prism\Providers\Gemini\ValueObjects\SearchGrounding;
+use Prism\Prism\ValueObjects\Citation;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use ReflectionClass;
 use ReflectionNamedType;
 use ReflectionParameter;
 use stdClass;
+use TypeError;
 
 /**
  * Round-trips the Prism value objects that live inside a message's
@@ -92,6 +98,35 @@ final class ValueObjectMapper
     ];
 
     /**
+     * What a message's `citations` list holds: the citation parts core stores
+     * there.
+     *
+     * @var list<class-string>
+     */
+    private const CITATION_PARTS = [
+        MessagePartWithCitations::class,
+        LegacyAnthropicMessagePartWithCitations::class,
+        MessagePartWithSearchGroundings::class,
+    ];
+
+    /**
+     * Everything a citation part can hold, itself included: its citations or
+     * groundings, and the backed enums a citation is typed with. Nothing
+     * else is rebuilt at that position; a media class there would be read as
+     * a file on the next send, and a pure enum cannot be built from a value.
+     *
+     * @var list<class-string>
+     */
+    private const CITATION_CLASSES = [
+        ...self::CITATION_PARTS,
+        Citation::class,
+        CitationSourceType::class,
+        CitationSourcePositionType::class,
+        LegacyAnthropicCitation::class,
+        SearchGrounding::class,
+    ];
+
+    /**
      * Encode a value for storage, descending into arrays and objects.
      */
     public static function encode(mixed $value): mixed
@@ -110,10 +145,10 @@ final class ValueObjectMapper
         // What JSON cannot carry is refused here, while the message is mapped,
         // so nothing of the write happens.
         if (is_float($value) && ! is_finite($value)) {
-            throw UnmappableContent::unserialisableValue('a number that is not finite');
+            throw UnmappableContent::unserialisableValue();
         }
         if (is_resource($value) || gettype($value) === 'resource (closed)') {
-            throw UnmappableContent::unserialisableValue('a resource');
+            throw UnmappableContent::unserialisableValue();
         }
 
         if (! is_object($value)) {
@@ -172,7 +207,45 @@ final class ValueObjectMapper
      */
     public static function decode(mixed $value): mixed
     {
-        if (! is_array($value) || ! array_key_exists(self::CLASS_KEY, $value)) {
+        return self::decodeWithin($value, null);
+    }
+
+    /**
+     * Rebuild one element of a message's `citations` list, the only position
+     * in a message the harness stores value objects at.
+     *
+     * Narrower than {@see self::decode()}: the element must be a citation
+     * part, and nothing but a citation part and what it holds
+     * ({@see self::CITATION_CLASSES}) is rebuilt inside it. Any other class
+     * named there is refused, on write as on read, before it is loaded. A
+     * value that is not a stored record is data, as everywhere else.
+     */
+    public static function decodeCitationPart(mixed $value): mixed
+    {
+        if (self::isRecord($value)) {
+            $class = $value[self::CLASS_KEY];
+            if (! is_string($class) || ! in_array($class, self::CITATION_PARTS, true)) {
+                throw UnmappableContent::notACitationPart(is_string($class) ? $class : gettype($class));
+            }
+        }
+
+        return self::decodeWithin($value, self::CITATION_CLASSES);
+    }
+
+    /**
+     * @phpstan-assert-if-true array<array-key, mixed> $value
+     */
+    private static function isRecord(mixed $value): bool
+    {
+        return is_array($value) && array_key_exists(self::CLASS_KEY, $value);
+    }
+
+    /**
+     * @param  list<class-string>|null  $only  the classes this position may hold; null for any eligible one
+     */
+    private static function decodeWithin(mixed $value, ?array $only): mixed
+    {
+        if (! self::isRecord($value)) {
             return $value;
         }
 
@@ -181,18 +254,31 @@ final class ValueObjectMapper
         /** @var array<string, mixed> $props */
         $props = $stored instanceof stdClass ? get_object_vars($stored) : (is_array($stored) ? $stored : []);
 
+        // A narrowed position is checked by exact name first, so a class it
+        // cannot hold is never even loaded.
+        if ($only !== null && (! is_string($class) || ! in_array($class, $only, true))) {
+            throw UnmappableContent::notACitationPart(is_string($class) ? $class : gettype($class));
+        }
+
         if (! is_string($class) || ! self::isAllowed($class) || ! class_exists($class)) {
             throw UnmappableContent::unknownStoredClass(is_string($class) ? $class : gettype($class));
         }
 
         if (is_subclass_of($class, BackedEnum::class)) {
             /** @var class-string<BackedEnum> $class */
-            $case = $class::tryFrom($props['value'] ?? '');
+            $backing = $props['value'] ?? null;
+            $case = is_int($backing) || is_string($backing) ? $class::tryFrom($backing) : null;
 
             return $case ?? throw UnmappableContent::unknownStoredClass($class);
         }
 
-        return self::construct($class, $props);
+        // An enum with no backing value, an abstract class or an interface
+        // has nothing to build from stored data: refused, never attempted.
+        if (enum_exists($class) || ! (new ReflectionClass($class))->isInstantiable()) {
+            throw UnmappableContent::unknownStoredClass($class);
+        }
+
+        return self::construct($class, $props, $only);
     }
 
     private static function isAllowed(string $class): bool
@@ -238,8 +324,9 @@ final class ValueObjectMapper
     /**
      * @param  class-string  $class
      * @param  array<string, mixed>  $props
+     * @param  list<class-string>|null  $only
      */
-    private static function construct(string $class, array $props): object
+    private static function construct(string $class, array $props, ?array $only): object
     {
         $reflection = new ReflectionClass($class);
         $constructor = $reflection->getConstructor();
@@ -254,7 +341,7 @@ final class ValueObjectMapper
             $name = $parameter->getName();
 
             if (array_key_exists($name, $props)) {
-                $arguments[$name] = self::property($class, $parameter, $props[$name]);
+                $arguments[$name] = self::property($class, $parameter, $props[$name], $only);
 
                 continue;
             }
@@ -279,7 +366,13 @@ final class ValueObjectMapper
             throw UnmappableContent::missingStoredProperty($class, $name);
         }
 
-        return $reflection->newInstanceArgs(array_values($arguments));
+        // A stored value of the wrong type is a malformed record, refused
+        // here rather than surfacing as a TypeError on the next send.
+        try {
+            return $reflection->newInstanceArgs(array_values($arguments));
+        } catch (TypeError) {
+            throw UnmappableContent::malformedStoredRecord($class);
+        }
     }
 
     /**
@@ -288,15 +381,16 @@ final class ValueObjectMapper
      * a declared list of value objects, and data everywhere else.
      *
      * @param  class-string  $class
+     * @param  list<class-string>|null  $only
      */
-    private static function property(string $class, ReflectionParameter $parameter, mixed $value): mixed
+    private static function property(string $class, ReflectionParameter $parameter, mixed $value, ?array $only): mixed
     {
         $type = $parameter->getType();
         if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
-            return self::decode($value);
+            return self::decodeWithin($value, $only);
         }
         if (is_array($value) && array_is_list($value) && in_array($parameter->getName(), self::OBJECT_LISTS[$class] ?? [], true)) {
-            return array_map(self::decode(...), $value);
+            return array_map(static fn (mixed $element): mixed => self::decodeWithin($element, $only), $value);
         }
 
         return $value;
