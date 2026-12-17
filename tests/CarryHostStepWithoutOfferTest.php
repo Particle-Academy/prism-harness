@@ -350,3 +350,71 @@ it('keeps E2 for a legacy parked step stored without the flag: run when the tool
         ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$registered ? 'boo' : Thread::NOT_OFFERED_RESULT])
         ->and(SentRequests::since())->toBe([]);
 })->with(['supplied at the resume' => true, 'not supplied at the resume' => false]);
+
+// A host step that carries an exact COPY of an earlier call beside a call of
+// its own is read with the copy dropped. What it stores at the park about
+// unsupplied tools names the calls of the step AS IT IS READ, so a copy of
+// a call whose tool was not supplied never makes the step's other calls fail
+// closed, and a new call whose tool was not supplied is still never run.
+
+/** Answer a host step asking about `phantom` (listed, unregistered), then park a second host step carrying its exact copy beside `$call`. */
+function carryhostCopyBesideNewCall(ToolCall $call): void
+{
+    $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    carryhostOfferSession()->approve($id);
+    carryhostOfferSession()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_h1', 'h1')])]);
+    carryhostOfferSession()->send('');
+    carryhostOfferSession()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1'), $call], [], [new ToolApprovalRequest('apr_new', $call->id)])]);
+}
+
+/** @return mixed the supplied-at-park record of the last stored step */
+function carryhostLastStepRecord(): mixed
+{
+    $row = carryhostOfferSession()->thread()->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')
+        ->get()->first(fn ($row): bool => ! empty($row->payload['tool_calls']));
+
+    return $row->payload[Thread::UNSUPPLIED_AT_PARK] ?? '<absent>';
+}
+
+it('runs the supplied call of a host step that also carries a copy of an earlier call whose tool was not supplied', function (string $provider): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    carryhostCopyBesideNewCall(new ToolCall('h2', 'weather', ['city' => 'Oslo'], 'h2'));
+    $record = carryhostLastStepRecord();
+    carryhostOfferSession()->approve('apr_new');
+
+    $outcomes = carryhostStoredOutcomes();
+    expect($this->ran)->toBe(['Paris', 'Oslo'])
+        ->and($outcomes['h2'] ?? [])->toBe(['Sunny in Oslo'])
+        ->and($outcomes['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(carryhostSentOutputs($this->requests, 'h2'))->toBe(['Sunny in Oslo'])
+        ->and(carryhostOfferSession()->thread()->pendingApprovalIds())->toBe([])
+        ->and(carryhostOfferOrphans($this->requests))->toBe([])
+        ->and($this->rejected)->toBe(0)
+        ->and(SentRequests::since())->toBe([])
+        ->and($record)->toBe([]);
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
+
+it('never runs a new call whose tool was not supplied beside a copy of an earlier one, once the tool is registered', function (string $provider): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    carryhostCopyBesideNewCall(new ToolCall('h3', 'phantom', ['city' => 'Milan'], 'h3'));
+    $record = carryhostLastStepRecord();
+    app(ToolRegistry::class)->register((new Tool)->as('phantom')->for('Phantom.')->withStringParameter('city', 'City')
+        ->using(function (string $city): string {
+            $this->ran[] = 'phantom:'.$city;
+
+            return 'boo';
+        }));
+    carryhostOfferSession()->approve('apr_new');
+
+    $outcomes = carryhostStoredOutcomes();
+    expect($this->ran)->toBe(['Paris'])
+        ->and($outcomes['h3'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and($outcomes['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(carryhostSentOutputs($this->requests, 'h3'))->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(carryhostOfferOrphans($this->requests))->toBe([])
+        ->and($this->rejected)->toBe(0)
+        ->and(SentRequests::since())->toBe([])
+        ->and($record)->toBe([['tool_call_id' => 'h3', 'approval_id' => 'apr_new']]);
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
