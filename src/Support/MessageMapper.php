@@ -152,9 +152,10 @@ final class MessageMapper
      * again when one is read, so rows stored before this rule are read the
      * same way.
      *
-     * Only the marks core would send: each block's own `cache_control`, and
-     * every one inside tool output, which is a block whose type ends in
-     * `_tool_result`, in `content_blocks` or `provider_tool_results` alike.
+     * Only the marks core would send: each block's own `cache_control`, that
+     * of each block in its `content` list, and every one inside tool output,
+     * which is a block whose type ends in `_tool_result`, in `content_blocks`
+     * or `provider_tool_results` alike. The key in any ASCII case is a mark.
      * Nothing else changes, byte for byte: a tool's `input` is replayed
      * exactly as the call ran, a thinking block keeps the signature its
      * provider made over it, and an object left with no keys is still an
@@ -177,7 +178,12 @@ final class MessageMapper
         return $additionalContent;
     }
 
-    /** A replayed block without its own mark; a tool result block without any. */
+    /**
+     * A replayed block without its own mark, and each block in its `content`
+     * list without its own (a result's blocks, whatever the result's type is
+     * called); a block whose type ends in `_tool_result` without any mark at
+     * all. A tool call's `input` is never read.
+     */
     private static function withoutBlockMark(mixed $block): mixed
     {
         if (! is_array($block)) {
@@ -187,9 +193,56 @@ final class MessageMapper
         if (is_string($type) && str_ends_with($type, '_tool_result')) {
             return self::withoutMarks($block);
         }
-        unset($block['cache_control']);
+        $block = self::withoutOwnMark($block);
+        if (is_array($block['content'] ?? null) && array_is_list($block['content'])) {
+            $block['content'] = array_map(
+                static fn (mixed $inner): mixed => is_array($inner) || $inner instanceof stdClass ? self::withoutOwnMark($inner) : $inner,
+                $block['content'],
+            );
+        }
 
         return $block;
+    }
+
+    /**
+     * Whether `$key` is the mark key in any ASCII case (`Cache_Control` too):
+     * a decoder that matches keys without regard to case reads any of them as
+     * the mark, so each is removed where the mark is, as core removes it. A-Z
+     * alone is folded; a key holding anything else is data.
+     */
+    private static function isMarkKey(int|string $key): bool
+    {
+        return is_string($key) && strlen($key) === 13 && strtr($key, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') === 'cache_control';
+    }
+
+    /**
+     * `$value` without its own mark keys; an object stays an object, and a
+     * map whose only key was a mark is still sent as `{}`.
+     *
+     * @param  array<array-key, mixed>|stdClass  $value
+     * @return array<array-key, mixed>|stdClass
+     */
+    private static function withoutOwnMark(array|stdClass $value): array|stdClass
+    {
+        if ($value instanceof stdClass) {
+            $kept = new stdClass;
+            foreach (get_object_vars($value) as $key => $child) {
+                if (! self::isMarkKey($key)) {
+                    $kept->{$key} = $child;
+                }
+            }
+
+            return $kept;
+        }
+        $removed = false;
+        foreach (array_keys($value) as $key) {
+            if (self::isMarkKey($key)) {
+                unset($value[$key]);
+                $removed = true;
+            }
+        }
+
+        return $removed && $value === [] ? new stdClass : $value;
     }
 
     /**
@@ -214,7 +267,11 @@ final class MessageMapper
         }
         $items = $isObject ? get_object_vars($value) : $value;
         $wasList = ! $isObject && array_is_list($items);
-        unset($items['cache_control']);
+        foreach (array_keys($items) as $key) {
+            if (self::isMarkKey($key)) {
+                unset($items[$key]);
+            }
+        }
         foreach ($items as $key => $child) {
             if (is_array($child) || $child instanceof stdClass) {
                 $items[$key] = self::withoutMarks($child, $open);

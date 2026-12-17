@@ -180,7 +180,7 @@ function replayedRow(array $content): AssistantMessage
     return MessageMapper::fromArray('assistant', $stored);
 }
 
-it('treats a provider tool result as tool output only when core does, by its type', function (): void {
+it('removes a provider tool result\'s own mark and each of its content blocks\' own, whatever its type is called', function (): void {
     Http::preventStrayRequests();
     $marked = ['type' => 'ephemeral'];
     $content = [
@@ -189,13 +189,19 @@ it('treats a provider tool result as tool output only when core does, by its typ
             'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data']]]]],
     ];
     $kept = $content;
-    unset($kept['provider_tool_results'][0]['cache_control']);
+    unset($kept['provider_tool_results'][0]['cache_control'], $kept['provider_tool_results'][0]['content'][0]['cache_control']);
 
     [$written] = replayedRoundTrip($content);
 
-    // Not tool output by its type: only the block's own mark goes, as core sends it.
+    // Not tool output by its type: the block's own mark goes, and each of its
+    // content blocks' own, as every harness port removes them; data inside a
+    // block is kept.
     expect($written)->toBe(json_encode($kept))
-        ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $content)));
+        // On the wire, the stored turn is what core sends for the kept content:
+        // no mark the provider returned, the data inside a block as it was.
+        ->and(replayedWire(replayedRow($content)))->toBe(replayedWire(new AssistantMessage('x', [], $kept)))
+        ->and(replayedWire(replayedRow($content)))->not->toContain('"cache_control":{')
+        ->and(replayedWire(replayedRow($content)))->toContain('"meta":{"cache_control":"data"}');
 });
 
 it('keeps an object an object when its only key was a mark', function (): void {
