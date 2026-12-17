@@ -160,9 +160,9 @@ final class CacheBreakpoints
      *  - system prompts, by `cacheType`, and the breakpoint core derives from a
      *    system prompt's stability hint;
      *  - each message's own `cacheType`, on its final block that can carry one;
-     *    marks already on the blocks of a replayed assistant turn
-     *    (`content_blocks`, `thinking_blocks`); never a mark in tool output,
-     *    which core removes from every `*_tool_result` block and tool result;
+     *    never a mark already on a replayed block, which core removes before
+     *    it maps the turn, and never a mark in tool output, which core removes
+     *    from every `*_tool_result` block and tool result;
      *  - the breakpoint derived from the messages' stability hints, beside the
      *    caller's marks unless its own block is already marked;
      *  - `tool_result_cache_type` on the last tool result, replacing a derived
@@ -379,19 +379,16 @@ final class CacheBreakpoints
             }
         }
 
+        // A replayed block never carries a mark of its own: core removes a
+        // block-level mark from every replayed block, and every mark from a
+        // `*_tool_result` block, before it maps the turn. Only the message's
+        // own cacheType places one.
         $types = [];
-        $controls = [];
-        foreach (array_values($replayed) as $index => $block) {
-            $type = is_array($block) ? ($block['type'] ?? null) : null;
-            $types[] = $type;
-            // Tool output is data: core removes every mark from a replayed
-            // `*_tool_result` block before it maps the turn.
-            if (is_array($block) && isset($block['cache_control']) && ! (is_string($type) && str_ends_with($type, '_tool_result'))) {
-                $controls[$index] = $block['cache_control'];
-            }
+        foreach (array_values($replayed) as $block) {
+            $types[] = is_array($block) ? ($block['type'] ?? null) : null;
         }
 
-        return [$types, self::withOwn($types, $controls, $message)];
+        return [$types, self::withOwn($types, [], $message)];
     }
 
     /**

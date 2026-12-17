@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Facades\Prism;
@@ -84,7 +85,9 @@ it('drops a mark a stored turn already holds when it reads the turn back, so row
             'additional_content' => [
                 'thinking_blocks' => [['type' => 'thinking', 'thinking' => 'private', 'signature' => 'sig', 'cache_control' => $marked]],
                 'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => '{"q":"x"}']],
-                'provider_tool_results' => [['type' => 'mystery_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked]]]],
+                // A block of a type core does not read as tool output loses its
+                // own mark, as every replayed block does.
+                'provider_tool_results' => [['type' => 'mystery_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r']], 'cache_control' => $marked]],
             ]]],
     ];
     foreach ($rows as $index => $row) {
@@ -212,4 +215,14 @@ it('keeps an object an object when its only key was a mark', function (): void {
         ->and(replayedWire($read))->toContain('"meta":{}')
         // A turn read back is stored again as it was read.
         ->and(json_encode(MessageMapper::toArray($read)['additional_content']))->toContain('"meta":{}');
+});
+
+it('refuses to store tool output holding an object that holds itself, instead of walking it without end', function (): void {
+    $loop = new stdClass;
+    $loop->self = $loop;
+    $loop->cache_control = ['type' => 'ephemeral'];
+    $content = ['content_blocks' => [['type' => 'web_search_tool_result', 'tool_use_id' => 'srv_1', 'content' => [$loop]]]];
+
+    expect(fn (): array => MessageMapper::toArray(new AssistantMessage('x', [], $content)))
+        ->toThrow(UnmappableContent::class);
 });

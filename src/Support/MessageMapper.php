@@ -18,6 +18,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * Turns a Prism message into a storable array and back again.
@@ -152,10 +153,12 @@ final class MessageMapper
      * same way.
      *
      * Only the marks core would send: each block's own `cache_control`, and
-     * every one inside tool output (a `*_tool_result` block, a provider tool
-     * result). Nothing else changes, byte for byte: a tool's `input` is
-     * replayed exactly as the call ran, and a thinking block keeps the
-     * signature its provider made over it.
+     * every one inside tool output, which is a block whose type ends in
+     * `_tool_result`, in `content_blocks` or `provider_tool_results` alike.
+     * Nothing else changes, byte for byte: a tool's `input` is replayed
+     * exactly as the call ran, a thinking block keeps the signature its
+     * provider made over it, and an object left with no keys is still an
+     * object, as core sends it.
      *
      * @return array<array-key, mixed>
      */
@@ -168,10 +171,7 @@ final class MessageMapper
             }
         }
         if (is_array($additionalContent['provider_tool_results'] ?? null)) {
-            $additionalContent['provider_tool_results'] = array_map(
-                static fn (mixed $result): mixed => is_array($result) ? self::withoutMarks($result) : $result,
-                $additionalContent['provider_tool_results'],
-            );
+            $additionalContent['provider_tool_results'] = array_map(self::withoutBlockMark(...), $additionalContent['provider_tool_results']);
         }
 
         return $additionalContent;
@@ -193,21 +193,35 @@ final class MessageMapper
     }
 
     /**
-     * Tool output, every mark at any depth removed.
+     * Tool output, every mark at any depth removed. An object stays an
+     * object, as core keeps it: a map that loses its last key, or is left
+     * keyed 0 to n, is still sent as `{...}`, never as a list.
      *
-     * @param  array<array-key, mixed>  $value
-     * @return array<array-key, mixed>
+     * An object that holds itself is refused, as storing it would be.
+     *
+     * @param  array<array-key, mixed>|stdClass  $value
+     * @param  array<int, true>  $open  the objects being walked, by id
+     * @return array<array-key, mixed>|stdClass
      */
-    private static function withoutMarks(array $value): array
+    private static function withoutMarks(array|stdClass $value, array $open = []): array|stdClass
     {
-        unset($value['cache_control']);
-        foreach ($value as $key => $child) {
-            if (is_array($child)) {
-                $value[$key] = self::withoutMarks($child);
+        $isObject = $value instanceof stdClass;
+        if ($isObject) {
+            if (isset($open[spl_object_id($value)])) {
+                throw UnmappableContent::unstorableObject(stdClass::class);
+            }
+            $open[spl_object_id($value)] = true;
+        }
+        $items = $isObject ? get_object_vars($value) : $value;
+        $wasList = ! $isObject && array_is_list($items);
+        unset($items['cache_control']);
+        foreach ($items as $key => $child) {
+            if (is_array($child) || $child instanceof stdClass) {
+                $items[$key] = self::withoutMarks($child, $open);
             }
         }
 
-        return $value;
+        return $isObject || (! $wasList && array_is_list($items)) ? (object) $items : $items;
     }
 
     /**
