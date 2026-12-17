@@ -607,7 +607,7 @@ class Thread extends Model implements ThreadContract
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
         // lands only with the park row, under the same lease check.
-        $unsupplied = $this->unsuppliedAtPark($messages);
+        $unsupplied = $this->unsuppliedAtPark($messages, $inRun !== null);
 
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
@@ -716,20 +716,28 @@ class Thread extends Model implements ThreadContract
      * a copied call from a step, which moves every later call). With no
      * offer to ask, every call.
      *
+     * Only the calls of the step AS IT WILL BE READ are named: a copy of an
+     * earlier call is dropped by every reader ({@see ProviderItems::withoutCopiedCalls()}),
+     * so naming it would name no call of the step, and the reader would
+     * fail closed for the step's other calls too.
+     *
      * @param  list<Message>  $messages
+     * @param  bool  $harness  whether the rows are the harness's own (a runtime write)
      * @return SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>>
      */
-    private function unsuppliedAtPark(array $messages): SplObjectStorage
+    private function unsuppliedAtPark(array $messages, bool $harness): SplObjectStorage
     {
         /** @var SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>> $unsupplied */
         $unsupplied = new SplObjectStorage;
         $offered = [];
+        $read = null;
         foreach ($messages as $message) {
             if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
                 continue;
             }
+            $read ??= $this->callsAsRead($messages, $harness);
             $calls = [];
-            foreach (array_values($message->toolCalls) as $call) {
+            foreach ($read->contains($message) ? $read[$message] : [] as $call) {
                 $offered[$call->name] ??= $this->offerProbe !== null && ($this->offerProbe)($call->name);
                 if (! $offered[$call->name]) {
                     $calls[] = $call;
@@ -739,6 +747,56 @@ class Thread extends Model implements ThreadContract
         }
 
         return $unsupplied;
+    }
+
+    /**
+     * Each assistant message's calls that a reader keeps once `$messages`
+     * are stored after this thread's rows: its copied calls dropped, and
+     * none at all for a row read as no row.
+     *
+     * @param  list<Message>  $messages
+     * @return SplObjectStorage<AssistantMessage, list<ToolCall>>
+     */
+    private function callsAsRead(array $messages, bool $harness): SplObjectStorage
+    {
+        $rows = $this->view()->rows;
+        $position = $rows === [] ? 0 : (int) $rows[array_key_last($rows)]['position'];
+        $at = [];
+        foreach ($messages as $message) {
+            $at[++$position] = $message;
+            // As it would be stored and read back: plain arrays, never the
+            // JSON-object wrappers the mapper writes with.
+            $rows[] = ['position' => $position, 'type' => MessageMapper::typeOf($message), 'run_id' => null, 'harness' => $harness,
+                'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
+        }
+        $stored = [];
+        foreach ($rows as $row) {
+            $stored[$row['position']] = $row['payload'];
+        }
+        /** @var SplObjectStorage<AssistantMessage, list<ToolCall>> $read */
+        $read = new SplObjectStorage;
+        foreach (ProviderItems::withoutCopiedCalls($rows) as $row) {
+            $message = $at[$row['position']] ?? null;
+            if (! $message instanceof AssistantMessage) {
+                continue;
+            }
+            // The kept calls are the stored calls in order, less the copies:
+            // matched in order, each kept call is the stored call at its index.
+            $all = array_values(is_array($stored[$row['position']]['tool_calls'] ?? null) ? $stored[$row['position']]['tool_calls'] : []);
+            $kept = array_values(is_array($row['payload']['tool_calls'] ?? null) ? $row['payload']['tool_calls'] : []);
+            $calls = array_values($message->toolCalls);
+            $keep = [];
+            $j = 0;
+            foreach ($all as $i => $call) {
+                if ($j < count($kept) && $kept[$j] === $call) {
+                    $keep[] = $calls[$i];
+                    $j++;
+                }
+            }
+            $read[$message] = $keep;
+        }
+
+        return $read;
     }
 
     /**
