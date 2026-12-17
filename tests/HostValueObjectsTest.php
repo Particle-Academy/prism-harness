@@ -16,6 +16,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
 use Prism\Harness\PrismHarness;
@@ -357,3 +358,37 @@ it('runs only calls it stored as usable, whatever names the items carry', functi
     }
     expect(true)->toBeTrue();
 });
+
+/** An object that is not a core value, whatever its serialised form says. */
+class HostValuesNotACoreValue implements JsonSerializable
+{
+    public function __construct(public mixed $form) {}
+
+    public function jsonSerialize(): mixed
+    {
+        return $this->form;
+    }
+}
+
+it('refuses a list entry that is not the core value it stands for, with the code, and records nothing', function (Closure $messages, string $kind): void {
+    $thrown = null;
+    try {
+        hostValuesSession()->thread()->record($messages());
+    } catch (Throwable $e) {
+        $thrown = $e;
+    }
+
+    expect($thrown)->toBeInstanceOf(InconsistentHostValue::class)
+        ->and($thrown instanceof InconsistentHostValue ? $thrown->code() : null)->toBe('inconsistent_host_value')
+        ->and($thrown?->getMessage())->toBe("The {$kind} passed to the harness does not match its own serialised form, so it was refused.")
+        ->and(hostValuesRows())->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe([]);
+})->with([
+    'a tool call' => [fn () => [new UserMessage('Do.'), new AssistantMessage('', [new HostValuesNotACoreValue([['id' => 7]])])], 'tool call'],
+    'a tool result' => [fn () => [new UserMessage('Do.'), new AssistantMessage('', [new ToolCall('call_l', 'later', ['x' => 'a'], 'call_l')]),
+        new ToolResultMessage([new HostValuesNotACoreValue(['tool_call_id' => 'call_l', 'tool_name' => 5])])], 'tool result'],
+    'a decision' => [fn () => [new ToolResultMessage([], [new HostValuesNotACoreValue(['approval_id' => 7, 'approved' => true])])], 'decision'],
+    'an approval request' => [fn () => [new UserMessage('Do.'), new AssistantMessage('', [new ToolCall('call_l', 'later', ['x' => 'a'], 'call_l')],
+        toolApprovalRequests: [new HostValuesNotACoreValue(['approval_id' => 7, 'tool_call_id' => 7])])], 'approval request'],
+]);
