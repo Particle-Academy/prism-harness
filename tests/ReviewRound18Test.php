@@ -1688,3 +1688,71 @@ it('writes the supplied-at-park flag only with the leased park write (G-493, b)'
         expect(json_decode((string) $rows[0], true)[Thread::UNSUPPLIED_AT_PARK])->toBe([]);
     }
 })->with(['a held lease' => false, 'a lease that lapses as the park is written' => true]);
+
+// G-493 (review round 5, G1): the supplied-at-park record names each call by
+// its identity, never by its position in the row: a copy the readers drop
+// from the step (here an exact copy of an earlier answered call, placed
+// first) must not move the record onto another call. Red first.
+
+/** `later`: listed and gated, registered by no source until `r18RegisterLater()`. */
+function r18LaterListed(): void
+{
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'echo', 'later']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'later']);
+    foreach ([ModeRegistry::class, PrismHarness::class, AgentRuntime::class] as $class) {
+        app()->forgetInstance($class);
+    }
+}
+
+function r18RegisterLater(array &$ran): void
+{
+    app(ToolRegistry::class)->register((new Tool)->as('later')->for('Later.')->withStringParameter('x', 'X')
+        ->using(function (string $x) use (&$ran): string {
+            $ran[] = 'later:'.$x;
+
+            return 'later-ran';
+        }));
+}
+
+/** @return list<string> every output the model was sent for `$callId` */
+function r18OutputsFor(string $callId): array
+{
+    $outputs = [];
+    foreach (Http::recorded() as [$request]) {
+        foreach (json_decode((string) $request->body(), true)['input'] ?? [] as $item) {
+            if (($item['type'] ?? null) === 'function_call_output' && ($item['call_id'] ?? null) === $callId) {
+                $outputs[] = $item['output'];
+            }
+        }
+    }
+
+    return array_values(array_unique($outputs));
+}
+
+it('never runs an unsupplied-at-park call when an earlier call of its step is a copy the readers drop (G-493, review G1)', function (string $resume): void {
+    r18LaterListed();
+    r18Session()->thread()->record([
+        new UserMessage('Echo first.'),
+        new AssistantMessage('', [new ToolCall('call_e', 'echo', ['text' => 'a'], 'call_e')]),
+        new ToolResultMessage([new ToolResult('call_e', 'echo', ['text' => 'a'], 'echo:a', 'call_e')]),
+        new UserMessage('Now later.'),
+    ]);
+    r18Session()->thread()->record([new AssistantMessage('', [
+        new ToolCall('call_e', 'echo', ['text' => 'a'], 'call_e'),
+        new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l'),
+    ], toolApprovalRequests: [new ToolApprovalRequest('apr_l', 'call_l')])]);
+    r18RegisterLater($this->ran);
+    G360::text('Resolved.');
+    G360::text('Again.');
+    $decide = fn () => $resume === 'decide'
+        ? r18Session()->decide([new ToolApprovalResponse('apr_l', true)])
+        : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_l', true)]), false);
+    $first = r18Try($decide);
+    $next = r18Try(fn () => r18Session()->send('Next?'));
+
+    expect($first)->toBe('recorded')
+        ->and($next)->toBe('recorded')
+        ->and($this->ran)->toBe([])
+        ->and(r18OutputsFor('call_l'))->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(SentRequests::since())->toBe([]);
+})->with(['decide', 'streamDecision']);
