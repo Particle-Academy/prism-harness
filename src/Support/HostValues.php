@@ -89,13 +89,13 @@ final class HostValues
     /** @throws InconsistentHostValue */
     public static function request(ToolApprovalRequest $request): ToolApprovalRequest
     {
-        return self::same('approval request', $request, new ToolApprovalRequest($request->approvalId, $request->toolCallId, $request->argumentsFormat));
+        return self::same('approval request', $request, new ToolApprovalRequest($request->approvalId, $request->toolCallId, $request->argumentsFormat), ['arguments_format']);
     }
 
     /** @throws InconsistentHostValue */
     private static function call(ToolCall $call): ToolCall
     {
-        return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary));
+        return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary), ['arguments_malformed']);
     }
 
     /** @throws InconsistentHostValue */
@@ -106,17 +106,20 @@ final class HostValues
 
     /**
      * `$plain` when `$value` serialises as it does on every field core
-     * defines (those of `$plain`'s own serialised form).
+     * defines: those of `$plain`'s own serialised form, and the fields core
+     * writes only for some values (`$conditional`), which must be absent
+     * from both or equal in both.
      *
      * @template T of object
      *
      * @param  'tool call'|'approval request'|'tool result'|'decision'  $kind
      * @param  T  $plain
+     * @param  list<string>  $conditional
      * @return T
      *
      * @throws InconsistentHostValue
      */
-    private static function same(string $kind, object $value, object $plain): object
+    private static function same(string $kind, object $value, object $plain, array $conditional = []): object
     {
         if ($value::class === $plain::class) {
             return $plain;
@@ -128,6 +131,11 @@ final class HostValues
         }
         foreach ($expected as $field => $form) {
             if (! array_key_exists($field, $actual) || $actual[$field] !== $form) {
+                throw InconsistentHostValue::of($kind);
+            }
+        }
+        foreach ($conditional as $field) {
+            if (array_key_exists($field, $actual) !== array_key_exists($field, $expected)) {
                 throw InconsistentHostValue::of($kind);
             }
         }
