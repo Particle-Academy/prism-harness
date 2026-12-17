@@ -680,6 +680,12 @@ final readonly class AgentRuntime
                 $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : ClassLabel::of($failure));
             }
         } catch (Throwable $unwritten) {
+            if ($unwritten instanceof SessionLockLost && $unwritten->isWriteRejected()) {
+                // The lease was lost meanwhile (G-414): the session is another
+                // worker's, so the end it refused is not announced either,
+                // cancelled or failed. The caller gets the lease loss.
+                throw $unwritten;
+            }
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
             try {
                 app(RunTrees::class)->finished($session, $runId);
@@ -1803,7 +1809,7 @@ final readonly class AgentRuntime
             return;
         }
         $session->failRun($runId, $why);
-        if ($session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) === 'cancelled') {
             $this->announceEnd($session, $runId, $run, null);
         }
     }
@@ -1900,10 +1906,15 @@ final readonly class AgentRuntime
     /**
      * Fire the run's terminal event — or {@see RunCancelled} INSTEAD of it,
      * when the run ended cancelled (G-285). Returns whether it was cancelled.
+     *
+     * From the end this run STORED, never the cancel mask: a cancel that
+     * settled the run after its end (parked on a person) announced its own
+     * RunCancelled, so this run announces the end it wrote, and RunCancelled
+     * is announced once.
      */
     private function announceEnd(Session $session, string $runId, RunContext $run, ?HarnessEvent $event): bool
     {
-        if (! $session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) !== 'cancelled') {
             if ($event !== null) {
                 event($event);
             }

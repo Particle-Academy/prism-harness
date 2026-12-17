@@ -972,7 +972,9 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
 - **Events.** `RunCancelRequested` fires the moment the flag is written, in the process that
   wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
   Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
-  `turnId` when the run serves an ACP turn.
+  `turnId` when the run serves an ACP turn. `RunCancelled` fires once per run. A run whose
+  session another worker took (its lock lapsed) writes no end and announces none, cancelled
+  or failed; the caller gets `SessionLockLost`.
 - **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
   end a run. A listener should treat the first one it receives for a `run_id` as final and
   ignore any later one for the same id. During a deploy that mixes this release with an
