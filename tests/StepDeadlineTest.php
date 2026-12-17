@@ -35,6 +35,7 @@ use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
+use Psr\Http\Message\RequestInterface;
 use Tests\Fixtures\Participant;
 
 require_once __DIR__.'/Support/CallBudgetFixtures.php';
@@ -834,10 +835,11 @@ it('reads core\'s deadline as this step\'s only when it is this step\'s and has 
 ]);
 
 it('reads a real Guzzle timeout by its class, not only its message', function (string $class, bool $deadline): void {
-    if (! class_exists($class)) {
-        // Guzzle 7 (the lowest supported) has no ConnectTimeoutException; its
-        // timeout is read from errno 28 and the message, tested elsewhere.
-        $this->markTestSkipped($class.' is not in the installed Guzzle.');
+    // Guzzle 7 (the lowest supported) has no ConnectTimeoutException; its
+    // timeout is read from errno 28 (the test below) and the message. Only
+    // that major skips: on Guzzle 8 a missing class fails the test.
+    if (! class_exists($class) && constant('GuzzleHttp\\ClientInterface::MAJOR_VERSION') < 8) {
+        $this->markTestSkipped($class.' is not in Guzzle 7.');
     }
     $now = 0.0;
     StreamDeadline::useClock(function () use (&$now): float {
@@ -864,6 +866,48 @@ it('reads a real Guzzle timeout by its class, not only its message', function (s
 })->with([
     'a connect timeout' => [ConnectTimeoutException::class, true],
     'could not connect' => [ConnectException::class, false],
+]);
+
+it('reads a Guzzle timeout by its handler errno 28, whatever its message says', function (int $errno, bool $deadline): void {
+    Http::preventStrayRequests();
+    $now = 0.0;
+    StreamDeadline::useClock(function () use (&$now): float {
+        return $now;
+    });
+    Http::fake(['*' => function (HttpRequest $request) use (&$now, $errno) {
+        $now = 1000.0;
+
+        // A Guzzle exception whose handler context carries cURL's errno, and
+        // whose message does not say "cURL error 28:" (Guzzle 7's shape).
+        throw new class('the transfer stopped', $request->toPsrRequest(), $errno) extends ConnectException
+        {
+            public function __construct(string $message, RequestInterface $request, private int $errno)
+            {
+                parent::__construct($message, $request);
+            }
+
+            public function getHandlerContext(): array
+            {
+                return ['errno' => $this->errno];
+            }
+        };
+    }]);
+    $caught = null;
+    try {
+        deadlineSession()->withStepDeadline(120)->send('go');
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->not->toBeNull();
+    if ($deadline) {
+        expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
+    } else {
+        expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class);
+    }
+})->with([
+    'errno 28, a timeout' => [28, true],
+    'errno 7, could not connect' => [7, false],
 ]);
 
 it('refuses a zero or out-of-range deadline handed straight to a step, so core\'s deadline is never turned off', function (float $value): void {
