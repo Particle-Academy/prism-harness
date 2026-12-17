@@ -7,8 +7,10 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\UnsuppliedAtPark;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -46,6 +48,9 @@ final class PairingCorpusRan
      * its tool is registered. Set only by the control test, never by a row.
      */
     public static bool $shim = false;
+
+    /** The G-493 kinds (0.9.0): echo is supplied by no source while the step parks. */
+    public const UNSUPPLIED = ['unsupplied_at_park_resume', 'unsupplied_at_park_new_message', 'unsupplied_after_copy_resume'];
 }
 
 /** @return list<array<string, mixed>> */
@@ -78,7 +83,7 @@ function recordApprovalPairingRow(array $row): array
 
     // 0.9.0 (G-493): echo is listed and gated, and no source supplies it
     // while the step parks; it is registered only after the approval.
-    $unsupplied = in_array($row['supersede'] ?? null, ['unsupplied_at_park_resume', 'unsupplied_at_park_new_message'], true);
+    $unsupplied = in_array($row['supersede'] ?? null, PairingCorpusRan::UNSUPPLIED, true);
     $echo = (new Tool)->as('echo')->for('Echo.')->withNumberParameter('n', 'A number')
         ->using(function (int|float $n): string {
             PairingCorpusRan::$echo[] = (int) $n;
@@ -143,8 +148,16 @@ function recordApprovalPairingRow(array $row): array
     if ($unsupplied) {
         // The host's step, through the session's thread, while no source supplies echo.
         $pending = array_map(fn (array $call): ToolApprovalRequest => new ToolApprovalRequest('apr_'.$call['id'], $call['id']), $row['calls']);
-        approvalPairingSession()->thread()->record([new AssistantMessage('', array_map(
-            fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args'], $call['id']), $row['calls']), [], $pending)]);
+        $copied = [];
+        if ($row['supersede'] === 'unsupplied_after_copy_resume') {
+            // An answered call first, then an exact copy of it ahead of the row's calls.
+            $f1 = new ToolCall('f1', 'free', [], 'f1');
+            approvalPairingSession()->thread()->record([new UserMessage('Free first.'), new AssistantMessage('', [$f1]),
+                new ToolResultMessage([new ToolResult('f1', 'free', [], 'free ok', 'f1')]), new UserMessage('Now echo.')]);
+            $copied = [new ToolCall('f1', 'free', [], 'f1')];
+        }
+        approvalPairingSession()->thread()->record([new AssistantMessage('', [...$copied, ...array_map(
+            fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args'], $call['id']), $row['calls'])], [], $pending)]);
     }
     $turn = null;
     if ($window) {
@@ -212,7 +225,7 @@ function recordApprovalPairingRow(array $row): array
         })(),
         // 0.9.0 (G-493): every pending approval recorded approved with no
         // resume, echo registered, then one empty resume or a new message.
-        'unsupplied_at_park_resume', 'unsupplied_at_park_new_message' => (function () use ($row, $pending, $echo): void {
+        'unsupplied_at_park_resume', 'unsupplied_at_park_new_message', 'unsupplied_after_copy_resume' => (function () use ($row, $pending, $echo): void {
             $session = approvalPairingSession();
             (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
             app(ToolRegistry::class)->register($echo);
@@ -222,7 +235,7 @@ function recordApprovalPairingRow(array $row): array
                 approvalPairingSession()->thread()->record([new ToolResultMessage(array_map(
                     fn (array $call): ToolResult => new ToolResult($call['id'], $call['name'], $call['args'], (string) $echo->handle(...$call['args']), $call['id']), $row['calls']))]);
             }
-            approvalPairingSession()->send($row['supersede'] === 'unsupplied_at_park_resume' ? '' : 'Something else.');
+            approvalPairingSession()->send($row['supersede'] === 'unsupplied_at_park_new_message' ? 'Something else.' : '');
         })(),
         // 0.7.0: one resume acts on the decisions recorded in the window.
         'approved_in_window', 'denied_in_window' => approvalPairingSession()->send(''),
@@ -298,7 +311,8 @@ function recordApprovalPairingRow(array $row): array
         // first result IN ITS STEP'S SEGMENT (the rows after the step and
         // before the next assistant row with tool calls), or null.
         $segments = approvalPairingSegments();
-        $outcome['outcomes'] = approvalPairingSegmentOutcomes($row['calls'], $segments[0] ?? []);
+        // 0.9.0: the copy row's parked step is the second step with calls.
+        $outcome['outcomes'] = approvalPairingSegmentOutcomes($row['calls'], $segments[($row['supersede'] ?? null) === 'unsupplied_after_copy_resume' ? 1 : 0] ?? []);
         if ($later !== null) {
             $outcome['later_outcomes'] = approvalPairingSegmentOutcomes($later['calls'], $segments[1] ?? []);
         }
@@ -457,10 +471,40 @@ it('fails both unsupplied-at-park rows for a runtime that runs the approved call
 })->with(function (): array {
     $rows = [];
     foreach (approvalPairingCorpus() as $row) {
-        if (in_array($row['supersede'] ?? null, ['unsupplied_at_park_resume', 'unsupplied_at_park_new_message'], true)) {
+        if (in_array($row['supersede'] ?? null, PairingCorpusRan::UNSUPPLIED, true)) {
             $rows[$row['id']] = [$row];
         }
     }
 
     return $rows;
+});
+
+// G-493 (review round 5): the negative control for apr-0035 replaces the
+// RUNTIME's reading of the supplied-at-park record (not the runner) with one
+// that reads it by POSITION in the stored row, as the defect did. The copy
+// the readers drop moves the unsupplied call, so the call runs and the row
+// must fail.
+it('fails apr-0035 for a runtime that reads the supplied-at-park record by position (G-493, negative control)', function (): void {
+    $row = array_values(array_filter(approvalPairingCorpus(), fn (array $row): bool => $row['id'] === 'apr-0035'))[0];
+    app()->instance(UnsuppliedAtPark::class, new class extends UnsuppliedAtPark
+    {
+        public function named(array $assistant, array $calls, int $position): array
+        {
+            $stored = Thread::query()->latest('id')->first()?->storedMessages()->where('position', $position)->first();
+            $raw = array_values(array_map(fn (mixed $call): string => is_array($call) ? (string) ($call['id'] ?? '') : '', $stored?->payload['tool_calls'] ?? []));
+            $at = [];
+            foreach ($assistant[Thread::UNSUPPLIED_AT_PARK] ?? [] as $entry) {
+                $index = array_search($entry['tool_call_id'] ?? null, $raw, true);
+                if (is_int($index)) {
+                    $at[$index] = true;
+                }
+            }
+
+            return array_map(fn (int $index): bool => isset($at[$index]), array_keys($calls));
+        }
+    });
+    $shimmed = recordApprovalPairingRow($row);
+
+    expect($shimmed)->not->toBe($row['expected'])
+        ->and($shimmed['ran'])->toBe([1]);
 });
