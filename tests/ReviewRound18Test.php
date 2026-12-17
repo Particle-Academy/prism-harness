@@ -1050,3 +1050,50 @@ it('refuses a started row and a journal row whose lease lapsed as they were writ
         ->and($this->ran)->toBe([])
         ->and(r18Session()->thread()->storedMessages()->where('payload', 'like', '%"'.$mark.'"%')->count())->toBe(0);
 })->with(['started', 'journal']);
+
+it('never reverts a mode another worker set when a failed child start puts the mode slot back (G-472, W2a, review R1)', function (bool $concurrent): void {
+    $run = r18Session();
+    $run->usingMode('chat');
+    $release = $run->holdFencedLock(30, 0);
+    try {
+        $prior = $run->modeSlot();
+        $run->usingProvisionalMode('wide', 'run_1');
+        if ($concurrent) {
+            // Another worker: the host's own choice, which drops the run's mark.
+            G360::session('Ada')->usingMode('safe');
+        }
+        // The undo checks the slot is still the start's against the state as stored.
+        $run->restoreModeSlot($prior, 'wide', 'run_1');
+    } finally {
+        $release();
+    }
+
+    expect(r18Session()->modeSlot()[1])->toBe($concurrent ? 'safe' : 'chat')
+        ->and(r18Session()->modeSlot()[2])->toBeFalse();
+})->with(['another worker set a mode' => true, 'the slot is still the start\'s' => false]);
+
+it('keeps as a provisional mode\'s prior the mode another worker set before the write (G-472, W2a, review R1)', function (): void {
+    $run = r18Session();
+    $run->usingMode('chat');
+    $fired = false;
+    // Another worker writes outside the start's own write (whose lock would
+    // make it wait): at the first read of the state after the start begins.
+    DB::listen(function ($query) use (&$fired): void {
+        if ($fired || DB::transactionLevel() > 0 || ! str_contains($query->sql, 'harness_session_state')
+            || ! str_starts_with(strtolower(ltrim($query->sql)), 'select')) {
+            return;
+        }
+        $fired = true;
+        G360::session('Ada')->usingMode('safe');
+    });
+    $release = $run->holdFencedLock(30, 0);
+    try {
+        $run->usingProvisionalMode('wide', 'run_1');
+    } finally {
+        $release();
+    }
+    $slot = r18Session()->modeSlot();
+
+    expect($slot[1])->toBe('wide')
+        ->and($slot[3]['prior'] ?? null)->toBe('safe');
+});
