@@ -976,17 +976,38 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
 - **Events.** `RunCancelRequested` fires the moment the flag is written, in the process that
   wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
   Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
-  `turnId` when the run serves an ACP turn.
+  `turnId` when the run serves an ACP turn. `RunCancelled` fires once per run. A run whose
+  session another worker took (its lock lapsed) writes no end and announces none, cancelled
+  or failed; the caller gets `SessionLockLost`.
+- **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
+  end a run. A listener should treat the first one it receives for a `run_id` as final and
+  ignore any later one for the same id. During a deploy that mixes this release with an
+  earlier one, an old process does not read the cancel flag: its run continues to its own end
+  and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first. Drain every process on an earlier release before relying on
+  cancel. Until every older harness process is drained, cancel does not stop runs on those
+  processes: their tools keep running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
-  resumes: an empty-prompt turn that would continue it throws `run_cancelled`.
+  resumes: an empty-prompt turn that would continue it throws `run_cancelled` before anything
+  begins (no run, no row, no event), whether the run was parked or stopped while running. A
+  cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
+  approvals a person already decided, but that no resume has acted on yet (a decision stream
+  dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
+  the approved call never runs, and its approval reads `cancelled`, because it never ran.
+- **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
+  handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
+  `cancelled` only when its durable flag, its tree's, or its own ledger says so.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to: its
   subagents' child runs, and the workflow it is a node of (every later node and worker is refused). A
   subagent child parked on an approval, in its own session, is cancelled with the tree: its
   approvals read `cancelled` and cannot be decided, and no later turn on the child continues
   that tree. A plan whose step turn was cancelled, or whose step is held on an approval of a
   cancelled run, is blocked with `run_cancelled`, and `resume()` continues it with a new run.
+  A turn that would continue a cancelled run tree (a later turn on one of its children, say)
+  begins, makes no provider call, and ends `cancelled` with its own `RunCancelled`, so the
+  attempt is in the record and a listener waiting on that run hears its end.
 - **The outcome.** `ok`: the flag is set. `not-running`: one of this session's runs that has
   already ended; nothing changed, and cancelling twice is `ok` then `not-running`. `no-turn`:
   the session has no run. `unsupported`: the ephemeral store cannot hold a lock outside a

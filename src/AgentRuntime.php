@@ -683,7 +683,7 @@ final readonly class AgentRuntime
         } catch (Throwable) {
             // Unknown: ended here, which an ended run refuses harmlessly.
         }
-        $cancelled = $failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled';
+        $cancelled = $this->cancelledBy($session, $runId, $context, $failure);
         try {
             if ($cancelled) {
                 $session->cancelRun($runId);
@@ -691,6 +691,12 @@ final readonly class AgentRuntime
                 $session->failRun($runId, self::failureOf($failure, $context), self::deadlineFailure($failure, $context));
             }
         } catch (Throwable $unwritten) {
+            if ($unwritten instanceof SessionLockLost && $unwritten->isWriteRejected()) {
+                // The lease was lost meanwhile (G-414): the session is another
+                // worker's, so the end it refused is not announced either,
+                // cancelled or failed. The caller gets the lease loss.
+                throw $unwritten;
+            }
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
             try {
                 app(RunTrees::class)->finished($session, $runId);
@@ -698,7 +704,14 @@ final readonly class AgentRuntime
                 // Its holds are charged in full once they expire.
             }
         }
-        if (! $cancelled) {
+        if ($cancelled) {
+            // A run that began and was refused for a cancel (a turn that
+            // would continue a cancelled run tree) is announced like every
+            // other cancelled run: its RunCancelled, never nothing (G-285).
+            $turnId = $session->runStatus($runId) === 'cancelled' ? ($session->state()['run']['turn_id'] ?? null) : null;
+            event(new RunCancelled($session->key(), $runId, $context?->parentRunId, $context?->rootRunId() ?? $runId,
+                $session->agent(), is_string($turnId) ? $turnId : null));
+        } else {
             event(new RunFailed(
                 sessionKey: $session->key(),
                 runId: $runId,
@@ -1540,7 +1553,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1687,7 +1700,7 @@ final readonly class AgentRuntime
             throw RunNotPermitted::cancelled();
         }
         $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-        $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        $run = $this->planStreamRun($session, $runId, $run, $context, $prompt, $membership, $facts, $mode->name, $provider, $model, $tagger->turnId());
         $tagger->bind($session->key(), $runId, $run->parentRunId, $run->rootRunId(), $session->agent());
         $tagger->history(fn (): iterable => $session->thread()->messages());
         $resumedFrom = $this->resumedFrom($session, $prompt);
@@ -1848,7 +1861,7 @@ final readonly class AgentRuntime
             return;
         }
         $session->failRun($runId, $why);
-        if ($session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) === 'cancelled') {
             $this->announceEnd($session, $runId, $run, null);
         }
     }
@@ -1893,13 +1906,57 @@ final readonly class AgentRuntime
             // this run writes nothing more, not even its end (as closeRun).
             return;
         }
-        if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+        // Only a real cancel (G-285 R6): the code alone is not one.
+        if ($this->cancelledBy($session, $runId, $run, $failure)) {
             $session->cancelRun($runId);
         } else {
             $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
+    }
+
+    /**
+     * Plan a streamed run, which plans BEFORE it begins (G-285 R2): a turn
+     * refused for continuing a cancelled run tree still begins its run,
+     * makes no provider call, and is closed cancelled with its own
+     * RunCancelled and no RunStarted, exactly as on send().
+     *
+     * @param  array{tree: array{session: string, run: string}|'host'|'none', spends: string|null, depth: int, route: string}  $membership
+     * @param  array<string, mixed>  $facts
+     */
+    private function planStreamRun(Session $session, string $runId, RunContext $run, ?RunContext $context, string $prompt, array $membership, array $facts, string $mode, string $provider, string $model, ?string $turnId): RunContext
+    {
+        try {
+            return $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: false, facts: $facts);
+        } catch (RunNotPermitted $refused) {
+            if ($refused->code() === 'run_cancelled') {
+                $session->beginRun($runId, $mode, $provider, $model, $run->parentRunId, $run->rootRunId(), $turnId, $membership);
+                $this->endRun($session, $runId, $run, 'cancelled');
+            }
+
+            throw $refused;
+        }
+    }
+
+    /**
+     * Whether a run that threw was stopped by a cancel (G-285): the
+     * harness's own `run_cancelled` refusal AND a cancel this run really
+     * reads, its durable flag (or its tree's) or its own ledger. The code
+     * alone is no cancel: host code (a tool without error handling, a
+     * provider client) can throw the same refusal, and is never read as a
+     * person's cancel. Such a run fails, with RunFailed.
+     */
+    private function cancelledBy(Session $session, string $runId, ?RunContext $run, Throwable $failure): bool
+    {
+        if (! $failure instanceof RunNotPermitted || $failure->code() !== 'run_cancelled') {
+            return false;
+        }
+        try {
+            return $session->cancelRequestedFor($runId) || ($run !== null && $run->ledger->cancelRequested());
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     /**
@@ -1928,10 +1985,15 @@ final readonly class AgentRuntime
     /**
      * Fire the run's terminal event — or {@see RunCancelled} INSTEAD of it,
      * when the run ended cancelled (G-285). Returns whether it was cancelled.
+     *
+     * From the end this run STORED, never the cancel mask: a cancel that
+     * settled the run after its end (parked on a person) announced its own
+     * RunCancelled, so this run announces the end it wrote, and RunCancelled
+     * is announced once.
      */
     private function announceEnd(Session $session, string $runId, RunContext $run, ?HarnessEvent $event): bool
     {
-        if (! $session->runWasCancelled($runId)) {
+        if ($session->runStatus($runId) !== 'cancelled') {
             if ($event !== null) {
                 event($event);
             }
@@ -3321,6 +3383,14 @@ final readonly class AgentRuntime
             }
             $refused = $failure instanceof RunNotPermitted || $failure instanceof PlanRefused;
             $this->settleStart($runId);
+            if ($failure instanceof RunNotPermitted && $failure->code() === 'run_cancelled') {
+                // A turn that would continue a cancelled run tree (G-285):
+                // begun, so it is recorded, and closed cancelled with its
+                // RunCancelled, as every cancelled run is.
+                $this->endRun($session, $runId, $run, 'cancelled');
+
+                throw $failure;
+            }
             // Before any step of this run: a step deadline refusal here is another run's.
             $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
             if (! $refused) {
