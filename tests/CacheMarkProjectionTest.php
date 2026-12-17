@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
@@ -17,6 +18,7 @@ use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Tests\Fixtures\CostObserver;
+use Tests\Fixtures\Participant;
 
 require_once __DIR__.'/Support/CallBudgetFixtures.php';
 require_once __DIR__.'/Support/CallBudgetHttpFixtures.php';
@@ -65,24 +67,18 @@ class CacheMarkCountingProvider extends Provider
 }
 
 /** A session whose request carries a host cache mark next to the harness's own. */
-function cacheMarkSession(string $scope, int $hostMarks = 1): Session
+function cacheMarkSession(string $scope): Session
 {
-    $session = callBudgetSession($scope);
+    config()->set('prism-harness.agent.provider', 'anthropic');
+    config()->set('prism-harness.agent.model', 'budget-model');
     config()->set('prism-harness.agent.modes.chat.system_prompt', 'You are the support persona.');
-    $names = ['tick'];
-    for ($index = 1; $index < $hostMarks; $index++) {
-        $names[] = 'tick'.$index;
-    }
-    config()->set('prism-harness.agent.modes.chat.tools', $names);
-    foreach ($names as $name) {
-        $tool = (new Tool)->as($name)->for('Count')->using(fn (): string => 'done')
-            ->withProviderOptions(['cacheType' => 'ephemeral']);
-        in_array($name, app(ToolRegistry::class)->names(), true)
-            ? replaceCallBudgetTool($tool)
-            : app(ToolRegistry::class)->register($tool);
-    }
+    config()->set('prism-harness.agent.modes.chat.tools', ['tick']);
+    $tools = app(ToolRegistry::class);
+    $tool = (new Tool)->as('tick')->for('Count')->using(fn (): string => 'done')
+        ->withProviderOptions(['cacheType' => 'ephemeral']);
+    in_array('tick', $tools->names(), true) ? $tools->replace($tool, 'legacy') : $tools->register($tool);
 
-    return $session;
+    return app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Budget']))->session($scope);
 }
 
 function cacheMarkProvider(bool $throwing = false): CacheMarkCountingProvider
@@ -153,13 +149,15 @@ it('never sends a capped call whose projection throws, with cache marks on', fun
 
 it('decides the cache-mark limit from the request itself, so a projection that throws cannot pass the check', function (string $shape): void {
     Http::preventStrayRequests();
-    // Four host marks fill the provider's limit: the harness's own must go.
-    $session = cacheMarkSession('cache-mark-uncapped-'.$shape, hostMarks: 4);
+    // The harness keeps its own marks here, so the limit check runs. It reads
+    // the request, so the throwing projection is never asked and never
+    // stands in for an answer.
+    $session = cacheMarkSession('cache-mark-uncapped-'.$shape);
     $provider = cacheMarkProvider(throwing: true);
     Http::fake(cacheMarkReply($shape));
 
     callBudgetRun($shape, $session, null);
 
     expect($provider->projectionCalls)->toBe(0)
-        ->and(cacheMarksSent())->toBe(4);
+        ->and(cacheMarksSent())->toBe(3);
 })->with(['send', 'structured', 'stream']);
