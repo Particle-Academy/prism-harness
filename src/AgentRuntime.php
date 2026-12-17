@@ -1891,8 +1891,10 @@ final readonly class AgentRuntime
      *
      * DEGRADES TO NO HINT. Marks are written only where this core can carry
      * them (Anthropic); OpenAI and Mistral get no key until core sends one.
-     * A request is never sent with more marks than the provider takes: the
-     * built request's marks are counted, and the harness's own marks go first.
+     * The harness adds no mark that would take the built request past the
+     * provider's limit: the marks are counted from the request objects, the
+     * way core's Anthropic map reads them, and the harness's own go first. A
+     * mark a custom provider adds only in its own mapping is not seen here.
      *
      * @param  list<Tool>  $tools
      * @param  list<Message>  $messages  the request's messages, as set
