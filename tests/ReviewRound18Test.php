@@ -1776,3 +1776,58 @@ it('fails closed on a supplied-at-park record it cannot resolve to a call of the
     'an approval that is not the call\'s' => [[['tool_call_id' => 'call_w', 'approval_id' => 'apr_other']]],
     'not a list' => [['tool_call_id' => 'call_w']],
 ]);
+
+// G-503: for a MALFORMED call, identity beats the type label. Any provider
+// item whose id or call_id names a call core refuses is sealed, whatever its
+// type says (case-varied, unknown, a custom tool's, not a string, absent),
+// in every field that can carry arguments. A call item carries its call's
+// stored form in EVERY such field, not only the one its type implies. An item
+// that names no call is the provider's own record and is kept as written.
+// Red first.
+
+/** @param array<string, mixed> $content */
+function r18HostStep(ToolCall $call, array $content): array
+{
+    r18Session()->thread()->record([new UserMessage('Go.'), new AssistantMessage('', [$call], $content)]);
+    [$raw, $calls] = r18StoredCalls();
+
+    return [$raw, $calls, r18StoredContent()];
+}
+
+it('seals every argument field of an item that names a malformed call, whatever its type label (G-503, 1 and 3)', function (string $list, array $item): void {
+    $call = $list === 'output_items' ? new ToolCall('fc_m', 'echo', 'SECRETRAW not json {', 'call_m') : new ToolCall('toolu_m', 'echo', 'SECRETRAW not json {');
+    $control = ['id' => 'other_1', 'type' => 'custom_tool_call', 'call_id' => 'call_other', 'input' => 'free text kept {'];
+    [$raw, $calls, $content] = r18HostStep($call, [$list => [$item, $control]]);
+    $stored = $content[$list][0];
+
+    expect($raw)->not->toContain('SECRETRAW')
+        ->and($calls[0]['arguments'])->toBe(']')
+        ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue()
+        ->and(array_intersect_key($stored, array_flip(['arguments', 'input', 'partial_json'])))->each->toBe(']')
+        ->and($content[$list][1])->toBe($control);
+    if (isset($item['function'])) {
+        expect($stored['function']['arguments'])->toBe(']');
+    }
+})->with([
+    'OpenAI Function_Call' => ['output_items', ['id' => 'fc_m', 'type' => 'Function_Call', 'call_id' => 'call_m', 'name' => 'echo', 'arguments' => 'SECRETRAW not json {']],
+    'OpenAI unknown type' => ['output_items', ['id' => 'fc_m', 'type' => 'tool_invocation', 'call_id' => 'call_m', 'arguments' => 'SECRETRAW not json {', 'input' => 'SECRETRAW x']],
+    'OpenAI non-string type' => ['output_items', ['id' => 'fc_m', 'type' => 7, 'call_id' => 'call_m', 'arguments' => 'SECRETRAW not json {']],
+    'OpenAI no type' => ['output_items', ['id' => 'fc_m', 'call_id' => 'call_m', 'function' => ['name' => 'echo', 'arguments' => 'SECRETRAW nested {']]],
+    'OpenAI custom_tool_call reusing the call id' => ['output_items', ['id' => 'ctc_1', 'type' => 'custom_tool_call', 'call_id' => 'call_m', 'name' => 'echo', 'input' => 'SECRETRAW free text']],
+    'Anthropic TOOL_USE' => ['content_blocks', ['type' => 'TOOL_USE', 'id' => 'toolu_m', 'name' => 'echo', 'input' => 'SECRETRAW not json']],
+    'Anthropic custom_tool_use' => ['content_blocks', ['type' => 'custom_tool_use', 'id' => 'toolu_m', 'name' => 'echo', 'input' => ['SECRETRAW']]],
+    'Chat entry, unknown type' => ['tool_calls', ['id' => 'toolu_m', 'type' => 'FUNCTION', 'function' => ['name' => 'echo', 'arguments' => 'SECRETRAW chat {']]],
+]);
+
+it('carries its call\'s stored form in every argument field of a call item, not only the one its type implies (G-503, 2)', function (mixed $arguments, string $form): void {
+    [$raw, $calls, $content] = r18HostStep(new ToolCall('toolu_c', 'echo', $arguments),
+        ['content_blocks' => [['type' => 'tool_use', 'id' => 'toolu_c', 'name' => 'echo', 'input' => $arguments, 'arguments' => 'SECRETRAW stray {', 'partial_json' => 'SECRETRAW partial']]]);
+    $block = $content['content_blocks'][0];
+
+    expect($raw)->not->toContain('SECRETRAW')
+        ->and($block['arguments'])->toBe($form === ']' ? ']' : $form)
+        ->and($block['partial_json'])->toBe($form === ']' ? ']' : $form);
+})->with([
+    'a usable call' => [['text' => 'x'], '{"text":"x"}'],
+    'a malformed call' => ['SECRETRAW not json {', ']'],
+]);
