@@ -7,9 +7,16 @@ namespace Prism\Harness\Context;
 use BackedEnum;
 use Prism\Harness\Exceptions\CachePolicyWidened;
 use Prism\Prism\Contracts\DeclaresCacheStability;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\CacheStability;
+use Prism\Prism\Providers\Anthropic\Support\ContentBlocks;
 use Prism\Prism\Structured\Request as StructuredRequest;
+use Prism\Prism\Support\CacheHints;
 use Prism\Prism\Text\Request as TextRequest;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\SystemMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 
 /**
  * Where the harness may put its own cache breakpoints, given the host's
@@ -107,12 +114,14 @@ final class CacheBreakpoints
      */
     public static function optionMarks(array $options): array
     {
+        // As core reads them: any value of the tool-result option, and any
+        // array as the automatic mark.
         $marks = [];
-        if (self::filled($options['tool_result_cache_type'] ?? null)) {
+        if (($options['tool_result_cache_type'] ?? null) !== null) {
             $marks[] = ['at' => 'messages', 'ttl' => '5m'];
         }
         $automatic = $options['cache_control'] ?? null;
-        if (is_array($automatic) && $automatic !== []) {
+        if (is_array($automatic)) {
             $marks[] = ['at' => 'auto', 'ttl' => self::ttl($automatic['ttl'] ?? null)];
         }
 
@@ -142,68 +151,421 @@ final class CacheBreakpoints
     }
 
     /**
-     * The marks a request already carries before the harness adds its own,
-     * read from the request objects the way core's Anthropic map reads them:
-     * a tool's or message's `cacheType`, the `tool_result_cache_type` and
-     * top-level `cache_control` request options, and the one breakpoint core
-     * derives from `withCacheHint` when no message carries an explicit mark.
+     * The cache marks core's Anthropic map (Prism core 0.157) puts in the body
+     * it sends for this request, read from the request objects without
+     * projecting it. Every source core maps, in render order:
+     *
+     *  - provider tools, whose options are spread onto `tools[i]`, then tools,
+     *    by `cacheType`;
+     *  - system prompts, by `cacheType`, and the breakpoint core derives from a
+     *    system prompt's stability hint;
+     *  - each message's own `cacheType`, on its final block that can carry one;
+     *    marks already on the blocks of a replayed assistant turn
+     *    (`content_blocks`, `thinking_blocks`); never a mark in tool output,
+     *    which core removes from every `*_tool_result` block and tool result;
+     *  - the breakpoint derived from the messages' stability hints, beside the
+     *    caller's marks unless its own block is already marked;
+     *  - `tool_result_cache_type` on the last tool result, replacing a derived
+     *    mark on the same block;
+     *  - the top-level automatic `cache_control`.
+     *
+     * Then core's breakpoint budget, applied the way core applies it: the
+     * automatic mark gives way first, then derived marks, latest first. Marks
+     * the caller set explicitly are never dropped, so a list longer than
+     * {@see self::LIMIT} here is a request core would refuse.
+     *
+     * Only structural positions count, as in core: `tools[i]`, `system[i]`,
+     * `messages[i].content[j]` and the top level. A `cache_control` inside
+     * data (tool input, tool output) is not a mark.
      *
      * @return list<array{at: 'tools'|'messages'|'last'|'auto', ttl: '5m'|'1h'}>
      */
     public static function hostMarks(TextRequest|StructuredRequest $request): array
     {
         $marks = [];
-        foreach ($request->tools() as $tool) {
-            if (self::filled($tool->providerOptions('cacheType'))) {
-                $marks[] = ['at' => 'tools', 'ttl' => self::ttl($tool->providerOptions('cacheTtl'))];
+        $tool = 0;
+        foreach ($request->providerTools() as $providerTool) {
+            if (is_array($providerTool->options['cache_control'] ?? null)) {
+                $marks[] = ['at' => 'tools', 'path' => 'tools.'.$tool, 'kind' => 'explicit', 'control' => $providerTool->options['cache_control']];
+            }
+            $tool++;
+        }
+        foreach ($request->tools() as $each) {
+            $control = self::ownControl($each->providerOptions('cacheType'), $each->providerOptions('cacheTtl'));
+            if ($control !== null) {
+                $marks[] = ['at' => 'tools', 'path' => 'tools.'.$tool, 'kind' => 'explicit', 'control' => $control];
+            }
+            $tool++;
+        }
+        array_push($marks, ...self::systemMarks($request->systemPrompts()));
+        array_push($marks, ...self::messageMarks($request));
+        $automatic = $request->providerOptions('cache_control');
+        if (is_array($automatic)) {
+            $marks[] = ['at' => 'auto', 'path' => 'cache_control', 'kind' => 'automatic', 'control' => $automatic];
+        }
+
+        return array_map(static fn (array $mark): array => [
+            'at' => $mark['at'],
+            'ttl' => self::ttl($mark['control']['ttl'] ?? null),
+        ], self::budgeted($marks, self::lastBlockPath($request)));
+    }
+
+    /**
+     * @param  array<int, SystemMessage>  $prompts
+     * @return list<array{at: 'messages', path: string, kind: string, control: array<mixed>}>
+     */
+    private static function systemMarks(array $prompts): array
+    {
+        $prompts = array_values($prompts);
+        $marks = [];
+        $breakpoint = null;
+        foreach ($prompts as $index => $prompt) {
+            $control = self::ownControl($prompt->providerOptions('cacheType'), $prompt->providerOptions('cacheTtl'));
+            if ($control !== null) {
+                $marks[$index] = ['at' => 'messages', 'path' => 'system.'.$index, 'kind' => 'explicit', 'control' => $control];
             }
         }
-        foreach ($request->systemPrompts() as $system) {
-            if (self::filled($system->providerOptions('cacheType'))) {
-                $marks[] = ['at' => 'messages', 'ttl' => self::ttl($system->providerOptions('cacheTtl'))];
+        foreach ($prompts as $index => $prompt) {
+            if ($prompt->cacheStability() === CacheStability::Volatile) {
+                break;
+            }
+            if ($prompt->cacheStability() === CacheStability::Stable) {
+                $breakpoint = $index;
             }
         }
+        if ($breakpoint !== null && ! isset($marks[$breakpoint])) {
+            $marks[$breakpoint] = ['at' => 'messages', 'path' => 'system.'.$breakpoint, 'kind' => 'derived', 'control' => self::hintControl($prompts[$breakpoint]->cacheTtl())];
+        }
+        ksort($marks);
+
+        return array_values($marks);
+    }
+
+    /**
+     * Each message's blocks as core maps them, with the marks they carry.
+     *
+     * @return list<array{at: 'messages'|'last', path: string, kind: string, control: array<mixed>}>
+     */
+    private static function messageMarks(TextRequest|StructuredRequest $request): array
+    {
         $messages = array_values($request->messages());
-        $explicit = false;
-        $last = count($messages) - 1;
+        // Per message: the block types core maps, and the mark on each block.
+        $blocks = [];
+        $controls = [];
         foreach ($messages as $index => $message) {
-            if (method_exists($message, 'providerOptions') && self::filled($message->providerOptions('cacheType'))) {
-                $explicit = true;
-                $marks[] = ['at' => $index === $last ? 'last' : 'messages', 'ttl' => self::ttl($message->providerOptions('cacheTtl'))];
+            [$blocks[$index], $controls[$index]] = self::mapped($message);
+        }
+
+        // The stability hint: the last Stable message before the first
+        // Volatile one, never a conversation system message, never an empty
+        // turn, and not when its own block already carries a mark.
+        $breakpoint = null;
+        foreach ($messages as $index => $message) {
+            if (! $message instanceof DeclaresCacheStability) {
+                continue;
+            }
+            if ($message->cacheStability() === CacheStability::Volatile) {
+                break;
+            }
+            if ($message->cacheStability() === CacheStability::Stable && ! $message instanceof SystemMessage && $blocks[$index] !== []) {
+                $breakpoint = $index;
             }
         }
-        if (self::filled($request->providerOptions('tool_result_cache_type'))) {
-            $explicit = true;
-            $marks[] = ['at' => 'messages', 'ttl' => '5m'];
+        $derived = null;
+        if ($breakpoint !== null && $controls[$breakpoint] === []) {
+            $block = self::lastCacheable($blocks[$breakpoint]);
+            if ($block !== null) {
+                $hinted = $messages[$breakpoint];
+                $controls[$breakpoint][$block] = $hinted instanceof DeclaresCacheStability ? self::hintControl($hinted->cacheTtl()) : ['type' => 'ephemeral'];
+                $derived = [$breakpoint, $block];
+            }
         }
-        if (! $explicit) {
-            $ttl = null;
-            foreach ($messages as $message) {
-                if (! $message instanceof DeclaresCacheStability) {
-                    continue;
-                }
-                if ($message->cacheStability() === CacheStability::Volatile) {
+
+        // An assistant turn with nothing to replay is left out.
+        $kept = [];
+        foreach ($messages as $index => $message) {
+            if (! ($message instanceof AssistantMessage && $blocks[$index] === [])) {
+                $kept[] = $index;
+            }
+        }
+
+        $option = $request->providerOptions('tool_result_cache_type');
+        if ($option !== null) {
+            foreach (array_reverse($kept) as $index) {
+                if ($messages[$index] instanceof ToolResultMessage && $blocks[$index] !== []) {
+                    $block = count($blocks[$index]) - 1;
+                    $controls[$index][$block] = ['type' => $option];
+                    if ($derived === [$index, $block]) {
+                        $derived = null;
+                    }
                     break;
                 }
-                if ($message->cacheStability() === CacheStability::Stable) {
-                    $ttl = self::ttl($message->cacheTtl());
-                }
-            }
-            if ($ttl !== null) {
-                $marks[] = ['at' => 'messages', 'ttl' => $ttl];
             }
         }
-        $automatic = $request->providerOptions('cache_control');
-        if (is_array($automatic) && $automatic !== []) {
-            $marks[] = ['at' => 'auto', 'ttl' => self::ttl($automatic['ttl'] ?? null)];
+
+        $marks = [];
+        $lastKept = count($kept) - 1;
+        foreach ($kept as $position => $index) {
+            ksort($controls[$index]);
+            foreach ($controls[$index] as $block => $control) {
+                if (! is_array($control)) {
+                    continue;
+                }
+                $marks[] = [
+                    'at' => $position === $lastKept ? 'last' : 'messages',
+                    'path' => 'messages.'.$position.'.content.'.$block,
+                    'kind' => $derived === [$index, $block] ? 'derived' : 'explicit',
+                    'control' => $control,
+                ];
+            }
         }
 
         return $marks;
     }
 
-    private static function filled(mixed $value): bool
+    /**
+     * One message as core maps it: its block types, and the `cache_control`
+     * (any non-null value) on each block that has one.
+     *
+     * @return array{0: list<mixed>, 1: array<int, mixed>}
+     */
+    private static function mapped(Message $message): array
     {
-        return $value instanceof BackedEnum || (is_string($value) && $value !== '');
+        if ($message instanceof UserMessage) {
+            $types = ['text', ...array_fill(0, count($message->images()) + count($message->documents()), 'media')];
+
+            return [$types, self::withOwn($types, [], $message)];
+        }
+        if ($message instanceof ToolResultMessage) {
+            $types = array_fill(0, count($message->toolResults), 'tool_result');
+            $controls = [];
+            $own = self::ownControl($message->providerOptions('cacheType'), $message->providerOptions('cacheTtl'));
+            if ($own !== null && $types !== []) {
+                $controls[count($types) - 1] = $own;
+            }
+
+            return [$types, $controls];
+        }
+        if (! $message instanceof AssistantMessage) {
+            // A conversation system message never carries a mark.
+            return [['text'], []];
+        }
+
+        $extra = $message->additionalContent;
+        if (is_array($extra['content_blocks'] ?? null)) {
+            $replayed = ContentBlocks::forReplay($extra['content_blocks']);
+        } else {
+            $replayed = [];
+            if (is_array($extra['thinking_blocks'] ?? null)) {
+                $replayed = array_values($extra['thinking_blocks']);
+            } elseif (isset($extra['thinking'], $extra['thinking_signature'])) {
+                $replayed[] = ['type' => 'thinking'];
+            }
+            if (isset($extra['citations'])) {
+                foreach ((array) $extra['citations'] as $_) {
+                    $replayed[] = ['type' => 'text'];
+                }
+            } elseif ($message->content !== '') {
+                $replayed[] = ['type' => 'text'];
+            }
+            foreach (is_array($extra['provider_tool_calls'] ?? null) ? $extra['provider_tool_calls'] : [] as $call) {
+                $replayed[] = ['type' => is_array($call) ? ($call['type'] ?? 'server_tool_use') : 'server_tool_use'];
+            }
+            foreach (is_array($extra['provider_tool_results'] ?? null) ? $extra['provider_tool_results'] : [] as $result) {
+                $replayed[] = ['type' => is_array($result) ? ($result['type'] ?? null) : null];
+            }
+            foreach ($message->toolCalls as $_) {
+                $replayed[] = ['type' => 'tool_use'];
+            }
+        }
+
+        $types = [];
+        $controls = [];
+        foreach (array_values($replayed) as $index => $block) {
+            $type = is_array($block) ? ($block['type'] ?? null) : null;
+            $types[] = $type;
+            // Tool output is data: core removes every mark from a replayed
+            // `*_tool_result` block before it maps the turn.
+            if (is_array($block) && isset($block['cache_control']) && ! (is_string($type) && str_ends_with($type, '_tool_result'))) {
+                $controls[$index] = $block['cache_control'];
+            }
+        }
+
+        return [$types, self::withOwn($types, $controls, $message)];
+    }
+
+    /**
+     * A message's own `cacheType`, on its final block that can carry one.
+     *
+     * @param  list<mixed>  $types
+     * @param  array<int, mixed>  $controls
+     * @return array<int, mixed>
+     */
+    private static function withOwn(array $types, array $controls, UserMessage|AssistantMessage $message): array
+    {
+        $own = self::ownControl($message->providerOptions('cacheType'), $message->providerOptions('cacheTtl'));
+        $block = $own === null ? null : self::lastCacheable($types);
+        if ($block !== null) {
+            $controls[$block] = $own;
+        }
+
+        return $controls;
+    }
+
+    /** @param  list<mixed>  $types */
+    private static function lastCacheable(array $types): ?int
+    {
+        for ($index = count($types) - 1; $index >= 0; $index--) {
+            if (! in_array($types[$index], ContentBlocks::UNCACHEABLE_TYPES, true)) {
+                return $index;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The block core's automatic mark would land on: the final message's last
+     * block that can carry one. A structured request that core asks to answer
+     * through a tool ends in a message core appends, which carries none.
+     */
+    private static function lastBlockPath(TextRequest|StructuredRequest $request): ?string
+    {
+        if ($request instanceof StructuredRequest && $request->providerOptions('use_tool_calling') && $request->providerOptions('thinking.enabled') !== false) {
+            return 'appended';
+        }
+        $kept = [];
+        foreach (array_values($request->messages()) as $message) {
+            $types = self::mapped($message)[0];
+            if (! ($message instanceof AssistantMessage && $types === [])) {
+                $kept[] = $types;
+            }
+        }
+        if ($kept === []) {
+            return null;
+        }
+        $last = count($kept) - 1;
+        $block = self::lastCacheable($kept[$last]);
+
+        return $block === null ? null : 'messages.'.$last.'.content.'.$block;
+    }
+
+    /**
+     * Core's breakpoint budget over the marks, in render order with the
+     * automatic one last: what it would leave in the body.
+     *
+     * @template T of array{at: 'tools'|'messages'|'last'|'auto', path: string, kind: string, control: array<mixed>}
+     *
+     * @param  list<T>  $marks
+     * @return list<T>
+     */
+    private static function budgeted(array $marks, ?string $lastBlock): array
+    {
+        while (true) {
+            $victim = self::victim($marks, $lastBlock);
+            if ($victim === null) {
+                return $marks;
+            }
+            array_splice($marks, $victim, 1);
+        }
+    }
+
+    /**
+     * @param  list<array{at: 'tools'|'messages'|'last'|'auto', path: string, kind: string, control: array<mixed>}>  $marks
+     */
+    private static function victim(array $marks, ?string $lastBlock): ?int
+    {
+        $automatic = null;
+        foreach ($marks as $index => $mark) {
+            if ($mark['kind'] === 'automatic') {
+                $automatic = $index;
+            }
+        }
+        // 1. A mark on the last block whose TTL differs from the automatic one.
+        if ($automatic !== null) {
+            foreach ($marks as $mark) {
+                if ($mark['path'] === $lastBlock && self::rawTtl($mark['control']) !== self::rawTtl($marks[$automatic]['control'])) {
+                    return $automatic;
+                }
+            }
+        }
+        // 2. A longer TTL may not follow a shorter one.
+        $count = count($marks);
+        for ($i = 0; $i < $count; $i++) {
+            for ($j = $i + 1; $j < $count; $j++) {
+                if (self::rankOf($marks[$i]['control']) !== 1 || self::rankOf($marks[$j]['control']) !== 2) {
+                    continue;
+                }
+                if ($marks[$j]['kind'] !== 'explicit') {
+                    return $j;
+                }
+                if ($marks[$i]['kind'] !== 'explicit') {
+                    return $i;
+                }
+
+                // Both explicit: core refuses the request.
+                return null;
+            }
+        }
+        // 3. At most four.
+        if ($count > self::LIMIT) {
+            if ($automatic !== null) {
+                return $automatic;
+            }
+            for ($index = $count - 1; $index >= 0; $index--) {
+                if ($marks[$index]['kind'] === 'derived') {
+                    return $index;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A `cacheType` as core normalises it: any truthy value, with its TTL
+     * when one is given.
+     *
+     * @return array<string, mixed>|null
+     */
+    private static function ownControl(mixed $type, mixed $ttl): ?array
+    {
+        if (! $type) {
+            return null;
+        }
+        $value = $type instanceof BackedEnum ? $type->value : $type;
+
+        return $ttl ? ['type' => $value, 'ttl' => $ttl] : ['type' => $value];
+    }
+
+    /**
+     * The mark core derives from a stability hint: the one-hour entry for a
+     * TTL longer than five minutes, the default otherwise.
+     *
+     * @return array<string, mixed>
+     */
+    private static function hintControl(?string $ttl): array
+    {
+        return $ttl !== null && $ttl !== '' && CacheHints::ttlToSeconds($ttl, default: 0) > 300
+            ? ['type' => 'ephemeral', 'ttl' => '1h'] : ['type' => 'ephemeral'];
+    }
+
+    /** @param  array<mixed>  $control */
+    private static function rawTtl(array $control): ?string
+    {
+        $ttl = $control['ttl'] ?? '5m';
+
+        return is_string($ttl) ? $ttl : null;
+    }
+
+    /** @param  array<mixed>  $control */
+    private static function rankOf(array $control): ?int
+    {
+        return match (self::rawTtl($control)) {
+            '5m' => 1,
+            '1h' => 2,
+            default => null,
+        };
     }
 
     /** @return '5m'|'1h' */
