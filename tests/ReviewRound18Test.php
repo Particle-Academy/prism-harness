@@ -25,6 +25,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
@@ -1536,3 +1537,21 @@ it('carries no unusable argument text in any event or stream step (G-472, review
         ->and(array_values(array_filter($events, fn (string $e): bool => str_contains($e, 'SECRETRAW'))))->toBe([])
         ->and(array_values(array_filter($steps, fn (string $s): bool => str_contains($s, 'SECRETRAW'))))->toBe([]);
 })->with(['SECRETRAW not json {', '"SECRETRAW"', '["SECRETRAW"]', '{"text":"SECRETRAW']);
+
+it('reads a host {} copy of a call an earlier build stored with its raw "0" or "null" text as a copy (G-472, keying of stored rows)', function (string $raw): void {
+    $rows = [
+        ['position' => 1, 'type' => 'user', 'run_id' => null, 'harness' => true, 'payload' => ['content' => 'Time?', 'additional_content' => [], 'additional_attributes' => []]],
+        ['position' => 2, 'type' => 'assistant', 'run_id' => null, 'harness' => true, 'payload' => ['content' => '',
+            'tool_calls' => [['id' => 'fc_c', 'name' => 'clock', 'arguments' => $raw, 'result_id' => 'call_c', 'reasoning_id' => null, 'reasoning_summary' => null]],
+            'additional_content' => [], 'tool_approval_requests' => []]],
+        ['position' => 3, 'type' => 'tool_result', 'run_id' => null, 'harness' => true, 'payload' => ['tool_results' => [
+            ['tool_call_id' => 'fc_c', 'tool_name' => 'clock', 'args' => [], 'result' => 'noon', 'tool_call_result_id' => 'call_c', 'artifacts' => []]],
+            'tool_approval_responses' => []]],
+        ['position' => 4, 'type' => 'assistant', 'run_id' => null, 'harness' => false, 'payload' => ['content' => '',
+            'tool_calls' => [['id' => 'fc_c', 'name' => 'clock', 'arguments' => new stdClass, 'result_id' => 'call_c', 'reasoning_id' => null, 'reasoning_summary' => null]],
+            'additional_content' => [], 'tool_approval_requests' => []]],
+    ];
+
+    // Core runs "0" and "null" with no arguments: the host's {} is the same call.
+    expect(array_column(ProviderItems::withoutCopiedCalls($rows), 'position'))->toBe([1, 2, 3]);
+})->with(['zero' => ['0'], 'null' => ['null'], 'empty list' => ['[]']]);
