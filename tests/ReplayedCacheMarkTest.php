@@ -417,3 +417,27 @@ it('drops a mark held in a stored provider tool call when the row is read back, 
         ->and(json_encode($read->additionalContent))->toContain('"cache_control":"kept"')
         ->and($written)->not->toContain('ephemeral');
 });
+
+it('drops a mark at any depth in a stored provider tool call, outside its data too, and keeps only a use\'s input', function (): void {
+    $marked = ['type' => 'ephemeral'];
+    $row = ['content' => 'x', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['provider_tool_calls' => [
+        ['__prism_class' => ProviderToolCall::class, '__prism_props' => ['id' => 'srvtoolu_1', 'type' => 'server_tool_use', 'status' => 'in_progress',
+            'data' => ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_fetch', 'input' => ['cache_control' => 'kept'], 'meta' => ['x' => ['cache_control' => $marked]]]]],
+        ['__prism_class' => ProviderToolCall::class, '__prism_props' => ['id' => 'srvtoolu_1', 'type' => 'web_fetch_tool_result', 'status' => 'result_received',
+            'data' => ['Cache_Control' => $marked]]],
+        ['id' => 'srvtoolu_2', 'type' => 'web_fetch_tool_result', 'status' => 'result_received', 'meta' => ['x' => ['cache_control' => $marked]],
+            'data' => ['type' => 'server_tool_use', 'id' => 'srvtoolu_2', 'name' => 'web_fetch', 'input' => ['cache_control' => 'kept'], 'meta' => ['x' => ['CACHE_CONTROL' => $marked]]]],
+    ]]];
+
+    $read = MessageMapper::fromArray('assistant', $row);
+    $content = json_encode($read->additionalContent);
+    $written = json_encode(MessageMapper::toArray($read));
+
+    expect($read->additionalContent['provider_tool_calls'][0])->toBeInstanceOf(ProviderToolCall::class)
+        ->and($read->additionalContent['provider_tool_calls'][1])->toBeInstanceOf(ProviderToolCall::class)
+        ->and(substr_count((string) $content, 'ephemeral'))->toBe(0)
+        ->and(substr_count((string) $content, '"cache_control":"kept"'))->toBe(2)
+        ->and(substr_count(strtolower((string) $content), 'cache_control'))->toBe(2)
+        ->and($content)->toContain('"meta":{"x":{}}')
+        ->and(substr_count((string) $written, 'ephemeral'))->toBe(0);
+});
