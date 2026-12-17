@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Exceptions;
 
+use Prism\Harness\Contracts\HasErrorCode;
 use RuntimeException;
 
 /**
@@ -15,7 +16,7 @@ use RuntimeException;
  * invisible at the point it happens and surfaces much later as a model that
  * has inexplicably forgotten something.
  */
-final class UnmappableContent extends RuntimeException
+final class UnmappableContent extends RuntimeException implements HasErrorCode
 {
     private string $errorCode = 'unmappable_content';
 

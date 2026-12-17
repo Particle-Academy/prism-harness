@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
@@ -256,6 +257,8 @@ it('refuses any host turn holding a value JSON cannot carry, with one code and o
     }
 
     expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        // A consumer branching on the coded-failure contract catches it.
+        ->and($refusal)->toBeInstanceOf(HasErrorCode::class)
         ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unserialisable_value')
         ->and($refusal?->getMessage())->toBe('A value in this message cannot be stored as JSON, so the message was not recorded.')
         ->and($session->thread()->storedMessages()->orderBy('position')->get()->map(fn ($row): array => [$row->type, $row->payload])->all())->toBe($before);
