@@ -895,7 +895,9 @@ class Session
      */
     private static function completingActor(?RunContext $context): ?string
     {
-        $actor = $context?->actor;
+        // Only a metadata context names one, as for send(): a run context
+        // handed back carries the actor of the turn that went pending.
+        $actor = $context?->metadataOnly === true ? $context->actor : null;
 
         return is_string($actor) && $actor !== '' ? $actor : null;
     }
@@ -1954,6 +1956,23 @@ class Session
     private function heldCancelKey(): string
     {
         return $this->key().':held-cancel';
+    }
+
+    /**
+     * Mark the run as one that may resume on its own once its pending tools
+     * settle (G-391.6 review round 3, kept by G-489 without an actor): a
+     * resume runs only when its record and its run row both say so.
+     *
+     * @internal
+     */
+    public function markResumable(string $id): self
+    {
+        $run = $this->storedRun();
+        if (! is_array($run) || ($run['id'] ?? null) !== $id) {
+            return $this;
+        }
+
+        return $this->write('run', [...$run, 'resumable' => true]);
     }
 
     /**

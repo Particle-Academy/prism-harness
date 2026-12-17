@@ -866,9 +866,11 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
 - **Who completed it is yours to say.** `completeTool($capability, $output, $context)` and
   `expirePendingTools($context)` take an optional `RunContext`, and the call is attributed to its
   `actor`: authenticate the caller and pass `RunContext::metadata(null, $worker)`. With no actor
-  the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). It is never the
-  actor of the turn that went pending, and never anything the output, the job or the stored
-  record says. Calls settled by a cancel, or by a request that found them past their deadline,
+  the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). Only a metadata
+  context names one: handing back the run's own context names nobody. It is never the actor of
+  the turn that went pending, and never anything the output or the job says. The harness stamps
+  it on the call in the session store when the call settles, beside the call's result, so the
+  store is trusted for it as for the result. Calls settled by a cancel, or by a request that found them past their deadline,
   are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
   status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
   `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call,

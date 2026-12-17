@@ -2817,6 +2817,11 @@ final readonly class AgentRuntime
         $tree = $stored['tree'] ?? 'none';
         $own = $run->rootRunId() === $runId && $run->parentRunId === null && $run->depth === 0 && $run->fallback === null
             && ($tree === 'none' || (is_array($tree) && ($tree['run'] ?? null) === $runId)) && ($stored['provisional'] ?? null) !== true;
+        if ($own) {
+            // The run row says so too (review round 3): a resume forged into
+            // the record alone resumes nothing.
+            $session->markResumable($runId);
+        }
         // No actor is kept for the resume (G-489): the resumed turn runs as
         // whoever completed the call, never as the turn that went pending.
         $record['resume'] = $own ? [
@@ -3164,7 +3169,7 @@ final readonly class AgentRuntime
             return null;
         }
         if ($approvals || $resume === null || ($run['id'] ?? null) !== $runId || ($run['status'] ?? null) !== 'awaiting_tool'
-            || ($run['parent_run_id'] ?? null) !== null) {
+            || ($run['parent_run_id'] ?? null) !== null || ($run['resumable'] ?? null) !== true) {
             return null;
         }
         $steps = is_int($resume['steps_left'] ?? null) ? $resume['steps_left'] : 0;

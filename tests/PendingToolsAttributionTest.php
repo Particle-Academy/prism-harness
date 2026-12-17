@@ -15,7 +15,8 @@ require_once __DIR__.'/Support/PendingFixtures.php';
 
 // G-489: who completed a held call is a trust property. It is the actor the
 // HOST supplies on the completing call, and nothing else: never the model,
-// the tool output, the stored record, the job, or the turn that went pending.
+// the tool output, the job, the turn that went pending, or anything in the
+// stored record but the stamp the harness wrote when the call settled.
 
 beforeEach(function (): void {
     app()->instance(FallbackWire::class, new FallbackWire);

@@ -13,7 +13,10 @@ namespace Prism\Harness\Events;
  * `expirePendingTools()` with a `RunContext` naming one), or `host` when the
  * call named none, and for calls settled by a cancel or by expiry on a
  * request. Never a value the model, the tool's output, the job or the turn
- * that went pending asserted.
+ * that went pending asserted. It is the stamp the harness wrote on the call
+ * when it settled, kept in the session store beside the call's result: the
+ * store is trusted for one as for the other, and nothing else in it (a value
+ * on a call still pending, the resume, the record) is read as an actor.
  */
 final readonly class PendingToolSettled extends HarnessEvent
 {
