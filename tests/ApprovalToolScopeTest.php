@@ -432,7 +432,7 @@ final class ApprovalToolScopeTest extends TestCase
         self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
         $reloaded = app(PrismHarness::class)->for($participant)->session('chat');
         self::assertNotSame($session, $reloaded);
-        $reloaded->thread()->record([new ToolResultMessage(toolApprovalResponses: [
+        recordAsDecided($reloaded->thread(), [new ToolResultMessage(toolApprovalResponses: [
             new ToolApprovalResponse($pending->payload['tool_approval_requests'][0]['approval_id'], true),
         ])]);
         if ($surface === 'stream') {
