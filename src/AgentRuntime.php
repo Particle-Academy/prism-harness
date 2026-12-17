@@ -1959,24 +1959,33 @@ final readonly class AgentRuntime
      * Pass on to the host what core drops from each request of this call
      * ({@see ProviderCacheMarksDropped}): only core's keys of each mark, once
      * per report. Core calls this before the request is sent, and a hook that
-     * throws would stop the send, so a listener's failure is reported and
-     * the request goes on.
+     * throws would stop the send, so nothing in it throws: a listener's
+     * failure, or anything else, is reported and the request goes on.
+     *
+     * Only while the run is running: a call after the run has settled (by
+     * anything still holding the request) tells the host nothing, so no
+     * event names a run that is over. A mark that is not core's shape (a
+     * negative step) is left out, and the event's step is read from the marks
+     * that are kept.
      */
     private function reportProviderDrops(TextPending|StructuredPending $generation, Session $session, string $provider, string $model, string $runId): void
     {
         $sessionKey = $session->key();
         $agent = $session->agent();
-        $generation->onCacheMarksDropped(static function (array $dropped) use ($sessionKey, $agent, $provider, $model, $runId): void {
-            $marks = array_map(self::droppedMarkKeys(...), $dropped);
-            if ($marks === []) {
-                return;
-            }
+        $generation->onCacheMarksDropped(static function (array $dropped) use ($session, $sessionKey, $agent, $provider, $model, $runId): void {
             try {
-                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, $dropped[array_key_first($dropped)]->step, $marks, $agent));
-            } catch (Throwable $listenerFailure) {
-                // Observation only: a listener must not stop or alter the
-                // request it is watching.
-                report($listenerFailure);
+                if ($session->runStatus($runId) !== 'running') {
+                    return;
+                }
+                $kept = self::coreShapedMarks($dropped);
+                if ($kept === []) {
+                    return;
+                }
+                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, $kept[0]->step, array_map(self::droppedMarkKeys(...), $kept), $agent));
+            } catch (Throwable $failure) {
+                // Observation only: a listener, or a mark, must not stop or
+                // alter the request it is watching.
+                report($failure);
             }
         });
     }
@@ -1992,8 +2001,40 @@ final readonly class AgentRuntime
     private static function droppedMarkKeys(DroppedCacheMark $mark): array
     {
         return $mark->origin === DroppedCacheMark::ORIGIN_TOOL_OUTPUT
-            ? ['origin' => $mark->origin, 'reason' => $mark->reason, 'type' => $mark->type, 'id' => $mark->id, 'step' => $mark->step]
-            : ['origin' => $mark->origin, 'location' => $mark->location, 'reason' => $mark->reason, 'step' => $mark->step];
+            ? ['origin' => $mark->origin, 'reason' => $mark->reason, 'type' => self::dropCode($mark->type), 'id' => self::dropCode($mark->id), 'step' => $mark->step]
+            : ['origin' => $mark->origin, 'location' => self::dropCode($mark->location), 'reason' => $mark->reason, 'step' => $mark->step];
+    }
+
+    /**
+     * The marks of a report a host may be told of: core's DroppedCacheMark,
+     * with a step that is not negative and an origin and reason that are
+     * codes. Anything else (a provider's subclass may hold anything) is left
+     * out rather than allowed to stop the request.
+     *
+     * @param  array<array-key, mixed>  $dropped
+     * @return list<DroppedCacheMark>
+     */
+    private static function coreShapedMarks(array $dropped): array
+    {
+        $kept = [];
+        foreach ($dropped as $mark) {
+            if ($mark instanceof DroppedCacheMark && $mark->step >= 0
+                && self::dropCode($mark->origin) !== null && self::dropCode($mark->reason) !== null) {
+                $kept[] = $mark;
+            }
+        }
+
+        return $kept;
+    }
+
+    /**
+     * `$value` when it is a code (letters, digits, `_ . : -`, at most 128 of
+     * them, as a block type or a tool call id is), otherwise null: a value
+     * from a replayed row that is not one never reaches a listener.
+     */
+    private static function dropCode(?string $value): ?string
+    {
+        return $value !== null && preg_match('/^[A-Za-z0-9_.:-]{1,128}$/D', $value) === 1 ? $value : null;
     }
 
     /** @param list<Message> $messages */
