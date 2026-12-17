@@ -8,6 +8,7 @@ use Prism\Harness\Models\Thread;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Providers\Anthropic\Support\ContentBlocks;
 use Prism\Prism\Providers\OpenAI\Support\OutputItems;
+use Prism\Prism\ValueObjects\ToolCall;
 
 /**
  * What a HOST's assistant row may send of its provider content and its
@@ -189,6 +190,13 @@ final class ProviderItems
             $decoded = json_decode($arguments, true);
             if (is_array($decoded)) {
                 return $decoded;
+            }
+            // Text core runs with no arguments ("null", "0"), as an earlier
+            // build stored it: keyed as what ran, `{}` (G-472), so a copy
+            // stored as `{}` is that call. Text core refuses stays raw.
+            $call = new ToolCall('', 'arguments', $arguments);
+            if (! $call->hasMalformedArguments()) {
+                return $call->arguments();
             }
         }
 
