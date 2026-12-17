@@ -12,6 +12,10 @@ use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Artifact;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolOutput;
 use Tests\Fixtures\Participant;
 
 /*
@@ -94,4 +98,89 @@ it('tells the model a tool whose output has no JSON form failed, with the fixed 
         ->and((string) $requests[1][0]->body())->not->toContain('bad ');
 })->with(['stateful', 'concurrent'])
     ->with(['bare', 'authorized', 'policy-gated'])
+    ->skip(fn (): bool => coreUnsendableMissing(), CORE_UNSENDABLE_SKIP);
+
+/**
+ * Every function_call_output an OpenAI request carried, by call id, oldest
+ * request first.
+ *
+ * @return list<array<string, string>>
+ */
+function coreUnsendableOutputsSent(): array
+{
+    $sent = [];
+    foreach (Http::recorded()->all() as [$request]) {
+        $outputs = [];
+        foreach (json_decode((string) $request->body(), true)['input'] ?? [] as $item) {
+            if (($item['type'] ?? null) === 'function_call_output') {
+                $outputs[(string) $item['call_id']] = (string) $item['output'];
+            }
+        }
+        $sent[] = $outputs;
+    }
+
+    return $sent;
+}
+
+it('keeps each approved call of a step with its own result, the next request and the stored turn alike', function (string $kind, string $value): void {
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    config()->set('concurrency.default', 'sync');
+
+    $ran = ['search' => 0, 'weather' => 0];
+    $tool = fn (): Tool => $kind === 'stateful' ? new CoreUnsendableStatefulTool : new Tool;
+    $search = $tool()->as('search')->for('Search.')->withStringParameter('query', 'Query')
+        ->using(function (string $query) use (&$ran): string {
+            $ran['search']++;
+
+            return 'The game is at 3pm';
+        });
+    $weather = $tool()->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+        ->using(function (string $city) use (&$ran, $value): string|ToolOutput {
+            $ran['weather']++;
+
+            return match ($value) {
+                'text that is not UTF-8' => "bad \xB1\x31",
+                'a resource' => new ToolOutput('bad', [new Artifact('d', 'text/plain', ['r' => fopen('php://memory', 'r')])]),
+                default => (function (): ToolOutput {
+                    // A value that holds itself.
+                    $metadata = ['x' => 1];
+                    $metadata['self'] = &$metadata;
+
+                    return new ToolOutput('bad', [new Artifact('d', 'text/plain', $metadata)]);
+                })(),
+            };
+        });
+    if ($kind === 'concurrent') {
+        $search->concurrent();
+        $weather->concurrent();
+    }
+    app(ToolRegistry::class)->registerMany([$search, $weather]);
+
+    $fixture = fn (string $name): string => (string) file_get_contents(__DIR__.'/Fixtures/openai/'.$name.'.json');
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push($fixture('tool-calls'))->push($fixture('after-tools'))->push($fixture('text-reply'));
+    $session = fn () => app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+
+    $pending = $session()->send('What time is the game, and do I need a coat?')->pendingApprovals();
+    expect($pending)->toHaveCount(2);
+
+    $session()->decide(array_map(fn (ToolApprovalRequest $request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending));
+    // The next turn replays the step from the stored thread.
+    $session()->send('Thanks.');
+
+    $search = 'call_AZkZynIOpPQwJ4fyZETY4eTP';
+    $weather = 'call_huHZrdh8RFUy8a8Uqbb2qV1x';
+    $expected = [$search => 'The game is at 3pm', $weather => UnserialisableResult::MESSAGE];
+    $sent = coreUnsendableOutputsSent();
+
+    expect($ran)->toBe(['search' => 1, 'weather' => 1])
+        ->and($sent)->toHaveCount(3)
+        ->and($sent[1])->toBe($expected)
+        ->and($sent[2])->toBe($expected);
+})->with(['stateful', 'concurrent'])
+    ->with(['text that is not UTF-8', 'a resource', 'a value that holds itself'])
     ->skip(fn (): bool => coreUnsendableMissing(), CORE_UNSENDABLE_SKIP);
