@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
 
@@ -30,7 +31,7 @@ final class UnserialisableResult
     {
         $value = match (true) {
             is_string($output) => $output,
-            $output instanceof ToolOutput => [$output->result, array_map(static fn (mixed $artifact): mixed => is_object($artifact) && method_exists($artifact, 'toArray') ? $artifact->toArray() : $artifact, $output->artifacts)],
+            $output instanceof ToolOutput => [$output->result, array_map(static fn (Artifact $artifact): array => $artifact->toArray(), $output->artifacts)],
             default => $output->message,
         };
 
