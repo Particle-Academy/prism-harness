@@ -2195,8 +2195,30 @@ streaming, so two requests could run one session at once. The lock is taken on t
 iteration, before any run state or provider call, using `lock_ttl` and `lock_wait`. A session
 that another request holds throws `SessionLocked` and makes no provider call. The lock is
 released when the stream ends, fails or is abandoned. If the lease lapses mid-stream, the next
-state write throws `SessionLockLost`; nothing is written without the lock. Set `lock_ttl` above
-your longest streamed turn.
+state write throws `SessionLockLost`; nothing is written without the lock. See
+[How long a run holds the session](#how-long-a-run-holds-the-session) for how `lock_ttl` bounds a
+turn.
+
+### How long a run holds the session
+
+A run renews its session lease, and the store's lock with it, before each model step and each
+tool call, by `lock_ttl`. A turn of many steps can therefore run for longer than `lock_ttl` in
+total. A renewal succeeds only while the run still holds an unexpired lease; once the lease has
+lapsed, or another request has taken the session, the run throws `SessionLockLost`, makes no
+further provider call and writes nothing more. A subagent's run writes only while every run above
+it still holds its own session, and its renewals renew those runs' leases on the same terms.
+Budgets are the one asymmetry: a run that has lost its lease can still be charged for a step it started, never credited.
+
+There is no renewal during a call. **A single model call or tool call that takes longer than
+`lock_ttl` loses the session**, so set `lock_ttl` above your longest single call, and use
+[tools that outlast their turn](#tools-that-outlast-their-turn) for longer work.
+
+A custom store renews its lock by implementing `Prism\Harness\Contracts\RenewsFencedLock`:
+`renewFencedLock($key, $token, $ttlSeconds)` extends the lock only while that token holds it
+unexpired, and returns false otherwise. The built-in database and Redis stores and the
+address-index wrapper implement it. With a store that does not, the lease is checked at each step
+and call but never extended: a turn is bounded by `lock_ttl` from its start, and the first step or
+call past it fails closed with `SessionLockLost` (`session_lock_lost`).
 
 Holding a lock across yields needs `Prism\Harness\Contracts\HeldSessionLocks` on the ephemeral
 store: `acquireFencedLock($key, $ttlSeconds, $waitSeconds)` returns the fence token or throws

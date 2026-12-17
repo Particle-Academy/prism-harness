@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Illuminate\Database\ConnectionInterface;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -33,6 +34,14 @@ final class RunLeases
     private static array $present = [];
 
     /**
+     * The ancestors' leases a subagent's lease is checked with, nearest
+     * first, by lease (key and token): held only while that lease is.
+     *
+     * @var array<string, list<array{key: string, token: string}>>
+     */
+    private static array $ancestors = [];
+
+    /**
      * Record `$token` as the lease of `$sessionKey` until `$untilMs`
      * (epoch milliseconds), replacing any earlier holder's.
      */
@@ -48,21 +57,78 @@ final class RunLeases
         });
     }
 
+    /**
+     * Extend `$lease` to `$ttlSeconds` from now, only while its token still
+     * holds an UNEXPIRED lease: one conditional update. A lapsed or retaken
+     * lease is refused, never brought back.
+     *
+     * @param  array{key: string, token: string}  $lease
+     *
+     * @throws SessionLockLost
+     */
+    public static function renew(array $lease, int $ttlSeconds): void
+    {
+        $now = self::nowMs();
+        // `checks` moves too, so the row always changes and the count is the
+        // match, on every database.
+        $renewed = self::connection()->table('harness_run_leases')
+            ->where('session_hash', self::hash($lease['key']))
+            ->where('token', $lease['token'])
+            ->where('lease_until', '>', $now)
+            ->increment('checks', 1, ['lease_until' => $now + $ttlSeconds * 1000]);
+        if ($renewed !== 1) {
+            throw SessionLockLost::afterRejectedWrite($lease['key']);
+        }
+    }
+
+    /**
+     * Check `$lease` together with `$parent`'s, and every lease `$parent`'s
+     * is checked with, from now until `$lease` is released: a subagent's run
+     * writes only while every run above it still holds its session. A parent
+     * whose lease lapsed or was retaken refuses its child's next write.
+     *
+     * @param  array{key: string, token: string}  $lease
+     * @param  array{key: string, token: string}  $parent
+     */
+    public static function nest(array $lease, array $parent): void
+    {
+        self::$ancestors[self::id($lease['key'], $lease['token'])] = [
+            ['key' => $parent['key'], 'token' => $parent['token']],
+            ...(self::$ancestors[self::id($parent['key'], $parent['token'])] ?? []),
+        ];
+    }
+
     /** Release `$sessionKey`'s lease, only while `$token` still holds it. */
     public static function release(string $sessionKey, string $token): void
     {
+        unset(self::$ancestors[self::id($sessionKey, $token)]);
         self::connection()->table('harness_run_leases')->where('session_hash', self::hash($sessionKey))->where('token', $token)->delete();
     }
 
     /**
      * Inside a write's transaction: refuse it unless `$lease` still holds
-     * its session's lease. Locks the lease row until the transaction ends.
+     * its session's lease, and every ancestor's lease it was nested beneath
+     * ({@see self::nest()}) still holds too. Locks those lease rows until
+     * the transaction ends.
      *
      * @param  array{key: string, token: string}  $lease
      *
      * @throws SessionLockLost
      */
     public static function assertHeld(array $lease): void
+    {
+        self::assertOne($lease);
+        foreach (self::$ancestors[self::id($lease['key'], $lease['token'])] ?? [] as $ancestor) {
+            self::assertOne($ancestor);
+        }
+    }
+
+    /**
+     * @param  array{key: string, token: string}  $lease
+     *
+     * @throws SessionLockLost
+     */
+    private static function assertOne(array $lease): void
     {
         $held = self::connection()->table('harness_run_leases')
             ->where('session_hash', self::hash($lease['key']))
@@ -74,16 +140,22 @@ final class RunLeases
         }
     }
 
+    /** A lease's identity in this process: its session and token. */
+    private static function id(string $sessionKey, string $token): string
+    {
+        return hash('sha256', $sessionKey).':'.$token;
+    }
+
     /** The lease row's key: sha256 of the session key, hex (fixed width, byte-exact). */
     private static function hash(string $sessionKey): string
     {
         return hash('sha256', $sessionKey);
     }
 
-    /** Milliseconds since the epoch, on this process's clock. */
+    /** Milliseconds since the epoch, on the application's clock. */
     public static function nowMs(): int
     {
-        return (int) floor(microtime(true) * 1000);
+        return (int) Carbon::now()->getPreciseTimestamp(3);
     }
 
     /**

@@ -11,6 +11,7 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Plans\PlanBudget;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\DurableFence;
 use RuntimeException;
 use Throwable;
 use WeakMap;
@@ -530,11 +531,13 @@ final class RunTrees
             try {
                 return $save();
             } catch (Throwable $failure) {
-                if ($state === null) {
-                    $store->forget($key);
-                } else {
-                    $store->put($key, $state);
-                }
+                app(DurableFence::class)->write($child->runLease(), $key, static function () use ($store, $key, $state): void {
+                    if ($state === null) {
+                        $store->forget($key);
+                    } else {
+                        $store->put($key, $state);
+                    }
+                });
 
                 throw $failure;
             }
@@ -560,11 +563,13 @@ final class RunTrees
                     }
                     $count = $store->get($key);
                     if (is_array($count) && ($count['planId'] ?? null) === $delegation) {
-                        if ($prior === null) {
-                            $store->forget($key);
-                        } else {
-                            $store->put($key, $prior);
-                        }
+                        app(DurableFence::class)->write($child->runLease(), $key, static function () use ($store, $key, $prior): void {
+                            if ($prior === null) {
+                                $store->forget($key);
+                            } else {
+                                $store->put($key, $prior);
+                            }
+                        });
                     }
                 }, 10, 5);
             } catch (Throwable $failure) {
@@ -644,7 +649,7 @@ final class RunTrees
         $key = self::delegationKey($session);
         $store = $session->planStore();
         try {
-            $store->withLock($key, function () use ($store, $key, $hold, $runId, $steps): void {
+            $store->withLock($key, function () use ($session, $store, $key, $hold, $runId, $steps): void {
                 $state = $store->get($key);
                 // A record this runtime could not have written is left as
                 // it is: never repaired into a permissive one.
@@ -659,7 +664,7 @@ final class RunTrees
                 } else {
                     $state['steps'] += $steps;
                 }
-                $store->put($key, $state);
+                app(DurableFence::class)->write($session->runLease(), $key, static fn () => $store->put($key, $state));
             }, 10, 5);
         } catch (Throwable $failure) {
             // The hold stays and is charged in full once it expires.

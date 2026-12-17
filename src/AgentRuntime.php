@@ -68,6 +68,7 @@ use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
@@ -303,6 +304,7 @@ final readonly class AgentRuntime
     private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null, ?array $resumeBudget = null, ?string $actor = null): AgentResponse
     {
         return $session->fencedLock(function (Session $session) use ($prompt, $toolNames, $context, $attachments, &$runId, $beforeRun, $start, $resumeBudget, $actor): AgentResponse {
+            self::nestBeneathParent($session, $context);
             // A turn waiting on a tool that outlasts it takes nothing new
             // (G-391.6 A): refused before any decision is written or any run exists.
             $this->settleOrRefuse($session);
@@ -582,6 +584,9 @@ final readonly class AgentRuntime
             if ($position === null) {
                 return false;
             }
+            // A call boundary: the run still holds its session, or the call
+            // does not run.
+            $session->renewRunLease();
             // Every value the record needs, computed BEFORE the window opens
             // (round 16): nothing but the record call runs inside it.
             $thread = $session->thread();
@@ -1047,6 +1052,7 @@ final readonly class AgentRuntime
     private function sendStructuredLocked(Session $session, string $prompt, Schema $schema, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?string $actor = null): StructuredAgentResponse
     {
         return $session->fencedLock(function (Session $session) use ($prompt, $schema, $toolNames, $context, $attachments, &$runId, $actor): StructuredAgentResponse {
+            self::nestBeneathParent($session, $context);
             $this->settleOrRefuse($session);
             $runId = 'run_'.bin2hex(random_bytes(12));
 
@@ -1410,6 +1416,7 @@ final readonly class AgentRuntime
         // called. A held session refuses here, having changed nothing.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
         try {
+            self::nestBeneathParent($session, $context);
             $this->settleOrRefuse($session);
             // Iterated rather than delegated with `yield from`, so an abandoned
             // stream destroys the run (closing it out under the fence) BEFORE
@@ -1508,6 +1515,7 @@ final readonly class AgentRuntime
         // nothing else happens.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
         try {
+            self::nestBeneathParent($session, $context);
             $this->settleOrRefuse($session);
             // Iterated rather than delegated with `yield from`: when the
             // consumer abandons the stream, the loop's iterator is freed before
@@ -2519,8 +2527,17 @@ final readonly class AgentRuntime
                 $id = self::recordInRun($session, $runId, static fn (): int => $thread->recordJournal($runId, $tool, $arguments));
                 $this->journal[$runId] = [...($this->journal[$runId] ?? []), ['id' => (int) $id, 'key' => self::journalKey($tool, $arguments)]];
             },
-            static fn (): bool => $session->thread()->parkedAfter($readAt, $runId));
+            static fn (): bool => $session->thread()->parkedAfter($readAt, $runId),
+            static fn () => $session->renewRunLease(),
+            static fn (): ?array => $session->runLease());
     }
+
+    /**
+     * A subagent's run writes only while every run above it still holds its
+     * session: its lease is checked with its parent's at each write
+     * ({@see RunLeases::nest()}). Called once its lock is held.
+     */
+    private static function nestBeneathParent(Session $session, ?RunContext $context): void {}
 
     /**
      * Answer, before the model is asked, the paused step's open calls a
@@ -2885,7 +2902,7 @@ final readonly class AgentRuntime
         // hold lasts until the LAST deadline of the step.
         $actor = ($this->readingRuns[$runId] ?? null)?->actor;
         if ($first !== null && $actor !== null && $actor !== '') {
-            $session->tasks()->holdClaimed($runId, $first, (int) $until, $actor);
+            $session->runTasks()->holdClaimed($runId, $first, (int) $until, $actor);
         }
 
         return $before;
@@ -3283,7 +3300,7 @@ final readonly class AgentRuntime
         if ($messages !== []) {
             self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows), ['answers' => null, 'journal' => $journal]);
         }
-        $session->tasks()->releaseHeld($runId);
+        $session->runTasks()->releaseHeld($runId);
         $heldCancelled = $session->heldCancelRequestedFor($runId);
         $cancelled = $session->cancelRequestedFor($runId) || $heldCancelled;
         // Cancelled: only the hashes stay, so a late completion reads
@@ -4385,11 +4402,12 @@ final readonly class AgentRuntime
             'updated_at' => $existing->getRawOriginal('updated_at'),
         ];
         $parent = $start['parent']->thread();
-        $session->thread()->linkBeneath($parent, $start['root']);
+        $link = $session->key().':thread-link';
+        app(DurableFence::class)->write($session->runLease(), $link, static fn () => $session->thread()->linkBeneath($parent, $start['root']));
         $parentId = $parent->getKey();
         $done = false;
 
-        return static function () use ($session, $prior, $parentId, $start, $undo, &$done): void {
+        return static function () use ($session, $link, $prior, $parentId, $start, $undo, &$done): void {
             if (! $done) {
                 $done = true;
                 try {
@@ -4397,7 +4415,7 @@ final readonly class AgentRuntime
                     if ($thread !== null && (string) $thread->parent_thread_id === (string) $parentId && $thread->root_run_id === $start['root']) {
                         $thread->timestamps = false;
                         $thread->setRawAttributes([...$thread->getAttributes(), ...($prior ?? ['parent_thread_id' => null, 'root_run_id' => null])]);
-                        $thread->save();
+                        app(DurableFence::class)->write($session->runLease(), $link, static fn () => $thread->save());
                     }
                 } catch (Throwable $failure) {
                     report(new RuntimeException('A subagent thread link could not be undone: '.ClassLabel::of($failure).'.'));

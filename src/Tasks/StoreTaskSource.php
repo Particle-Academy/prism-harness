@@ -20,6 +20,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunLedger;
+use Prism\Harness\Support\DurableFence;
 
 /**
  * A task list in the harness's own durable store. The default, and the one that
@@ -49,12 +50,18 @@ final class StoreTaskSource implements AgentTaskSource
      * @param  int  $leaseSeconds  Default lease. See DEFAULT_LEASE_SECONDS.
      * @param  int  $lockWaitSeconds  How long to wait for another worker to
      *                                finish its own claim before giving up.
+     * @param  array{key: string, token: string}|null  $runLease  @internal The
+     *                                                            run lease its
+     *                                                            writes are fenced
+     *                                                            by, when a run
+     *                                                            writes it.
      */
     public function __construct(
         private readonly SessionStore $store,
         private readonly string $list = 'default',
         private readonly int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
         private readonly int $lockWaitSeconds = 5,
+        private readonly ?array $runLease = null,
     ) {
         // Refused at construction rather than at the first claim. A task list
         // is durable state by definition — see the exception — and finding out
@@ -429,9 +436,8 @@ final class StoreTaskSource implements AgentTaskSource
     {
         // No TTL. A task list that expires on its own is a task list that
         // reports "nothing left to do" for a reason no reader could see.
-        $this->store->put($this->key(), [
-            'tasks' => array_map(fn (TaskRecord $record): array => $record->toArray(), $records),
-        ]);
+        $payload = ['tasks' => array_map(fn (TaskRecord $record): array => $record->toArray(), $records)];
+        app(DurableFence::class)->write($this->runLease, $this->key(), fn () => $this->store->put($this->key(), $payload));
     }
 
     /**

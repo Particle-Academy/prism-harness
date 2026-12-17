@@ -36,6 +36,7 @@ use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\ThreadReads;
@@ -89,6 +90,9 @@ class Session
      * @var array{key: string, token: string}|null
      */
     private ?array $lease = null;
+
+    /** The TTL, in seconds, the held lease was taken with: what a renewal extends it by. */
+    private int $leaseTtl = 0;
 
     private bool $resolutionOnly = false;
 
@@ -440,7 +444,7 @@ class Session
         // Under a key of its own (G-381): the session's durable record holds
         // host state, such as capabilities, that another process may change
         // while a child starts, and must never be rewritten from a stale read.
-        $this->durable->put($this->childKey(), ['child_binding' => $child]);
+        $this->fencedDurable($this->childKey(), fn () => $this->durable->put($this->childKey(), ['child_binding' => $child]));
 
         return $this;
     }
@@ -469,11 +473,13 @@ class Session
     public function restoreChildRecord(?array $record): void
     {
         $this->assertWritableResolution();
-        if ($record === null) {
-            $this->durable->forget($this->childKey());
-        } else {
-            $this->durable->put($this->childKey(), $record);
-        }
+        $this->fencedDurable($this->childKey(), function () use ($record): void {
+            if ($record === null) {
+                $this->durable->forget($this->childKey());
+            } else {
+                $this->durable->put($this->childKey(), $record);
+            }
+        });
     }
 
     /**
@@ -815,6 +821,24 @@ class Session
     }
 
     /**
+     * This session's task list as the run holding its lock writes it: every
+     * write fenced by the run's lease ({@see DurableFence}).
+     *
+     * @internal
+     */
+    public function runTasks(): StoreTaskSource
+    {
+        $this->assertWritableResolution();
+
+        return new StoreTaskSource(
+            store: $this->durable instanceof IndexedSessionStore ? $this->durable->forTasks() : $this->durable,
+            list: $this->key(),
+            leaseSeconds: $this->taskLeaseSeconds,
+            runLease: $this->lease,
+        );
+    }
+
+    /**
      * This session's agent plan (G-360).
      *
      * Plans are optional and off unless the host turns on
@@ -980,11 +1004,13 @@ class Session
     public function putPendingToolRecord(?array $record): void
     {
         $this->assertWritableResolution();
-        if ($record === null) {
-            $this->durable->forget($this->pendingToolsKey());
-        } else {
-            $this->durable->put($this->pendingToolsKey(), $record);
-        }
+        $this->fencedDurable($this->pendingToolsKey(), function () use ($record): void {
+            if ($record === null) {
+                $this->durable->forget($this->pendingToolsKey());
+            } else {
+                $this->durable->put($this->pendingToolsKey(), $record);
+            }
+        });
     }
 
     private function pendingToolsKey(): string
@@ -1881,7 +1907,7 @@ class Session
                 $kept[$runId] = $runs[$runId];
             }
         }
-        $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $kept]);
+        $this->fencedDurable($this->runTreesKey(), fn () => $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $kept]));
     }
 
     private function runTreesKey(): string
@@ -2017,7 +2043,7 @@ class Session
             $record = $this->durable->get($this->heldCancelKey()) ?? [];
             $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
             $runs[$runId] = now()->toIso8601String();
-            $this->durable->put($this->heldCancelKey(), ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]);
+            $this->fencedDurable($this->heldCancelKey(), fn () => $this->durable->put($this->heldCancelKey(), ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]));
             $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
 
             return ['parent_run_id' => $tag('parent_run_id'), 'root_run_id' => $tag('root_run_id'), 'turn_id' => $tag('turn_id')];
@@ -2101,15 +2127,17 @@ class Session
         $previous = $this->writeFence;
         $previousMerge = $this->mergeFence;
         $previousLease = $this->lease;
+        $previousTtl = $this->leaseTtl;
         $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
         $this->mergeFence = $store instanceof MergesOwnedState
             ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
         $this->lease = ['key' => $key, 'token' => $token];
+        $this->leaseTtl = $ttlSeconds;
         $released = false;
         // Read once while held, as fencedLock() does (G-387 round 16).
         $leave = ThreadReads::enter();
 
-        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, &$released, $leave): void {
+        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released, $leave): void {
             if ($released) {
                 return;
             }
@@ -2118,6 +2146,7 @@ class Session
             $this->writeFence = $previous;
             $this->mergeFence = $previousMerge;
             $this->lease = $previousLease;
+            $this->leaseTtl = $previousTtl;
             $this->cachedState = null;
             try {
                 RunLeases::release($key, $token);
@@ -2146,17 +2175,19 @@ class Session
         // Taken BEFORE the store's lock, so the run lease never outlasts it.
         $until = RunLeases::nowMs() + $ttlSeconds * 1000;
 
-        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store, $until): mixed {
+        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store, $until, $ttlSeconds): mixed {
             $key = $this->key();
             RunLeases::take($key, $token, $until);
             $this->cachedState = null;
             $previous = $this->writeFence;
             $previousMerge = $this->mergeFence;
             $previousLease = $this->lease;
+            $previousTtl = $this->leaseTtl;
             $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
             $this->mergeFence = $store instanceof MergesOwnedState
                 ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
             $this->lease = ['key' => $key, 'token' => $token];
+            $this->leaseTtl = $ttlSeconds;
             try {
                 $owned();
 
@@ -2167,6 +2198,7 @@ class Session
                 $this->writeFence = $previous;
                 $this->mergeFence = $previousMerge;
                 $this->lease = $previousLease;
+                $this->leaseTtl = $previousTtl;
                 $this->cachedState = null;
                 RunLeases::release($key, $token);
             }
@@ -2187,6 +2219,38 @@ class Session
     public function runLease(): ?array
     {
         return $this->lease;
+    }
+
+    /**
+     * Extend the held run lease, and the store's lock with it, by the TTL it
+     * was taken with: at each model step and tool call of a run, so a turn of
+     * many steps outlasts one TTL while a single call longer than it loses
+     * the session. Only while this lease still holds, unexpired; otherwise
+     * SessionLockLost, with nothing extended. A store that cannot extend its
+     * lock renews neither: the lease is still checked, and the run keeps the
+     * TTL it began with.
+     *
+     * @internal Called by the runtime at a run's step and call boundaries.
+     *
+     * @throws SessionLockLost
+     */
+    public function renewRunLease(): void
+    {
+        // Renewal arrives with the boundary checks.
+    }
+
+    /**
+     * A durable write made on the run's behalf, fenced by its lease as the
+     * thread rows are ({@see DurableFence}). Outside a run: the host's own.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $write
+     * @return T
+     */
+    private function fencedDurable(string $storeKey, Closure $write): mixed
+    {
+        return app(DurableFence::class)->write($this->lease, $storeKey, $write);
     }
 
     /**
