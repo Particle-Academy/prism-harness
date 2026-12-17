@@ -12,8 +12,11 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
 /*
@@ -319,3 +322,78 @@ it('never lets a host-driven begin of a parked run change its park record, so an
         ->and($threw?->code())->toBe('offer_probe_required')
         ->and($GLOBALS['offerBind']['ran'])->toBe([]);
 });
+
+/*
+| A run's write that parks and then fails leaves nothing behind for a later
+| write of the same run: the run's record carries only the mark of a park
+| that was written, never one rolled back with its write.
+*/
+
+/** Record as the runtime records a run's own rows (bound into the class: no host can). */
+function offerBindAsRuntime(Session $session, string $runId, Closure $record): mixed
+{
+    return Closure::bind(static fn (): mixed => AgentRuntime::recordInRun($session, $runId, $record), null, AgentRuntime::class)();
+}
+
+/** A step that asks a person about one alpha call. */
+function offerBindAsking(string $callId): AssistantMessage
+{
+    return new AssistantMessage('', [new ToolCall($callId, 'alpha', [])], [], [new ToolApprovalRequest('apr_'.$callId, $callId)]);
+}
+
+it('never carries the mark of a park whose write failed into the record of a later write in the same run', function (string $later): void {
+    offerBindPark();
+    // The first park is resolved, so the run below writes on a quiet thread.
+    offerBindResume();
+    $GLOBALS['offerBind']['ran'] = [];
+    $run = 'run_m3_'.$later;
+    $session = offerBindSession();
+    $session->beginRun($run, 'top', 'openai', 'gpt-4o');
+    $thread = $session->thread();
+
+    // The park write fails inside its transaction, after it made its mark.
+    $fail = true;
+    ThreadMessage::saving(function (ThreadMessage $row) use (&$fail): void {
+        if ($fail && ($row->payload['tool_approval_requests'] ?? []) !== []) {
+            throw new RuntimeException('write failed');
+        }
+    });
+    $threw = null;
+    try {
+        offerBindAsRuntime($session, $run, static fn () => $thread->record([offerBindAsking('call_failed')], $run));
+    } catch (RuntimeException $e) {
+        $threw = $e;
+    }
+    $fail = false;
+
+    // A later write of the same run.
+    offerBindAsRuntime($session, $run, $later === 'parks nothing'
+        ? static fn () => $thread->record([new AssistantMessage('Thinking.')], $run)
+        : static fn () => $thread->record([offerBindAsking('call_later')], $run));
+    $record = offerBindRecord(offerBindSession(), $run);
+    $marks = [];
+    foreach (offerBindSession()->thread()->storedMessages()->where('run_id', $run)->get() as $row) {
+        if (is_string($row->payload[Thread::PARK_MARK] ?? null)) {
+            $marks[] = $row->payload[Thread::PARK_MARK];
+        }
+    }
+    $session->completeRun($run, 'tool-calls');
+
+    expect($threw?->getMessage())->toBe('write failed')
+        ->and($marks)->toHaveCount($later === 'parks nothing' ? 0 : 1)
+        ->and($record['park_mark'] ?? null)->toBe($marks[0] ?? null);
+
+    // Nothing that was not approved runs, whatever is resumed next.
+    $pending = offerBindSession()->thread()->pendingApprovalIds();
+    expect($pending)->toBe($later === 'parks nothing' ? [] : ['apr_call_later']);
+    if ($pending !== []) {
+        // Denied, or refused outright: either way it never runs.
+        try {
+            offerBindSession()->decide([new ToolApprovalResponse($pending[0], false)]);
+        } catch (RunNotPermitted) {
+        }
+    }
+    offerBindSession()->send('And now?');
+
+    expect($GLOBALS['offerBind']['ran'])->toBe([]);
+})->with(['parks nothing', 'parks a step']);
