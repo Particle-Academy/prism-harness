@@ -12,7 +12,7 @@ namespace Prism\Harness\Events;
  * `dropped` lists `{mark, reason}`: mark `system` (B1) or `conversation` (B2);
  * reason `budget` (the host's marks fill Anthropic's four), `ttl_order` (a
  * longer TTL would follow a shorter one), `host_automatic` (the host already
- * set the moving mark) or `verified_budget` (the projected body still held
+ * set the moving mark) or `verified_budget` (the built request still held
  * more than four).
  */
 final readonly class CacheMarksDropped
