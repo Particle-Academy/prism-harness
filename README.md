@@ -1351,8 +1351,9 @@ every open call of the step in one write (a denied call with its denial, a call 
 the same way, a call no approval was asked for as interrupted or not offered), runs none of them,
 offers the continuation only the tools the step asked about, each needing a person, and the run
 moves on. A new message replaces such a step, as it replaces any paused step. **Upgrading:**
-approvals left pending by an earlier version can only be denied, or superseded by a new message;
-one already recorded as approved but not yet run is never run, and a new message replaces it.
+approvals left pending by an earlier version can only be denied, or superseded by a new message.
+A step approved but not yet started under 0.26.x will not run after the upgrade: finish it, or
+re-ask, before upgrading.
 A resume is also refused with `offer_probe_required`, before it writes anything, when the offer
 a runtime step was parked with no longer matches the record its parking run kept.
 Of two results recorded for one call, the model is sent the first, the one every reader counts.
