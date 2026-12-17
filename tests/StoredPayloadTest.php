@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StoredPayload;
@@ -10,9 +11,12 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Enums\Citations\CitationSourcePositionType;
 use Prism\Prism\Enums\Citations\CitationSourceType;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Citation;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolOutput;
 use Tests\Fixtures\Participant;
 
 // A stored turn is replayed to the provider as it was stored: an empty JSON
@@ -177,4 +181,52 @@ it('stores a turn read back exactly as it was read, empty objects and lists incl
 
         expect(json_encode(MessageMapper::toArray($read)))->toBe(json_encode(json_decode($json)));
     }
+});
+
+it('refuses, with a code and nothing written, a host turn whose plain objects hold a value JSON cannot carry', function (Closure $content): void {
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->record([new UserMessage('a'), new AssistantMessage('x', [], $content())]);
+        $refusal = null;
+    } catch (UnmappableContent $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal?->code())->toBe('unserialisable_value')
+        ->and($session->thread()->storedMessages()->count())->toBe(0);
+})->with([
+    'a non-finite number in a plain object' => [fn (): array => ['content_blocks' => [['type' => 'text', 'text' => 'x', 'meta' => (object) ['f' => INF]]]]],
+    'a resource in a plain object' => [fn (): array => ['content_blocks' => [['type' => 'text', 'text' => 'x', 'meta' => (object) ['r' => fopen('php://memory', 'r')]]]]],
+    'a non-finite number in a host value object' => [fn (): array => ['citations' => [new MessagePartWithCitations('x', [], ['meta' => (object) ['f' => NAN]])]]],
+]);
+
+it('records a tool whose output holds a value JSON cannot carry as the tool failing, and the run carries on', function (): void {
+    storedSetUp();
+    config()->set('prism-harness.agent.modes.chat.tools', ['odd']);
+    app(ToolRegistry::class)->register((new Tool)->as('odd')->for('Odd.')->withStringParameter('x', 'X')
+        // A tool's text is a string; what else it returns travels in an artifact's metadata.
+        ->using(fn (string $x): ToolOutput => new ToolOutput('LEAK text', [new Artifact('LEAK', 'text/plain', ['meta' => (object) ['f' => INF, 'tag' => 'LEAK']])])));
+    Http::preventStrayRequests();
+    Http::fakeSequence()
+        ->push((string) json_encode(['id' => 'm1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
+            'content' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'odd', 'input' => ['x' => 'y']]],
+            'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]))
+        ->push(storedReply('done'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $reply = $session->send('go');
+
+    $results = [];
+    foreach ($session->thread()->storedMessages()->orderBy('position')->get() as $row) {
+        foreach ($row->payload['tool_results'] ?? [] as $result) {
+            $results[] = $result['result'];
+        }
+    }
+    $sent = implode('', array_map(fn (array $pair): string => (string) $pair[0]->body(), Http::recorded()->all()));
+
+    expect($reply->text())->toBe('done')
+        ->and($results)->toBe(["The tool's result could not be serialised, so it was not recorded."])
+        ->and($sent)->not->toContain('LEAK');
 });
