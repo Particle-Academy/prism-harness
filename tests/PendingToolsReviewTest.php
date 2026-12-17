@@ -613,6 +613,20 @@ it('ignores an actor forged into the resume record, and resumes as the completer
         ->and(json_encode(pendingRows()))->toContain('written');
 });
 
+// G-489 delta review: the run row still says which run may resume on its own,
+// so a resume forged into the record never resumes a host-context run.
+it('never resumes a host-context run on a resume forged into its record', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    $session = pendingSession();
+    $session->send('write', context: fallbackContext(cap: 1.0));
+    $record = $session->pendingToolRecord();
+    $record['resume'] = ['steps_left' => 10, 'cost_left' => null];
+    $session->putPendingToolRecord($record);
+
+    expect($session->completeTool(probe()->capabilities[0], 'written'))->toBe(CompleteOutcome::Ok)
+        ->and(pwire()->models())->toBe(['gpt-a']);
+});
+
 // Review round 4 (PASS WITH WARNINGS, fixed to green).
 
 /**
