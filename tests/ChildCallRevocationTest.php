@@ -12,6 +12,8 @@ use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\CallNotAuthorized;
+use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -24,8 +26,12 @@ use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
 /*
@@ -669,21 +675,23 @@ it('never runs an approval whose run record was lost, trimmed or edited', functi
 
 it('never runs an approval once the failed run id is begun again (Q3)', function (): void {
     ['failed' => $failed] = g500Failed();
-    g479Child()->beginRun($failed, 'policy_child', 'openai', 'gpt-4o');
-
-    // The entry is merged, never replaced: its marks survive.
-    expect(g500RunRecord()[$failed] ?? [])->toMatchArray(['ended' => 'failed']);
+    // A stored step names the failed run: its id is never begun again, so
+    // its record keeps its marks.
+    expect(fn () => g479Child()->beginRun($failed, 'policy_child', 'openai', 'gpt-4o'))
+        ->toThrow(RunNotPermitted::class, 'run_id_taken')
+        ->and(g500RunRecord()[$failed] ?? [])->toMatchArray(['ended' => 'failed']);
 
     g500Continue();
 
     expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
 });
 
-it('still resumes the current parked run when it never had a run record', function (bool $dropAll): void {
+it('still resumes a legacy parked run that never had a run record', function (bool $dropAll): void {
     ['threw' => $threw] = g492RefusedResume([null], [], false, function () use ($dropAll): void {
         $asked = g479Child()->run()['id'] ?? null;
         expect($asked)->toBeString();
-        // Written before the run record existed.
+        // Written before the run record and the park mark existed.
+        g500StepPayload(fn (array $payload): array => array_diff_key($payload, [Thread::PARK_MARK => true, Thread::UNSUPPLIED_AT_PARK => true]));
         g500RunRecord(function (array $s) use ($asked, $dropAll): ?array {
             if ($dropAll) {
                 return null;
@@ -700,6 +708,8 @@ it('still resumes the current parked run when it never had a run record', functi
 
 it('refuses a parked run that never had a run record once the run resuming it does not continue it', function (): void {
     ['asked' => $asked, 'failed' => $failed] = g500Failed(0, function (string $asked): void {
+        // A legacy step: written before the park mark existed.
+        g500StepPayload(fn (array $payload): array => array_diff_key($payload, [Thread::PARK_MARK => true, Thread::UNSUPPLIED_AT_PARK => true]));
         g500RunRecord(function (array $s) use ($asked): array {
             unset($s['runs'][$asked]);
 
@@ -804,4 +814,182 @@ it('ends a top-level approval with a run that failed resolving it (Q7)', functio
     expect($GLOBALS['g500q7']['handlers'])->toBe(['alpha' => 1, 'bravo' => 1, 'charlie' => 0, 'delta' => 0])
         ->and(g500LastResults($session)['charlie'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL)
         ->and(g500LastResults($session)['delta'] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL);
+});
+
+/*
+| G-500 park mark. The run's own park carries a fresh mark in its step row and
+| in the parking run's durable record. A step this build parked resumes only
+| when the asking run's record carries the same mark.
+*/
+
+/** Edit the payload of the child's paused step row in place. */
+function g500StepPayload(Closure $edit, ?Session $session = null): void
+{
+    $thread = ($session ?? g479Child())->thread();
+    foreach ($thread->storedMessages()->get()->sortByDesc('position') as $row) {
+        if (is_array($row->payload) && array_key_exists('tool_approval_requests', $row->payload) && $row->payload['tool_approval_requests'] !== []) {
+            DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($edit($row->payload))]);
+
+            return;
+        }
+    }
+    throw new LogicException('No parked step row.');
+}
+
+/** The paused step's stored payload and harness flag. */
+function g500StepRow(Session $session): array
+{
+    foreach ($session->thread()->storedMessages()->get()->sortByDesc('position') as $row) {
+        if (is_array($row->payload) && ($row->payload['tool_approval_requests'] ?? []) !== []) {
+            return ['payload' => $row->payload, 'run_id' => $row->run_id, 'harness' => (bool) $row->harness_written];
+        }
+    }
+
+    return [];
+}
+
+/** That a session's paused step carries a mark, and its parking run's record the same one. */
+function g500AssertMarked(Session $session): void
+{
+    $step = g500StepRow($session);
+    $mark = $step['payload'][Thread::PARK_MARK] ?? null;
+    $row = DB::table('harness_session_state')->where('key', $session->key().':run-trees')->first();
+    $runs = $row === null ? [] : (json_decode((string) $row->payload, true)['runs'] ?? []);
+
+    expect($step['harness'] ?? null)->toBeTrue()
+        ->and($mark)->toBeString()->and(strlen((string) $mark))->toBe(32)
+        ->and($runs[$step['run_id']]['park_mark'] ?? null)->toBe($mark);
+}
+
+it('R5b: never runs a consumed approval after the record is lost and the asking run id is begun again', function (): void {
+    ['asked' => $asked] = g500Failed();
+    g500RunRecord(fn (array $s): ?array => null);
+
+    // (b) A run id a stored step names is never begun again.
+    expect(fn () => g479Child()->beginRun($asked, 'policy_child', 'openai', 'gpt-4o'))
+        ->toThrow(RunNotPermitted::class, 'run_id_taken');
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+});
+
+it('R5b: never runs a consumed approval from an asking-run record recreated without its park mark', function (Closure $recreate): void {
+    ['asked' => $asked] = g500Failed();
+    // The store loses the record, and something writes the asking run's
+    // entry back without the step's mark.
+    g500RunRecord(fn (array $s): array => ['seq' => 1, 'runs' => [$asked => $recreate()]]);
+
+    g500Continue();
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults()['charlie'] ?? null)->toBe(AgentRuntime::UNACCOUNTED_APPROVAL);
+})->with([
+    'bare entry' => [fn (): array => ['tree' => 'none', 'depth' => 0, 'seq' => 1]],
+    'another mark' => [fn (): array => ['tree' => 'none', 'depth' => 0, 'seq' => 1, 'park_mark' => str_repeat('0', 32)]],
+]);
+
+it('refuses a step this build parked whose mark was removed, even with its record intact', function (): void {
+    ['threw' => $threw] = g492RefusedResume([null], [], false, function (): void {
+        g500StepPayload(function (array $payload): array {
+            unset($payload[Thread::PARK_MARK]);
+
+            return $payload;
+        });
+    });
+
+    // Stamped by this build but unmarked: never read as legacy.
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 0, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults()['alpha'] ?? null)->toBe(AgentRuntime::UNACCOUNTED_APPROVAL);
+});
+
+it('refuses a step this build parked once the asking run lost its record, even when the resume continues it', function (): void {
+    g492RefusedResume([null], [], false, function (): void {
+        $asked = g479Child()->run()['id'] ?? null;
+        g500RunRecord(function (array $s) use ($asked): array {
+            unset($s['runs'][$asked]);
+
+            return $s;
+        });
+    });
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 0, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g500LastResults()['alpha'] ?? null)->toBe(AgentRuntime::UNACCOUNTED_APPROVAL);
+});
+
+/*
+| Invariant: EVERY park the runtime writes carries the mark, in the step row
+| and in the parking run's record. If one path did not, "no mark" would become
+| normal.
+*/
+it('writes the park mark on every park path', function (string $path): void {
+    if ($path === 'subagent child') {
+        // The child parks; its resume's own model step parks again.
+        g492RefusedResume([['bravo']], [], false, fn () => g500AssertMarked(g479Child()));
+        expect(g479Child()->thread()->pendingApprovalIds())->toHaveCount(1);
+        g500AssertMarked(g479Child());
+
+        return;
+    }
+    $names = ['alpha', 'bravo'];
+    config()->set('prism.providers.openai.api_key', 'synthetic-offline');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.top', ['tools' => $names, 'requires_approval' => $names, 'max_steps' => 30]);
+    foreach ($names as $name) {
+        app(ToolRegistry::class)->register((new Tool)->as($name)->for('An inert probe.')->using(fn (): string => 'ran:'.$name));
+    }
+    $GLOBALS['g500park'] = 0;
+    // Request 1 asks alpha and bravo; a resume's next request asks again.
+    Http::fake(function () use ($names, $path) {
+        $n = ++$GLOBALS['g500park'];
+
+        // A host step's continuation is offered only its approved tool (R17).
+        return Http::response(match (true) {
+            $path === 'host-step park' => g479Calls(['alpha'], '_'.$n),
+            $n === 1 => g479Calls($names),
+            default => g479Calls(['bravo'], '_'.$n),
+        });
+    });
+    $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top')->usingMode('top');
+
+    if ($path === 'host-step park') {
+        // A host step with a pending approval: the runtime's resume parks again.
+        $session->thread()->record([
+            new UserMessage('hi'),
+            new AssistantMessage('', [new ToolCall('call_h', 'alpha', [])], [], [new ToolApprovalRequest('apr_h', 'call_h')]),
+        ], null, $names);
+        $session->decide([new ToolApprovalResponse('apr_h', true)]);
+        expect($session->thread()->pendingApprovalIds())->toHaveCount(1);
+        g500AssertMarked($session);
+
+        return;
+    }
+
+    $session->send('go');
+    g500AssertMarked($session);
+    if ($path === 're-park after partial decisions') {
+        $first = $session->thread()->pendingApprovalIds()[0];
+        // One of the two decided: the resume answers the other, and its own
+        // model step parks again, under the resuming run.
+        $session->decide([new ToolApprovalResponse($first, true)]);
+        expect($session->thread()->pendingApprovalIds())->toHaveCount(1);
+        g500AssertMarked($session);
+    }
+})->with(['runtime park', 'host-step park', 'subagent child', 're-park after partial decisions']);
+
+it('a host-written step carries no park mark, and a host cannot give it one', function (): void {
+    config()->set('prism.providers.openai.api_key', 'synthetic-offline');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $session = app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top');
+    $session->thread()->record([
+        new UserMessage('hi'),
+        new AssistantMessage('', [new ToolCall('call_h', 'alpha', [])],
+            [Thread::PARK_MARK => str_repeat('f', 32)], [new ToolApprovalRequest('apr_h', 'call_h')]),
+    ], 'run_'.str_repeat('1', 24));
+
+    $step = g500StepRow($session);
+    expect($step['harness'])->toBeFalse()
+        ->and($session->thread()->stepParkMark((int) $session->thread()->storedMessages()->max('position')))->toBeNull();
 });

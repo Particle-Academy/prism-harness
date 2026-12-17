@@ -689,6 +689,13 @@ class Thread extends Model implements ThreadContract
                     // The harness's own reading of the offer at the park,
                     // never anything the writer passed (G-493).
                     $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
+                    if ($inRun !== null) {
+                        // The run's own park carries a fresh mark, written
+                        // into the run's record too (G-500): a record that does
+                        // not carry the same mark is not the record of the run
+                        // that parked here.
+                        $payload[self::PARK_MARK] = bin2hex(random_bytes(16));
+                    }
                 }
                 if ($marked) {
                     // Harness metadata, beside the results: the step they
@@ -1680,6 +1687,14 @@ class Thread extends Model implements ThreadContract
      */
     public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
 
+    /**
+     * A park the runtime wrote carries a fresh random mark under this key, and
+     * the parking run's durable record carries the same one (G-500). A step
+     * stored with {@see self::UNSUPPLIED_AT_PARK} but no mark was written by
+     * this build or later and lost it: it is never read as legacy.
+     */
+    public const PARK_MARK = 'harness_park_mark';
+
     /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
     public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
 
@@ -2069,6 +2084,68 @@ class Thread extends Model implements ThreadContract
         $runId = $index === null ? null : ($view->rows[$index]['run_id'] ?? null);
 
         return is_string($runId) && $runId !== '' ? $runId : null;
+    }
+
+    /**
+     * The park mark of the step stored at `$position`, read only from a row
+     * the runtime wrote (G-500). `stamped` is whether the step was written by
+     * a build that writes the mark, so a missing mark there is never legacy.
+     * Null for a host row or no step.
+     *
+     * @internal
+     *
+     * @return array{mark: ?string, stamped: bool}|null
+     */
+    public function stepParkMark(int $position): ?array
+    {
+        $view = $this->view();
+        $index = $view->at[$position] ?? null;
+        $row = $index === null ? null : $view->rows[$index];
+        if (! is_array($row) || ($row['harness'] ?? false) !== true) {
+            return null;
+        }
+        $mark = $row['payload'][self::PARK_MARK] ?? null;
+
+        return [
+            'mark' => is_string($mark) && $mark !== '' ? $mark : null,
+            'stamped' => array_key_exists(self::UNSUPPLIED_AT_PARK, $row['payload']) || array_key_exists(self::PARK_MARK, $row['payload']),
+        ];
+    }
+
+    /**
+     * The mark of the step this thread is paused on, when run `$runId` wrote
+     * it as its own (G-500); null otherwise.
+     *
+     * @internal
+     */
+    public function parkMarkOf(string $runId): ?string
+    {
+        $view = $this->view();
+        $index = $view->paused;
+        $row = $index === null ? null : $view->rows[$index];
+        if (! is_array($row) || ($row['harness'] ?? false) !== true || ($row['run_id'] ?? null) !== $runId) {
+            return null;
+        }
+        $mark = $row['payload'][self::PARK_MARK] ?? null;
+
+        return is_string($mark) && $mark !== '' ? $mark : null;
+    }
+
+    /**
+     * Whether a row the runtime wrote names run `$runId` (G-500): a run of
+     * this thread that has been, so its id is never begun again.
+     *
+     * @internal
+     */
+    public function namesRun(string $runId): bool
+    {
+        foreach ($this->view()->rows as $row) {
+            if (($row['harness'] ?? false) === true && ($row['run_id'] ?? null) === $runId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

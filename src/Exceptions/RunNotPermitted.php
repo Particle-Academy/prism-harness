@@ -133,6 +133,20 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $failure;
     }
 
+    /**
+     * A run may not begin under an id a step the runtime wrote already names:
+     * that run has been, and its record is not to be begun again. Its own
+     * code, `run_id_taken`.
+     */
+    public static function runIdTaken(): self
+    {
+        $failure = new self('This run may not start (run_id_taken): a stored step already names this run id.');
+        $failure->errorCode = 'run_id_taken';
+        $failure->reason = 'run_id_taken';
+
+        return $failure;
+    }
+
     /** No run starts while the run-lease table is missing (G-472): its writes could not be fenced. */
     public static function leasesNotMigrated(): self
     {

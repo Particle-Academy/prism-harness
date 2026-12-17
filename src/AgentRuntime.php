@@ -590,7 +590,7 @@ final readonly class AgentRuntime
             if ($asked !== null && $asked !== $runId && ($this->resolving[$runId] ?? null) !== $asked) {
                 // Unless its record is lost, trimmed or edited, and this run
                 // does not provably continue the run that asked them.
-                if ($session->approvalsUnaccounted($asked, $runId)) {
+                if ($session->approvalsUnaccounted($asked, $runId, $thread->stepParkMark($position))) {
                     return self::UNACCOUNTED_APPROVAL;
                 }
                 $session->rememberResolving($runId, $asked);
@@ -631,8 +631,16 @@ final readonly class AgentRuntime
         $context['lease'] = $session->runLease();
         /** @var Closure(): T $during */
         $during = Closure::bind(static fn (): mixed => InRunRecording::during($runId, $record, $context), null, InRunRecording::class);
+        $result = $during();
+        // A park this write made carries a fresh mark: the run's durable
+        // record carries the same one (G-500), so a record recreated or
+        // rewritten without it never resumes that step's approvals.
+        $mark = $session->thread()->parkMarkOf($runId);
+        if ($mark !== null) {
+            $session->rememberParkMark($runId, $mark);
+        }
 
-        return $during();
+        return $result;
     }
 
     /**

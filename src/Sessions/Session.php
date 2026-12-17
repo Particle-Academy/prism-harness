@@ -1337,6 +1337,14 @@ class Session
         if (! ThreadMessage::hasTrustColumn($this->thread()->getConnectionName())) {
             throw RunNotPermitted::notMigrated();
         }
+        // A run id a step the runtime wrote already names is never begun
+        // again (G-500), so its record never comes back without the marks
+        // that keep that step's approvals from running twice. The one
+        // exception is the parked run continued under its own id: the run
+        // the slot holds, stopped, and not failed.
+        if ($this->thread()->namesRun($id) && ! $this->continuesOwnParkedRun($id)) {
+            throw RunNotPermitted::runIdTaken();
+        }
         $history = is_array($this->state()['run_history'] ?? null) ? array_values(array_filter($this->state()['run_history'], 'is_string')) : [];
         $history = array_slice(array_values(array_unique([...$history, $id])), -self::RUN_HISTORY);
         // The run tree the run belongs to, kept DURABLY by run id: a cancel
@@ -1365,6 +1373,21 @@ class Session
             ],
             'run_history' => $history,
         ]);
+    }
+
+    /**
+     * Whether beginning run `$id` continues the parked run under its own id
+     * (G-500): the run the slot holds, stopped without failing, and not
+     * marked failed in its durable record.
+     */
+    private function continuesOwnParkedRun(string $id): bool
+    {
+        $slot = $this->storedRun();
+        if (! is_array($slot) || ($slot['id'] ?? null) !== $id || in_array($slot['status'] ?? null, ['running', 'failed'], true)) {
+            return false;
+        }
+
+        return ! $this->runEndedFailed($id);
     }
 
     /**
@@ -1870,12 +1893,21 @@ class Session
      * did not finish them).
      *
      * @internal Read by the runtime before an approved call runs.
+     *
+     * @param  array{mark: ?string, stamped: bool}|null  $step  the step's park mark ({@see Thread::stepParkMark()})
      */
-    public function approvalsUnaccounted(string $askedRunId, string $runId): bool
+    public function approvalsUnaccounted(string $askedRunId, string $runId, ?array $step = null): bool
     {
         $stored = $this->durable->get($this->runTreesKey()) ?? [];
         $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
         $asked = $runs[$askedRunId] ?? null;
+        // A step this build parked carries a mark the asking run's record
+        // must carry too; one it stamped but left unmarked is never legacy.
+        if ($step !== null && $step['stamped']) {
+            if ($step['mark'] === null || ! is_array($asked) || ($asked['park_mark'] ?? null) !== $step['mark']) {
+                return true;
+            }
+        }
         if (! is_array($asked)) {
             $current = $runs[$runId] ?? null;
 
@@ -1884,6 +1916,20 @@ class Session
         $by = $asked['resolved_by'] ?? null;
 
         return is_string($by) && $by !== $runId;
+    }
+
+    /**
+     * Record DURABLY the mark of the step run `$runId` parked on (G-500),
+     * the same mark the step row carries.
+     *
+     * @internal Written by the runtime when its own write parks.
+     */
+    public function rememberParkMark(string $runId, string $mark): void
+    {
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        if ((($stored['runs'] ?? [])[$runId]['park_mark'] ?? null) !== $mark) {
+            $this->updateRunRecord($runId, ['park_mark' => $mark]);
+        }
     }
 
     private function rememberRunFailed(string $id): void
