@@ -68,7 +68,9 @@ final class MessageMapper
             ],
             $message instanceof AssistantMessage => self::assistantToArray($message),
             $message instanceof ToolResultMessage => [
-                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
+                // A result that cannot be serialised is stored as the tool failing,
+                // never as the value ({@see UnserialisableResult}).
+                'tool_results' => array_values(array_map(fn (ToolResult $r): array => UnserialisableResult::entry($r->toArray()), $message->toolResults)),
                 'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,

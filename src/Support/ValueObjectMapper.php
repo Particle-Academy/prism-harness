@@ -107,6 +107,15 @@ final class ValueObjectMapper
             ];
         }
 
+        // What JSON cannot carry is refused here, while the message is mapped,
+        // so nothing of the write happens.
+        if (is_float($value) && ! is_finite($value)) {
+            throw UnmappableContent::unserialisableValue('a number that is not finite');
+        }
+        if (is_resource($value) || gettype($value) === 'resource (closed)') {
+            throw UnmappableContent::unserialisableValue('a resource');
+        }
+
         if (! is_object($value)) {
             return $value;
         }

@@ -17,6 +17,30 @@ use RuntimeException;
  */
 final class UnmappableContent extends RuntimeException
 {
+    private string $errorCode = 'unmappable_content';
+
+    /** A stable code for the refusal: `unserialisable_value`, or `unmappable_content` for the rest. */
+    public function code(): string
+    {
+        return $this->errorCode;
+    }
+
+    /**
+     * A message's additional content holds a value JSON cannot carry: a
+     * number that is not finite, or a resource. Refused before anything of
+     * the write happens.
+     */
+    public static function unserialisableValue(string $what): self
+    {
+        $refusal = new self(
+            "Cannot store a message whose additional content holds {$what}: JSON cannot carry it, "
+            .'so the message is not recorded.'
+        );
+        $refusal->errorCode = 'unserialisable_value';
+
+        return $refusal;
+    }
+
     public static function unknownMessageType(string $type): self
     {
         return new self(
