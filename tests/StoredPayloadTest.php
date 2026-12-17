@@ -492,3 +492,82 @@ it('refuses speech whose text is not UTF-8, before any request', function (): vo
         ->and(Http::recorded()->all())->toBe([]);
     $fake->assertCallCount(0);
 });
+
+/** Decodes a stored assistant row whose citations list is $citations; returns the refusal, or null. */
+function storedCitationRead(array $citations): ?Throwable
+{
+    $row = ['content' => '', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['citations' => $citations]];
+    try {
+        MessageMapper::fromArray('assistant', StoredPayload::decode('assistant', (string) json_encode($row)));
+    } catch (Throwable $e) {
+        return $e;
+    }
+
+    return null;
+}
+
+// A refusal names a class a stored row or a caller gave it, so it writes the
+// name as core writes such text into a log: one quoted line, nothing in it as
+// itself, and never longer than a short line.
+it('names a stored class in a refusal as one quoted line, whatever the row holds', function (string $class, string $where): void {
+    $refusal = $where === 'citation part'
+        ? storedCitationRead([storedRecord($class, [])])
+        : storedCitationRead([storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [
+            storedRecord(Citation::class, ['sourceType' => storedRecord($class, ['value' => 'url']), 'source' => 's'])]])]);
+    $message = $refusal?->getMessage() ?? '';
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($message)->not->toMatch('/[\x00-\x1F\x7F]/')
+        ->and($message)->not->toContain("\u{2028}")
+        ->and($message)->not->toContain("\u{202E}")
+        ->and(strlen($message))->toBeLessThan(700)
+        ->and(preg_match('//u', $message))->toBe(1);
+})->with([
+    'a newline' => "Evil\nINJECTED LOG LINE secret=abc",
+    'a carriage return and a tab' => "Evil\r\tINJECTED",
+    'a line separator' => "Evil\u{2028}INJECTED",
+    'a bidi override' => "Evil\u{202E}DETCEJNI",
+    '10 KB' => str_repeat('A', 10 * 1024),
+])->with(['citation part', 'nested']);
+
+// Each list inside a citation part holds only what that part holds: a
+// citation part's citations are citations, a legacy part's are legacy
+// citations, a grounding part's are groundings. Anything else there, a part
+// included, is a malformed record.
+it('refuses on read a citation part whose list holds anything but its own kind', function (Closure $part): void {
+    $refusal = storedCitationRead([$part()]);
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class);
+})->with([
+    'a string among citations' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => ['evil']])],
+    'a plain map among citations' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [['a' => 1]]])],
+    'citations as a map' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => ['k' => storedRecord(Citation::class, ['sourceType' => storedRecord(CitationSourceType::class, ['value' => 'url']), 'source' => 's'])]])],
+    'a grounding part among citations' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [
+        storedRecord(MessagePartWithSearchGroundings::class, ['text' => 't', 'startIndex' => 0, 'endIndex' => 1, 'groundings' => []])]])],
+    'a part among citations' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [
+        storedRecord(MessagePartWithCitations::class, ['outputText' => 'y', 'citations' => []])]])],
+    'a legacy citation among citations' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [
+        storedRecord(LegacyAnthropicCitation::class, ['type' => 't', 'citedText' => 'c', 'startIndex' => 0, 'endIndex' => 1, 'documentIndex' => 0])]])],
+    'a citation among a legacy part\'s citations' => [fn (): array => storedRecord(LegacyAnthropicMessagePartWithCitations::class, ['text' => 'x', 'citations' => [
+        storedRecord(Citation::class, ['sourceType' => storedRecord(CitationSourceType::class, ['value' => 'url']), 'source' => 's'])]])],
+    'a citation among groundings' => [fn (): array => storedRecord(MessagePartWithSearchGroundings::class, ['text' => 't', 'startIndex' => 0, 'endIndex' => 1, 'groundings' => [
+        storedRecord(Citation::class, ['sourceType' => storedRecord(CitationSourceType::class, ['value' => 'url']), 'source' => 's'])]])],
+    'a string among groundings' => [fn (): array => storedRecord(MessagePartWithSearchGroundings::class, ['text' => 't', 'startIndex' => 0, 'endIndex' => 1, 'groundings' => ['evil']])],
+    'the position enum as a source type' => [fn (): array => storedRecord(MessagePartWithCitations::class, ['outputText' => 'x', 'citations' => [
+        storedRecord(Citation::class, ['sourceType' => storedRecord(CitationSourcePositionType::class, ['value' => 'character']), 'source' => 's'])]])],
+]);
+
+it('refuses a host value that refers to itself through a reference with the coded refusal, and writes none of it', function (string $where): void {
+    storedSetUp();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $cycle = ['k' => 1];
+    $cycle['self'] = &$cycle;
+
+    [$refusal, $code] = storedUtf8Refusal(fn () => $session->thread()->record([$where === 'additional content'
+        ? new AssistantMessage('x', [], ['data' => $cycle])
+        : new UserMessage('u', [], ['data' => $cycle])]));
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($code)->toBe('unserialisable_value')
+        ->and($session->thread()->storedMessages()->count())->toBe(0);
+})->with(['additional content', 'attributes']);
