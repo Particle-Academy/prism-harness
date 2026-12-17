@@ -154,7 +154,7 @@ it('attributes each call of a step to its own completer, and resumes as the last
         ->and($tasks->find($two->id)?->state)->toBe(TaskState::Claimed);
 });
 
-it('attributes a forged settled call in the store to nobody but the harness stamp', function (): void {
+it('ignores a stamp forged on a call still pending', function (): void {
     // A call that is still pending carries no attribution the harness reads:
     // whatever is stored on it is replaced when it settles.
     pwire()->reply('gpt-a', 200, openaiTwoCalls())->reply('gpt-a', 200, openaiText('gpt-a', 'done'))->install();
@@ -197,4 +197,92 @@ it('takes the completer only from a metadata context, never a run context carryi
 
     expect(array_column($seen->getArrayCopy(), 'completedBy'))->toBe(['host'])
         ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed);
+});
+
+// Second delta review of the G-489 fix.
+
+it('never takes the reserved host value as a named actor', function (): void {
+    // "host" means nobody was named: a context naming it resumes as nobody.
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $host = $tasks->add('host task');
+    $tasks->claim('host', 600);
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    $seen = settledCalls();
+
+    $session->completeTool(probe()->capabilities[0], 'written', RunContext::metadata(null, 'host'));
+
+    expect(array_column($seen->getArrayCopy(), 'completedBy'))->toBe(['host'])
+        ->and($tasks->find($host->id)?->state)->toBe(TaskState::Claimed);
+});
+
+it('attributes a completion that arrives after the deadline to the host, and resumes as nobody', function (): void {
+    // The late output is thrown away: the call expired, nobody completed it.
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $one = $tasks->add('one')->id;
+    $tasks->claim('worker-1', 3600);
+    $two = $tasks->add('two')->id;
+    $tasks->claim('worker-2', 3600);
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    Carbon::setTestNow(Carbon::createFromTimestamp(1_800_001_000));
+    $seen = settledCalls();
+
+    expect($session->completeTool(probe()->capabilities[0], 'late', RunContext::metadata(null, 'worker-2')))->toBe(CompleteOutcome::Expired);
+
+    expect($seen->getArrayCopy())->toBe([['status' => 'expired', 'completedBy' => 'host', 'toolCallId' => 'fc_w']])
+        ->and($session->tasks()->find($two)?->state)->toBe(TaskState::Claimed)
+        ->and($session->tasks()->find($one)?->state)->toBe(TaskState::Claimed);
+});
+
+it('resumes as the actor that expired the last call', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiCall('write_report', 'call_x'))->install();
+    $session = pendingSession();
+    $tasks = $session->tasks();
+    $one = $tasks->add('one');
+    $tasks->claim('worker-1', 3600);
+    $three = $tasks->add('three');
+    $tasks->claim('worker-3', 3600);
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    Carbon::setTestNow(Carbon::createFromTimestamp(1_800_001_000));
+
+    expect($session->expirePendingTools(RunContext::metadata(null, 'worker-3')))->toBe(1)
+        ->and($tasks->find($three->id)?->state)->toBe(TaskState::Held)
+        ->and($tasks->find($one->id)?->state)->toBe(TaskState::Claimed);
+});
+
+it('never lets an earlier run\'s resumable mark resume a later host-context run', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->reply('gpt-a', 200, openaiText('gpt-a', 'resumed'))
+        ->reply('gpt-a', 200, openaiCall('write_report', 'call_y'))->reply('gpt-a', 200, openaiText('gpt-a', 'never'))->install();
+    $session = pendingSession();
+    $session->send('write');
+    $session->completeTool(probe()->capabilities[0], 'first');
+    expect(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
+
+    $session->send('again', context: fallbackContext(cap: 1.0));
+    $record = $session->pendingToolRecord();
+    $record['resume'] = ['steps_left' => 10, 'cost_left' => null];
+    $session->putPendingToolRecord($record);
+    $session->completeTool(probe()->capabilities[1], 'second');
+
+    expect(pwire()->models())->toBe(['gpt-a', 'gpt-a', 'gpt-a']);
+});
+
+it('ends a run cancelled while it waited even when a settled listener throws', function (): void {
+    pwire()->reply('gpt-a', 200, openaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write', context: RunContext::metadata(null, 'worker-1'));
+    $runId = $session->run()['id'];
+    Event::listen('Prism\Harness\Events\PendingToolSettled', function (): void {
+        throw new RuntimeException('listener failed');
+    });
+
+    try {
+        $session->cancel($runId);
+    } catch (RuntimeException) {
+    }
+
+    expect($session->run()['status'])->toBe('cancelled');
 });
