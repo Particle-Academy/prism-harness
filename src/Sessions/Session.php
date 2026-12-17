@@ -37,6 +37,7 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\DecisionRecording;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
@@ -1064,7 +1065,9 @@ class Session
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        $id = $approval instanceof ToolApprovalRequest ? $approval->approvalId : $approval;
+        // A request is read as the plain value it is stored as; one whose
+        // serialised form differs is refused before anything happens.
+        $id = $approval instanceof ToolApprovalRequest ? HostValues::request($approval)->approvalId : $approval;
 
         return $this->decide([new ToolApprovalResponse($id, $approved, $reason)], $context);
     }
@@ -1101,6 +1104,9 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('decide() needs at least one decision.');
         }
+        // Each decision as the plain value it is stored as, before any check,
+        // event or write: what is checked and announced is what is stored.
+        $decisions = HostValues::decisions($decisions);
 
         // Checked and written INSIDE the session's fenced lock, which the
         // resumed run then keeps: a session another request holds refuses with
@@ -1156,6 +1162,7 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('streamDecision() needs at least one decision.');
         }
+        $decisions = HostValues::decisions($decisions);
 
         return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions, $context): array {
             // Inside the held lock: the run state read here is the one the
@@ -1179,6 +1186,8 @@ class Session
      */
     protected function recordDecisions(array $decisions, ?RunContext $context = null): array
     {
+        // A subclass may call this directly: the same plain values.
+        $decisions = HostValues::decisions($decisions);
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
