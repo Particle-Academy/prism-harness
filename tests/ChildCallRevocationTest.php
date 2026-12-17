@@ -49,11 +49,11 @@ use Tests\Fixtures\Participant;
 */
 
 /** @param list<string> $names */
-function g479Calls(array $names): array
+function g479Calls(array $names, string $suffix = ''): array
 {
     $response = json_decode((string) file_get_contents(__DIR__.'/Fixtures/openai/tool-calls.json'), true, flags: JSON_THROW_ON_ERROR);
     $response['output'] = array_map(fn (string $name): array => [
-        'type' => 'function_call', 'id' => 'fc_'.$name, 'call_id' => 'call_'.$name, 'name' => $name, 'arguments' => '{}', 'status' => 'completed',
+        'type' => 'function_call', 'id' => 'fc_'.$name.$suffix, 'call_id' => 'call_'.$name.$suffix, 'name' => $name, 'arguments' => '{}', 'status' => 'completed',
     ], $names);
 
     return $response;
@@ -259,16 +259,17 @@ it('leaves a top-level run with a framed refusal: the parent model decides', fun
         ->and($GLOBALS['g479']['handlers'])->toBe(['lookup' => 0, 'other' => 1]);
 });
 
-/*
-| G-492: a step of four approved calls [alpha, bravo, charlie, delta], bravo's
-| grant revoked while the child is parked. The host resumes it, then resumes
-| it again. Only alpha (ordered before the refusal) ever runs; charlie and
-| delta are answered, never left open for a later resume to run.
-*/
-it('answers every later approved call of the step when one is refused, so no later resume runs them', function (): void {
+/**
+ * G-492: a linked child parked on one step of four approved calls [alpha,
+ * bravo, charlie, delta]; bravo's grant revoked while parked; the host
+ * approves all four (resume 1). `$later` scripts the requests after it.
+ *
+ * @param  list<list<string>|null>  $later
+ * @return array{threw: ?Throwable, events: list<object>, failedRunId: ?string}
+ */
+function g492RefusedResume(array $later = []): array
+{
     $names = ['alpha', 'bravo', 'charlie', 'delta'];
-    // The ports' text, exactly (TS #122, Py #111).
-    $later = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
     config()->set('prism.providers.openai.api_key', 'synthetic-offline');
     config()->set('prism-harness.agent.provider', 'openai');
     config()->set('prism-harness.agent.model', 'gpt-4o');
@@ -284,12 +285,18 @@ it('answers every later approved call of the step when one is refused, so no lat
     }
     Gate::define(ToolAuthorizer::ABILITY, fn (mixed $user = null): bool => true);
     Gate::define(ToolAuthorizer::CALL_ABILITY, fn (mixed $user, mixed $session, Tool $tool): bool => $tool->name() !== 'bravo' || $GLOBALS['g492']['granted']);
-    Http::fake(function () use ($names) {
-        $GLOBALS['g492']['requests']++;
+    // Request 1 is the four-call step; each later request takes the next
+    // scripted answer (tool names, or null for a plain text answer).
+    Http::fake(function () use ($names, &$later) {
+        $n = ++$GLOBALS['g492']['requests'];
+        if ($n === 1) {
+            return Http::response(g479Calls($names));
+        }
+        $next = array_shift($later);
 
-        return $GLOBALS['g492']['requests'] === 1
-            ? Http::response(g479Calls($names))
-            : Http::response((string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'));
+        return $next === null
+            ? Http::response((string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'))
+            : Http::response(g479Calls($next, '_'.$n));
     });
     foreach ([RunFailed::class, RunFinished::class, ToolDenied::class] as $class) {
         Event::listen($class, function (object $event): void {
@@ -311,6 +318,21 @@ it('answers every later approved call of the step when one is refused, so no lat
         $threw = $e;
     }
     $events = $GLOBALS['g492']['events'];
+    $failed = array_values(array_filter($events, fn (object $e): bool => $e instanceof RunFailed));
+
+    return ['threw' => $threw, 'events' => $events, 'failedRunId' => $failed[0]->runId ?? null];
+}
+
+/*
+| G-492: a step of four approved calls [alpha, bravo, charlie, delta], bravo's
+| grant revoked while the child is parked. The host resumes it, then resumes
+| it again. Only alpha (ordered before the refusal) ever runs; charlie and
+| delta are answered, never left open for a later resume to run.
+*/
+it('answers every later approved call of the step when one is refused, so no later resume runs them', function (): void {
+    // The ports' text, exactly (TS #122, Py #111).
+    $later = 'Not run: an earlier call in this step was refused by the tool authorization policy, and the subagent run ended.';
+    ['threw' => $threw, 'events' => $events] = g492RefusedResume();
     $requestsAfterFirst = $GLOBALS['g492']['requests'];
 
     // A host resuming AGAIN finds nothing approved left to run.
@@ -360,3 +382,64 @@ it('answers every later approved call of the step when one is refused, so no lat
         ])
         ->and($denied[0]->reason)->toBeNull();
 });
+
+/*
+| G-492, a later host send after the refused step (the coordinator's ruling):
+| the failed run stays failed, and the send is a NEW run with its own id. No
+| call runs on an approval the failed run consumed.
+*/
+
+/** @return list<object> events naming `$runId` */
+function g492EventsOf(string $runId): array
+{
+    return array_values(array_filter($GLOBALS['g492']['events'], fn (object $e): bool => ($e->runId ?? null) === $runId));
+}
+
+it('keeps the failed run failed, and a new turn answering "done" completes as its own run', function (string $prompt): void {
+    ['failedRunId' => $failedRunId] = g492RefusedResume([null]);
+    expect($failedRunId)->toBeString();
+
+    // A host continuing ('') or sending a new message.
+    $response = g479Child()->send($prompt);
+
+    expect($response->runId)->not->toBe($failedRunId)
+        ->and($GLOBALS['g492']['requests'])->toBe(2)
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g479Child()->run()['id'] ?? null)->toBe($response->runId)
+        ->and(g479Child()->run()['status'] ?? null)->toBe('completed')
+        // The failed run's one terminal event, never reopened or finished.
+        ->and(array_map(fn (object $e): string => $e::class, g492EventsOf($failedRunId)))->toBe([
+            ToolDenied::class, ToolDenied::class, RunFailed::class,
+        ])
+        ->and(array_map(fn (object $e): string => $e::class, g492EventsOf($response->runId)))->toBe([RunFinished::class]);
+})->with(['continue' => '', 'new message' => 'next']);
+
+it('parks re-called calls of a new turn for fresh approval, and refuses the revoked one when approved', function (string $prompt): void {
+    ['failedRunId' => $failedRunId] = g492RefusedResume([['bravo', 'charlie', 'delta']]);
+
+    // Resume 2: a new turn whose model calls bravo, charlie and delta again.
+    $second = g479Child()->send($prompt);
+    $fresh = g479Child()->thread()->pendingApprovalIds();
+
+    expect($second->runId)->not->toBe($failedRunId)
+        ->and($GLOBALS['g492']['requests'])->toBe(2)
+        // None runs on an approval the failed run consumed: each parks.
+        ->and($fresh)->toHaveCount(3)
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+
+    // Resume 3: the host approves all three; bravo's grant is still gone.
+    $threw = null;
+    try {
+        g479Child()->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $fresh));
+    } catch (Throwable $e) {
+        $threw = $e;
+    }
+
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)
+        ->and($GLOBALS['g492']['requests'])->toBe(2)
+        ->and($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g479Child()->run()['status'] ?? null)->toBe('failed')
+        ->and(g479Child()->thread()->pendingApprovalIds())->toBe([])
+        // The first failed run is still failed, with its one terminal event.
+        ->and(array_values(array_filter(g492EventsOf($failedRunId), fn (object $e): bool => $e instanceof RunFailed || $e instanceof RunFinished)))->toHaveCount(1);
+})->with(['continue' => '', 'new message' => 'next']);
