@@ -27,9 +27,10 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
     }
 
     /**
-     * A message a host passed holds a value JSON cannot carry (a number that
-     * is not finite, a resource, bytes that are not UTF-8). Refused before
-     * anything of the write happens; the message names no value.
+     * A message holds a value JSON cannot carry, wherever in it: a number
+     * that is not finite, a resource, text that is not UTF-8. Refused before
+     * anything of the write happens. One fixed sentence, the same in every
+     * port, with nothing of the value in it.
      */
     public static function unserialisableValue(): self
     {

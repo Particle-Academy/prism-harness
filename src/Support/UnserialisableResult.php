@@ -15,11 +15,11 @@ use Prism\Prism\ValueObjects\ToolOutput;
  * stored, so a started call would otherwise be left with no outcome, read
  * back as interrupted.
  *
- *  - {@see self::output()}: where the harness wraps a tool's handler, the
- *    value becomes a ToolError before core sees it, so the model is sent the
- *    same message the thread stores.
- *  - {@see self::entry()}: at the storage boundary, for a tool the harness
- *    cannot wrap, the stored result is the same message.
+ * Where the harness wraps a tool's handler ({@see self::output()}), the
+ * value becomes a ToolError before core sees it, so the model is sent the
+ * same message the thread stores. Only a tool's own return: a host's result
+ * holding such a value is refused, never stored as a failure
+ * ({@see HostValues::assertSerialisable()}).
  *
  * @internal
  */
@@ -36,21 +36,5 @@ final class UnserialisableResult
         };
 
         return json_encode($value) === false ? new ToolError(self::MESSAGE) : $output;
-    }
-
-    /**
-     * A stored tool result entry, or the same entry with the fixed message
-     * and no artifacts when it cannot be serialised.
-     *
-     * @param  array<array-key, mixed>  $entry
-     * @return array<array-key, mixed>
-     */
-    public static function entry(array $entry): array
-    {
-        if (json_encode($entry) !== false) {
-            return $entry;
-        }
-
-        return [...$entry, 'result' => self::MESSAGE, 'artifacts' => []];
     }
 }

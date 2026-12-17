@@ -88,7 +88,7 @@ it('records a result that cannot be serialised as the tool failing, with a fixed
     'an artifact whose metadata is not UTF-8' => [new ToolOutput('fine', [new Artifact('ZGF0YQ==', 'text/plain', ['note' => "LEAK \xB1\x31"])])],
 ]);
 
-it('stores the same outcome for a concurrent tool, which the harness does not wrap', function (): void {
+it('stores and sends nothing of the unserialisable result of a concurrent tool, which the harness does not wrap', function (): void {
     // In this process: the tool runs as it would in a worker.
     config()->set('concurrency.default', 'sync');
     app(ToolRegistry::class)->register(unserialisableTool("LEAK \xB1\x31", concurrent: true));
@@ -101,9 +101,10 @@ it('stores the same outcome for a concurrent tool, which the harness does not wr
         $thrown = $e;
     }
 
-    // The stored outcome is the tool failing; core itself then cannot encode
-    // the value for the next request, so the run ends there, sending nothing.
-    expect(unserialisableOutcome())->toBe(['results' => [UNSERIALISABLE_TEXT], 'standing' => false, 'leaked' => false])
+    // The harness does not wrap it, so its value reaches the write, which
+    // cannot store it: nothing of the value is stored or sent, and the run
+    // ends there. Turning such a value into the tool failing is core's.
+    expect(unserialisableOutcome())->toBe(['results' => [], 'standing' => false, 'leaked' => false])
         ->and($thrown)->not->toBeNull()
         ->and(Http::recorded())->toHaveCount(1);
 });
