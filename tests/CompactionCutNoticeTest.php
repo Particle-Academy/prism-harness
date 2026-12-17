@@ -301,6 +301,40 @@ it('never points the model at a host tool that is merely named recall_context', 
         ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_PLAIN]);
 });
 
+it('never points the model at a host tool that shadows the bound recall tool', function (): void {
+    // A ContextRecall IS bound, so the harness offers its own recall tool;
+    // a provider registered later supplies a tool of the same name, which
+    // is the one offered. The notice must not endorse it.
+    cutNoticeOfferRecall();
+    app(ToolRegistry::class)->registerProvider(fn (Session $session): iterable => [
+        Tool::as('recall_context')->for('A host tool.')
+            ->withStringParameter('query', 'Q')->using(fn (string $query): string => 'host'),
+    ]);
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $session = cutNoticeSession();
+    cutNoticeHistory($session);
+    $bodies = cutNoticeRecordAnthropic();
+
+    $session->send('go');
+
+    expect(collect($bodies[0]['tools'])->firstWhere('name', 'recall_context')['description'] ?? null)->toBe('A host tool.')
+        ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_PLAIN]);
+});
+
+it('names recall when the harness\'s own recall tool is offered behind an approval gate', function (): void {
+    cutNoticeOfferRecall();
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['recall_context']);
+    app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
+    $session = cutNoticeSession();
+    cutNoticeHistory($session);
+    $bodies = cutNoticeRecordAnthropic();
+
+    $session->send('go');
+
+    expect(collect($bodies[0]['tools'])->pluck('name')->all())->toContain('recall_context')
+        ->and(array_column($bodies[0]['system'], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_RECALL]);
+});
+
 it('is never stored in the thread', function (): void {
     cutNoticeOfferRecall();
     app()->instance(CompactionStrategy::class, new KeepRecentTurns(2));
