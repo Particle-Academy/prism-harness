@@ -58,6 +58,8 @@ final readonly class BudgetedCalls
                 $approved->resolve($generation, $resolved, $started);
                 // No further model step once a newer step on the session waits on approval (round 16).
                 RunHooks::beforeModelStep($run);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'text', $generation->provider());
@@ -94,7 +96,8 @@ final readonly class BudgetedCalls
                 } finally {
                     $this->settle($run, $reservation, $call, $usage, $outcome, additionalContent: $billing);
                 }
-            } while ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+                || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
 
             return $combined;
@@ -124,6 +127,8 @@ final readonly class BudgetedCalls
                 $approved->resolve($generation, $resolved, $started);
                 // No further model step once a newer step on the session waits on approval (round 16).
                 RunHooks::beforeModelStep($run);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'structured', $generation->provider());
@@ -212,6 +217,8 @@ final readonly class BudgetedCalls
                     yield $event;
                 }
                 RunHooks::beforeModelStep($run);
+                // A person's injected messages and a skill's activated tools (G-391.4).
+                RunHooks::beforeRequest($run, $generation);
                 $generation->withMaxSteps(1)->withMaxTokens($this->price->maxOutputTokens);
                 $request = $generation->toRequest();
                 [$reservation, $call] = $this->reserve($run, $request, 'stream', $generation->provider());
@@ -319,7 +326,8 @@ final readonly class BudgetedCalls
                     $this->settle($run, $reservation, $call, $usage, $outcome, trusted: $final && ! $failed && $billingComplete,
                         additionalContent: $billing);
                 }
-            } while ($final && ! $failed && $approvals === [] && $this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+            } while ($final && ! $failed && $approvals === [] && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+                    || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } finally {
             // The resolution's reports, if its generation never took them

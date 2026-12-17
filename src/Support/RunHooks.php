@@ -8,6 +8,8 @@ use Closure;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Prism\Structured\PendingRequest as StructuredPending;
+use Prism\Prism\Text\PendingRequest as TextPending;
 use WeakMap;
 
 /**
@@ -34,7 +36,7 @@ final class RunHooks
     /** @var WeakMap<RunContext, string>|null */
     private static ?WeakMap $runs = null;
 
-    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, fence: Closure(): void, generating: int}> */
+    /** @var array<string, array{journal: Closure(string, array<array-key, mixed>): void, halted: Closure(): bool, fence: Closure(): void, generating: int, boundary?: Closure(TextPending|StructuredPending): void, more?: Closure(): bool, skillRead?: Closure(string): void}> */
     private static array $hooks = [];
 
     /**
@@ -72,6 +74,86 @@ final class RunHooks
         if ($hooks !== null) {
             ($hooks['fence'])();
         }
+    }
+
+    /**
+     * What the run does at each step boundary (G-391.4): after the step's
+     * tool results, before the next provider request. `$boundary` delivers a
+     * person's injected messages and applies tools a skill activated;
+     * `$more` says whether a finished turn takes one more step for input
+     * that arrived after its last boundary.
+     *
+     * `$skillRead` is told the skill of each `skill_read` of this run that
+     * succeeded.
+     *
+     * @param  Closure(TextPending|StructuredPending): void  $boundary
+     * @param  Closure(): bool  $more
+     * @param  Closure(string): void  $skillRead
+     */
+    public static function onBoundary(string $runId, Closure $boundary, Closure $more, Closure $skillRead): void
+    {
+        if (isset(self::$hooks[$runId])) {
+            self::$hooks[$runId]['boundary'] = $boundary;
+            self::$hooks[$runId]['more'] = $more;
+            self::$hooks[$runId]['skillRead'] = $skillRead;
+        }
+    }
+
+    /** @var list<string|null> the runs whose offered tool is executing, innermost last */
+    private static array $executing = [];
+
+    /**
+     * Run one of run `$runId`'s offered tools (G-391.4): while it runs, a
+     * successful `skill_read` inside it is that run's. Entered by the run's
+     * cancel guard, the outermost layer of every offered tool, so a nested
+     * run (a subagent inside a tool) is innermost while its own tools run.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $call
+     * @return T
+     */
+    public static function inTool(?string $runId, Closure $call): mixed
+    {
+        self::$executing[] = $runId;
+        try {
+            return $call();
+        } finally {
+            array_pop(self::$executing);
+        }
+    }
+
+    /**
+     * A `skill_read` of `$skill` returned the file (G-391.4). Told to the run
+     * whose offered tool is executing; a read outside any run's tool (a
+     * workflow node, a host calling the tool) activates nothing.
+     */
+    public static function skillRead(string $skill): void
+    {
+        $runId = self::$executing === [] ? null : self::$executing[array_key_last(self::$executing)];
+        $hook = $runId === null ? null : (self::$hooks[$runId]['skillRead'] ?? null);
+        if ($hook !== null) {
+            $hook($skill);
+        }
+    }
+
+    /** Right before `$run`'s next provider request is built (G-391.4). */
+    public static function beforeRequest(RunContext $run, TextPending|StructuredPending $generation): void
+    {
+        $runId = self::$runs[$run] ?? null;
+        $boundary = $runId === null ? null : (self::$hooks[$runId]['boundary'] ?? null);
+        if ($boundary !== null) {
+            $boundary($generation);
+        }
+    }
+
+    /** Whether `$run`'s turn, which just ended, takes one more step for injected input (G-391.4). */
+    public static function moreInput(RunContext $run): bool
+    {
+        $runId = self::$runs[$run] ?? null;
+        $more = $runId === null ? null : (self::$hooks[$runId]['more'] ?? null);
+
+        return $more !== null && $more();
     }
 
     /**
