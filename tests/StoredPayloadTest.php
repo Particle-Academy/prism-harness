@@ -28,6 +28,7 @@ use Prism\Prism\ValueObjects\Citation;
 use Prism\Prism\ValueObjects\GeneratedAudio;
 use Prism\Prism\ValueObjects\Media\Image;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
@@ -599,3 +600,100 @@ it('refuses a host value that refers to itself through a reference with the code
         ->and($code)->toBe('unserialisable_value')
         ->and($session->thread()->storedMessages()->count())->toBe(0);
 })->with(['additional content', 'attributes']);
+
+// A run stores the provider's own tool calls core keeps from a reply at
+// additional_content.provider_tool_calls, as ProviderToolCall value objects.
+// That list is the second position the harness stores value objects at: each
+// element is rebuilt as exactly a ProviderToolCall, its data is the provider's
+// own content and comes back as data, and nothing else is rebuilt there.
+
+/** The thread's messages as a later turn reads them, after writing $rows as the harness writes them. */
+function storedThreadRead(array $rows): array
+{
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $thread = $session->thread();
+    foreach ($rows as $index => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $thread->getKey(), 'position' => $index + 1, 'type' => $type,
+            'payload' => (string) json_encode($payload), 'harness_written' => true, 'created_at' => now(), 'updated_at' => now()]);
+    }
+
+    return iterator_to_array($session->thread()->messages(), false);
+}
+
+it('reads a stored provider tool call back as a ProviderToolCall, its data as data', function (): void {
+    $call = new ProviderToolCall('srv_1', 'web_search_call', 'completed',
+        ['action' => ['type' => 'search', 'query' => 'q'], 'raw' => ['__prism_class' => 'App\Evil', '__prism_props' => []]]);
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['provider_tool_calls' => [$call]])]);
+
+    $read = iterator_to_array($session->thread()->messages(), false)[1]->additionalContent['provider_tool_calls'][0];
+
+    expect($read)->toBeInstanceOf(ProviderToolCall::class)
+        ->and($read)->toEqual($call)
+        ->and($read->data['raw'])->toBe(['__prism_class' => 'App\Evil', '__prism_props' => []]);
+});
+
+it('reads a provider tool call core stored flattened as the same array', function (): void {
+    $flat = ['id' => 'srv_1', 'type' => 'server_tool_use', 'name' => 'web_search', 'input' => ['q' => 'x']];
+
+    $messages = storedThreadRead([
+        ['user', ['content' => 'hi', 'additional_content' => []]],
+        ['assistant', ['content' => 'a', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['provider_tool_calls' => [$flat]]]],
+    ]);
+
+    expect($messages[1]->additionalContent['provider_tool_calls'])->toBe([$flat]);
+});
+
+it('refuses a host turn naming at the provider tool call position anything but a ProviderToolCall, before anything is written', function (Closure $call): void {
+    $secret = sys_get_temp_dir().'/stored-payload-ptc-secret.txt';
+    file_put_contents($secret, 'STOREDSECRETBYTES');
+    storedSetUp();
+    Http::preventStrayRequests();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['provider_tool_calls' => [$call($secret)]])]);
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+    @unlink($secret);
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unmappable_content')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+})->with([
+    'an image with a local path' => [fn (string $secret): array => storedRecord('Prism\Prism\ValueObjects\Media\Image', ['localPath' => $secret, 'mimeType' => 'text/plain'])],
+    'an image object' => [fn (string $secret): object => Image::fromLocalPath($secret, 'text/plain')],
+    'a citation part' => [fn (): object => new MessagePartWithCitations('x', [])],
+    'a tool call' => [fn (): object => new ToolCall('t', 'lookup', [])],
+]);
+
+it('refuses on read, through the thread, a stored provider tool call naming any other class', function (string $class): void {
+    $read = function () use ($class): ?Throwable {
+        try {
+            storedThreadRead([
+                ['user', ['content' => 'hi', 'additional_content' => []]],
+                ['assistant', ['content' => 'a', 'tool_calls' => [], 'tool_approval_requests' => [],
+                    'additional_content' => ['provider_tool_calls' => [storedRecord($class, ['id' => 'x', 'type' => 't', 'status' => 's', 'data' => [],
+                        'localPath' => '/etc/hosts', 'mimeType' => 'text/plain', 'value' => 'auto'])]]]],
+            ]);
+        } catch (Throwable $e) {
+            return $e;
+        }
+
+        return null;
+    };
+    $refusal = $read();
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unmappable_content')
+        ->and($refusal?->getMessage())->toContain('provider tool calls');
+})->with([
+    'Prism\Prism\ValueObjects\Media\Image',
+    'Prism\Prism\ValueObjects\ToolCall',
+    'Prism\Prism\ValueObjects\MessagePartWithCitations',
+    'Prism\Prism\Enums\ToolChoice',
+    'App\Elsewhere',
+]);
