@@ -62,6 +62,7 @@ use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\PausedStep;
@@ -1470,6 +1471,7 @@ final readonly class AgentRuntime
      */
     public function streamDecisionSteps(Session $session, array $decisions, Closure $record, ?RunContext $context): Generator
     {
+        $decisions = HostValues::decisions($decisions);
         // The lock FIRST, before the decisions are written or any provider is
         // called. A held session refuses here, having changed nothing.
         $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
@@ -2897,6 +2899,12 @@ final readonly class AgentRuntime
      *  - a call whose tool is not offered here at all (the mode does not
      *    list it, or no source supplies it; E2, carried from the release
      *    line, and G-472): NOT OFFERED, never run, whatever was decided.
+     *  - a call no person was asked about that IS gated in the session's
+     *    mode, when the resolution is not offered its tool (a host's step
+     *    stored without an offer): it needs an approval and none was
+     *    requested, so it never ran: NO APPROVAL, core's own answer for a
+     *    gated call with no approval response, never "interrupted" and
+     *    never sent unanswered.
      *
      * Stored as the call's ONE outcome (A9: decision 7, the first result
      * stands; a host records its own result before any resume). Any other
@@ -2915,12 +2923,13 @@ final readonly class AgentRuntime
         // left to the resolution and none runs. A run reaches this only once a person
         // denied it and nothing of it stands approved
         // ({@see self::assertVerifiableOffer()}).
-        $unverified = ($thread->approvalToolScope()['trusted'] ?? true) === false;
+        $unverified = ($thread->approvalToolScope(quiet: true)['trusted'] ?? true) === false;
         // Such a step whose call ids repeat: each call is answered as every
         // decision for it was recorded, the repeated-id denial.
         $repeats = $unverified && $thread->pausedStepRepeatsCallIds();
         $answers = [];
-        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'denial' => $denial]) {
+        $resolves = $thread->approvalToolScope(quiet: true)['names'] ?? [];
+        foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'denial' => $denial, 'repeated' => $repeated]) {
             // A call whose tool no source supplied when its step parked never
             // runs (G-493), whatever was decided or registered since.
             $text = match (true) {
@@ -2929,9 +2938,20 @@ final readonly class AgentRuntime
                 // never read: not offered here, whoever parked the step.
                 $unsupplied, ! $this->offeredHere($session, $mode, $call->name), $this->heldAtResume($session, $mode, $call->name) => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
-                // Its denial; left undecided beside a denial, as core denies
-                // an unanswered request; a call no request asked about, not offered.
-                $unverified => $denial ?? ($asked ? self::NO_APPROVAL_RESPONSE : Thread::NOT_OFFERED_RESULT),
+                // Gated and never asked about, in a step whose resolution is
+                // not offered its tool (a host's step stored without an
+                // offer: the resolution offers only the tools its requests
+                // name), so the resolution would send it unanswered. It
+                // needs an approval and none was requested, so it never ran:
+                // answered as core answers a gated call with no approval
+                // response, or one whose id another call of the step has, as
+                // the resolution answers that. A call whose tool the
+                // resolution IS offered is left to it (it answers the same).
+                ! $asked && ! in_array($call->name, $resolves, true) => $repeated ? Session::REPEATED_CALL_ID_REASON : Thread::NO_APPROVAL_RESULT,
+                // A step with no verifiable offer: its denial, or, left
+                // undecided beside a denial, as core denies an unanswered
+                // request (no call of it is left to the resolution).
+                $unverified => $denial ?? self::NO_APPROVAL_RESPONSE,
                 default => null,
             };
             if ($text !== null) {
@@ -3812,6 +3832,7 @@ final readonly class AgentRuntime
      */
     public function recordToolDecisions(Session $session, array $decisions, array $policy = []): Closure
     {
+        $decisions = HostValues::decisions($decisions);
         $announce = [];
         $runId = (string) ($session->run()['id'] ?? '');
         foreach ($decisions as $decision) {
