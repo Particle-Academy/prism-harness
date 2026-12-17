@@ -93,6 +93,14 @@ function g285Web(string $name = 'Ada', bool $runtime = true): Session
         runtime: $runtime ? app(AgentRuntime::class) : null);
 }
 
+/** The subagent child's session as another process reads it. */
+function g285ChildWeb(string $name = 'Ada'): Session
+{
+    return new Session(Participant::query()->firstOrCreate(['name' => $name]), 'chat::sub::run_op',
+        new DatabaseSessionStore(DB::connection()), new DatabaseSessionStore(DB::connection()),
+        runtime: app(AgentRuntime::class));
+}
+
 /** Red by assertion on a build without G-285, rather than by a missing method. */
 function g285Cancel(Session $session, string $runId): CancelOutcome
 {
@@ -480,14 +488,55 @@ it('cancels a subagent child parked on an approval when its run tree is cancelle
     $pending = $child->thread()->pendingApprovalIds();
     expect($pending)->toHaveCount(1)
         ->and($child->approvalStatus($pending[0]))->toBe('cancelled');
+    // The child's own run reads cancelled, from another process too, and
+    // says why (R5): the tree's cancel reached a run no process was running.
+    $childRunId = $child->run()['id'] ?? null;
+    expect($childRunId)->toBeString();
+    $read = g285ChildWeb()->run();
+    expect($read['id'] ?? null)->toBe($childRunId)
+        ->and($read['status'] ?? null)->toBe('cancelled')
+        ->and($read['failure'] ?? null)->toBe('cancelled');
 
     $requests = count(Http::recorded());
+    $ran = $this->ran;
     G360::text('A cancelled child must never be asked for.');
     expect(fn () => $child->approve($pending[0]))->toThrow(ApprovalNotPending::class)
         ->and(fn () => $child->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled')
         ->and(fn () => $child->send('Carry on'))->toThrow(RunNotPermitted::class, 'run_cancelled')
         ->and(Http::recorded())->toHaveCount($requests)
-        ->and($this->ran['weather'])->toBe(0);
+        // No tool of the tree runs again: none at all after the cancel.
+        ->and($this->ran)->toBe($ran)
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g285ChildWeb()->run()['status'] ?? null)->toBe('cancelled');
+});
+
+// G-502 (open): a run-tree cancel does not yet announce RunCancelled for a
+// member run parked in ANOTHER session that nothing touches afterwards. Its
+// status reads cancelled (above); the event is the gap. Kept here, skipped,
+// so the gap stays visible until G-502 lands and this is unskipped.
+it('announces RunCancelled exactly once for a subagent child parked on an approval when its run tree is cancelled', function (): void {
+    $this->markTestSkipped('G-502: a run-tree cancel does not yet emit RunCancelled for member runs in other sessions that nothing touches; their status reads cancelled.');
+
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', ['search']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::calls([['search', ['query' => 'billing']]]);
+    G360::text('Never asked for.');
+    g285Turn('send');
+
+    $childRunId = g285ChildWeb()->run()['id'] ?? null;
+    $cancelled = array_values(array_filter($this->events,
+        fn (object $event): bool => $event instanceof RunCancelled && $event->runId === $childRunId));
+    expect($cancelled)->toHaveCount(1);
 });
 
 // A plan step held on an approval whose run a person then cancels is blocked
