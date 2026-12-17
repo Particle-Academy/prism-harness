@@ -968,7 +968,8 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   earlier one, an old process does not read the cancel flag: its run continues to its own end
   and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
   cancel was recorded first. Drain every process on an earlier release before relying on
-  cancel.
+  cancel. Until every older harness process is drained, cancel does not stop runs on those
+  processes: their tools keep running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
