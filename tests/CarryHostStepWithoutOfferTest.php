@@ -418,3 +418,42 @@ it('never runs a new call whose tool was not supplied beside a copy of an earlie
         ->and(SentRequests::since())->toBe([])
         ->and($record)->toBe([['tool_call_id' => 'h3', 'approval_id' => 'apr_new']]);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
+
+// A gated call in a host step that no person was asked about never ran: it
+// needs an approval and none was requested. When the step is resolved it is
+// answered as core answers a gated call with no approval response (or as
+// replaced, when a new message replaces its step), never as interrupted ("it
+// may have run"), and never sent to the model unanswered.
+
+it('answers an unasked gated call of a host step as never run when its step is resolved', function (string $provider, string $then): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'clock']);
+    $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
+    carryhostOfferSession()->approve($id);
+    carryhostOfferSession()->thread()->record([new AssistantMessage('', [
+        new ToolCall('h1', 'weather', ['city' => 'Rome'], 'h1'),
+        new ToolCall('h2', 'clock', ['city' => 'Milan'], 'h2'),
+    ], [], [new ToolApprovalRequest('apr_h1', 'h1')])]);
+    $sent = count($this->requests);
+    if ($then === 'resume') {
+        carryhostOfferSession()->approve('apr_h1');
+    } else {
+        carryhostOfferSession()->send('Something else.');
+    }
+    carryhostOfferSession()->send('Next question.');
+
+    // A new message replaces the step: its unasked call is answered as
+    // replaced, a sentence that already says it was not run.
+    $text = $then === 'resume' ? 'No approval response provided' : Thread::SUPERSEDED_RESULT;
+    $outcomes = carryhostStoredOutcomes();
+    $all = array_merge(...array_values(carryhostStoredOutcomes()));
+    expect($this->ran)->toBe($then === 'resume' ? ['Paris', 'Rome'] : ['Paris'])
+        ->and(carryhostSentOutputs(array_slice($this->requests, $sent), 'h2'))->toBe([$text])
+        ->and($outcomes['h2'] ?? [])->toBe([$text])
+        ->and($all)->not->toContain('Tool call was interrupted, it may have run')
+        ->and(carryhostOfferOrphans($this->requests))->toBe([])
+        ->and($this->rejected)->toBe(0)
+        ->and(SentRequests::since())->toBe([]);
+})->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
+    ->with(['a resume after its sibling is approved' => 'resume', 'a new message' => 'new_message']);
