@@ -14,6 +14,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -164,6 +165,11 @@ final class MessageMapper
      * citation) is kept, and an object left with no keys is still an object,
      * as core sends it.
      *
+     * `provider_tool_calls` too: core keeps each server tool's use AND its
+     * result there, as a `ProviderToolCall` whose `data` is the raw block. Its
+     * `data` is read as any other block; a row stored as a plain array (a
+     * block, or a call with a `data` block) the same way.
+     *
      * @return array<array-key, mixed>
      */
     private static function withoutReplayedMarks(mixed $additionalContent): array
@@ -174,6 +180,9 @@ final class MessageMapper
                 $additionalContent[$key] = array_map(self::withoutBlockMark(...), $additionalContent[$key]);
             }
         }
+        if (is_array($additionalContent['provider_tool_calls'] ?? null)) {
+            $additionalContent['provider_tool_calls'] = array_map(self::withoutCallMark(...), $additionalContent['provider_tool_calls']);
+        }
         if (is_array($additionalContent['provider_tool_results'] ?? null)) {
             // Every entry is a provider's tool result, whatever its type is called.
             $additionalContent['provider_tool_results'] = array_map(
@@ -183,6 +192,21 @@ final class MessageMapper
         }
 
         return $additionalContent;
+    }
+
+    /** One stored provider tool call: its `data` block, or the row itself, read as any other block. */
+    private static function withoutCallMark(mixed $call): mixed
+    {
+        if ($call instanceof ProviderToolCall) {
+            $data = self::withoutBlockMark($call->data);
+
+            return is_array($data) ? new ProviderToolCall($call->id, $call->type, $call->status, $data) : $call;
+        }
+        if (is_array($call) && is_array($call['data'] ?? null)) {
+            $call['data'] = self::withoutBlockMark($call['data']);
+        }
+
+        return self::withoutBlockMark($call);
     }
 
     /**
