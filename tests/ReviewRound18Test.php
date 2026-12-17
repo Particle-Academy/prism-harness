@@ -1336,10 +1336,11 @@ it('stores a model call\'s unusable arguments as "]" with arguments_malformed, a
             expect($result['args'])->toBe([]);
         }
     }
-    // Nothing of the raw text is sent back either.
+    // Nothing of the raw text is sent back either, and every request is valid.
     foreach (Http::recorded() as [$request]) {
         expect((string) $request->body())->not->toContain('SECRETRAW');
     }
+    expect(SentRequests::since())->toBe([]);
 })->with([
     'not json' => ['SECRETRAW not json {'],
     'json string' => ['"SECRETRAW"'],

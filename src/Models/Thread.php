@@ -549,6 +549,25 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * Record `$messages` as {@see self::record()} records a host's rows, but
+     * only while `$lease` still holds its session's run lease, checked inside
+     * the write's own transaction (G-472): a person's decisions, written by a
+     * resumer under the session's fenced lock. A resumer whose lease lapsed
+     * after its pending check writes nothing (SessionLockLost), so another
+     * worker's decision for the same approval is the only one stored.
+     * Passing a lease only adds a refusal; the rows are a host's rows.
+     *
+     * @internal Called by the session when it records decisions.
+     *
+     * @param  list<Message>  $messages
+     * @param  array{key: string, token: string}  $lease
+     */
+    public function recordUnderLease(array $messages, ?string $runId, array $lease): self
+    {
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
+    }
+
+    /**
      * @param  list<Message>  $messages
      * @param  list<string>|null  $toolNames
      * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked

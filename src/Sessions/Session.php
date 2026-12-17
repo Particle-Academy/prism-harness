@@ -1160,9 +1160,16 @@ class Session
         app(RunTrees::class)->assertDecisionsFunded($this, $context);
 
         $this->runtime?->recordToolDecisions($this, $decisions);
-        $this->thread()->record([
-            new ToolResultMessage(toolApprovalResponses: $decisions),
-        ], $this->run()['id'] ?? null);
+        // Under the run lease the resumer holds (G-472): checked inside the
+        // write's transaction, so a resumer whose lease lapsed after the
+        // pending check above writes no decision.
+        $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
+        $lease = $this->runLease();
+        if ($lease === null) {
+            $this->thread()->record($row, $this->run()['id'] ?? null);
+        } else {
+            $this->thread()->recordUnderLease($row, $this->run()['id'] ?? null, $lease);
+        }
 
         // A plan held on one of these approvals reads the decision from the
         // thread, before the run resumes (G-360).
