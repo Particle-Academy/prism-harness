@@ -1637,7 +1637,13 @@ class Session
         arsort($order, SORT_NUMERIC);
         $kept = [];
         foreach ($order as $runId => $unused) {
-            if (count($kept) < self::RUN_HISTORY || isset($parked[$runId])) {
+            // A run that ended failed while resolving approvals the thread is
+            // still parked on is never dropped either (G-500): its failed mark
+            // is what keeps those approvals from running on a later resume.
+            $entry = $runs[$runId];
+            $endedResolving = is_array($entry) && ($entry['ended'] ?? null) === 'failed'
+                && is_string($entry['resolves'] ?? null) && isset($parked[$entry['resolves']]);
+            if (count($kept) < self::RUN_HISTORY || isset($parked[$runId]) || $endedResolving) {
                 $kept[$runId] = $runs[$runId];
             }
         }

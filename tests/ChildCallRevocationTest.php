@@ -476,6 +476,46 @@ it('never runs an approval decided into a run that ended failed, even when its a
 })->with(['continue' => '', 'new message' => 'next']);
 
 /*
+| G-500 residual: the failed mark must not age out of the durable run record.
+| More than the record's 20 runs pass between the failure and the resume, each
+| a resume whose own answers also fail to record, so the calls stay open; the
+| run that ended failed must still be remembered, and charlie and delta never
+| run.
+*/
+it('never runs an approval decided into a failed run, after more runs than the run record keeps', function (): void {
+    $GLOBALS['g500_fail_write'] = true;
+    ThreadMessage::saving(function (ThreadMessage $row): void {
+        if (($GLOBALS['g500_fail_write'] ?? false) && str_contains((string) json_encode($row->payload), 'Not run:')) {
+            throw new RuntimeException('simulated store failure');
+        }
+    });
+
+    ['threw' => $threw, 'failedRunId' => $failedRunId] = g492RefusedResume(array_fill(0, 30, null));
+    expect($threw)->toBeInstanceOf(CallNotAuthorized::class)->and($failedRunId)->toBeString();
+
+    // Twenty-one more runs, none of which manages to record an answer.
+    for ($i = 0; $i < 21; $i++) {
+        try {
+            g479Child()->send('');
+        } catch (Throwable) {
+            // Expected: each one's answers fail to record.
+        }
+    }
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0])
+        ->and(g479Child()->thread()->pausedApprovalIds())->not->toBe([]);
+
+    // The store recovers; the host continues once more.
+    $GLOBALS['g500_fail_write'] = false;
+    try {
+        g479Child()->send('');
+    } catch (Throwable) {
+        // Whatever it says, nothing approved into the failed run may run.
+    }
+
+    expect($GLOBALS['g492']['handlers'])->toBe(['alpha' => 1, 'bravo' => 0, 'charlie' => 0, 'delta' => 0]);
+});
+
+/*
 | A later call the HOST denied keeps its person denial: it is not relabelled
 | a policy denial, and gets no second tool_denied.
 */
