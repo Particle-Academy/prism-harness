@@ -42,7 +42,7 @@ final class AuthorizedTool
 
         $guarded = clone $tool;
 
-        return $guarded->using(function (...$args) use ($tool, $session, $authorizer): string|ToolOutput|ToolError {
+        return ContextRecallTool::carry($tool, $guarded->using(function (...$args) use ($tool, $session, $authorizer): string|ToolOutput|ToolError {
             /** @var array<string, mixed> $arguments */
             $arguments = $args;
 
@@ -76,6 +76,6 @@ final class AuthorizedTool
             // would have lost the distinction. Wrapping a tool must not change
             // what the tool returns.
             return $tool->handle(...$args);
-        });
+        }));
     }
 }
