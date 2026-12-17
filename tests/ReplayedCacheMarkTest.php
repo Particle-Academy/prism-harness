@@ -226,3 +226,53 @@ it('refuses to store tool output holding an object that holds itself, instead of
     expect(fn (): array => MessageMapper::toArray(new AssistantMessage('x', [], $content)))
         ->toThrow(UnmappableContent::class);
 });
+
+// A decoder that matches keys without regard to case reads Cache_Control as
+// the mark, so it is removed wherever the mark is. A-Z alone is folded: a key
+// holding anything else is data, and a tool call's input is never touched.
+it('removes the mark key in any ASCII case where the mark is removed, on write and on read; lookalikes and tool input are kept', function (): void {
+    $mark = ['type' => 'ephemeral'];
+    $content = [
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'a', 'Cache_Control' => $mark],
+            ['type' => 'text', 'text' => 'b', 'cache_control' => $mark, 'CACHE_CONTROL' => $mark],
+            ['type' => 'tool_result', 'tool_use_id' => 'r', 'content' => [['type' => 'text', 'text' => 'c', 'cAcHe_CoNtRoL' => $mark]]],
+            ['type' => 'tool_use', 'id' => 'tu', 'name' => 'remember', 'input' => ['Cache_Control' => 'kept']],
+            ['type' => 'text', 'text' => 'd', "cache_contro\u{212A}" => 'data', "cache_control\u{200B}" => 'data', 'cache_controls' => 'data'],
+        ],
+        'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 'sig', 'Cache_control' => $mark]],
+        'provider_tool_results' => [['type' => 'odd', 'content' => [['type' => 'document', 'CACHE_control' => $mark]]]],
+    ];
+    $expected = [
+        'content_blocks' => [
+            ['type' => 'text', 'text' => 'a'],
+            ['type' => 'text', 'text' => 'b'],
+            ['type' => 'tool_result', 'tool_use_id' => 'r', 'content' => [['type' => 'text', 'text' => 'c']]],
+            ['type' => 'tool_use', 'id' => 'tu', 'name' => 'remember', 'input' => ['Cache_Control' => 'kept']],
+            ['type' => 'text', 'text' => 'd', "cache_contro\u{212A}" => 'data', "cache_control\u{200B}" => 'data', 'cache_controls' => 'data'],
+        ],
+        'thinking_blocks' => [['type' => 'thinking', 'thinking' => 't', 'signature' => 'sig']],
+        'provider_tool_results' => [['type' => 'odd', 'content' => [['type' => 'document']]]],
+    ];
+
+    [$written, $read] = replayedRoundTrip($content);
+
+    expect($written)->toBe(json_encode($expected))
+        ->and($read)->toBe(json_encode($expected));
+});
+
+it('removes a mark key in any ASCII case at any depth of tool output, and keeps an object an object', function (): void {
+    $content = ['content_blocks' => [
+        ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srv_1', 'CACHE_CONTROL' => ['type' => 'ephemeral'],
+            'content' => ['type' => 'web_fetch_result', 'meta' => ['Cache_Control' => 'page-data'], "cache_contro\u{212A}" => 'data']],
+    ]];
+
+    [$written, $read] = replayedRoundTrip($content);
+    $expected = json_encode(['content_blocks' => [
+        ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srv_1',
+            'content' => ['type' => 'web_fetch_result', 'meta' => new stdClass, "cache_contro\u{212A}" => 'data']],
+    ]]);
+
+    expect($written)->toBe($expected)
+        ->and($read)->toBe($expected);
+});
