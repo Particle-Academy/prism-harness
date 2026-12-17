@@ -997,6 +997,88 @@ question only your application can answer. Authorize before calling, as for `app
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
 
+## A person's message while the run works
+
+A person who types while a long tool loop runs need not wait for the turn to end, or cancel
+it and lose its work. Give the running run their message:
+
+```php
+use Prism\Harness\Enums\InjectOutcome;
+
+// In the web request, after YOUR authorization check:
+$outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage with text only
+```
+
+- **Delivered at the next step boundary.** The message goes into the session's durable,
+  ordered inbox (a cancel's lock, so another process sees it). The run delivers it after the
+  step's tool results and before its next provider request, after the `tool_result` blocks,
+  the only place a provider accepts new user text there.
+- **Recorded as the person's words, first.** The thread gets a `user` row before the request
+  that carries it is sent, with `injected: {id, origin: person, injected_at, after_step}` beside
+  the message. It is NEVER a harness-written row: no trust the harness gives its own rows
+  reaches it. A worker that dies before the boundary loses nothing; the inbox still holds it.
+- **Effectively once.** Each queued message has a random id, carried on its row. A delivery
+  skips, and clears, any queued message the thread already holds under its id and text, so a
+  worker that dies between recording a message and clearing the inbox never delivers it twice.
+  A row a host writes with other words never suppresses a real message.
+- **When the turn ends first.** A message the turn finished before delivering is not lost.
+  By default (`injection.on_turn_end` = `next_turn`) the session's next turn delivers it at
+  its first request, after that turn's own input. With `continue`, the run takes one more
+  step for it, through every budget gate, at most once per run, and never for a run whose
+  cancel was requested (the cancel is read first). `AgentResponse::$injectionsCarried`
+  and `RunFinished::$injectionsCarried` say how many were left undelivered.
+- **Content, never control.** It changes only what the model reads. The run's mode, tool
+  offer, approvals, tool policy and budgets stay those it started with. "Stop" typed here is
+  text to the model; stopping is `cancel()`. A run parked on an approval is `not-running`:
+  the decision API is the only way past an approval, never chat.
+- **A host API, never a tool.** No tool, subagent or model output can reach it.
+- **The outcome.** `queued`. `not-running`: this session's run, but ended, cancelled or parked
+  on an approval. `refused`: the id is not one of this session's runs (also when the session has
+  no run at all, where `cancel()` says `no-turn`: an id the session never issued is refused), or the message is not
+  plain text within the cap (attachments, attributes, provider options, cache hints, invalid
+  UTF-8, blank, or over `injection.max_bytes`, default 16384, hard maximum 65536). `full`: the
+  inbox already holds `injection.max_pending` messages (default 5, hard maximum 20).
+  `unsupported`: the ephemeral store cannot hold a lock outside a callback.
+- **Event.** `RunInputInjected{runId, step}` once per message delivered, never with its text.
+- **Structured turns** do not deliver mid-turn: a structured turn's transcript is rebuilt from
+  its steps. What it leaves in the inbox, the next text or streamed turn delivers.
+
+**Who may inject is your decision**, as for `cancel()`: the principal that may prompt this
+session. Authorize before calling.
+
+## Skills that bring tools
+
+A skill can declare tools in its `SKILL.md` front matter:
+
+```markdown
+---
+name: travel
+tools: [booking]
+---
+```
+
+(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a grant.
+
+- The run resolves its whole offer once, at start, through the one pipeline every tool goes
+  through: the mode's ceiling, the caller's narrowing, approval gating, authorisation, the
+  stored offer of a step being resumed, the cancel guard. The tools its mode's skills declare
+  are then **held back** from the first request.
+- A successful `skill_read` of a skill brings that skill's held-back tools into the next
+  request, and `ToolsActivated{skill, names}` fires. A read that failed, was not approved, or
+  named a skill outside the mode activates nothing.
+- **Only names the pipeline produced can be held back, so only those can ever be activated.**
+  A skill declaring a tool the run was not authorised for, outside the mode or narrowed away
+  by the caller, never brings it in. A declared name must be EXACTLY a tool name (letters,
+  digits, `_ . : -`, at most 128); a padded or look-alike name is dropped, never normalised.
+- An activated gated tool stays gated, and the tool policy applies to it unchanged. The
+  offer stored beside a pending approval is the step's, activations included, so a resume
+  offers exactly what was offered when it asked.
+- The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
+- Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
+- `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,
+  a workflow node). A read of any other registered skill is refused and activates nothing. A host
+  tool registered under the name `skill_read` is replaced by the harness's mode-scoped reader.
+
 ## Events
 
 `RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested` and `RunCancelled` are ordinary Laravel events — broadcast them over
