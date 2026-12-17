@@ -573,6 +573,7 @@ class Thread extends Model implements ThreadContract
                 $endedByStart[$k]['message'] = $plain[$at];
             }
         }
+        $given = $messages;
         $messages = $plain;
         // The runtime's OWN record call, and only that one (G-406): claimed
         // on entry, so a record() a host makes while this write runs (from a
@@ -589,10 +590,16 @@ class Thread extends Model implements ThreadContract
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
         // A person's injected messages in this write (G-391.4): handed by the
         // runtime's own call only, never by a public one.
+        // Each is bound to the message this write stores at its place in the
+        // batch, whatever value the host values check passed on for it.
         $person = [];
         foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
             if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
-                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
+                $at = array_search($entry['message'], $given, true);
+                $stored = $at === false ? null : $messages[$at];
+                if ($stored instanceof UserMessage) {
+                    $person[] = ['message' => $stored, 'meta' => $entry['meta']];
+                }
             }
         }
 
