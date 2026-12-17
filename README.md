@@ -875,7 +875,8 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   store is trusted for it as for the result. Calls settled by a cancel, or by a request that found them past their deadline,
   are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
   status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
-  `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call,
+  `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call
+  (nobody, when the completing call also found another call expired),
   holding only that actor's claims. With no actor it holds none. The events fire after the step,
   the cancel and the resume decision are durable; a listener that throws reaches the completing
   caller, and the turn then does not resume on its own, so resume it with `send('')`.

@@ -2949,7 +2949,7 @@ final readonly class AgentRuntime
             }
             // A cancelled run's calls end cancelled (G-391.6 A, F3): the
             // output a late completion brings is never recorded.
-            [$record] = $this->dueCalls($session, $record);
+            [$record, $foundExpired] = $this->dueCalls($session, $record);
             if (($record['calls'][$index]['status'] ?? null) === 'cancelled') {
                 $this->settleHeld($session, $record);
 
@@ -2967,9 +2967,11 @@ final readonly class AgentRuntime
             // turn resumes as nobody (second delta review).
             $call['completed_by'] = $expired ? PendingTools::HOST_ACTOR : ($actor ?? PendingTools::HOST_ACTOR);
             $record['calls'][$index] = $call;
-            [$record] = $this->dueCalls($session, $record);
+            [$record, $alsoExpired] = $this->dueCalls($session, $record);
             if (self::allSettled($record)) {
-                $resume = $this->settleHeld($session, $record, $expired ? null : $actor);
+                // Another call this request found expired may have settled
+                // last: then the turn is nobody's (third delta review).
+                $resume = $this->settleHeld($session, $record, $expired || $foundExpired + $alsoExpired > 0 ? null : $actor);
             } else {
                 $session->putPendingToolRecord($record);
             }
@@ -3169,12 +3171,16 @@ final readonly class AgentRuntime
             }
         };
         if ($heldCancelled) {
-            $announce();
             // The pair RunCancelRequested(ended_holding) opened closes here,
             // once the calls are settled; the run's own end was announced.
-            event(new HeldToolsCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
-                array_values(array_filter(array_map(static fn (mixed $call): mixed => is_array($call) && ($call['status'] ?? null) === 'cancelled' ? ($call['tool_call_id'] ?? null) : null,
-                    is_array($record['calls'] ?? null) ? $record['calls'] : []), 'is_string'))));
+            // Closed first: a listener of the settled events cannot keep it open.
+            try {
+                $announce();
+            } finally {
+                event(new HeldToolsCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id'),
+                    array_values(array_filter(array_map(static fn (mixed $call): mixed => is_array($call) && ($call['status'] ?? null) === 'cancelled' ? ($call['tool_call_id'] ?? null) : null,
+                        is_array($record['calls'] ?? null) ? $record['calls'] : []), 'is_string'))));
+            }
 
             return null;
         }
