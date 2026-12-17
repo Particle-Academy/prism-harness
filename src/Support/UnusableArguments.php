@@ -78,7 +78,7 @@ final class UnusableArguments
         $slots = [];
         $refused = [];
         $claimed = [];
-        // Items of any other type, kept unless they name a refused call.
+        // Every item, of any type, sealed whole when it names a refused call.
         $others = [];
         foreach (self::ITEM_LISTS as $list) {
             if (! is_array($content[$list] ?? null)) {
@@ -88,10 +88,9 @@ final class UnusableArguments
                 if (! is_array($item)) {
                     continue;
                 }
+                $others[] = [$list, $at, $item];
                 $type = $item['type'] ?? null;
                 if (! is_string($type) || ! array_key_exists($type, self::CALL_ITEMS)) {
-                    $others[] = [$list, $at, $item];
-
                     continue;
                 }
                 $owner = self::owner($item, $type, $calls, $claimed);
@@ -135,10 +134,12 @@ final class UnusableArguments
             $stored[] = $row;
         }
 
-        // An item of any other type that names a refused call, whatever its
-        // type says, holds that call's arguments too (G-503): every field
-        // that can carry them gets the marker. One that names no refused call
-        // is the provider's own record, kept as written.
+        // An item that names a refused call, by its id or call_id matching
+        // the call's id OR result id, whatever its type says (a call type
+        // included, whichever call it was tied to), holds that call's
+        // arguments too (G-503): every field that can carry them gets the
+        // marker. An item that names no refused call keeps its own form: a
+        // call item its call's, any other the provider's own record.
         foreach ($others as [$list, $at, $item]) {
             $names = self::names($item);
             $named = false;
