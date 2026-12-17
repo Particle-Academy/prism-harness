@@ -166,9 +166,10 @@ final class MessageMapper
      * as core sends it.
      *
      * `provider_tool_calls` too: core keeps each server tool's use AND its
-     * result there, as a `ProviderToolCall` whose `data` is the raw block. Its
-     * `data` is read as any other block; a row stored as a plain array (a
-     * block, or a call with a `data` block) the same way.
+     * result there, as a `ProviderToolCall` whose `data` is the raw block.
+     * Every entry loses every mark at any depth, as a `provider_tool_results`
+     * entry does: a `ProviderToolCall`'s `data`, and the whole of a row stored
+     * as a plain array. A `*_use` block's `input` is kept there too.
      *
      * @return array<array-key, mixed>
      */
@@ -194,19 +195,17 @@ final class MessageMapper
         return $additionalContent;
     }
 
-    /** One stored provider tool call: its `data` block, or the row itself, read as any other block. */
+    /** One stored provider tool call without a mark at any depth; a `*_use` block's `input` kept. */
     private static function withoutCallMark(mixed $call): mixed
     {
         if ($call instanceof ProviderToolCall) {
-            $data = self::withoutBlockMark($call->data);
+            // `data` stays an array, as the value object holds it, even when no key is left.
+            $data = self::withoutMarks($call->data);
 
-            return is_array($data) ? new ProviderToolCall($call->id, $call->type, $call->status, $data) : $call;
-        }
-        if (is_array($call) && is_array($call['data'] ?? null)) {
-            $call['data'] = self::withoutBlockMark($call['data']);
+            return new ProviderToolCall($call->id, $call->type, $call->status, $data instanceof stdClass ? get_object_vars($data) : $data);
         }
 
-        return self::withoutBlockMark($call);
+        return is_array($call) || $call instanceof stdClass ? self::withoutMarks($call) : $call;
     }
 
     /**
