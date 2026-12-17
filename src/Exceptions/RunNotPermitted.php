@@ -148,6 +148,16 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $failure;
     }
 
+    /** No run starts while the run-lease table is missing (G-472): its writes could not be fenced. */
+    public static function leasesNotMigrated(): self
+    {
+        $failure = new self('This run may not start (schema_not_migrated): the harness_run_leases table is missing. Run the prism-harness migrations.');
+        $failure->errorCode = 'schema_not_migrated';
+        $failure->reason = 'schema_not_migrated';
+
+        return $failure;
+    }
+
     public static function callBudget(string $code): self
     {
         $failure = new self(match ($code) {
