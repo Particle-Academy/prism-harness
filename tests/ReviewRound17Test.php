@@ -357,16 +357,19 @@ it('honours no harness mark on a schema without the trust column, and starts no 
     }
 })->with(R17_MARKS)->with(['no run id', 'the parked run id', 'another run id']);
 
-it('marks as the harness own, at migration, only a top-level harness_replaced on a tool_result row', function (): void {
+it('marks as the harness own, at migration, only a top-level harness_replaced or harness_started on a tool_result row', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r17Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $step = (int) r17Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
     r17Unmigrate();
     $ids = [];
     try {
-        // A host row carrying each mark name, from before the column.
+        // A row carrying each mark name, from before the column, under the
+        // run's id (a released started row is always written under one;
+        // round 18: the exact released shape is what is trusted).
+        $run = (string) r17Session()->thread()->storedMessages()->where('type', 'assistant')->value('run_id');
         foreach (R17_MARKS as $mark) {
-            $ids[$mark] = r17RawRow('tool_result', r17Marked($mark, $approval, $step), null);
+            $ids[$mark] = r17RawRow('tool_result', r17Marked($mark, $approval, $step), $run);
         }
         // A model-chosen tool argument and result named after every mark.
         $nested = array_fill_keys(R17_MARKS, ['approval_ids' => [$approval]]);
@@ -386,7 +389,9 @@ it('marks as the harness own, at migration, only a top-level harness_replaced on
     }
 
     $flagged = DB::table('harness_thread_messages')->whereIn('id', array_values($ids))->where('harness_written', true)->pluck('id')->all();
-    expect(array_keys(array_intersect($ids, $flagged)))->toBe(['harness_replaced']);
+    // Round 18, F1: v0.26.10 and v0.26.11 wrote the write-ahead started
+    // row too; untrusted, the call it started would run again.
+    expect(array_keys(array_intersect($ids, $flagged)))->toBe(['harness_replaced', 'harness_started']);
 });
 
 it('reads a parked step offered tools only from a step the runtime wrote: a host step resumes with the legacy scope', function (?string $runId): void {
