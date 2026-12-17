@@ -9,7 +9,9 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\UnserialisableResult;
 use Prism\Prism\ValueObjects\ToolError;
+use Prism\Prism\ValueObjects\ToolOutput;
 use Throwable;
 
 /**
@@ -24,7 +26,9 @@ use Throwable;
  *
  * A tool's result is returned as the node's value. It is NOT interpreted here:
  * whatever the tool returned is what the workflow sees and what the model is
- * told, so a tool that returns a string returns a string.
+ * told, so a tool that returns a string returns a string. The one exception is
+ * a result that cannot be serialised: that fails the node, as a returned
+ * ToolError does.
  */
 final class HarnessToolInvoker implements ToolInvoker
 {
@@ -57,6 +61,15 @@ final class HarnessToolInvoker implements ToolInvoker
 
         try {
             $result = $this->toolset->run($tool, $args, $this->budget);
+
+            if (is_string($result) || $result instanceof ToolOutput || $result instanceof ToolError) {
+                // A result with no JSON form (bytes that are not UTF-8) is the
+                // tool failing, with the same fixed message an agent turn
+                // sends. Passed through, the workflow would carry bytes no
+                // later request can send, and an agent node would tell the
+                // model an emptied result as though the tool had succeeded.
+                $result = UnserialisableResult::output($result);
+            }
 
             if ($result instanceof ToolError) {
                 // Prism has a first-class failure VALUE as well as exceptions:
