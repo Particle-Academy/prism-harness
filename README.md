@@ -688,6 +688,14 @@ Anthropic's automatic mark for the conversation.
   the conversation mark first, then the system mark.
 - A one-hour system mark is never placed after a five-minute mark.
 - Anything the harness leaves out is reported in a `CacheMarksDropped` event.
+- Anything Prism core drops while it builds a request is reported in a `ProviderCacheMarksDropped`
+  event, once for each request that dropped something, just before it is sent. This covers marks
+  in tool output, which are data and never a breakpoint, and breakpoints Anthropic's budget gave
+  up. The event carries the session key, run id, provider, model, `step` (the request within the
+  call: 0 for the first) and `marks`, which are core's marks as core reports them:
+  `{origin, reason, type, id, step}` for a mark in tool output, or `{origin, location, reason, step}`
+  for a breakpoint. It holds codes only, never the tool output itself. A listener that throws is
+  reported, and the request is still sent.
 - The harness counts the marks it can read from the request. A custom provider that adds marks only
   inside its own request mapping is not counted against the limit, and must enforce the limit itself.
 

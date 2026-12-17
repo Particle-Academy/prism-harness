@@ -17,6 +17,7 @@ use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Events\CacheMarksDropped;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
+use Prism\Harness\Events\ProviderCacheMarksDropped;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
@@ -85,6 +86,7 @@ use Prism\Prism\Structured\Step as StructuredStep;
 use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\DroppedCacheMark;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -1930,6 +1932,7 @@ final readonly class AgentRuntime
             $mode->sensitive,
         );
         $this->applyLayout($generation, $mode, $layout, $messages);
+        $this->reportProviderDrops($generation, $session, $provider, $model, $runId);
 
         // The marks the built request carries, the harness's own included,
         // counted against the four.
@@ -1950,6 +1953,32 @@ final readonly class AgentRuntime
         }
 
         return $layout;
+    }
+
+    /**
+     * Pass on to the host what core drops from each request of this call
+     * ({@see ProviderCacheMarksDropped}): core's report, as it gives it, once
+     * per report. Core calls this before the request is sent, and a hook that
+     * throws would stop the send, so a listener's failure is reported and
+     * the request goes on.
+     */
+    private function reportProviderDrops(TextPending|StructuredPending $generation, Session $session, string $provider, string $model, string $runId): void
+    {
+        $sessionKey = $session->key();
+        $agent = $session->agent();
+        $generation->onCacheMarksDropped(static function (array $dropped) use ($sessionKey, $agent, $provider, $model, $runId): void {
+            $marks = array_map(static fn (DroppedCacheMark $mark): array => $mark->toArray(), $dropped);
+            if ($marks === []) {
+                return;
+            }
+            try {
+                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, $dropped[array_key_first($dropped)]->step, $marks, $agent));
+            } catch (Throwable $listenerFailure) {
+                // Observation only: a listener must not stop or alter the
+                // request it is watching.
+                report($listenerFailure);
+            }
+        });
     }
 
     /** @param list<Message> $messages */

@@ -103,11 +103,14 @@ it('still sends the request when a listener throws', function (string $shape): v
     Http::preventStrayRequests();
     $session = droppedSession('dropped-throws-'.$shape);
     Http::fake(droppedReply($shape));
-    Event::listen(ProviderCacheMarksDropped::class, function (): void {
+    $heard = 0;
+    Event::listen(ProviderCacheMarksDropped::class, function () use (&$heard): void {
+        $heard++;
         throw new RuntimeException('listener failed');
     });
 
     callBudgetRun($shape, $session, null);
 
-    expect(Http::recorded()->all())->toHaveCount(1);
+    expect($heard)->toBe(1)
+        ->and(Http::recorded()->all())->toHaveCount(1);
 })->with(['send', 'structured', 'stream']);
