@@ -834,6 +834,11 @@ it('reads core\'s deadline as this step\'s only when it is this step\'s and has 
 ]);
 
 it('reads a real Guzzle timeout by its class, not only its message', function (string $class, bool $deadline): void {
+    if (! class_exists($class)) {
+        // Guzzle 7 (the lowest supported) has no ConnectTimeoutException; its
+        // timeout is read from errno 28 and the message, tested elsewhere.
+        $this->markTestSkipped($class.' is not in the installed Guzzle.');
+    }
     $now = 0.0;
     StreamDeadline::useClock(function () use (&$now): float {
         return $now;
