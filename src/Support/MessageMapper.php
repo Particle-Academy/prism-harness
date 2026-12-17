@@ -14,6 +14,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -132,6 +133,10 @@ final class MessageMapper
      * any depth when a turn is stored, and again when one is read, so rows
      * stored before this rule are read the same way.
      *
+     * `provider_tool_calls` too: core keeps each server tool's use AND its
+     * result block there, as a `ProviderToolCall` whose `data` is the raw
+     * block, a `web_fetch_tool_result` with any mark it came back with.
+     *
      * @return array<array-key, mixed>
      */
     private static function withoutReplayedMarks(mixed $additionalContent): array
@@ -141,6 +146,16 @@ final class MessageMapper
             if (is_array($additionalContent[$key] ?? null)) {
                 $additionalContent[$key] = self::withoutMarks($additionalContent[$key]);
             }
+        }
+        if (is_array($additionalContent['provider_tool_calls'] ?? null)) {
+            $additionalContent['provider_tool_calls'] = array_map(
+                static fn (mixed $call): mixed => match (true) {
+                    $call instanceof ProviderToolCall => new ProviderToolCall($call->id, $call->type, $call->status, self::withoutMarks($call->data)),
+                    is_array($call) => self::withoutMarks($call),
+                    default => $call,
+                },
+                $additionalContent['provider_tool_calls'],
+            );
         }
 
         return $additionalContent;

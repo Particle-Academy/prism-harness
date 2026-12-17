@@ -38,6 +38,7 @@ use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Modes\ProviderTools;
 use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Plans\Plans;
 use Prism\Harness\Sessions\Session;
@@ -1877,6 +1878,9 @@ final readonly class AgentRuntime
     {
         $mode->cachePolicy()->narrowedBy($session->cachePolicy());
         CacheBreakpoints::refuseSensitive($provider, $mode->sensitive, CacheBreakpoints::optionMarks($mode->providerOptions));
+        // The run's provider tools, refused here too when the run names one
+        // its mode does not declare: before anything of the run is written.
+        ProviderTools::forRun($mode, $session->providerTools());
     }
 
     /**
@@ -1902,6 +1906,13 @@ final readonly class AgentRuntime
      */
     private function layOut(TextPending|StructuredPending $generation, Session $session, AgentMode $mode, string $provider, string $model, string $prompt, array $tools, array $messages, bool $newUserTurn, string $runId): PromptLayout
     {
+        // The mode's provider tools, narrowed by the run, set BEFORE the host
+        // marks are read: a `cache_control` in a provider tool's options is a
+        // mark core sends, and counts against the four like any other.
+        $providerTools = ProviderTools::forRun($mode, $session->providerTools());
+        if ($providerTools !== []) {
+            $generation->withProviderTools($providerTools);
+        }
         $layout = PromptLayout::build(
             $provider,
             $model,

@@ -20,6 +20,7 @@ use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\PlansDisabled;
+use Prism\Harness\Exceptions\ProviderToolUndeclared;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -27,6 +28,7 @@ use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\Modes\ProviderTools;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
@@ -684,6 +686,42 @@ class Session
     public function usingCache(?CachePolicy $policy): self
     {
         return $this->write('cache', $policy?->toArray());
+    }
+
+    /**
+     * The provider tools this session's runs keep, by name, or null for all
+     * the mode declares. A run may NARROW its mode's provider tools and never
+     * add one: a name the mode does not declare is refused with
+     * `provider_tool_undeclared` when the run starts.
+     *
+     * @return ?list<string>
+     */
+    public function providerTools(): ?array
+    {
+        $names = $this->state()['provider_tools'] ?? null;
+        if ($names === null) {
+            return null;
+        }
+        try {
+            return ProviderTools::requested($names);
+        } catch (ProviderToolUndeclared) {
+            // A stored list that no longer reads is the narrowest one, never the mode's.
+            return [];
+        }
+    }
+
+    /**
+     * Narrow the provider tools this session's runs send to the ones named;
+     * null for all the mode declares. Names only: a run cannot supply a
+     * declaration, so it cannot add a tool or widen one's options.
+     *
+     * @param  ?list<string>  $names
+     *
+     * @throws ProviderToolUndeclared when it is not a list of names
+     */
+    public function usingProviderTools(?array $names): self
+    {
+        return $this->write('provider_tools', ProviderTools::requested($names));
     }
 
     /** @return array<string, mixed>|null */

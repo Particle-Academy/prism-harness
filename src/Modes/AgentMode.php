@@ -10,6 +10,16 @@ use Prism\Harness\Subagents\Subagent;
 final readonly class AgentMode
 {
     /**
+     * Provider tools every run in this mode sends (Anthropic's `web_fetch`,
+     * for one), as plain data copied once from the declaration. None unless
+     * declared, and the only allow-list a run's narrowing is checked against.
+     * See {@see ProviderTools}.
+     *
+     * @var list<array{type: string, name: ?string, options: array<string, mixed>}>
+     */
+    public array $providerTools;
+
+    /**
      * @param  list<string>  $tools
      * @param  list<string>  $skills
      * @param  array<string, Subagent>  $subagents  nested agents this mode may call, by name
@@ -18,6 +28,7 @@ final readonly class AgentMode
      * @param  ?string  $provider  the provider a run in this mode uses unless the session overrides it
      * @param  ?string  $model  the model, falling back on its own: a mode naming only a model keeps the agent's provider
      * @param  list<string>  $agents  named agents a subagent of this mode may run in; declared here, never inherited
+     * @param  array<array-key, mixed>  $providerTools  provider tools every run in this mode sends; checked and copied to plain data here
      */
     public function __construct(
         public string $name,
@@ -39,7 +50,11 @@ final readonly class AgentMode
         public string $contextPosition = 'conversation',
         /** A sensitive mode defaults conversation caching to off (G-391.2). */
         public bool $sensitive = false,
-    ) {}
+        /** Each a core `ProviderTool` or `['type' => ..., 'name' => ..., 'options' => [...]]`; copied here. */
+        array $providerTools = [],
+    ) {
+        $this->providerTools = ProviderTools::normalise($name, $providerTools);
+    }
 
     /** The mode's cache policy: as declared, or the default for its sensitivity. */
     public function cachePolicy(): CachePolicy

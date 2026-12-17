@@ -606,6 +606,55 @@ rather than running without the option you believe is on.
 Extended thinking survives a stored thread: the signature Anthropic needs on a later tool-use
 turn is recorded with the assistant message and replayed with it.
 
+## Provider tools per mode
+
+Provider tools are tools the provider runs itself, such as Anthropic's `web_fetch`. A mode
+declares the ones its runs may use, and every model request in a run of that mode carries
+them, through Prism's `withProviderTools()`:
+
+```php
+'modes' => [
+    'research' => [
+        'system_prompt' => '...',
+        'provider_tools' => [
+            ['type' => 'web_fetch_20250910', 'name' => 'web_fetch', 'options' => ['max_uses' => 5, 'allowed_domains' => ['example.com']]],
+        ],
+    ],
+],
+```
+
+Each entry is a `type`, an optional `name` and `options`, or a Prism `ProviderTool`.
+
+- **Off by default.** A mode that declares none sends none. The harness has no default
+  provider tool.
+- **The mode's list is the only allow-list.** The `type` reaches Prism as you declared it, and
+  the provider decides which types and versions it accepts. The harness keeps no list of its own.
+- **A run can only narrow it.** Name the tools a session's runs keep:
+
+  ```php
+  $session->usingProviderTools(['web_fetch'])->send('Summarise https://example.com/a');
+  $session->usingProviderTools([])->send('No fetching for this one.');
+  $session->usingProviderTools(null); // back to everything the mode declares
+  ```
+
+  A run names tools; it cannot pass a declaration, so it cannot add a tool or change one's
+  options. A name the mode does not declare is refused with
+  `ProviderToolUndeclared` (code `provider_tool_undeclared`) before anything is sent or
+  recorded: "The provider tool [code_execution] is not declared by this mode. A run may narrow
+  its mode's provider tools, never add one." Names are matched exactly, so `"web_fetch "` or
+  `"Web_Fetch"` is refused, not matched.
+- A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
+  one twice, a malformed entry, or options that are not plain data are refused when the mode
+  is resolved. So are `type` or `name` inside `options`.
+- **Declarations are copied.** The harness copies what you declare to plain data when the
+  mode is built, and sends fresh Prism objects on each request. Changing your own object
+  afterwards changes nothing.
+- **Cache marks count.** A `cache_control` in a provider tool's options is a cache mark, and
+  it counts against Anthropic's four like any other (see Prompt caching). When the marks you
+  set leave no room, the harness leaves its own marks out.
+- **Results are stored like any reply.** A `web_fetch` result is kept with the assistant turn
+  like any other provider content, with every cache mark removed, and replayed from there.
+
 ## Prompt caching
 
 Each mode has a cache policy. You state what may be cached; the harness places the markers.

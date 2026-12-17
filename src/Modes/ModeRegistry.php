@@ -173,6 +173,7 @@ final class ModeRegistry
             $agents,
             $plans,
             ...$this->cacheFor($name, $mode),
+            providerTools: $this->providerToolsFor($name, $mode),
         );
     }
 
@@ -201,6 +202,18 @@ final class ModeRegistry
         }
 
         return ['cache' => $cache, 'contextPosition' => $position, 'sensitive' => $sensitive];
+    }
+
+    /**
+     * The mode's `provider_tools`, checked and copied (see {@see ProviderTools}).
+     * Absent is none: no provider tool is ever on by default.
+     *
+     * @param  array<string, mixed>  $mode
+     * @return list<array{type: string, name: ?string, options: array<string, mixed>}>
+     */
+    private function providerToolsFor(string $name, array $mode): array
+    {
+        return ProviderTools::normalise($name, $mode['provider_tools'] ?? []);
     }
 
     /**

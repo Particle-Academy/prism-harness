@@ -11,6 +11,7 @@ use Prism\Harness\Exceptions\ProviderToolUndeclared;
 use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Schema\ObjectSchema;
@@ -19,6 +20,7 @@ use Prism\Prism\Testing\StructuredResponseFake;
 use Prism\Prism\Testing\TextResponseFake;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ProviderTool;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Tests\Fixtures\Participant;
 
 // Provider tools (server tools such as Anthropic's web_fetch) on a mode, and a
@@ -329,4 +331,20 @@ it('stores a web_fetch result only through the existing rules: no cache mark kep
         ->and($replay)->not->toContain('cache_control')
         // No new storage path: the same tables as before the run.
         ->and(collect(Schema::getTables())->pluck('name')->sort()->values()->all())->toBe($tables);
+});
+
+it('drops a mark held in a stored provider tool call when the row is read back, rows written before included', function (): void {
+    $marked = ['type' => 'ephemeral'];
+    $row = ['content' => 'x', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['provider_tool_calls' => [
+        ['__prism_class' => ProviderToolCall::class, '__prism_props' => ['id' => 'srvtoolu_1', 'type' => 'web_fetch_tool_result', 'status' => 'result_received',
+            'data' => ['type' => 'web_fetch_tool_result', 'tool_use_id' => 'srvtoolu_1', 'cache_control' => $marked, 'content' => ['type' => 'web_fetch_result', 'url' => 'u', 'content' => ['cache_control' => $marked]]]]],
+    ]]];
+
+    $read = MessageMapper::fromArray('assistant', $row);
+    $written = MessageMapper::toArray($read);
+
+    expect($read->additionalContent['provider_tool_calls'][0])->toBeInstanceOf(ProviderToolCall::class)
+        ->and(json_encode($read->additionalContent))->not->toContain('cache_control')
+        ->and(json_encode($read->additionalContent))->toContain('web_fetch_result')
+        ->and(json_encode($written))->not->toContain('cache_control');
 });
