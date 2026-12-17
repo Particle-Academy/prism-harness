@@ -201,30 +201,6 @@ final class CacheBreakpoints
         return $marks;
     }
 
-    /**
-     * The `cache_control` marks in a projected Anthropic body: the check made
-     * against the bytes that will actually be sent, so a mark from a source
-     * {@see self::hostMarks()} does not know of still counts.
-     *
-     * @param  array<string, mixed>  $payload
-     */
-    public static function countIn(array $payload): int
-    {
-        $count = is_array($payload['cache_control'] ?? null) ? 1 : 0;
-        foreach (['tools', 'system'] as $level) {
-            foreach (is_array($payload[$level] ?? null) ? $payload[$level] : [] as $block) {
-                $count += is_array($block) && isset($block['cache_control']) ? 1 : 0;
-            }
-        }
-        foreach (is_array($payload['messages'] ?? null) ? $payload['messages'] : [] as $message) {
-            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
-                $count += is_array($block) && isset($block['cache_control']) ? 1 : 0;
-            }
-        }
-
-        return $count;
-    }
-
     private static function filled(mixed $value): bool
     {
         return $value instanceof BackedEnum || (is_string($value) && $value !== '');

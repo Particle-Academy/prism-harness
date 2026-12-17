@@ -1892,7 +1892,7 @@ final readonly class AgentRuntime
      * DEGRADES TO NO HINT. Marks are written only where this core can carry
      * them (Anthropic); OpenAI and Mistral get no key until core sends one.
      * A request is never sent with more marks than the provider takes: the
-     * projected body is counted, and the harness's own marks go first.
+     * built request's marks are counted, and the harness's own marks go first.
      *
      * @param  list<Tool>  $tools
      * @param  list<Message>  $messages  the request's messages, as set
@@ -1913,8 +1913,8 @@ final readonly class AgentRuntime
         );
         $this->applyLayout($generation, $mode, $layout, $messages);
 
-        // The bytes that will be sent, counted: a mark from a source the
-        // request objects do not show still counts against the four.
+        // The marks the built request carries, the harness's own included,
+        // counted against the four.
         if ($layout->systemMark() !== null || $layout->conversationMark) {
             foreach (['conversation', 'system'] as $mark) {
                 if (! $this->overMarked($generation)) {
@@ -1955,15 +1955,16 @@ final readonly class AgentRuntime
         }
     }
 
+    /**
+     * Read from the request objects, with the reader core's Anthropic map
+     * follows, never from a provider projection. The call budget projects
+     * each model call once, and that projection is its own. A second one here
+     * would run the provider's projection twice, and there is no outcome a
+     * failed projection could give this check that is not a guess.
+     */
     private function overMarked(TextPending|StructuredPending $generation): bool
     {
-        try {
-            $payload = $generation->provider()->projectPayload($generation->toRequest(), $generation instanceof StructuredPending ? 'structured' : 'text');
-        } catch (Throwable) {
-            return false;
-        }
-
-        return $payload !== null && CacheBreakpoints::countIn($payload) > CacheBreakpoints::LIMIT;
+        return count(CacheBreakpoints::hostMarks($generation->toRequest())) > CacheBreakpoints::LIMIT;
     }
 
     /**
