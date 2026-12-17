@@ -35,6 +35,7 @@ use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\ThreadReads;
@@ -1170,11 +1171,16 @@ class Session
         // pending check above writes no decision.
         $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
         $lease = $this->runLease();
-        if ($lease === null) {
-            $this->thread()->record($row, $this->run()['id'] ?? null);
-        } else {
-            $this->thread()->recordUnderLease($row, $this->run()['id'] ?? null, $lease);
-        }
+        $thread = $this->thread();
+        $runId = $this->run()['id'] ?? null;
+        // Stored as the harness's own decision row: only decisions recorded
+        // here authorize a call to run on a step this build stored.
+        $write = $lease === null
+            ? static fn () => $thread->record($row, $runId)
+            : static fn () => $thread->recordUnderLease($row, $runId, $lease);
+        /** @var Closure(): mixed $during */
+        $during = Closure::bind(static fn (): mixed => DecisionRecording::during(Thread::decisionKey($thread), $write), null, DecisionRecording::class);
+        $during();
         if ($announce !== null) {
             $announce();
         }

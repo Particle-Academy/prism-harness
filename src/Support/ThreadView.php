@@ -84,11 +84,20 @@ final class ThreadView
                 }
             }
         }
-        $this->honoured = $honoured;
         $this->at = $at;
         $this->steps = $steps;
         $this->firstAsker = $firstAsker;
         $this->owners = StepRows::owners($rows);
+        // Only decisions the session recorded through decide() authorize a
+        // call on a step this build stored: an approval on any other row of
+        // that step is history, read as a denial with its own fixed text.
+        foreach ($this->owners as $index => $owner) {
+            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])
+                && array_key_exists(Thread::UNSUPPLIED_AT_PARK, $rows[$owner]['payload'])) {
+                $honoured[$index] = self::approvalsAsHistory($honoured[$index]);
+            }
+        }
+        $this->honoured = $honoured;
         $owned = [];
         foreach ($this->owners as $index => $owner) {
             if ($owner !== null && $owner >= 0 && ! self::isJournal($honoured[$index])) {
@@ -99,6 +108,28 @@ final class ThreadView
         $found = PausedStep::find(array_reverse(array_keys($rows)),
             static fn (int $i): string => PausedStep::kindOfRow($rows[$i]['type'], $rows[$i]['payload']));
         $this->paused = $found['step'] ?? null;
+    }
+
+    /**
+     * A result payload's approvals, each read as a denial carrying
+     * {@see Thread::HISTORY_APPROVAL_RESULT}: kept as history, never an
+     * authorization. A denial stays as it is.
+     *
+     * @param  array<array-key, mixed>  $payload
+     * @return array<array-key, mixed>
+     */
+    private static function approvalsAsHistory(array $payload): array
+    {
+        if (! is_array($payload['tool_approval_responses'] ?? null)) {
+            return $payload;
+        }
+        foreach ($payload['tool_approval_responses'] as $k => $response) {
+            if (is_array($response) && ($response['approved'] ?? false) === true) {
+                $payload['tool_approval_responses'][$k] = [...$response, 'approved' => false, 'reason' => Thread::HISTORY_APPROVAL_RESULT];
+            }
+        }
+
+        return $payload;
     }
 
     /**

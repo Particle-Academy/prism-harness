@@ -569,7 +569,7 @@ it('stays awaiting approval with nothing left to decide when every approval was 
         if (! $decided) {
             $decided = true;
             foreach (r17Session()->thread()->pendingApprovalIds() as $id) {
-                r17Session()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($id, true)])]);
+                recordAsDecided(r17Session()->thread(), [new ToolResultMessage([], [new ToolApprovalResponse($id, true)])]);
             }
         }
     });

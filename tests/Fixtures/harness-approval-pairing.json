@@ -2441,9 +2441,9 @@
     },
     {
       "id": "apr-0030",
-      "title": "an approval a host records while the turn stops: the turn stays awaiting approval with nothing left to decide, and one resume runs the call once",
+      "title": "an approval a host writes into the thread while the turn stops is kept as history: the turn reads decided with nothing left to decide, and one resume answers the call without running it",
       "since": "0.7.0",
-      "notes": "G-387 round 18, A20 (folds in A13). The host records the approval at RunFinished of the turn that parked, before send() returns. The turn's own step is still the paused one, so it is never replaced: awaiting_approval true, pending empty, decided_awaiting_resume true, stopped_because null. Then one resume (an empty send) acts on the decision: the call runs once and keeps one outcome. `turn` is read from the response of the parking send.",
+      "notes": "The host writes the approval with Thread::record() at RunFinished of the turn that parked, before send() returns. Only decisions recorded through decide() authorize a call on a step the harness stored, so the approval is read as a denial carrying the history text. The turn's own step is still the paused one, so it is never replaced: awaiting_approval true, pending empty, decided_awaiting_resume true, stopped_because null. One resume (an empty send) answers the call; it never runs. `turn` is read from the response of the parking send.",
       "supersede": "approved_in_window",
       "calls": [
         {
@@ -2458,14 +2458,12 @@
       "expected": {
         "approvals": 1,
         "free": 0,
-        "ran": [
-          1
-        ],
+        "ran": [],
         "decided": [
-          true
+          false
         ],
         "outcomes": [
-          "ok"
+          "Not run: this call's approval was recorded as history, not decided through the harness."
         ],
         "refusals": [],
         "turn": {
@@ -2479,14 +2477,12 @@
         "php": {
           "approvals": 1,
           "free": 0,
-          "ran": [
-            1
-          ],
+          "ran": [],
           "decided": [
-            true
+            false
           ],
           "outcomes": [
-            "ok"
+            "Not run: this call's approval was recorded as history, not decided through the harness."
           ],
           "refusals": [],
           "turn": {
@@ -2537,7 +2533,7 @@
           }
         }
       },
-      "agrees": true
+      "agrees": false
     },
     {
       "id": "apr-0031",

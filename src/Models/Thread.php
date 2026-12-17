@@ -26,6 +26,7 @@ use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
+use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
@@ -570,8 +571,11 @@ class Thread extends Model implements ThreadContract
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
+        // The session's own recording of a person's decisions, and only that
+        // one: claimed on entry, as the run's token is.
+        $decisions = $inRun === null && DecisionRecording::claim(self::decisionKey($this));
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context));
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $decisions);
     }
 
     /**
@@ -590,7 +594,19 @@ class Thread extends Model implements ThreadContract
      */
     public function recordUnderLease(array $messages, ?string $runId, array $lease): self
     {
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
+        $decisions = DecisionRecording::claim(self::decisionKey($this));
+
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), $decisions);
+    }
+
+    /**
+     * The key the session's decision window names this thread by.
+     *
+     * @internal
+     */
+    public static function decisionKey(self $thread): string
+    {
+        return 'thread:'.(string) $thread->getKey();
     }
 
     /**
@@ -602,7 +618,7 @@ class Thread extends Model implements ThreadContract
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
      * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, bool $decisions = false): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -626,7 +642,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $decisions): self {
             self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
@@ -704,7 +720,10 @@ class Thread extends Model implements ThreadContract
                 }
                 // The harness's own row: the runtime's write, or a denial the
                 // harness itself gave a superseded step (round 16).
-                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $inRun !== null || $denials);
+                // A person's decisions the session recorded through decide():
+                // a row of decisions and nothing else is the harness's own.
+                $decided = $decisions && $message instanceof ToolResultMessage && $message->toolResults === [] && $message->toolApprovalResponses !== [];
+                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $inRun !== null || $denials || $decided);
                 if ($inRun !== null && $message instanceof AssistantMessage && $message->toolCalls !== []) {
                     $target = $position;
                 }
@@ -1686,6 +1705,13 @@ class Thread extends Model implements ThreadContract
      * earlier build) is read as E2 reads it: by the offer at the resume.
      */
     public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
+
+    /**
+     * What a call reads when its approval was written into the thread other
+     * than through decide(), on a step this build stored: kept as history,
+     * it authorizes nothing.
+     */
+    public const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
 
     /**
      * A park the runtime wrote carries a fresh random mark under this key, and

@@ -1,6 +1,8 @@
 <?php
 
 declare(strict_types=1);
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Support\DecisionRecording;
 use Tests\TestCase;
 
 uses(TestCase::class)->in(__DIR__);
@@ -67,4 +69,23 @@ if (! interface_exists('FancyFlow\Contracts\NodeExecutor')) {
 
 if (! class_exists('FancyFlow\Runtime\ExecutionContext')) {
     eval('namespace FancyFlow\Runtime; class ExecutionContext {}');
+}
+
+/*
+|--------------------------------------------------------------------------
+| Decisions recorded as decide() records them
+|--------------------------------------------------------------------------
+|
+| Only the session's own decision rows authorize a call on a step this build
+| stored. A test that must record a person's decision where decide() cannot
+| be called (inside a run that holds the session, say) records it through
+| the same private window decide() uses.
+|
+*/
+
+function recordAsDecided(Thread $thread, array $messages): void
+{
+    $during = Closure::bind(static fn (): mixed => DecisionRecording::during(
+        Thread::decisionKey($thread), static fn () => $thread->record($messages)), null, DecisionRecording::class);
+    $during();
 }
