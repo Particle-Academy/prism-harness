@@ -47,15 +47,19 @@ final class UnusableArguments
     public const MARKER = ']';
 
     /**
-     * The item types that carry a call the harness runs, and the top-level
-     * fields core reads that call's arguments from. A nested
-     * `function.arguments` is read too, on every one of them.
+     * The item types that carry a call the harness runs, and the fields core
+     * reads that call's arguments from: the only fields that can refuse it.
+     * Every field in {@see self::ARGUMENT_FIELDS} of such an item carries the
+     * call's stored form (G-503), whichever its type implies.
      */
     private const CALL_ITEMS = [
-        'function_call' => ['arguments'],
-        'tool_use' => ['input', 'partial_json'],
-        'function' => [],
+        'function_call' => [['arguments']],
+        'tool_use' => [['input'], ['partial_json']],
+        'function' => [['function', 'arguments']],
     ];
+
+    /** Every field a provider item can carry a call's arguments in. */
+    private const ARGUMENT_FIELDS = [['arguments'], ['input'], ['partial_json'], ['function', 'arguments']];
 
     /** The provider-native lists of a row's additional content. */
     private const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'];
@@ -74,26 +78,29 @@ final class UnusableArguments
         $slots = [];
         $refused = [];
         $claimed = [];
+        // Items of any other type, kept unless they name a refused call.
+        $others = [];
         foreach (self::ITEM_LISTS as $list) {
             if (! is_array($content[$list] ?? null)) {
                 continue;
             }
             foreach ($content[$list] as $at => $item) {
-                $type = is_array($item) ? ($item['type'] ?? null) : null;
+                if (! is_array($item)) {
+                    continue;
+                }
+                $type = $item['type'] ?? null;
                 if (! is_string($type) || ! array_key_exists($type, self::CALL_ITEMS)) {
+                    $others[] = [$list, $at, $item];
+
                     continue;
                 }
                 $owner = self::owner($item, $type, $calls, $claimed);
                 $fields = [];
-                foreach (self::CALL_ITEMS[$type] as $field) {
-                    if (array_key_exists($field, $item) && $item[$field] !== null) {
-                        $fields[] = [[$field], $item[$field], true];
+                foreach (self::ARGUMENT_FIELDS as $path) {
+                    $value = self::at($item, $path);
+                    if ($value !== null) {
+                        $fields[] = [$path, $value, in_array($path, self::CALL_ITEMS[$type], true)];
                     }
-                }
-                if (is_array($item['function'] ?? null) && array_key_exists('arguments', $item['function']) && $item['function']['arguments'] !== null) {
-                    // A Chat Completions entry's call is read from here; on
-                    // any other item it is a copy, never what decides the call.
-                    $fields[] = [['function', 'arguments'], $item['function']['arguments'], $type === 'function'];
                 }
                 foreach ($fields as [$path, $value, $decides]) {
                     $probe = self::probe($value);
@@ -126,6 +133,28 @@ final class UnusableArguments
             }
             $row['arguments'] = $call->argumentsAsObject();
             $stored[] = $row;
+        }
+
+        // An item of any other type that names a refused call, whatever its
+        // type says, holds that call's arguments too (G-503): every field
+        // that can carry them gets the marker. One that names no refused call
+        // is the provider's own record, kept as written.
+        foreach ($others as [$list, $at, $item]) {
+            $names = self::names($item);
+            $named = false;
+            foreach ($calls as $k => $call) {
+                if (isset($marked[$k]) && (in_array($call->id, $names, true) || ($call->resultId !== null && in_array($call->resultId, $names, true)))) {
+                    $named = true;
+                }
+            }
+            if (! $named) {
+                continue;
+            }
+            foreach (self::ARGUMENT_FIELDS as $path) {
+                if (self::at($item, $path) !== null) {
+                    $slots[] = [$list, $at, $path, null, self::MARKER, self::probe(self::MARKER)];
+                }
+            }
         }
 
         foreach ($slots as [$list, $at, $path, $owner, $value, $probe]) {
@@ -184,6 +213,25 @@ final class UnusableArguments
         }
 
         return null;
+    }
+
+    /**
+     * An item's value at `$path`, or null when it carries none there.
+     *
+     * @param  array<array-key, mixed>  $item
+     * @param  list<string>  $path
+     */
+    private static function at(array $item, array $path): mixed
+    {
+        $value = $item;
+        foreach ($path as $key) {
+            if (! is_array($value) || ! array_key_exists($key, $value)) {
+                return null;
+            }
+            $value = $value[$key];
+        }
+
+        return $value;
     }
 
     /**

@@ -1821,12 +1821,12 @@ it('seals every argument field of an item that names a malformed call, whatever 
 
 it('carries its call\'s stored form in every argument field of a call item, not only the one its type implies (G-503, 2)', function (mixed $arguments, string $form): void {
     [$raw, $calls, $content] = r18HostStep(new ToolCall('toolu_c', 'echo', $arguments),
-        ['content_blocks' => [['type' => 'tool_use', 'id' => 'toolu_c', 'name' => 'echo', 'input' => $arguments, 'arguments' => 'SECRETRAW stray {', 'partial_json' => 'SECRETRAW partial']]]);
+        ['content_blocks' => [['type' => 'tool_use', 'id' => 'toolu_c', 'name' => 'echo', 'input' => $arguments, 'arguments' => 'SECRETRAW stray {', 'function' => ['name' => 'echo', 'arguments' => 'SECRETRAW nested {']]]]);
     $block = $content['content_blocks'][0];
 
     expect($raw)->not->toContain('SECRETRAW')
-        ->and($block['arguments'])->toBe($form === ']' ? ']' : $form)
-        ->and($block['partial_json'])->toBe($form === ']' ? ']' : $form);
+        ->and($block['arguments'])->toBe($form)
+        ->and($block['function']['arguments'])->toBe($form);
 })->with([
     'a usable call' => [['text' => 'x'], '{"text":"x"}'],
     'a malformed call' => ['SECRETRAW not json {', ']'],
