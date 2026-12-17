@@ -71,6 +71,7 @@ use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Harness\Tools\ContextRecallTool;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolPolicySlot;
@@ -3430,7 +3431,7 @@ final readonly class AgentRuntime
             return true;
         });
 
-        return $gate->using(function (...$args) use ($session, $tool, $declared, $runId, &$marked, &$approvedRuns) {
+        return ContextRecallTool::carry($tool, $gate->using(function (...$args) use ($session, $tool, $declared, $runId, &$marked, &$approvedRuns) {
             $digest = CanonicalJson::digest($args);
             $index = array_search($digest, $marked, true);
             if ($index === false) {
@@ -3456,7 +3457,7 @@ final readonly class AgentRuntime
             $this->emitToolDecision(ToolAutoAllowed::class, $session, $runId, $tool, $tool->name(), $args, 'policy');
 
             return $tool->handle(...$args);
-        });
+        }));
     }
 
     /**

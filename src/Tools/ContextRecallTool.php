@@ -9,6 +9,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Prism\Facades\Tool as ToolFactory;
 use Prism\Prism\Tool;
 use Throwable;
+use WeakMap;
 
 /**
  * Lets the agent look up detail that has left its context window.
@@ -42,6 +43,40 @@ use Throwable;
  */
 final class ContextRecallTool
 {
+    /**
+     * Every tool this class built, and every wrapper the runtime put around
+     * one (an approval gate, a cancel guard). The cut notice names
+     * recall_context only for these: a host tool that merely has the name is
+     * never endorsed by harness text.
+     *
+     * @var WeakMap<Tool, true>|null
+     */
+    private static ?WeakMap $own = null;
+
+    /** Whether $tool is this class's recall tool, or a runtime wrapper around one. */
+    public static function isOwn(Tool $tool): bool
+    {
+        return isset(self::$own[$tool]);
+    }
+
+    /**
+     * Carry the mark from a tool onto the wrapper built around it.
+     *
+     * @template T of Tool
+     *
+     * @param  T  $wrapper
+     * @return T
+     */
+    public static function carry(Tool $from, Tool $wrapper): Tool
+    {
+        if ($wrapper !== $from && self::isOwn($from)) {
+            self::$own ??= new WeakMap;
+            self::$own[$wrapper] = true;
+        }
+
+        return $wrapper;
+    }
+
     public function __construct(
         private readonly ContextRecall $recall,
         private readonly int $budget = 1000,
@@ -67,7 +102,7 @@ final class ContextRecallTool
         $scope = $session->agent() === null && ! $session->isReadOnlyResolution()
             ? (string) $session->thread()->getKey() : null;
 
-        return ToolFactory::as('recall_context')
+        $tool = ToolFactory::as('recall_context')
             ->for(
                 'Look up detail from EARLIER in this conversation that is no longer '
                 .'in your context. Use it when you need to check something you were '
@@ -93,5 +128,9 @@ final class ContextRecallTool
                     ? 'Nothing relevant was found in the earlier part of this conversation.'
                     : $found;
             });
+        self::$own ??= new WeakMap;
+        self::$own[$tool] = true;
+
+        return $tool;
     }
 }

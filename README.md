@@ -380,8 +380,9 @@ the run's own:
   remains in view."*
 - without it: *"Earlier messages in this conversation are out of view and are not available."*
 
-The first wording needs the harness's own recall tool: a `recall_context` offered while a
-`ContextRecall` is bound. A host tool that only has that name gets the second wording. The
+The first wording needs the offered `recall_context` to be the harness's own recall tool (the one
+it builds for a bound `ContextRecall`). A host tool with that name, including one that replaces the
+harness's, gets the second wording. The
 wording is chosen when the run builds its request; a tool a skill activates later in the same
 turn does not change it.
 
