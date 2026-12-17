@@ -18,17 +18,25 @@ use stdClass;
  *
  *   - A call core ACCEPTS is stored as the object it runs with, container
  *     types kept: `""`, `null`, `[]`, `{}` and `0` are all `{}`, and
- *     `{ "zone" :  "UTC" }` is `{"zone":"UTC"}`. Its provider items carry the
- *     same object (encoded, where the provider carries text).
+ *     `{ "zone" :  "UTC" }` is `{"zone":"UTC"}`.
  *   - A call core REFUSES is stored as core stores a malformed call: `"]"`
- *     with `arguments_malformed: true`, and every provider item that named it
- *     carries the marker in place of its value.
+ *     with `arguments_malformed: true`.
+ *
+ * The provider's own record of a call is sealed by item TYPE and IDENTITY,
+ * never by matching values (G-494): only the items that carry a call the
+ * harness runs are read (OpenAI `function_call`, Anthropic `tool_use`, a Chat
+ * Completions `function` entry), each is tied to its call the way the
+ * provider ties them (a Responses item by `call_id`, then `id`; a block or a
+ * Chat entry by `id`), and every arguments field it carries, a nested
+ * `function.arguments` included, is replaced by its call's stored form. An
+ * item no call claims is sealed on its own value. Every other item is the
+ * provider's own record and is kept exactly as written.
  *
  * Every assistant row passes through here, the runtime's and a host's, so the
  * stored form equals what ran for every call, and the readers key every call
- * by one form. Which values are usable is core's rule, the one that decided
- * what ran; a call whose provider item is refused is refused, whatever the
- * call itself says (a runtime step's calls have already been through core's
+ * by one form. A call whose item carries arguments core refuses, in the field
+ * core reads the call from, is refused, whatever the call itself says (a
+ * runtime step's calls have already been through core's
  * `withoutMalformedArguments()`, which reads as no arguments).
  *
  * @internal
@@ -38,11 +46,19 @@ final class UnusableArguments
     /** What a record holds in place of unusable arguments (core's own marker). */
     public const MARKER = ']';
 
-    /** The fields a provider item carries a call's arguments in. */
-    private const VALUE_FIELDS = ['arguments', 'input', 'partial_json'];
+    /**
+     * The item types that carry a call the harness runs, and the top-level
+     * fields core reads that call's arguments from. A nested
+     * `function.arguments` is read too, on every one of them.
+     */
+    private const CALL_ITEMS = [
+        'function_call' => ['arguments'],
+        'tool_use' => ['input', 'partial_json'],
+        'function' => [],
+    ];
 
     /** The provider-native lists of a row's additional content. */
-    private const ITEM_LISTS = ['output_items', 'content_blocks'];
+    private const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'];
 
     /**
      * The calls and additional content of an assistant row as stored.
@@ -53,43 +69,58 @@ final class UnusableArguments
      */
     public static function sealed(array $calls, array $content): array
     {
+        // Each call item, the call it belongs to, and whether a field core
+        // reads the call from carries arguments core refuses.
+        $slots = [];
         $refused = [];
+        $claimed = [];
         foreach (self::ITEM_LISTS as $list) {
             if (! is_array($content[$list] ?? null)) {
                 continue;
             }
             foreach ($content[$list] as $at => $item) {
-                if (! is_array($item)) {
+                $type = is_array($item) ? ($item['type'] ?? null) : null;
+                if (! is_string($type) || ! array_key_exists($type, self::CALL_ITEMS)) {
                     continue;
                 }
-                foreach (self::VALUE_FIELDS as $field) {
-                    if (! array_key_exists($field, $item) || $item[$field] === null) {
-                        continue;
+                $owner = self::owner($item, $type, $calls, $claimed);
+                $fields = [];
+                foreach (self::CALL_ITEMS[$type] as $field) {
+                    if (array_key_exists($field, $item) && $item[$field] !== null) {
+                        $fields[] = [[$field], $item[$field], true];
                     }
-                    $value = $item[$field];
-                    $probe = new ToolCall('', 'arguments', $value instanceof stdClass ? self::plain($value) : $value);
-                    if ($probe->hasMalformedArguments()) {
-                        $content[$list][$at][$field] = self::MARKER;
-                        foreach (['id', 'call_id'] as $idField) {
-                            if (is_string($item[$idField] ?? null) && $item[$idField] !== '') {
-                                $refused[$item[$idField]] = true;
+                }
+                if (is_array($item['function'] ?? null) && array_key_exists('arguments', $item['function']) && $item['function']['arguments'] !== null) {
+                    // A Chat Completions entry's call is read from here; on
+                    // any other item it is a copy, never what decides the call.
+                    $fields[] = [['function', 'arguments'], $item['function']['arguments'], $type === 'function'];
+                }
+                foreach ($fields as [$path, $value, $decides]) {
+                    $probe = self::probe($value);
+                    if ($decides && $probe->hasMalformedArguments()) {
+                        if ($owner !== null) {
+                            $refused[$owner] = true;
+                        }
+                        foreach (self::names($item) as $name) {
+                            foreach ($calls as $k => $call) {
+                                if ($call->id === $name || $call->resultId === $name) {
+                                    $refused[$k] = true;
+                                }
                             }
                         }
-
-                        continue;
                     }
-                    // What ran, in the form the provider carries it.
-                    $content[$list][$at][$field] = is_string($value) ? $probe->argumentsAsJson() : $probe->argumentsAsObject();
+                    $slots[] = [$list, $at, $path, $owner, $value, $probe];
                 }
             }
         }
 
         $stored = [];
-        foreach ($calls as $call) {
+        $marked = [];
+        foreach ($calls as $k => $call) {
             $row = $call->toArray();
-            $named = isset($refused[$call->id]) || ($call->resultId !== null && isset($refused[$call->resultId]));
-            if (($row['arguments_malformed'] ?? null) === true || $call->hasMalformedArguments() || $named) {
+            if (($row['arguments_malformed'] ?? null) === true || $call->hasMalformedArguments() || isset($refused[$k])) {
                 $stored[] = self::marked($row);
+                $marked[$k] = true;
 
                 continue;
             }
@@ -97,7 +128,86 @@ final class UnusableArguments
             $stored[] = $row;
         }
 
+        foreach ($slots as [$list, $at, $path, $owner, $value, $probe]) {
+            $source = $owner !== null ? $calls[$owner] : $probe;
+            $form = match (true) {
+                $owner !== null && isset($marked[$owner]), $owner === null && $probe->hasMalformedArguments() => self::MARKER,
+                // What ran, in the form the provider carries it.
+                is_string($value) => $source->argumentsAsJson(),
+                default => $source->argumentsAsObject(),
+            };
+            if (count($path) === 1) {
+                $content[$list][$at][$path[0]] = $form;
+            } else {
+                $content[$list][$at][$path[0]][$path[1]] = $form;
+            }
+        }
+
         return [$stored, $content];
+    }
+
+    /**
+     * The call an item belongs to, tied the way its provider ties them: a
+     * Responses item by `call_id` (the call's result id), then by `id`; an
+     * Anthropic block or a Chat Completions entry by `id`. When calls repeat
+     * an identity, each item takes the first such call no earlier item took.
+     *
+     * @param  array<array-key, mixed>  $item
+     * @param  list<ToolCall>  $calls
+     * @param  array<int, true>  $claimed
+     */
+    private static function owner(array $item, string $type, array $calls, array &$claimed): ?int
+    {
+        $keys = $type === 'function_call'
+            ? [['call_id', fn (ToolCall $call): ?string => $call->resultId], ['id', fn (ToolCall $call): string => $call->id]]
+            : [['id', fn (ToolCall $call): string => $call->id]];
+        foreach ($keys as [$field, $of]) {
+            $name = $item[$field] ?? null;
+            if (! is_string($name) || $name === '') {
+                continue;
+            }
+            $first = null;
+            foreach ($calls as $k => $call) {
+                if ($of($call) !== $name) {
+                    continue;
+                }
+                $first ??= $k;
+                if (! isset($claimed[$k])) {
+                    $claimed[$k] = true;
+
+                    return $k;
+                }
+            }
+            if ($first !== null) {
+                return $first;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The identities an item names, every one a call could be keyed by.
+     *
+     * @param  array<array-key, mixed>  $item
+     * @return list<string>
+     */
+    private static function names(array $item): array
+    {
+        $names = [];
+        foreach (['id', 'call_id'] as $field) {
+            if (is_string($item[$field] ?? null) && $item[$field] !== '') {
+                $names[] = $item[$field];
+            }
+        }
+
+        return $names;
+    }
+
+    /** Core's reading of an arguments value, whatever its shape. */
+    private static function probe(mixed $value): ToolCall
+    {
+        return new ToolCall('', 'arguments', $value instanceof stdClass ? self::plain($value) : $value);
     }
 
     /** A decoded provider object as the JSON text core reads, container types kept. */
