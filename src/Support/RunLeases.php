@@ -6,7 +6,7 @@ namespace Prism\Harness\Support;
 
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Support\Facades\DB;
-use LogicException;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
 
@@ -81,8 +81,9 @@ final class RunLeases
     }
 
     /**
-     * The thread tables' connection, refused when the lease table is missing:
-     * a fenced run without it could not fence its writes.
+     * The thread tables' connection, refused when the lease table is missing
+     * (RunNotPermitted, code `schema_not_migrated`): a fenced run without it
+     * could not fence its writes.
      */
     private static function connection(): ConnectionInterface
     {
@@ -91,7 +92,7 @@ final class RunLeases
         $key = $connection->getName() ?? '';
         if (! isset(self::$present[$key])) {
             if (! $connection->getSchemaBuilder()->hasTable('harness_run_leases')) {
-                throw new LogicException('The harness_run_leases table is missing: run the prism-harness migrations.');
+                throw RunNotPermitted::leasesNotMigrated();
             }
             self::$present[$key] = true;
         }

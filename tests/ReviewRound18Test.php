@@ -959,7 +959,7 @@ it('refuses a fenced run while the run-lease table is missing, writing nothing (
     try {
         $before = r18Session()->thread()->storedMessages()->count();
         $sent = r18Try(fn () => r18Session()->send('Hi?'));
-        expect($sent)->toContain('harness_run_leases')
+        expect($sent)->toBe('run_not_permitted:schema_not_migrated')
             ->and(r18Session()->thread()->storedMessages()->count())->toBe($before)
             ->and(SentRequests::since())->toBe([]);
     } finally {
