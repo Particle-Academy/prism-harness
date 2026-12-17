@@ -616,3 +616,18 @@ it('never lets a forged row suppress a real message', function (): void {
     expect(g3914Shape(1))->toContain('user:The real message.')
         ->and(g3914Web()->pendingInjections())->toBe([]);
 });
+
+it('records a person\'s injected message exactly once, as the person\'s row, whatever the write rebuilds', function (): void {
+    $this->during['search'] = function (): void {
+        g3914Inject(g3914Web(), g3914RunId(), 'Only once, please.');
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Done.');
+    g3914Turn('send');
+
+    $rows = array_values(array_filter(g3914Rows(), fn (array $row): bool => ($row['payload']['content'] ?? null) === 'Only once, please.'));
+    expect($rows)->toHaveCount(1)
+        ->and($rows[0]['harness'])->toBeFalse()
+        ->and($rows[0]['payload']['injected']['origin'] ?? null)->toBe('person')
+        ->and(array_filter(g3914Rows(), fn (array $row): bool => isset($row['payload']['injected'])))->toHaveCount(1);
+});
