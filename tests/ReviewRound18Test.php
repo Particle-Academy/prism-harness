@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
@@ -13,6 +14,7 @@ use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -22,6 +24,7 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
+use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
@@ -968,4 +971,43 @@ it('refuses a fenced run while the run-lease table is missing, writing nothing (
     }
     G360::text('Hello.');
     expect(r18Try(fn () => r18Session()->send('Hi?')))->toBe('recorded');
+});
+
+it('answers not offered a host request for a listed factory tool the authorizer refuses, and sends no orphan (G-472, E2)', function (): void {
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'echo', 'phantom']);
+    app(ToolRegistry::class)->registerFactory('phantom', fn (Session $session): Tool => (new Tool)->as('phantom')->for('Phantom.')
+        ->withStringParameter('city', 'City')->using(function (string $city): string {
+            $this->ran[] = 'phantom:'.$city;
+
+            return 'boo';
+        }));
+    config()->set('prism-harness.agent.authorize_tools', true);
+    Gate::define(ToolAuthorizer::ABILITY, fn ($user, $session, Tool $tool): bool => $tool->name() !== 'phantom');
+    foreach ([AgentRuntime::class, PrismHarness::class, ToolAuthorizer::class, ModeRegistry::class] as $class) {
+        app()->forgetInstance($class);
+    }
+    G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
+    $approval = r18Session()->send('Weather?')->pendingApprovals()[0]->approvalId;
+    G360::text('Sunny.');
+    r18Session()->decide([new ToolApprovalResponse($approval, true)]);
+    r18Session()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_h', 'h1')])]);
+    G360::text('Noted.');
+    $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_h', true)]));
+
+    expect($decided)->toBe('recorded')
+        ->and(r18Outcomes()['h1'] ?? [])->toBe([Thread::NOT_OFFERED_RESULT])
+        ->and(SentRequests::since())->toBe([])
+        ->and($this->ran)->toBe(['Paris']);
+});
+
+it('keys a run lease by a fixed-width hash of the session key, so any key length and byte case is its own lease (G-472, W2b)', function (): void {
+    G360::text('Hello.');
+    $session = r18Session();
+    $holder = null;
+    $session->fencedLock(function () use (&$holder): void {
+        $holder = (array) DB::table('harness_run_leases')->first();
+    });
+    expect(array_keys($holder))->toContain('session_hash')
+        ->and($holder['session_hash'])->toBe(hash('sha256', $session->key()))
+        ->and(DB::table('harness_run_leases')->count())->toBe(0);
 });
