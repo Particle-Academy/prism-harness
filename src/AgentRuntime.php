@@ -2401,8 +2401,8 @@ final readonly class AgentRuntime
      *    taken (a host's step, or one a released version stored with no
      *    started row for it): INTERRUPTED, never "not run";
      *  - a call whose tool is not offered here at all (the mode does not
-     *    list it; E2, carried from the release line): NOT OFFERED, never
-     *    run, whatever was decided.
+     *    list it, or no source supplies it; E2, carried from the release
+     *    line, and G-472): NOT OFFERED, never run, whatever was decided.
      *
      * Stored as the call's ONE outcome (A9: decision 7, the first result
      * stands; a host records its own result before any resume). Any other
@@ -2418,12 +2418,13 @@ final readonly class AgentRuntime
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
         $answers = [];
         foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked]) {
-            // Offered here at all: listed by the mode by name, or under `*`
-            // a tool a source could supply. (A listed tool no source turns
-            // out to supply is known only when the offer is built: left to
-            // the resolution.)
-            $offered = in_array($call->name, $mode->tools, true) || (in_array('*', $mode->tools, true) && $this->tools->mayProvide($call->name))
-                || $this->harnessMayOffer($session, $mode, $call->name);
+            // Offered here at all: a tool the harness itself adds, or one the
+            // mode lists (by name or under `*`) that a source actually
+            // supplies and the authorizer allows (G-472, E2: a listed tool
+            // no source registers is NOT offered, so its call gets its one
+            // outcome here instead of going out unanswered).
+            $offered = $this->harnessMayOffer($session, $mode, $call->name)
+                || ((in_array($call->name, $mode->tools, true) || in_array('*', $mode->tools, true)) && $this->suppliedHere($session, $mode, $call->name));
             $text = match (true) {
                 ! $offered => Thread::NOT_OFFERED_RESULT,
                 ! $asked && ! $mode->needsApproval($call->name) => StepRows::INTERRUPTED_RESULT,
@@ -2438,6 +2439,21 @@ final readonly class AgentRuntime
         }
         $message = new ToolResultMessage($answers);
         self::recordInRun($session, $runId, static fn () => $thread->record([$message], $runId), ['answers' => $position]);
+    }
+
+    /**
+     * Whether a source supplies `$name` to this session now and the
+     * authorizer allows it: resolved read-only, as the offer resolves it. A
+     * name nothing resolves, or one whose resolution fails, is not supplied
+     * (refusal-safe: its call is answered "not offered" and never runs).
+     */
+    private function suppliedHere(Session $session, AgentMode $mode, string $name): bool
+    {
+        try {
+            return $session->resolveReadOnly($mode->name, fn (Session $view): bool => $this->authorizer->allowed($view, $this->tools->resolve([$name], $view)) !== []);
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     /**

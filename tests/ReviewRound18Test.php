@@ -929,7 +929,7 @@ it('keeps a model, mode and capability another worker wrote while the run checke
 
 it('never sends again a call a host step re-asks under its id after its answer, and the session keeps working (G-472, F2)', function (): void {
     $thread = r18Session()->thread();
-    $ask = fn (string $approval): AssistantMessage => new AssistantMessage('', [new ToolCall('weather', 'weather', ['city' => 'Paris'])],
+    $ask = fn (string $approval): AssistantMessage => new AssistantMessage('', [new ToolCall('weather', 'weather', ['city' => 'Paris'], 'weather')],
         toolApprovalRequests: [new ToolApprovalRequest($approval, 'weather')]);
     $thread->record([new UserMessage('Weather in Paris?'), $ask('apr_g1')]);
     G360::text('Sunny.');

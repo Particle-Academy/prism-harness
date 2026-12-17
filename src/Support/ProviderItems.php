@@ -36,10 +36,10 @@ use Prism\Prism\Providers\OpenAI\Support\OutputItems;
  *    re-carries an earlier approval or provider item id) is not sent, nor
  *    are the results that answer it; a host row's provider content holding
  *    an id already sent goes too. A row left with no call and no text is not
- *    sent. NOT covered: a host step that asks an ANSWERED call again under
- *    its id, with no copied approval or item id, is kept as a step (a
- *    provider may reuse a call id for a new call), so that call id is sent
- *    twice, and a provider that requires unique ids may refuse the request.
+ *    sent. A host step that asks an ANSWERED call again under its id (same
+ *    tool, same arguments) is a copy too (G-472): sent, its id would appear
+ *    twice, and a provider that requires unique ids refuses every later
+ *    request of the session.
  *
  * Every call that IS sent is still answered exactly once in its own result
  * run (round 17): the fold answers it as before.
@@ -59,23 +59,17 @@ final class ProviderItems
      *
      * A host row's call is a COPY when an EARLIER row (the runtime's or a
      * host's) carries a call with the same non-empty id, the same tool name
-     * and the same canonical arguments, AND the row shows it is a copy
-     * rather than the model asking again (round 18, ruling on 1(a)):
+     * and the same canonical arguments, whether that earlier call is still
+     * open or already answered (G-472: an answered call asked again under
+     * its id would send the id twice, and a provider that requires unique
+     * ids refuses every later request of the session; round 18 kept that
+     * repeat as a step). A call that reuses an id for another tool or other
+     * arguments is always ANOTHER call (round 13b, G-392). Two identical
+     * calls in ONE row are both calls (a row's keys count only after it).
      *
-     *  - that earlier call has no result yet (a model only asks again after
-     *    it was sent the answer, so a step repeating an OPEN call is a copy
-     *    of the step, not a new one);
-     *  - or the row re-carries an approval id an earlier row asked for (the
-     *    earlier step's approval state, copied);
-     *  - or the row's provider content carries an item id an earlier row's
-     *    provider content carries (a provider issues every item a new id).
-     *
-     * Otherwise the call is the model asking the same thing again under an
-     * id it reuses (Gemini names a call by its function), and it stays a
-     * call with its own requests. A call that reuses an id for another tool
-     * or other arguments is always ANOTHER call (round 13b, G-392). Two
-     * identical calls in ONE row are both calls (a row's keys count only
-     * after it).
+     * A row that re-carries an approval id an earlier row asked for, or an
+     * item id an earlier row's provider content carries, is a copy of that
+     * whole row once its copied calls are gone (below).
      *
      * Each request issued for a copied call goes with it, and so does the
      * row's provider content (it is no longer the row's own). A row left
@@ -93,28 +87,13 @@ final class ProviderItems
      */
     public static function withoutCopiedCalls(array $rows): array
     {
-        // By call key: how many earlier calls carry it, and how many of
-        // those are still without a result.
+        // By call key: how many earlier calls carry it.
         $carried = [];
-        $open = [];
         $askedIds = [];
         $itemIds = [];
         $removed = [];
         foreach ($rows as $k => $row) {
             $payload = $row['payload'];
-            if ($row['type'] === MessageMapper::TYPE_TOOL_RESULT) {
-                // A replaced denial is written BECAUSE a later step arrived
-                // (a host step's record() writes it just before the step):
-                // the model was never sent it, so it answers nothing here.
-                if (array_key_exists(Thread::SUPERSEDED, $payload) || array_key_exists('harness_replaced', $payload)) {
-                    continue;
-                }
-                foreach (is_array($payload['tool_results'] ?? null) ? $payload['tool_results'] : [] as $result) {
-                    self::answerOne($open, $result);
-                }
-
-                continue;
-            }
             if ($row['type'] !== MessageMapper::TYPE_ASSISTANT || ! is_array($payload['tool_calls'] ?? null)) {
                 continue;
             }
@@ -133,7 +112,7 @@ final class ProviderItems
             $own = [];
             foreach ($payload['tool_calls'] as $key => $call) {
                 $same = self::callKey($call);
-                if (! $harness && $same !== null && isset($carried[$same]) && ($copiesState || ($open[$same] ?? 0) > 0)) {
+                if (! $harness && $same !== null && isset($carried[$same])) {
                     $dropped[] = is_array($call) && is_scalar($call['id'] ?? null) ? (string) $call['id'] : '';
 
                     continue;
@@ -145,7 +124,6 @@ final class ProviderItems
             }
             foreach ($own as $same => $count) {
                 $carried[$same] = ($carried[$same] ?? 0) + $count;
-                $open[$same] = ($open[$same] ?? 0) + $count;
             }
             $askedIds += array_fill_keys($asked, true);
             $itemIds += array_fill_keys($items, true);
@@ -175,36 +153,6 @@ final class ProviderItems
         }
 
         return array_values(array_filter($rows, static fn (int $k): bool => ! isset($removed[$k]), ARRAY_FILTER_USE_KEY));
-    }
-
-    /**
-     * A stored result answers one earlier open call it names: the one with
-     * its arguments when it carries them, else any with its id and tool.
-     *
-     * @param  array<string, int>  $open
-     */
-    private static function answerOne(array &$open, mixed $result): void
-    {
-        if (! is_array($result) || ! is_string($result['tool_call_id'] ?? null) || $result['tool_call_id'] === '') {
-            return;
-        }
-        $exact = is_array($result['args'] ?? null)
-            ? self::callKey(['id' => $result['tool_call_id'], 'name' => $result['tool_name'] ?? '', 'arguments' => $result['args']])
-            : null;
-        if ($exact !== null && ($open[$exact] ?? 0) > 0) {
-            $open[$exact]--;
-
-            return;
-        }
-        $name = is_string($result['tool_name'] ?? null) ? $result['tool_name'] : '';
-        $prefix = strlen($result['tool_call_id']).':'.$result['tool_call_id'].'|'.strlen($name).':'.$name.'|';
-        foreach ($open as $key => $count) {
-            if ($count > 0 && str_starts_with($key, $prefix)) {
-                $open[$key]--;
-
-                return;
-            }
-        }
     }
 
     /** A stored call's identity as a copy is judged: id, tool name, canonical arguments; null for no id. */
