@@ -119,6 +119,34 @@ it('replays a stored empty object as an object, and a stored list as a list', fu
         ->and(json_encode(storedSentBlock($body, 'thinking')))->toBe('{"type":"thinking","thinking":"plan","signature":"EqQBCkgIARABGAIiQL+\/sig=="}');
 });
 
+// End to end through the runtime's own write and read, on the database store
+// (in-memory SQLite): a reply's server tool use with an empty input is stored
+// by the run, read back, and sent on the next turn as an object (Anthropic
+// requires one). An empty object inside its result is sent back as the same
+// container core handed the harness: the store keeps what it was given, and
+// core 0.157 hands it an object.
+it('sends a server tool use input and an empty result object the run stored back as objects on the next turn', function (): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    expect(config('prism-harness.stores.durable'))->toBe('database');
+    $reply = '{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":['
+        .'{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}},'
+        .'{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"u","title":"t","encrypted_content":"x","page_age":null,"meta":{}}]},'
+        .'{"type":"text","text":"Found it."}],'
+        .'"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}';
+    Http::fakeSequence()->push($reply)->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $given = $session->send('look it up')->response->additionalContent['content_blocks'][1]['content'][0]['meta'] ?? null;
+    $session->send('next');
+
+    $body = json_decode((string) Http::recorded()->all()[1][0]->body());
+    $sent = storedSentBlock($body, 'web_search_tool_result')->content[0]->meta;
+    expect($body)->toBeInstanceOf(stdClass::class)
+        ->and(storedSentBlock($body, 'server_tool_use')->input)->toBeInstanceOf(stdClass::class)
+        ->and($given === [] ? $sent : get_debug_type($sent))->toBe($given === [] ? [] : get_debug_type($given));
+});
+
 it('replays an empty object inside a stored tool result as an object', function () use ($userRow): void {
     $body = storedNextTurnBody([
         $userRow('hi'),
