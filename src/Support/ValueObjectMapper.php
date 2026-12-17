@@ -86,16 +86,28 @@ final class ValueObjectMapper
     private static array $encoding = [];
 
     /**
-     * The array properties that hold a list of value objects, by class. Each
-     * element of these is rebuilt; every other array property is data.
+     * The array properties that hold a list of value objects, by class, and
+     * what each holds; every other array property is data. Each element must
+     * be a stored record of exactly that class. A list that is not a list, or an
+     * element of any other kind (a part, another part's citation, data), is a
+     * malformed record, refused on read rather than failing a later send.
      *
-     * @var array<class-string, list<string>>
+     * @var array<class-string, array<string, class-string>>
      */
-    private const OBJECT_LISTS = [
-        MessagePartWithCitations::class => ['citations'],
-        LegacyAnthropicMessagePartWithCitations::class => ['citations'],
-        MessagePartWithSearchGroundings::class => ['groundings'],
+    private const LIST_ELEMENTS = [
+        MessagePartWithCitations::class => ['citations' => Citation::class],
+        LegacyAnthropicMessagePartWithCitations::class => ['citations' => LegacyAnthropicCitation::class],
+        MessagePartWithSearchGroundings::class => ['groundings' => SearchGrounding::class],
     ];
+
+    /**
+     * How deep encode() follows arrays and objects: JSON's own default, so a
+     * value that could be stored is never refused, and one that refers to
+     * itself through a reference ends in the coded refusal, not without end.
+     */
+    private const MAX_DEPTH = 512;
+
+    private static int $depth = 0;
 
     /**
      * What a message's `citations` list holds: the citation parts core stores
@@ -130,6 +142,19 @@ final class ValueObjectMapper
      * Encode a value for storage, descending into arrays and objects.
      */
     public static function encode(mixed $value): mixed
+    {
+        if (self::$depth >= self::MAX_DEPTH) {
+            throw UnmappableContent::unserialisableValue();
+        }
+        self::$depth++;
+        try {
+            return self::encodeOne($value);
+        } finally {
+            self::$depth--;
+        }
+    }
+
+    private static function encodeOne(mixed $value): mixed
     {
         if (is_array($value)) {
             return array_map(self::encode(...), $value);
@@ -201,7 +226,7 @@ final class ValueObjectMapper
      * POSITIONAL. A value is rebuilt only where the caller says the harness
      * wrote a value object, never because a map holds the class keys: inside
      * a rebuilt object, only a constructor parameter typed as a class or enum,
-     * or a list of value objects the class declares ({@see self::OBJECT_LISTS}),
+     * or a list of value objects the class declares ({@see self::LIST_ELEMENTS}),
      * is read as one. Everything else, a provider's own content above all, is
      * data and comes back byte for byte, whatever keys it holds.
      */
@@ -387,10 +412,26 @@ final class ValueObjectMapper
     {
         $type = $parameter->getType();
         if ($type instanceof ReflectionNamedType && ! $type->isBuiltin()) {
+            // A narrowed position holds only the type the parameter declares.
+            if ($only !== null && self::isRecord($value) && $value[self::CLASS_KEY] !== $type->getName()) {
+                throw UnmappableContent::malformedStoredRecord($class);
+            }
+
             return self::decodeWithin($value, $only);
         }
-        if (is_array($value) && array_is_list($value) && in_array($parameter->getName(), self::OBJECT_LISTS[$class] ?? [], true)) {
-            return array_map(static fn (mixed $element): mixed => self::decodeWithin($element, $only), $value);
+        $element = self::LIST_ELEMENTS[$class][$parameter->getName()] ?? null;
+        if ($element !== null) {
+            if (! is_array($value) || ! array_is_list($value)) {
+                throw UnmappableContent::malformedStoredRecord($class);
+            }
+
+            return array_map(static function (mixed $item) use ($class, $element, $only): mixed {
+                if (! self::isRecord($item) || $item[self::CLASS_KEY] !== $element) {
+                    throw UnmappableContent::malformedStoredRecord($class);
+                }
+
+                return self::decodeWithin($item, $only);
+            }, $value);
         }
 
         return $value;

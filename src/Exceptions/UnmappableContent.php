@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Exceptions;
 
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Support\LogQuote;
 use RuntimeException;
 
 /**
@@ -48,7 +49,7 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
     public static function notACitationPart(string $class): self
     {
         return new self(
-            "Cannot store or rebuild a [{$class}] among a message's citations. Only Prism's citation parts "
+            'Cannot store or rebuild a ['.LogQuote::of($class)."] among a message's citations. Only Prism's citation parts "
             .'and what they hold are kept there.'
         );
     }
@@ -56,7 +57,7 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
     public static function unknownMessageType(string $type): self
     {
         return new self(
-            "Cannot map the message type [{$type}]. The harness stores the four Prism message types "
+            'Cannot map the message type ['.LogQuote::of($type).']. The harness stores the four Prism message types '
             .'(system, user, assistant, tool_result); a custom Message implementation needs its own mapping.'
         );
     }
@@ -64,7 +65,7 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
     public static function unknownPartClass(string $class): self
     {
         return new self(
-            "Cannot rebuild the stored content part [{$class}]. It must be Prism's Text or a subclass of Media."
+            'Cannot rebuild the stored content part ['.LogQuote::of($class)."]. It must be Prism's Text or a subclass of Media."
         );
     }
 
@@ -81,7 +82,7 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
     public static function unknownStoredClass(string $class): self
     {
         return new self(
-            "Cannot rebuild the stored value [{$class}]. Only classes under "
+            'Cannot rebuild the stored value ['.LogQuote::of($class).']. Only classes under '
             .'Prism\Prism\ValueObjects are eligible, and this is not one of them.'
         );
     }
