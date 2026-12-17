@@ -2672,10 +2672,32 @@
           ],
           "refusals": []
         },
-        "ts": null,
-        "py": null
+        "ts": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": []
+        },
+        "py": {
+          "approvals": 1,
+          "free": 0,
+          "ran": [],
+          "decided": [
+            false
+          ],
+          "outcomes": [
+            "User denied tool execution"
+          ],
+          "refusals": []
+        }
       },
-      "agrees": false
+      "agrees": true
     }
   ]
 }
