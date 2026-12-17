@@ -70,9 +70,8 @@ final class CutNotice
     }
 
     /**
-     * The values PHP's boolean filter reads as false: `false`, zero, and the
-     * strings "0", "false", "off", "no" and "" (trimmed, any case). Anything
-     * else, including null, leaves the notice on.
+     * Off for `false`, zero, and the strings "0", "false", "off", "no" and ""
+     * (trimmed, any case). Anything else, including null, leaves the notice on.
      */
     private static function readsAsFalse(mixed $value): bool
     {
