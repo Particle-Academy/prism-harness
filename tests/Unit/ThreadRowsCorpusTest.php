@@ -34,6 +34,12 @@ use Tests\Support\G360;
  * changed, and a thread written in one language would read differently in
  * another.
  */
+/**
+ * The corpus as vendored, byte for byte: prism-parity fbbc168,
+ * suites/harness-thread-rows/cases.json.
+ */
+const THREAD_ROWS_SHA256 = '47c14566f4a6026da6954042e1ed17fcef8b7adac1d5e2d5d6a49a1c0dd9e92b';
+
 function threadRowsCorpus(): array
 {
     return json_decode(
@@ -278,6 +284,10 @@ function corpusInRun(array $run): array
 
     return array_map(corpusRow(...), array_values($sent ?? []));
 }
+
+it('reads the corpus pinned to the parity commit, byte for byte', function (): void {
+    expect(hash_file('sha256', __DIR__.'/../Fixtures/harness-thread-rows.json'))->toBe(THREAD_ROWS_SHA256);
+});
 
 it('is the whole suite, not a subset someone trimmed to green', function (): void {
     expect(threadRowsCorpus()['cases'])->toHaveCount(80);

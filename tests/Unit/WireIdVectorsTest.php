@@ -15,13 +15,13 @@ use Prism\Prism\ValueObjects\ToolResult;
 /**
  * The shared wire-id vectors from `prism-parity` (harness-wire-ids-v1), byte
  * for byte, pinned by hash: what each request sends, and which it refuses.
- * Vendored from prism-parity 91ab26c,
+ * Vendored from prism-parity 588780f,
  * tools/harness-wire-ids/wire-id-vectors.json. The `responses`, `mistral`
  * and `core` sections are core's (its own maps), not the harness's request
  * view; the `core` vectors of the whole-request contradiction check are also
  * run through the harness's view, which refuses them before core sees them.
  */
-const WIRE_ID_VECTORS_SHA256 = '0fafe87014c7c8cf02a7b4dbccd1e3c54d82b612d954ee083b1e22603343d60c';
+const WIRE_ID_VECTORS_SHA256 = '0454a1f07cf43339afcca7e140bfa14cdcad8c7302c693f7b7d3290129fa4fc6';
 
 /**
  * The `core` vectors of the whole-request contradiction check: a call id
