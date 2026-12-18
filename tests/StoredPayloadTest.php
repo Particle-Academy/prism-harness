@@ -836,3 +836,90 @@ it('reads a tool result and artifact metadata shaped like a stored value object 
         ->and($result->artifacts[0]->metadata['m'])->toBeInstanceOf(stdClass::class)
         ->and(get_object_vars($result->artifacts[0]->metadata['m']))->toEqual(['__prism_class' => $record['__prism_class'], '__prism_props' => (object) $record['__prism_props']]);
 });
+
+// An assistant row's `citations` and `provider_tool_calls` are lists by
+// definition: core builds each from a reply and indexes it as a list. One a
+// host records as an object keyed 0, 1, ... in order is that list, and is
+// stored and replayed as it; anything else there that is not a list is
+// refused when it is recorded, so no later call is sent one.
+
+function storedOpenAiSetUp(): void
+{
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-5');
+    config()->set('prism-harness.agent.modes.chat.system_prompt', 'p');
+}
+
+function storedOpenAiReply(): array
+{
+    return ['id' => 'resp', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-5',
+        'output' => [['type' => 'message', 'id' => 'msg', 'status' => 'completed', 'role' => 'assistant',
+            'content' => [['type' => 'output_text', 'text' => 'ok', 'annotations' => []]]]],
+        'usage' => ['input_tokens' => 1, 'output_tokens' => 1, 'total_tokens' => 2]];
+}
+
+it('replays citations a host recorded as an object keyed 0 as the list core sends', function (): void {
+    storedOpenAiSetUp();
+    $part = new MessagePartWithCitations('hello', [new Citation(CitationSourceType::Url, 'https://e.x', 'T')]);
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([new UserMessage('Do.'), new AssistantMessage('hello', [], ['citations' => (object) ['0' => $part]])]);
+    Http::preventStrayRequests();
+    Http::fake(['*' => Http::response(storedOpenAiReply())]);
+
+    $session->send('next');
+
+    $sent = Http::recorded()->all();
+    $assistant = collect($sent[0][0]->data()['input'] ?? [])->firstWhere('role', 'assistant');
+    $row = $session->thread()->storedMessages()->where('type', 'assistant')->first();
+
+    expect($sent)->toHaveCount(1)
+        ->and($assistant['content'][0]['annotations'] ?? null)
+        ->toBe(\Prism\Prism\Providers\OpenAI\Maps\CitationsMapper::mapToOpenAI($part)['annotations'])
+        ->and(iterator_to_array($session->thread()->messages(), false)[1]->additionalContent['citations'])->toEqual([$part])
+        ->and(json_decode((string) $row?->getRawOriginal('payload'))->additional_content->citations)->toBeArray();
+});
+
+it('reads a stored citations or provider tool calls object keyed 0, 1 in order as the list it is', function (): void {
+    $part = new MessagePartWithCitations('x', [new Citation(CitationSourceType::Url, 'https://a')]);
+    $call = new ProviderToolCall('srv_1', 'web_search_call', 'completed', ['action' => ['type' => 'search']]);
+    $encoded = fn (object $value): array => json_decode((string) json_encode(\Prism\Harness\Support\ValueObjectMapper::encode($value)), true);
+
+    $messages = storedThreadRead([
+        ['user', ['content' => 'hi', 'additional_content' => []]],
+        ['assistant', ['content' => 'a', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => [
+            'citations' => (object) ['0' => $encoded($part), '1' => $encoded($part)],
+            'provider_tool_calls' => (object) ['0' => $encoded($call)],
+        ]]],
+    ]);
+
+    expect($messages[1]->additionalContent['citations'])->toEqual([$part, $part])
+        ->and($messages[1]->additionalContent['provider_tool_calls'])->toEqual([$call]);
+});
+
+it('refuses a host turn whose citations or provider tool calls are not a list, before anything is written', function (string $key, Closure $value): void {
+    storedOpenAiSetUp();
+    Http::preventStrayRequests();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], [$key => $value()])]);
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(UnmappableContent::class)
+        ->and($refusal instanceof UnmappableContent ? $refusal->code() : null)->toBe('unmappable_content')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+})->with([
+    'citations as a keyed array' => ['citations', fn (): array => ['a' => new MessagePartWithCitations('x', [])]],
+    'citations as an array keyed from 1' => ['citations', fn (): array => [1 => new MessagePartWithCitations('x', [])]],
+    'citations as a keyed object' => ['citations', fn (): object => (object) ['a' => new MessagePartWithCitations('x', [])]],
+    'citations as an object keyed out of order' => ['citations', fn (): object => (object) ['1' => new MessagePartWithCitations('x', []), '0' => new MessagePartWithCitations('y', [])]],
+    'citations as text' => ['citations', fn (): string => 'cited'],
+    'provider tool calls as a keyed array' => ['provider_tool_calls', fn (): array => ['a' => new ProviderToolCall('s', 't', 'completed', [])]],
+    'provider tool calls as a keyed object' => ['provider_tool_calls', fn (): object => (object) ['a' => new ProviderToolCall('s', 't', 'completed', [])]],
+    'provider tool calls as a number' => ['provider_tool_calls', fn (): int => 1],
+]);
