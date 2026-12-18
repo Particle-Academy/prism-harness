@@ -19,6 +19,7 @@ use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Runs\Clock;
@@ -43,6 +44,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use RuntimeException;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
@@ -1255,6 +1257,58 @@ it('writes the run record only under its own lock: a run begun, its failed mark,
         ->and($record[$runId]['ended'] ?? null)->toBe('failed')
         ->and($record['run_reaped']['ended'] ?? null)->toBe('failed');
 });
+
+/** A durable store whose run record's lock, once armed, is contended (the 5s wait given up) or meets a store error. */
+final class G391MarkLockFailsStore extends DatabaseSessionStore
+{
+    public ?string $armed = null;
+
+    public int $refused = 0;
+
+    public function withLock(string $key, Closure $callback, int $ttlSeconds = 10, int $waitSeconds = 5): mixed
+    {
+        if ($this->armed !== null && str_ends_with($key, ':run-trees')) {
+            $this->refused++;
+
+            throw $this->armed === 'contended'
+                ? SessionLocked::forKey($key, $waitSeconds)
+                : new RuntimeException('store down');
+        }
+
+        return parent::withLock($key, $callback, $ttlSeconds, $waitSeconds);
+    }
+}
+
+// The failed mark is a courtesy to the reaper, written under the run
+// record's own lock: when that lock is contended or the store errors, the
+// caller still gets the rejected-write lease loss its end met, never the
+// mark's failure in its place, and the run is left running and indexed.
+it('gives the caller the rejected-write lease loss when the failed mark of a lapsed run cannot be written', function (string $end, string $how): void {
+    $durable = new G391MarkLockFailsStore(DB::connection());
+    $worker = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        new DatabaseSessionStore(DB::connection()), $durable, runtime: app(AgentRuntime::class));
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+    $durable->armed = $how;
+
+    $caught = null;
+    try {
+        $end === 'failed' ? $worker->failRun($runId, 'boom') : $worker->completeRun($runId, 'stop');
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    expect($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught instanceof SessionLockLost && $caught->isWriteRejected())->toBeTrue()
+        ->and($durable->refused)->toBe(1)
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and($indexed[$worker->key()]['run'] ?? null)->toBe($runId)
+        ->and(g391RunRecord($worker->key())[$runId]['ended'] ?? null)->toBeNull()
+        ->and(g391Names($this->events))->not->toContain('RunFailed');
+})->with(['failed', 'completed'])->with(['contended', 'store error']);
 
 /** A durable store whose first read of a run tree's record meets a lease loss: the run lease lapsed, the write refused. */
 final class G391TreeReadLosesLeaseStore extends DatabaseSessionStore

@@ -2703,8 +2703,15 @@ class Session
         if ($lease !== null && ! RunLeases::held($lease)) {
             // Marked as the reaper would end it: failed, unless a cancel ends
             // it or it is parked on a person (whose decision still runs it).
-            if ($status === 'failed' || ($status === 'completed' && ! $this->cancelRequestedFor($id) && ! $this->parkedUntouched($id))) {
-                $this->markLapsedRunFailed($id);
+            // The mark is the reaper's to write when it cannot be written
+            // here (its record's lock contended, the store down): the lease
+            // loss is what the caller gets, never the mark's failure.
+            try {
+                if ($status === 'failed' || ($status === 'completed' && ! $this->cancelRequestedFor($id) && ! $this->parkedUntouched($id))) {
+                    $this->markLapsedRunFailed($id);
+                }
+            } catch (\Throwable) {
+                // The lease loss below is the failure that matters.
             }
 
             throw SessionLockLost::afterRejectedWrite($lease['key']);
