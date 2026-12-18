@@ -327,183 +327,200 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
      * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}|null  $start  a runner start the start gate let through (G-387)
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resumeBudget  what a turn resumed after its pending tools had left (G-391.6 A)
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}|null  $resumeBudget  what a turn resumed after its pending tools had left (G-391.6 A)
      */
     private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null, ?array $resumeBudget = null, ?string $actor = null): AgentResponse
     {
         return $session->fencedLock(function (Session $session) use ($prompt, $toolNames, $context, $attachments, &$runId, $beforeRun, $start, $resumeBudget, $actor): AgentResponse {
-            self::nestBeneathParent($session, $context);
-            // A turn waiting on a tool that outlasts it takes nothing new
-            // (G-391.6 A): refused before any decision is written or any run exists.
-            $this->settleOrRefuse($session);
-            // Inside the lock and before a run exists: decisions are checked
-            // and written here, so a refusal leaves no run behind it.
-            if ($beforeRun !== null) {
-                $beforeRun();
-            }
-
-            // The id comes FIRST, before anything that can throw.
-            //
-            // Mode resolution and provider config used to run ahead of it, so a
-            // misconfigured mode threw before there was a run to fail: no
-            // `failRun`, no RunFailed event, and an application watching the
-            // stream saw a run it had started simply never end. A configuration
-            // error is the most likely failure here and was the one least
-            // visible.
-            $runId = 'run_'.bin2hex(random_bytes(12));
-            $undo = null;
-            $delegation = null;
-
-            try {
-                // A runner start runs in the mode its declaration names; the
-                // session's mode slot is written only once the start commits.
-                $mode = $this->modes->forAgent($session->agent())->resolve($start['mode'] ?? $session->mode());
-                // Which run tree this run belongs to: decided once, here (G-381).
-                $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
-                // And how many steps it may take, from facts this runtime holds (G-387).
-                [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
-                if ($start !== null) {
-                    // A runner start is held to what the gate READ (G-387):
-                    // steps the context spent since count against it.
-                    $facts['context_left'] = $start['context_left'];
-                }
-                [$provider, $model, $child, $save] = $this->resolveBinding($session, $mode, $context);
-                if ($save) {
-                    // A runner start the start gate let through (G-387): its
-                    // tree hold, then the child's records in one locked write.
-                    if ($start === null || $child === null) {
-                        throw new \LogicException('A runner start begins only through the start gate.');
-                    }
-                    [$undo, $delegation] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId);
-                    // From here until its run ends, the start's own run reads
-                    // what (b) committed on this Session object (G-387); every
-                    // other reader keeps the provisional rule. Only a view
-                    // this runtime entered confirms anything.
-                    $this->enteredStarts[$session->enterStart($runId)] = true;
-                    // Whatever ends this run settles the start first (G-387).
-                    // Registered after the view is entered, and settled by
-                    // the catch below too, so nothing between commit (b) and
-                    // the run can leave it unsettled.
-                    $this->startSettles->put($runId, function (bool $failed) use (&$undo, $session, $runId): void {
-                        // The start's own view ends first: what follows
-                        // reads the child as every other reader does.
-                        $session->leaveStart();
-                        $pending = $undo;
-                        $undo = null;
-                        // The success path NEVER undoes a start (round 13):
-                        // it completed, so its task row is recorded and the
-                        // delegation stands. Nor does a failure once this
-                        // runtime wrote the task row, which it knows in
-                        // memory, before any store read.
-                        if ($pending === null || ! $failed || $this->startSettles->recorded($runId)) {
-                            return;
-                        }
-                        // A runner start that failed before its task row was
-                        // recorded never happened. Its records are
-                        // provisional, and with no task row every reader
-                        // already sees them as absent; putting the child's
-                        // records, its count and the thread link back, and
-                        // returning the tree hold, is housekeeping, and its
-                        // failure changes nothing. A store read that cannot
-                        // say whether a row was recorded undoes nothing: the
-                        // records stay unconfirmed, and read as absent.
-                        try {
-                            $recorded = Thread::existingAt($session->address())?->storedMessages()->where('run_id', $runId)->exists() ?? false;
-                        } catch (Throwable $unknown) {
-                            report(new RuntimeException('A subagent start could not be checked: '.ClassLabel::of($unknown).'.'));
-
-                            return;
-                        }
-                        if ($recorded) {
-                            return;
-                        }
-                        try {
-                            $pending();
-                        } catch (Throwable $undoFailure) {
-                            report(new RuntimeException('A subagent start could not be undone: '.ClassLabel::of($undoFailure).'.'));
-                        }
-                    });
-                }
-            } catch (Throwable $failure) {
-                // A start committed before this threw never ran: settled as
-                // failed (its view ended, and undone) before RunFailed.
-                $this->settleStart($runId);
-                // NO `failRun` HERE. `beginRun` has not run yet, and finishing a
-                // run the session never started trips its own state guard —
-                // which then throws OVER the configuration error that actually
-                // caused this, replacing a message naming the broken mode with
-                // "run state changed while the run was active". The event is
-                // the whole point of this block; there is no run state to
-                // transition, because there is no run.
-                event(new RunFailed(
-                    sessionKey: $session->key(),
-                    runId: $runId,
-                    exception: ClassLabel::of($failure),
-                    parentRunId: $context?->parentRunId,
-                    rootRunId: $context?->rootRunId(),
-                    harnessAgent: $session->agent(),
-                ));
-
-                throw $failure;
-            }
-
-            $resumedFrom = $this->resumedFrom($session, $prompt);
-            $begun = false;
-            try {
-                // A cancelled run never resumes (G-285): refused before it begins.
-                if ($session->resumesCancelledRun($prompt)) {
-                    throw RunNotPermitted::cancelled();
-                }
-                if ($start !== null && $undo !== null) {
-                    // Commit step (c) of a runner start: the thread link,
-                    // then the run itself. The mode went with (b).
-                    $undo = $this->linkStart($session, $start, $undo);
-                }
-                $session->beginRun($runId, $mode->name, $provider, $model, $context?->parentRunId, $context?->rootRunId() ?? $runId,
-                    tree: $membership, provisional: $undo !== null, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
-                $begun = true;
-
-                // A root run opens the tree's account; a child inherits it. Either
-                // way there is exactly one ledger per tree from here down.
-                // A turn resumed after its pending tools settled (G-391.6 A)
-                // spends what its run had left, never a fresh budget.
-                $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
-                    maxSteps: $resumeBudget === null ? $this->ceilingFor($session, $mode) : min($this->ceilingFor($session, $mode), $resumeBudget['steps_left']),
-                    maxCostUsd: $this->resumeCost($resumeBudget),
-                    maxSeconds: $this->nullableIntConfig('max_seconds'),
-                    maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-                ))->withActor($actor));
-                $run = $this->boundedAgentRun($session, $this->workflowNodeRun($session, $mode, $run));
-                $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
-                $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: true, facts: $facts,
-                    readBase: $start['base'] ?? null, started: $delegation);
-                $budget = $run->budget;
-                $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
-                try {
-                    return $this->sendRun($session, $prompt, $toolNames, $attachments, $runId, $mode, $provider, $model, $run, $budget, $start !== null);
-                } finally {
-                    $unwatch();
-                }
-            } catch (Throwable $failure) {
-                // Clean up FIRST, each step on its own, reading nothing of
-                // the failure but its class (G-387): a runner start is
-                // settled (its view ended; undone, holds returned, if it
-                // never recorded its task row) BEFORE its run is failed and
-                // RunFailed emitted. A run that began and was not ended by
-                // the path that threw is failed here, with its RunFailed.
-                $this->settleStart($runId);
-                if ($begun) {
-                    $this->closeRun($session, $runId, $context, $failure);
-                }
-
-                throw $failure;
-            } finally {
-                // Every failure exit settled the start above; what is left
-                // here is the success path, which keeps it (round 13).
-                $this->settleStart($runId, failed: false);
-                $session->leaveStart();
-            }
+            return $this->sendHeld($session, $prompt, $toolNames, $context, $attachments, $runId, $beforeRun, $start, $resumeBudget, $actor);
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
+    }
+
+    /**
+     * {@see self::sendLocked()} inside a fenced lock the caller already
+     * holds: a turn resumed after its pending tools settle runs here, in the
+     * same hold as the settle, so no other turn can run between the two.
+     *
+     * @param  list<string>|null  $toolNames
+     * @param  array<array-key, mixed>  $attachments
+     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}|null  $start
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}|null  $resumeBudget
+     *
+     * @param-out string $runId  the new run's id, once one is to begin
+     */
+    private function sendHeld(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun, ?array $start, ?array $resumeBudget, ?string $actor): AgentResponse
+    {
+        self::nestBeneathParent($session, $context);
+        // A turn waiting on a tool that outlasts it takes nothing new
+        // (G-391.6 A): refused before any decision is written or any run exists.
+        $this->settleOrRefuse($session);
+        // Inside the lock and before a run exists: decisions are checked
+        // and written here, so a refusal leaves no run behind it.
+        if ($beforeRun !== null) {
+            $beforeRun();
+        }
+
+        // The id comes FIRST, before anything that can throw.
+        //
+        // Mode resolution and provider config used to run ahead of it, so a
+        // misconfigured mode threw before there was a run to fail: no
+        // `failRun`, no RunFailed event, and an application watching the
+        // stream saw a run it had started simply never end. A configuration
+        // error is the most likely failure here and was the one least
+        // visible.
+        $runId = 'run_'.bin2hex(random_bytes(12));
+        $undo = null;
+        $delegation = null;
+
+        try {
+            // A runner start runs in the mode its declaration names; the
+            // session's mode slot is written only once the start commits.
+            $mode = $this->modes->forAgent($session->agent())->resolve($start['mode'] ?? $session->mode());
+            // Which run tree this run belongs to: decided once, here (G-381).
+            $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
+            // And how many steps it may take, from facts this runtime holds (G-387).
+            [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
+            if ($start !== null) {
+                // A runner start is held to what the gate READ (G-387):
+                // steps the context spent since count against it.
+                $facts['context_left'] = $start['context_left'];
+            }
+            [$provider, $model, $child, $save] = $this->resolveBinding($session, $mode, $context);
+            if ($save) {
+                // A runner start the start gate let through (G-387): its
+                // tree hold, then the child's records in one locked write.
+                if ($start === null || $child === null) {
+                    throw new \LogicException('A runner start begins only through the start gate.');
+                }
+                [$undo, $delegation] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId);
+                // From here until its run ends, the start's own run reads
+                // what (b) committed on this Session object (G-387); every
+                // other reader keeps the provisional rule. Only a view
+                // this runtime entered confirms anything.
+                $this->enteredStarts[$session->enterStart($runId)] = true;
+                // Whatever ends this run settles the start first (G-387).
+                // Registered after the view is entered, and settled by
+                // the catch below too, so nothing between commit (b) and
+                // the run can leave it unsettled.
+                $this->startSettles->put($runId, function (bool $failed) use (&$undo, $session, $runId): void {
+                    // The start's own view ends first: what follows
+                    // reads the child as every other reader does.
+                    $session->leaveStart();
+                    $pending = $undo;
+                    $undo = null;
+                    // The success path NEVER undoes a start (round 13):
+                    // it completed, so its task row is recorded and the
+                    // delegation stands. Nor does a failure once this
+                    // runtime wrote the task row, which it knows in
+                    // memory, before any store read.
+                    if ($pending === null || ! $failed || $this->startSettles->recorded($runId)) {
+                        return;
+                    }
+                    // A runner start that failed before its task row was
+                    // recorded never happened. Its records are
+                    // provisional, and with no task row every reader
+                    // already sees them as absent; putting the child's
+                    // records, its count and the thread link back, and
+                    // returning the tree hold, is housekeeping, and its
+                    // failure changes nothing. A store read that cannot
+                    // say whether a row was recorded undoes nothing: the
+                    // records stay unconfirmed, and read as absent.
+                    try {
+                        $recorded = Thread::existingAt($session->address())?->storedMessages()->where('run_id', $runId)->exists() ?? false;
+                    } catch (Throwable $unknown) {
+                        report(new RuntimeException('A subagent start could not be checked: '.ClassLabel::of($unknown).'.'));
+
+                        return;
+                    }
+                    if ($recorded) {
+                        return;
+                    }
+                    try {
+                        $pending();
+                    } catch (Throwable $undoFailure) {
+                        report(new RuntimeException('A subagent start could not be undone: '.ClassLabel::of($undoFailure).'.'));
+                    }
+                });
+            }
+        } catch (Throwable $failure) {
+            // A start committed before this threw never ran: settled as
+            // failed (its view ended, and undone) before RunFailed.
+            $this->settleStart($runId);
+            // NO `failRun` HERE. `beginRun` has not run yet, and finishing a
+            // run the session never started trips its own state guard —
+            // which then throws OVER the configuration error that actually
+            // caused this, replacing a message naming the broken mode with
+            // "run state changed while the run was active". The event is
+            // the whole point of this block; there is no run state to
+            // transition, because there is no run.
+            event(new RunFailed(
+                sessionKey: $session->key(),
+                runId: $runId,
+                exception: ClassLabel::of($failure),
+                parentRunId: $context?->parentRunId,
+                rootRunId: $context?->rootRunId(),
+                harnessAgent: $session->agent(),
+            ));
+
+            throw $failure;
+        }
+
+        $resumedFrom = $this->resumedFrom($session, $prompt);
+        $begun = false;
+        try {
+            // A cancelled run never resumes (G-285): refused before it begins.
+            if ($session->resumesCancelledRun($prompt)) {
+                throw RunNotPermitted::cancelled();
+            }
+            if ($start !== null && $undo !== null) {
+                // Commit step (c) of a runner start: the thread link,
+                // then the run itself. The mode went with (b).
+                $undo = $this->linkStart($session, $start, $undo);
+            }
+            $session->beginRun($runId, $mode->name, $provider, $model, $context?->parentRunId, $context?->rootRunId() ?? $runId,
+                tree: $membership, provisional: $undo !== null, leaseSeconds: $this->integerConfig('lock_ttl', 300, $session));
+            $begun = true;
+
+            // A root run opens the tree's account; a child inherits it. Either
+            // way there is exactly one ledger per tree from here down.
+            // A turn resumed after its pending tools settled (G-391.6 A)
+            // spends what its run had left, never a fresh budget.
+            $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
+                maxSteps: $resumeBudget === null ? $this->ceilingFor($session, $mode) : min($this->ceilingFor($session, $mode), $resumeBudget['steps_left']),
+                maxCostUsd: $this->resumeCost($resumeBudget),
+                maxSeconds: $this->nullableIntConfig('max_seconds'),
+                maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
+            ))->withActor($actor));
+            $run = $this->boundedAgentRun($session, $this->workflowNodeRun($session, $mode, $run));
+            $this->continuePausedSteps($session, $prompt, $context, $run, $runId, $facts, $paused);
+            $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: true, facts: $facts,
+                readBase: $start['base'] ?? null, started: $delegation);
+            $budget = $run->budget;
+            $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
+            try {
+                return $this->sendRun($session, $prompt, $toolNames, $attachments, $runId, $mode, $provider, $model, $run, $budget, $start !== null);
+            } finally {
+                $unwatch();
+            }
+        } catch (Throwable $failure) {
+            // Clean up FIRST, each step on its own, reading nothing of
+            // the failure but its class (G-387): a runner start is
+            // settled (its view ended; undone, holds returned, if it
+            // never recorded its task row) BEFORE its run is failed and
+            // RunFailed emitted. A run that began and was not ended by
+            // the path that threw is failed here, with its RunFailed.
+            $this->settleStart($runId);
+            if ($begun) {
+                $this->closeRun($session, $runId, $context, $failure);
+            }
+
+            throw $failure;
+        } finally {
+            // Every failure exit settled the start above; what is left
+            // here is the success path, which keeps it (round 13).
+            $this->settleStart($runId, failed: false);
+            $session->leaveStart();
+        }
     }
 
     /** What a call the child was parked on reads when a runner start ends it (G-387). */
@@ -3341,7 +3358,7 @@ final readonly class AgentRuntime
      * stored remainder only ever narrows the configured cap (review round
      * 2): a record edited in the store cannot lift it.
      *
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resume
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}|null  $resume
      */
     private function resumeCost(?array $resume): ?float
     {
@@ -3512,8 +3529,12 @@ final readonly class AgentRuntime
             return CompleteOutcome::Unknown;
         }
         $text = $output instanceof ToolOutput ? $output->result : $output;
-        $resume = null;
-        $outcome = $session->fencedLock(function (Session $session) use ($capability, $text, $actor, &$resume): CompleteOutcome {
+
+        // Settled and resumed under ONE hold of the session lock: no other
+        // turn can run between the settle and the resume, and a session
+        // another request holds refuses with SessionLocked having written
+        // nothing, so the completion can be retried.
+        return $session->fencedLock(function (Session $session) use ($capability, $text, $actor): CompleteOutcome {
             $record = $session->pendingToolRecord();
             if ($record === null) {
                 return CompleteOutcome::Unknown;
@@ -3559,17 +3580,15 @@ final readonly class AgentRuntime
                 // Another call this request found expired may have settled
                 // last: then the turn is nobody's (third delta review).
                 $resume = $this->settleHeld($session, $record, $expired || $foundExpired + $alsoExpired > 0 ? null : $actor);
+                if ($resume !== null) {
+                    $this->resumeAfterTools($session, $resume);
+                }
             } else {
                 $session->putPendingToolRecord($record);
             }
 
             return $expired ? CompleteOutcome::Expired : CompleteOutcome::Ok;
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
-        if ($resume !== null) {
-            $this->resumeAfterTools($session, $resume);
-        }
-
-        return $outcome;
     }
 
     /**
@@ -3581,8 +3600,10 @@ final readonly class AgentRuntime
     public function expirePendingTools(Session $session, ?string $actor = null): int
     {
         $actor = self::completer($actor);
-        $resume = null;
-        $count = $session->fencedLock(function (Session $session) use ($actor, &$resume): int {
+
+        // Settled and resumed under one hold of the session lock, as
+        // completeTool() is.
+        return $session->fencedLock(function (Session $session) use ($actor): int {
             $record = $session->pendingToolRecord();
             if ($record === null || ($record['held'] ?? []) === []) {
                 return 0;
@@ -3593,17 +3614,15 @@ final readonly class AgentRuntime
             }
             if (self::allSettled($record)) {
                 $resume = $this->settleHeld($session, $record, $actor);
+                if ($resume !== null) {
+                    $this->resumeAfterTools($session, $resume);
+                }
             } else {
                 $session->putPendingToolRecord($record);
             }
 
             return $expired;
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
-        if ($resume !== null) {
-            $this->resumeAfterTools($session, $resume);
-        }
-
-        return $count;
     }
 
     /**
@@ -3682,7 +3701,7 @@ final readonly class AgentRuntime
      * host for anything else.
      *
      * @param  array<string, mixed>  $record
-     * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null what the turn resumes with; null: it does not
+     * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}|null what the turn resumes with; null: it does not
      */
     private function settleHeld(Session $session, array $record, ?string $completer = null): ?array
     {
@@ -3795,29 +3814,63 @@ final readonly class AgentRuntime
             return null;
         }
 
-        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $completer];
+        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $completer, 'run_id' => $runId];
     }
 
     /**
-     * The turn continues as a new run, outside the completion's lock, with
+     * The turn continues as a new run, INSIDE the lock the settle holds, with
      * the run's own tool offer and what its budget had left (review F1).
      *
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}  $resume
+     * It resumes only the run that settled: still the session's run, still
+     * awaiting its tools, marked resumable, with nothing left pending.
+     * Anything else resumes nothing and writes nothing. A resume that fails
+     * before its new run begins ends the settled run as failed, so a run is
+     * never left awaiting tools with none pending; one that fails after is
+     * ended by the new run's own failure path.
+     *
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}  $resume
      */
     private function resumeAfterTools(Session $session, array $resume): void
     {
+        $settled = $resume['run_id'];
+        $run = $session->run();
+        if ($settled === '' || ($run['id'] ?? null) !== $settled || ($run['status'] ?? null) !== 'awaiting_tool'
+            || ($run['resumable'] ?? null) !== true || ($run['parent_run_id'] ?? null) !== null
+            || $session->pendingToolRecord() !== null) {
+            return;
+        }
         $runId = null;
+        $send = function () use ($session, $resume, &$runId): void {
+            $this->sendHeld($session, '', $resume['tool_names'], null, [], $runId, null, null, $resume, $resume['actor']);
+        };
         try {
-            $this->sendLocked($session, '', $resume['tool_names'], null, [], $runId, resumeBudget: $resume, actor: $resume['actor']);
+            $send();
         } catch (Throwable $failure) {
             // The completion is durable either way; the run's own events
             // say how the resume ended. Only the class is reported.
             report(new RuntimeException('A turn could not resume after its tools completed: '.ClassLabel::of($failure).'.'));
+            $this->endUnresumed($session, $settled, $failure);
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);
                 $this->endReading($runId);
             }
+        }
+    }
+
+    /**
+     * A resume that failed before its own run began leaves the settled run
+     * in the run slot, awaiting tools that are no longer pending: it is
+     * ended as failed, naming only the failure's class.
+     */
+    private function endUnresumed(Session $session, string $settled, Throwable $failure): void
+    {
+        try {
+            if ($session->runStatus($settled) === 'awaiting_tool') {
+                $session->failRun($settled, self::failureOf($failure, null));
+            }
+        } catch (Throwable $unwritten) {
+            report(new RuntimeException('A settled run could not be ended: '.ClassLabel::of($unwritten).'.'));
         }
     }
 
