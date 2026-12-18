@@ -48,6 +48,46 @@ final class RunLeases
         });
     }
 
+    /** The token holding `$sessionKey`'s lease row now, expired or not; null when there is none. */
+    public static function current(string $sessionKey): ?string
+    {
+        $token = self::connection()->table('harness_run_leases')->where('session_hash', self::hash($sessionKey))->value('token');
+
+        return is_string($token) ? $token : null;
+    }
+
+    /**
+     * Record `$token` as the lease of `$sessionKey` until `$untilMs`, only
+     * while the lease row is still the one read earlier (`$expected`, or no
+     * row at all when null): a writer that stalled after reading it never
+     * replaces a lease another holder took since. False: nothing written.
+     */
+    public static function takeFrom(string $sessionKey, ?string $expected, string $token, int $untilMs): bool
+    {
+        $leases = self::connection()->table('harness_run_leases');
+        if ($expected === null) {
+            return $leases->insertOrIgnore(['session_hash' => self::hash($sessionKey), 'token' => $token, 'lease_until' => $untilMs, 'checks' => 0]) === 1;
+        }
+
+        return $leases->where('session_hash', self::hash($sessionKey))->where('token', $expected)
+            ->update(['token' => $token, 'lease_until' => $untilMs, 'checks' => 0]) === 1;
+    }
+
+    /**
+     * Whether `$lease` still holds its session's lease, unexpired: the check
+     * before a run's next provider request, which writes nothing.
+     *
+     * @param  array{key: string, token: string}  $lease
+     */
+    public static function held(array $lease): bool
+    {
+        return self::connection()->table('harness_run_leases')
+            ->where('session_hash', self::hash($lease['key']))
+            ->where('token', $lease['token'])
+            ->where('lease_until', '>', self::nowMs())
+            ->exists();
+    }
+
     /** Release `$sessionKey`'s lease, only while `$token` still holds it. */
     public static function release(string $sessionKey, string $token): void
     {

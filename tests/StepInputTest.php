@@ -12,6 +12,7 @@ use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunInputInjected;
 use Prism\Harness\Events\ToolsActivated;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -219,6 +220,21 @@ it('delivers a person\'s message after the tool results, at the next request, as
         ->and($injected[0]->runId)->toBe(g3914RunId())
         // No text on the event: the person's content stays in the thread.
         ->and(json_encode($injected[0]))->not->toContain('Paris');
+})->with(['send', 'streamSteps', 'stream']);
+
+it('sends no request when the run lease is lost after a delivery recorded the message', function (string $path): void {
+    $this->during['search'] = function (): void {
+        g3914Inject(g3914Web(), g3914RunId(), 'Also check Paris, please.');
+    };
+    // The run lease lapses (or is taken) right after the delivery.
+    Event::listen(RunInputInjected::class, function (): void {
+        DB::table('harness_run_leases')->update(['lease_until' => 0]);
+    });
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Never asked for.');
+
+    expect(fn () => g3914Turn($path))->toThrow(SessionLockLost::class)
+        ->and(Http::recorded())->toHaveCount(1);
 })->with(['send', 'streamSteps', 'stream']);
 
 it('keeps a message the turn ended before delivering, and the next turn opens with it', function (string $path): void {
