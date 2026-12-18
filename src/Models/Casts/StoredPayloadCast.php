@@ -43,8 +43,10 @@ final class StoredPayloadCast implements CastsAttributes
         // The one boundary every row is written through: whatever in it JSON
         // cannot carry, wherever it sits, is the same coded refusal, thrown
         // inside the write's transaction, so nothing of the turn is stored.
+        // So is a row the reader could not read back: written, it would make
+        // the thread unreadable from that row on.
         $json = json_encode($value);
-        if ($json === false) {
+        if ($json === false || ! StoredPayload::readable($json)) {
             throw UnmappableContent::unserialisableValue();
         }
 

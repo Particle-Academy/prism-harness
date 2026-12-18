@@ -80,7 +80,17 @@ final class StoredPayload
     {
         $json = json_encode($payload);
 
-        return $json !== false && is_array(json_decode($json, true)) && json_decode($json) instanceof stdClass;
+        return $json !== false && self::readable($json);
+    }
+
+    /**
+     * Whether a row's JSON reads back, as arrays and with its container
+     * types alike. json_decode() takes one level less than json_encode()
+     * writes, so JSON that was written can still be too deep to read.
+     */
+    public static function readable(string $json): bool
+    {
+        return is_array(json_decode($json, true)) && json_decode($json) instanceof stdClass;
     }
 
     /**

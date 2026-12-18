@@ -70,10 +70,12 @@ final class HostValues
 
     /**
      * Refuse a host's tool result holding a value JSON cannot carry, in any
-     * field (its result, its arguments, its artifacts), before anything is
-     * written. A host's result is the host's value, not a tool's return:
-     * only a tool's own return, in a run, is recorded as the tool failing
-     * ({@see UnserialisableResult}).
+     * field (its result, its arguments, its artifacts), and any message
+     * whose stored row could not be read back (one nested deeper than the
+     * reader takes, measured in the row, not in the value alone), before
+     * anything is written. A host's result is the host's value, not a tool's
+     * return: only a tool's own return, in a run, is recorded as the tool
+     * failing ({@see UnserialisableResult}).
      *
      * @param  list<Message>  $messages
      *
@@ -82,13 +84,15 @@ final class HostValues
     public static function assertSerialisable(array $messages): void
     {
         foreach ($messages as $message) {
-            if (! $message instanceof ToolResultMessage) {
-                continue;
-            }
-            foreach ($message->toolResults as $result) {
-                if (json_encode($result->toArray()) === false) {
-                    throw UnmappableContent::unserialisableValue();
+            if ($message instanceof ToolResultMessage) {
+                foreach ($message->toolResults as $result) {
+                    if (json_encode($result->toArray()) === false) {
+                        throw UnmappableContent::unserialisableValue();
+                    }
                 }
+            }
+            if (! StoredPayload::fits(MessageMapper::toArray($message))) {
+                throw UnmappableContent::unserialisableValue();
             }
         }
     }
