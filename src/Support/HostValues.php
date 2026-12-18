@@ -9,6 +9,7 @@ use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -28,9 +29,15 @@ use Prism\Prism\ValueObjects\ToolResult;
  * anything happens; when they agree the plain copy goes on, so nothing
  * downstream reads the subclass again.
  *
- * Nothing is mapped or sealed here: the write stores the plain values once,
- * as it always has. User and system rows carry no call or decision and are
- * passed through.
+ * A value a host hands in that holds an object of its own (a call's
+ * arguments, a result's arguments or value, a user row's attributes) is read
+ * ONCE, as the JSON it encodes to, and that copy goes on: an object that
+ * answers differently each time it is read cannot pass one value to the
+ * checks and store another.
+ *
+ * Nothing else is mapped or sealed here: the write stores the plain values
+ * once, as it always has. System rows carry nothing of the host's but text
+ * and are passed through.
  *
  * @internal
  */
@@ -63,6 +70,12 @@ final class HostValues
                 array_map(self::result(...), $message->toolResults),
                 self::decisions($message->toolApprovalResponses),
             );
+        }
+        if ($message instanceof UserMessage && ! UnusableArguments::isPlain($message->additionalAttributes)) {
+            // Its stored form, read back: what the write stores and every reader reads.
+            $row = self::snapshot(MessageMapper::toArray($message));
+
+            return MessageMapper::fromArray(MessageMapper::TYPE_USER, is_array($row) ? $row : []);
         }
 
         return $message;
@@ -121,13 +134,37 @@ final class HostValues
     /** @throws InconsistentHostValue */
     private static function call(ToolCall $call): ToolCall
     {
-        return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary), ['arguments_malformed']);
+        $plain = self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary), ['arguments_malformed']);
+
+        return UnusableArguments::plainCall($plain);
     }
 
     /** @throws InconsistentHostValue */
     private static function result(ToolResult $result): ToolResult
     {
-        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts));
+        $plain = self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts));
+        if (UnusableArguments::isPlain($plain->args) && UnusableArguments::isPlain($plain->result)) {
+            return $plain;
+        }
+        $args = self::snapshot($plain->args);
+        $value = self::snapshot($plain->result);
+
+        return new ToolResult($plain->toolCallId, $plain->toolName, is_array($args) ? $args : [], is_array($value) || is_scalar($value) || $value === null ? $value : null, $plain->toolCallResultId, $plain->artifacts);
+    }
+
+    /**
+     * `$value` as its JSON reads back, read once.
+     *
+     * @throws UnmappableContent unserialisable_value
+     */
+    private static function snapshot(mixed $value): mixed
+    {
+        $json = json_encode($value, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if ($json === false) {
+            throw UnmappableContent::unserialisableValue();
+        }
+
+        return json_decode($json, true);
     }
 
     /**

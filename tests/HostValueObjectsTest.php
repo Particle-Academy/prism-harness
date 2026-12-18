@@ -357,3 +357,31 @@ it('runs only calls it stored as usable, whatever names the items carry', functi
     }
     expect(true)->toBeTrue();
 });
+
+/** A value that serialises to one thing the first time it is read and to another every time after. */
+final class HostValuesShifting implements JsonSerializable
+{
+    public int $reads = 0;
+
+    public function jsonSerialize(): mixed
+    {
+        return ++$this->reads === 1 ? 'first' : 'RAW-TEXT not json {';
+    }
+}
+
+it('stores a host\'s value holding an object of its own as it is read once, wherever it sits', function (string $where): void {
+    $value = new HostValuesShifting;
+    $message = match ($where) {
+        'a call\'s arguments' => new AssistantMessage('', [new ToolCall('fc_1', 'clock', ['tz' => $value], 'call_1')]),
+        'a result\'s arguments' => new ToolResultMessage([new ToolResult('fc_1', 'clock', ['tz' => $value], 'noon', 'call_1')]),
+        'a result\'s value' => new ToolResultMessage([new ToolResult('fc_1', 'clock', [], ['at' => $value], 'call_1')]),
+        'a user row\'s attributes' => new UserMessage('hi', [], ['note' => $value]),
+    };
+
+    app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat')->thread()->record([$message]);
+    $stored = json_encode(DB::table('harness_thread_messages')->pluck('payload')->all());
+
+    expect($value->reads)->toBe(1)
+        ->and($stored)->toContain('first')
+        ->and($stored)->not->toContain('RAW-TEXT');
+})->with(['a call\'s arguments', 'a result\'s arguments', 'a result\'s value', 'a user row\'s attributes']);

@@ -30,7 +30,9 @@ use Prism\Prism\ValueObjects\ToolCall;
  *    another response's: the provider content goes entirely, and the calls
  *    are sent without reasoning. A provider's server-side tool calls and
  *    their results (`provider_tool_calls`, `provider_tool_results`) are
- *    never sent from a host's row.
+ *    never sent from a host's row, and a row whose provider lists hold an
+ *    item of a type a host's row may not send ({@see self::HOST_ITEM_TYPES})
+ *    sends none of its provider content or reasoning.
  *  - NO COPIED PROVIDER ITEM ID (G-418): a provider refuses a request that
  *    carries one item id twice ("Duplicate item found with id"), and the
  *    stored shape would refuse every later request of the session. A host
@@ -53,6 +55,17 @@ final class ProviderItems
 {
     /** Additional-content keys that carry reasoning a host row cannot prove its own. */
     private const REASONING_KEYS = ['thinking', 'thinking_signature', 'thinking_blocks'];
+
+    /**
+     * The item types a host's row may send in each provider list, matched
+     * exactly. A row holding an item of any other type (a provider's own
+     * server or MCP tool use, a hosted tool's call or its result) sends none
+     * of its provider content: it is mapped from its text and calls only.
+     */
+    public const HOST_ITEM_TYPES = [
+        'content_blocks' => ['text', 'thinking', 'redacted_thinking', 'tool_use', 'tool_result', 'fallback'],
+        'output_items' => ['message', 'reasoning', 'function_call', 'function_call_output'],
+    ];
 
     /**
      * The stored rows with every host step's COPIED calls taken out (G-418),
@@ -290,6 +303,11 @@ final class ProviderItems
         $content = is_array($payload['additional_content'] ?? null) ? $payload['additional_content'] : [];
         $calls = is_array($payload['tool_calls'] ?? null) ? array_values(array_filter($payload['tool_calls'], 'is_array')) : [];
         $text = is_string($payload['content'] ?? null) ? $payload['content'] : '';
+        if (! self::holdsHostTypesOnly($content)) {
+            foreach (['output_items', 'content_blocks', ...self::REASONING_KEYS] as $key) {
+                unset($content[$key]);
+            }
+        }
         if (self::carriesReasoning($content, $calls)) {
             foreach (['output_items', 'content_blocks', ...self::REASONING_KEYS] as $key) {
                 unset($content[$key]);
@@ -309,6 +327,25 @@ final class ProviderItems
         $payload['additional_content'] = $content;
 
         return $payload;
+    }
+
+    /**
+     * Whether every item of a host row's provider lists is of a type a host's
+     * row may send ({@see self::HOST_ITEM_TYPES}).
+     *
+     * @param  array<array-key, mixed>  $content
+     */
+    private static function holdsHostTypesOnly(array $content): bool
+    {
+        foreach (self::HOST_ITEM_TYPES as $list => $types) {
+            foreach (is_array($content[$list] ?? null) ? $content[$list] : [] as $item) {
+                if (! is_array($item) || ! is_string($item['type'] ?? null) || ! in_array($item['type'], $types, true)) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /**

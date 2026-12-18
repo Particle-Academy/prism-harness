@@ -11,6 +11,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\ProviderItems;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
@@ -129,4 +130,41 @@ it('keeps a harness row\'s provider tool lists through the replay unchanged', fu
 
     expect($replayed)->toEqual($stored)
         ->and($stored[0])->toHaveKeys(['provider_tool_calls', 'provider_tool_results']);
+});
+
+it('sends a host row holding a provider item of another type from its text and calls only', function (string $list, mixed $item): void {
+    $own = $list === 'content_blocks'
+        ? [['type' => 'text', 'text' => 'A note.'], ['type' => 'tool_use', 'id' => 'toolu_q', 'name' => 'weather', 'input' => ['city' => 'Rome']]]
+        : [['type' => 'message', 'id' => 'msg_q', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => 'A note.']]], ['type' => 'function_call', 'id' => 'toolu_q', 'call_id' => 'toolu_q', 'name' => 'weather', 'arguments' => '{"city":"Rome"}']];
+    $other = $list === 'content_blocks' ? 'output_items' : 'content_blocks';
+    $payload = ['content' => 'A note.', 'tool_calls' => [['id' => 'toolu_q', 'name' => 'weather', 'arguments' => ['city' => 'Rome'], 'result_id' => 'toolu_q']],
+        'additional_content' => [$list => [...$own, $item], $other => [], 'thinking_blocks' => [], 'note' => 'kept']];
+
+    expect(ProviderItems::ownContent($payload)['additional_content'])->toBe(['note' => 'kept'])
+        // Its own items only: sent as written.
+        ->and(ProviderItems::ownContent([...$payload, 'additional_content' => [$list => $own]])['additional_content'])->toBe([$list => $own]);
+})->with([
+    'a server tool use' => ['content_blocks', ['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_search', 'input' => []]],
+    'a server tool result' => ['content_blocks', ['type' => 'web_search_tool_result', 'tool_use_id' => 'srvtoolu_1', 'content' => []]],
+    'an MCP tool use' => ['content_blocks', ['type' => 'mcp_tool_use', 'id' => 'mcptoolu_1', 'name' => 'q', 'server_name' => 's', 'input' => []]],
+    'a block of another type' => ['content_blocks', ['type' => 'container_upload', 'file_id' => 'file_HOST']],
+    'a block whose type differs in case' => ['content_blocks', ['type' => 'Text', 'text' => '']],
+    'a block with no type' => ['content_blocks', ['text' => '']],
+    'a hosted tool call' => ['output_items', ['type' => 'web_search_call', 'id' => 'ws_1', 'status' => 'completed']],
+    'a custom tool call' => ['output_items', ['type' => 'custom_tool_call', 'id' => 'ct_1', 'call_id' => 'ct_1', 'name' => 'x', 'input' => '']],
+    'an MCP call' => ['output_items', ['type' => 'mcp_call', 'id' => 'mcp_1', 'name' => 'q', 'arguments' => '{}']],
+    'an item of another type' => ['output_items', ['type' => 'item_reference', 'id' => 'ref_1']],
+    'an item that is not an object' => ['output_items', 'x'],
+]);
+
+it('never sends a host row\'s provider block of another type, beside its own text', function (): void {
+    config()->set('prism-harness.agent.provider', 'anthropic');
+    config()->set('prism-harness.agent.model', 'claude-sonnet-5-5');
+    hostProviderToolsSession()->thread()->record([new AssistantMessage('A note.', [], ['content_blocks' => [['type' => 'text', 'text' => 'A note.'], ['type' => 'container_upload', 'file_id' => 'file_HOST']]])]);
+
+    hostProviderToolsSession()->send('Next question.');
+    $sent = json_encode($this->requests[0]);
+
+    expect($sent)->not->toContain('file_HOST')
+        ->and(substr_count($sent, 'A note.'))->toBe(1);
 });

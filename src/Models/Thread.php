@@ -612,7 +612,10 @@ class Thread extends Model implements ThreadContract
         $person = [];
         foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
             if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
-                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
+                // The plain copy the write stores, as the marks follow theirs.
+                $at = array_search($entry['message'], $given, true);
+                $copy = $at === false ? null : $plain[$at];
+                $person[] = ['message' => $copy instanceof UserMessage ? $copy : $entry['message'], 'meta' => $entry['meta']];
             }
         }
 

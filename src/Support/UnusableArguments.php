@@ -71,8 +71,20 @@ final class UnusableArguments
      */
     private const SEAL_DEPTH = 512;
 
-    /** The provider-native lists of a row's additional content. */
+    /** How deep the snapshot of a row's content may nest: past the walk, which then seals it. */
+    private const SNAPSHOT_DEPTH = 0x7FFFFFFF;
+
+    /** The provider-native lists of a row's additional content: each entry is an item. */
     private const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'];
+
+    /** Every key that can carry a call's arguments, at any depth. */
+    private const ARGUMENT_KEYS = ['arguments', 'input', 'partial_json', 'args', 'parameters'];
+
+    /** The keys by which an object names the call it is. */
+    private const DIRECT_ID_KEYS = ['id', 'toolUseId', 'call_id', 'tool_use_id', 'tool_call_id'];
+
+    /** The keys an object's own identity is read from, when judging whether it is an item of its own. */
+    private const OWN_ID_KEYS = ['id', 'toolUseId'];
 
     /**
      * The keys a sealed item keeps: what identifies it and pairs it with its
@@ -87,7 +99,14 @@ final class UnusableArguments
      * `function_call` item's `arguments`. An item of any other type keeps no
      * arguments field.
      */
-    public const SEALED_ARGUMENTS = ['tool_use' => 'input', 'server_tool_use' => 'input', 'mcp_tool_use' => 'input', 'function_call' => 'arguments'];
+    public const SEALED_ARGUMENTS = ['tool_use' => 'input', 'function_call' => 'arguments'];
+
+    /**
+     * The item types a refused call's item is not stored at all as, by type
+     * matched exactly: a provider's own server or MCP tool use, which a
+     * provider replays only with the arguments it ran.
+     */
+    public const DROPPED_TYPES = ['server_tool_use', 'mcp_tool_use'];
 
     /**
      * The calls and additional content of an assistant row as stored.
@@ -97,15 +116,26 @@ final class UnusableArguments
      * (or that carry the stored marker), and grows until it is stable. Every
      * item that names a refused call, or carries arguments core refuses in a
      * field core reads a call from, is sealed, and EVERY call it names is
-     * refused too. An item names a call when its `id`, `call_id` or
-     * `tool_use_id` is the call's id or result id; one item may name several
-     * calls. Every call not refused keeps exactly the arguments it runs with.
+     * refused too. An item names a call when one of its own id fields
+     * ({@see self::DIRECT_ID_KEYS}) is the call's id or result id; one item
+     * may name several calls. Every call not refused keeps exactly the arguments it runs with.
      *
-     * An item is every entry of a replayed list, and every object nested at
-     * any depth inside one that carries an identity of its own: a call item
-     * wrapped in another item is sealed as itself. A sealed item keeps only
-     * what identifies it, and the arguments field its type carries holding
-     * the marker ({@see self::sealedItem()}).
+     * Every value of the additional content is walked, at any depth. An
+     * object whose own id fields ({@see self::DIRECT_ID_KEYS}) name a refused
+     * call keeps only what identifies it, and the arguments field its type
+     * carries holding the marker ({@see self::sealedItem()}). So does an
+     * object that names one any other way (any text in it, outside its
+     * arguments and any item of its own nested in it, is a refused call's id
+     * or result id), unless its own id fields name a usable call: then it
+     * keeps its keys, with every arguments field in it, at any depth,
+     * holding the marker. An item of its own nested in an object (an id and
+     * an arguments field) is judged by itself.
+     *
+     * Some items of a refused call are not stored at all: a server or MCP
+     * tool use ({@see self::DROPPED_TYPES}), an item whose name is not text,
+     * and the result paired with either (its tool_use_id is that item's id).
+     * A stored Prism value object is kept or dropped whole, so every row
+     * stored is read back.
      *
      * One pass, stored as is: sealing a stored row again changes nothing (a
      * sealed item carries the marker, which is refused, and names only calls
@@ -118,21 +148,30 @@ final class UnusableArguments
      */
     public static function sealed(array $calls, array $content): array
     {
+        // One snapshot, read once: what is sealed is what is stored, whatever
+        // an object in it would say when read again.
+        $content = self::snapshot($content);
+        $calls = array_map(self::plainCall(...), $calls);
         // Every item of the replayed lists, nested ones included, by where
         // it is: the calls it names, whether a field core reads a call from
         // carries arguments core refuses, and (a call item) the call it
         // belongs to.
         $items = [];
         $claimed = [];
-        foreach (self::ITEM_LISTS as $list) {
-            if (! is_array($content[$list] ?? null)) {
+        foreach (self::contentKeys($content) as $key) {
+            if (! is_array($content[$key])) {
                 continue;
             }
-            foreach ($content[$list] as $at => $item) {
-                if (is_array($item)) {
-                    self::collect($item, [$list, $at], true, $calls, $claimed, $items);
+            if (in_array($key, self::ITEM_LISTS, true)) {
+                foreach ($content[$key] as $at => $item) {
+                    if (is_array($item)) {
+                        self::collect($item, [$key, $at], true, $calls, $claimed, $items);
+                    }
                 }
+
+                continue;
             }
+            self::collect($content[$key], [$key], false, $calls, $claimed, $items);
         }
 
         // 1. The calls refused on their own.
@@ -174,15 +213,35 @@ final class UnusableArguments
             $stored[] = $row;
         }
 
-        foreach (self::ITEM_LISTS as $list) {
-            if (! is_array($content[$list] ?? null)) {
-                continue;
-            }
-            foreach ($content[$list] as $at => $item) {
-                if (is_array($item)) {
-                    $content[$list][$at] = self::seal($item, [$list, $at], $items, $calls, $refused);
+        $identities = [];
+        foreach (array_keys($refused) as $k) {
+            foreach ([$calls[$k]->id, $calls[$k]->resultId] as $name) {
+                if (is_string($name) && $name !== '') {
+                    $identities[$name] = true;
                 }
             }
+        }
+        $walk = ['items' => $items, 'calls' => $calls, 'refused' => $refused, 'identities' => $identities, 'dropped' => []];
+        // A refused call's server or MCP tool use, and an item naming a
+        // refused call whose name is not text, is not stored at all, and
+        // neither is a result paired with it (its tool_use_id is that item's id).
+        if ($refused !== []) {
+            foreach (self::contentKeys($content) as $key) {
+                if (is_array($content[$key])) {
+                    self::droppedIds($content[$key], [$key], $walk, $walk['dropped']);
+                }
+            }
+        }
+        foreach (self::contentKeys($content) as $key) {
+            if (! is_array($content[$key])) {
+                continue;
+            }
+            if (self::isDropped($content[$key], [$key], $walk)) {
+                unset($content[$key]);
+
+                continue;
+            }
+            $content[$key] = self::seal($content[$key], [$key], $walk, false);
         }
 
         return [$stored, $content];
@@ -217,10 +276,68 @@ final class UnusableArguments
     }
 
     /**
+     * `$call` with arguments that are plain values: a map holding an object
+     * is read once, as the JSON text it encodes to (the marker when it
+     * encodes to none), so what is judged is what is stored.
+     */
+    public static function plainCall(ToolCall $call): ToolCall
+    {
+        if (! is_array($call->arguments) || self::isPlain($call->arguments)) {
+            return $call;
+        }
+        $text = json_encode($call->arguments, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+
+        return new ToolCall($call->id, $call->name, $text === false ? self::MARKER : $text, $call->resultId, $call->reasoningId, $call->reasoningSummary);
+    }
+
+    /** Whether `$value` holds no object, at any depth. */
+    public static function isPlain(mixed $value): bool
+    {
+        if (is_array($value)) {
+            foreach ($value as $inner) {
+                if (! self::isPlain($inner)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return ! is_object($value) && ! is_resource($value);
+    }
+
+    /**
+     * `$content` as its JSON reads back, taken once: arrays and scalars only.
+     *
+     * @param  array<array-key, mixed>  $content
+     * @return array<array-key, mixed>
+     */
+    private static function snapshot(array $content): array
+    {
+        $flags = JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE;
+        $read = json_decode(json_encode($content, $flags, self::SNAPSHOT_DEPTH), true, self::SNAPSHOT_DEPTH, JSON_THROW_ON_ERROR);
+
+        return is_array($read) ? $read : [];
+    }
+
+    /**
+     * The additional content's keys in the order they are walked: the
+     * replayed lists first, in their own order, then every other key.
+     *
+     * @param  array<array-key, mixed>  $content
+     * @return list<array-key>
+     */
+    private static function contentKeys(array $content): array
+    {
+        $lists = array_values(array_filter(self::ITEM_LISTS, static fn (string $list): bool => array_key_exists($list, $content)));
+
+        return [...$lists, ...array_values(array_filter(array_keys($content), static fn (int|string $key): bool => ! in_array($key, self::ITEM_LISTS, true)))];
+    }
+
+    /**
      * Records `$node` (when it is an item) and every item nested in it, in
-     * document order: an entry of a replayed list is always an item; a
-     * nested object is one when it carries an identity and an arguments
-     * field of its own.
+     * document order: an entry of a replayed list is always an item; any
+     * other object is one when it carries an own id field.
      *
      * @param  array<array-key, mixed>  $node
      * @param  list<array-key>  $path
@@ -230,7 +347,7 @@ final class UnusableArguments
      */
     private static function collect(array $node, array $path, bool $listEntry, array $calls, array &$claimed, array &$items): void
     {
-        if ($listEntry || self::isNestedItem($node)) {
+        if ($listEntry || (! array_is_list($node) && self::names($node) !== [])) {
             $type = $node['type'] ?? null;
             $isCall = is_string($type) && array_key_exists($type, self::CALL_ITEMS);
             $named = [];
@@ -261,31 +378,56 @@ final class UnusableArguments
     }
 
     /**
-     * `$node` as stored: a sealed item keeps only what identifies it
-     * ({@see self::sealedItem()}); any other node has every item nested in
-     * it sealed, and (an item) its arguments fields in their stored form.
+     * `$node` as stored. An object whose own id fields name a refused call
+     * keeps only what identifies it ({@see self::sealedItem()}). An object
+     * that names one any other way, or sits inside one that does
+     * (`$sealed`), keeps its keys with every arguments field holding the
+     * marker; an item of its own nested in it is judged by itself. An item
+     * of a usable call carries, in its arguments fields, the form its call
+     * runs with. In a row holding a refused call, a value nested past
+     * {@see self::SEAL_DEPTH} is the marker, whole.
      *
      * @param  array<array-key, mixed>  $node
      * @param  list<array-key>  $path
-     * @param  array<string, array{named: list<int>, unusable: bool, owner: ?int}>  $items
-     * @param  list<ToolCall>  $calls
-     * @param  array<int, true>  $refused
+     * @param  array{items: array<string, array{named: list<int>, unusable: bool, owner: ?int}>, calls: list<ToolCall>, refused: array<int, true>, identities: array<string, true>, dropped: array<string, true>}  $walk
      * @return array<array-key, mixed>
      */
-    private static function seal(array $node, array $path, array $items, array $calls, array $refused): array
+    private static function seal(array $node, array $path, array $walk, bool $sealed): array
     {
-        $entry = $items[self::where($path)] ?? null;
-        if ($entry !== null && ($entry['unusable'] || self::namesAny($entry['named'], $refused))) {
+        $deep = $walk['refused'] !== [] && count($path) + 1 >= self::SEAL_DEPTH;
+        if (array_is_list($node)) {
+            $out = [];
+            foreach ($node as $key => $inner) {
+                if (! is_array($inner)) {
+                    $out[] = $inner;
+                } elseif ($deep) {
+                    $out[] = self::MARKER;
+                } elseif (! self::isDropped($inner, [...$path, $key], $walk)) {
+                    $out[] = self::seal($inner, [...$path, $key], $walk, $sealed);
+                }
+            }
+
+            return $out;
+        }
+        $entry = $walk['items'][self::where($path)] ?? null;
+        $linked = $walk['identities'] !== [] && self::links($node, count($path), $walk['identities']);
+        if (self::namesRefused($entry, $linked, $walk)) {
             return self::sealedItem($node);
         }
+        if (! $sealed || self::isOwnItem($node)) {
+            $sealed = $linked;
+        }
         foreach ($node as $key => $inner) {
-            if (is_array($inner)) {
-                $node[$key] = $refused !== [] && count($path) + 1 >= self::SEAL_DEPTH
-                    ? self::MARKER
-                    : self::seal($inner, [...$path, $key], $items, $calls, $refused);
+            if ($sealed && in_array($key, self::ARGUMENT_KEYS, true)) {
+                $node[$key] = self::MARKER;
+            } elseif (is_array($inner) && ! $deep && self::isDropped($inner, [...$path, $key], $walk)) {
+                unset($node[$key]);
+            } elseif (is_array($inner)) {
+                $node[$key] = $deep ? self::MARKER : self::seal($inner, [...$path, $key], $walk,
+                    ! in_array($key, self::ARGUMENT_KEYS, true) && $sealed && ! (! array_is_list($inner) && self::isOwnItem($inner)));
             }
         }
-        if ($entry === null) {
+        if ($sealed || $entry === null) {
             return $node;
         }
         $owner = $entry['owner'];
@@ -303,7 +445,7 @@ final class UnusableArguments
             // provider carries it. A call item that names no call: sealed on
             // its own value.
             $form = $owner !== null
-                ? (is_string($value) ? $calls[$owner]->argumentsAsJson() : $calls[$owner]->argumentsAsObject())
+                ? (is_string($value) ? $walk['calls'][$owner]->argumentsAsJson() : $walk['calls'][$owner]->argumentsAsObject())
                 : self::ownForm($value);
             if (count($field) === 1) {
                 $node[$field[0]] = $form;
@@ -316,8 +458,185 @@ final class UnusableArguments
     }
 
     /**
+     * Whether an object names a refused call: by its own id fields, or by a
+     * link (`$linked`) unless its own id fields name a usable call (then it
+     * keeps its keys, every arguments field in it holding the marker).
+     *
+     * @param  array{named: list<int>, unusable: bool, owner: ?int}|null  $entry
+     * @param  array{refused: array<int, true>}  $walk
+     */
+    private static function namesRefused(?array $entry, bool $linked, array $walk): bool
+    {
+        if ($entry !== null && self::namesAny($entry['named'], $walk['refused'])) {
+            return true;
+        }
+        $namesUsable = $entry !== null && array_filter($entry['named'], static fn (int $k): bool => ! isset($walk['refused'][$k])) !== [];
+
+        return $linked && ! $namesUsable;
+    }
+
+    /**
+     * Whether an object is not stored at all: it names a refused call and is
+     * a server or MCP tool use ({@see self::DROPPED_TYPES}) or carries a name
+     * that is not text; or it is the result paired with such an item.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @param  list<array-key>  $path
+     * @param  array{items: array<string, array{named: list<int>, unusable: bool, owner: ?int}>, refused: array<int, true>, identities: array<string, true>, dropped: array<string, true>}  $walk
+     */
+    private static function isDropped(array $node, array $path, array $walk): bool
+    {
+        if ($walk['refused'] === []) {
+            return false;
+        }
+        if (is_array($node[ValueObjectMapper::PROPS_KEY] ?? null) && array_key_exists(ValueObjectMapper::CLASS_KEY, $node)) {
+            // A stored value object is rebuilt from every property it was
+            // stored with: one that would lose one, or be sealed to its
+            // identity, is not stored at all.
+            $props = $node[ValueObjectMapper::PROPS_KEY];
+            $at = [...$path, ValueObjectMapper::PROPS_KEY];
+            $linked = $walk['identities'] !== [] && self::links($props, count($at), $walk['identities']);
+            if (self::isDropped($props, $at, $walk) || (! array_is_list($props) && self::namesRefused($walk['items'][self::where($at)] ?? null, $linked, $walk))) {
+                return true;
+            }
+            foreach ($props as $key => $value) {
+                if (is_array($value) && self::isDropped($value, [...$at, $key], $walk)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return self::droppedItself($node, $path, $walk)
+            || (! array_is_list($node) && is_string($node['tool_use_id'] ?? null) && isset($walk['dropped'][$node['tool_use_id']]));
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $node
+     * @param  list<array-key>  $path
+     * @param  array{items: array<string, array{named: list<int>, unusable: bool, owner: ?int}>, refused: array<int, true>, identities: array<string, true>}  $walk
+     */
+    private static function droppedItself(array $node, array $path, array $walk): bool
+    {
+        if ($walk['refused'] === [] || array_is_list($node)) {
+            return false;
+        }
+        $type = $node['type'] ?? null;
+        if (! (is_string($type) && in_array($type, self::DROPPED_TYPES, true)) && ! (array_key_exists('name', $node) && ! is_string($node['name']))) {
+            return false;
+        }
+        $linked = $walk['identities'] !== [] && self::links($node, count($path), $walk['identities']);
+
+        return self::namesRefused($walk['items'][self::where($path)] ?? null, $linked, $walk);
+    }
+
+    /**
+     * The ids of every object in `$node`, at any depth, not stored at all.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @param  list<array-key>  $path
+     * @param  array{items: array<string, array{named: list<int>, unusable: bool, owner: ?int}>, refused: array<int, true>, identities: array<string, true>}  $walk
+     * @param  array<string, true>  $out
+     */
+    private static function droppedIds(array $node, array $path, array $walk, array &$out): void
+    {
+        if (is_string($node['id'] ?? null) && self::droppedItself($node, $path, $walk)) {
+            $out[$node['id']] = true;
+        }
+        foreach ($node as $key => $inner) {
+            if (is_array($inner) && count($path) + 1 < self::SEAL_DEPTH) {
+                self::droppedIds($inner, [...$path, $key], $walk, $out);
+            }
+        }
+    }
+
+    /**
+     * Whether `$node` names a refused call other than by its own id fields:
+     * any text in it, outside its arguments fields (and a nested function's
+     * arguments), at any depth and not inside an item of its own, is a
+     * refused call's id or result id. A node too deep to walk to its end
+     * names one.
+     *
+     * @param  array<array-key, mixed>  $node
+     * @param  array<string, true>  $identities
+     */
+    private static function links(array $node, int $depth, array $identities): bool
+    {
+        foreach ($node as $key => $inner) {
+            if (in_array($key, self::ARGUMENT_KEYS, true)) {
+                continue;
+            }
+            if ($key === 'function' && is_array($inner) && ! array_is_list($inner)) {
+                foreach ($inner as $name => $value) {
+                    if ($name !== 'arguments' && self::linked($value, $depth + 2, $identities)) {
+                        return true;
+                    }
+                }
+
+                continue;
+            }
+            if (self::linked($inner, $depth + 1, $identities)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether `$value`, at `$depth`, holds a refused call's identity as text.
+     *
+     * @param  array<string, true>  $identities
+     */
+    private static function linked(mixed $value, int $depth, array $identities): bool
+    {
+        if (is_string($value)) {
+            return isset($identities[$value]);
+        }
+        if (! is_array($value)) {
+            return false;
+        }
+        if ($depth >= self::SEAL_DEPTH) {
+            return true;
+        }
+        if (! array_is_list($value) && self::isOwnItem($value)) {
+            return false;
+        }
+        foreach ($value as $inner) {
+            if (self::linked($inner, $depth + 1, $identities)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether an object is an item of its own: an own id
+     * ({@see self::OWN_ID_KEYS}) and an arguments field, at its top level or
+     * under `function`.
+     *
+     * @param  array<array-key, mixed>  $node
+     */
+    private static function isOwnItem(array $node): bool
+    {
+        if (array_filter(self::OWN_ID_KEYS, static fn (string $key): bool => array_key_exists($key, $node)) === []) {
+            return false;
+        }
+        $function = is_array($node['function'] ?? null) ? $node['function'] : [];
+        foreach (self::ARGUMENT_KEYS as $key) {
+            if (array_key_exists($key, $node) || array_key_exists($key, $function)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * An item that holds a refused call's arguments, as stored: only the
-     * keys that identify it ({@see self::SEALED_KEEPS}), each scalar, and
+     * keys that identify it ({@see self::SEALED_KEEPS}) whose value is text, and
      * the arguments field its type carries ({@see self::SEALED_ARGUMENTS})
      * holding the marker. Every other key goes, at every depth: whatever it
      * holds, it is not sent again.
@@ -333,23 +652,12 @@ final class UnusableArguments
         foreach ($item as $key => $value) {
             if ($key === $sealed) {
                 $out[$key] = self::MARKER;
-            } elseif (in_array($key, self::SEALED_KEEPS, true) && (is_scalar($value) || $value === null)) {
+            } elseif (in_array($key, self::SEALED_KEEPS, true) && is_string($value)) {
                 $out[$key] = $value;
             }
         }
 
         return $out;
-    }
-
-    /**
-     * Whether a nested object is an item in its own right: it carries an
-     * identity of its own ({@see self::names()}).
-     *
-     * @param  array<array-key, mixed>  $node
-     */
-    private static function isNestedItem(array $node): bool
-    {
-        return self::names($node) !== [];
     }
 
     /**
@@ -384,8 +692,8 @@ final class UnusableArguments
     }
 
     /**
-     * Whether `$item` names `$call`: its id, call_id or tool_use_id is the
-     * call's id or result id.
+     * Whether `$item` names `$call`: one of its own id fields
+     * ({@see self::DIRECT_ID_KEYS}) is the call's id or result id.
      *
      * @param  array<array-key, mixed>  $item
      */
@@ -464,7 +772,7 @@ final class UnusableArguments
     private static function names(array $item): array
     {
         $names = [];
-        foreach (['id', 'call_id', 'tool_use_id'] as $field) {
+        foreach (self::DIRECT_ID_KEYS as $field) {
             if (is_string($item[$field] ?? null) && $item[$field] !== '') {
                 $names[] = $item[$field];
             }
