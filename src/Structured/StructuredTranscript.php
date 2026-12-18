@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Structured;
 
+use Prism\Harness\Support\BlankTurns;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Structured\Response;
 use Prism\Prism\Structured\Step;
@@ -35,9 +36,13 @@ final class StructuredTranscript
     /**
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt): array
+    public static function of(Response $response, ?UserMessage $prompt, ?BlankTurns $blank = null): array
     {
         $messages = [];
+        // The blank turns the run asked again after (G-391.3), in order: the
+        // SAME message objects the requests carried, so they are recorded
+        // flagged and replayed as they were sent.
+        $continued = $blank?->continued() ?? [];
 
         if ($prompt instanceof UserMessage) {
             $messages[] = $prompt;
@@ -47,6 +52,15 @@ final class StructuredTranscript
         // and what it got back. The last step is the answer, appended below
         // with the document on it.
         foreach ($response->steps->slice(0, -1) as $step) {
+            // A step that called nothing and did not end the run was a blank
+            // end_turn the run continued after.
+            if ($step->toolCalls === [] && $step->toolApprovalRequests === [] && $continued !== []) {
+                [$assistant, $continuation] = array_shift($continued);
+                $messages[] = $assistant;
+                $messages[] = $continuation;
+
+                continue;
+            }
             $messages[] = new AssistantMessage($step->text, $step->toolCalls, $step->additionalContent, $step->toolApprovalRequests);
 
             if ($step->toolResults !== []) {
@@ -78,13 +92,16 @@ final class StructuredTranscript
             $messages[] = new ToolResultMessage($last->toolResults);
         }
 
-        $messages[] = new AssistantMessage(
+        $answer = new AssistantMessage(
             $response->text,
             [],
             $response->structured === null
                 ? $response->additionalContent
                 : [...$response->additionalContent, 'structured' => $response->structured],
         );
+        // Flagged when the run ended on a blank turn.
+        $blank?->flagFinal([$answer]);
+        $messages[] = $answer;
 
         return $messages;
     }
