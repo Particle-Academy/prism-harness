@@ -3821,9 +3821,11 @@ final readonly class AgentRuntime
      * The turn continues as a new run, INSIDE the lock the settle holds, with
      * the run's own tool offer and what its budget had left (review F1).
      *
-     * It resumes only the run that settled: still the session's run, still
-     * awaiting its tools, marked resumable, with nothing left pending.
-     * Anything else resumes nothing and writes nothing. A resume that fails
+     * It resumes only the run that settled, judged again here, in the hold
+     * its writes are made in: still the session's run, still awaiting its
+     * tools, marked resumable, nothing left pending, no unresolved work in
+     * the thread, and the newest row its own. Anything else resumes nothing
+     * and writes nothing. A resume that fails
      * before its new run begins ends the settled run as failed, so a run is
      * never left awaiting tools with none pending; one that fails after is
      * ended by the new run's own failure path.
@@ -3836,7 +3838,7 @@ final readonly class AgentRuntime
         $run = $session->run();
         if ($settled === '' || ($run['id'] ?? null) !== $settled || ($run['status'] ?? null) !== 'awaiting_tool'
             || ($run['resumable'] ?? null) !== true || ($run['parent_run_id'] ?? null) !== null
-            || $session->pendingToolRecord() !== null) {
+            || $session->pendingToolRecord() !== null || ! self::onlyOwnWork($session, $settled)) {
             return;
         }
         $runId = null;
@@ -3856,6 +3858,19 @@ final readonly class AgentRuntime
                 $this->endReading($runId);
             }
         }
+    }
+
+    /**
+     * Whether the thread holds nothing a resume could act on but the run's
+     * own settled step: the newest row written by the run itself, and no
+     * unresolved work, which is any open call: one asked for, decided or
+     * not, and one no person was asked about.
+     */
+    private static function onlyOwnWork(Session $session, string $runId): bool
+    {
+        $thread = $session->thread();
+
+        return $thread->lastRowRunId() === $runId && $thread->pausedOpenCalls() === [];
     }
 
     /**

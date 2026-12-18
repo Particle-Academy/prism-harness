@@ -8,13 +8,22 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\PendingToolSettled;
+use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Fallback\FallbackTimer;
 use Prism\Harness\Fallback\LimitWindows;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Support\MessageMapper;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Schema\StringSchema;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolCall;
 
 require_once __DIR__.'/Support/PendingFixtures.php';
 
@@ -295,3 +304,124 @@ it('records a resumed run that fails as that run\'s own failure', function (stri
         ->and($run['status'])->toBe('failed')
         ->and($session->pendingTools())->toBe([]);
 })->with('settled by');
+
+/**
+ * A new message of each kind a host can send: the outcome it met.
+ *
+ * @param  list<string>  $tools
+ */
+function resumeLockMessage(string $kind, string $prompt, array $tools = ['write_report', 'tick']): Closure
+{
+    return function () use ($kind, $prompt, $tools): void {
+        $session = pendingSession('pending', $tools);
+        try {
+            match ($kind) {
+                'send' => $session->send($prompt),
+                'stream' => iterator_to_array($session->stream($prompt), false),
+                'structured' => $session->sendStructured($prompt, new ObjectSchema('answer', 'An answer', [new StringSchema('text', 'Text')], ['text'])),
+            };
+            ResumeLockOutcomes::$outcomes[] = 'ran';
+        } catch (SessionLocked) {
+            ResumeLockOutcomes::$outcomes[] = 'locked';
+        } catch (Throwable $other) {
+            ResumeLockOutcomes::$outcomes[] = 'other:'.$other::class;
+        }
+    };
+}
+
+dataset('message kind', ['send', 'stream', 'structured']);
+
+it('refuses a new message of any kind while the resumed run holds the session', function (string $kind, string $how): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['tick']);
+    // Whichever turn runs next asks for a call that needs a person; the
+    // one after it answers.
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, openaiTick('gpt-a', 'call_tick'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', '{"text":"one"}'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', '{"text":"two"}'))->install();
+    $session = pendingSession('pending', ['write_report', 'tick']);
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    ResumeLockStore::$key = $session->key();
+    // A new message at the first session-lock acquire after the tool
+    // completes, and again once the resumed run has begun.
+    ResumeLockStore::$afterSettle = resumeLockMessage($kind, 'a new message');
+    $begun = false;
+    Event::listen(RunStarted::class, function (RunStarted $event) use ($parked, $kind, &$begun): void {
+        if (! $begun && $event->runId !== $parked && ResumeLockStore::$armed) {
+            $begun = true;
+            resumeLockMessage($kind, 'a new message')();
+        }
+    });
+
+    resumeLockSettle($how)($session);
+
+    $thread = pendingSession('pending', ['write_report', 'tick'])->thread();
+    $superseded = [];
+    foreach (pendingRows() as $row) {
+        foreach ($row['type'] === 'assistant' ? ($row['payload']['tool_approval_requests'] ?? []) : [] as $request) {
+            if ($session->approvalStatus($request['approval_id']) === 'superseded') {
+                $superseded[] = $request['approval_id'];
+            }
+        }
+    }
+    expect(ResumeLockOutcomes::$outcomes)->not->toBe([])
+        ->and(array_unique(ResumeLockOutcomes::$outcomes))->toBe(['locked'])
+        ->and(implode("\n", resumeLockRows()))->not->toContain('No approval response provided')
+        ->and($superseded)->toBe([])
+        ->and($thread->approvalDecisions())->toBe([])
+        ->and(pwire()->ran)->toBe(0)
+        // The park and the resumed step: no other model step.
+        ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a'])
+        ->and(resumeLockRows()[3])->toBe('assistant: calls=1');
+})->with('message kind')->with('settled by');
+
+it('resumes only when the newest row is the run\'s own', function (string $row, string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    // The host records a row while the completion is announced.
+    Event::listen(PendingToolSettled::class, function () use ($row): void {
+        pendingSession()->thread()->record([$row === 'user'
+            ? new UserMessage('A note from the host.')
+            : new AssistantMessage('', [new ToolCall('fc_host', 'tick', [], 'call_host')])]);
+    });
+    Exceptions::fake();
+
+    resumeLockSettle($how)($session);
+
+    Exceptions::assertNothingReported();
+    expect($session->run()['id'])->toBe($parked)
+        ->and(pwire()->models())->toBe(['gpt-a'])
+        ->and(resumeLockRows())->toHaveCount(4);
+})->with(['a host message' => 'user', 'a host step with an open call' => 'assistant'])->with('settled by');
+
+it('resumes only when nothing in the thread is unresolved', function (bool $asked, string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    // A row the store holds as the run's own newest row carries a call with
+    // no outcome, asked for or not.
+    Event::listen(PendingToolSettled::class, function () use ($asked): void {
+        $rows = Thread::query()->firstOrFail()->storedMessages();
+        $newest = $rows->orderByDesc('position')->firstOrFail();
+        $row = $newest->replicate();
+        $row->position = (int) Thread::query()->firstOrFail()->storedMessages()->max('position') + 1;
+        $row->type = MessageMapper::TYPE_ASSISTANT;
+        $row->payload = MessageMapper::toArray(new AssistantMessage('', [new ToolCall('fc_open', 'tick', [], 'call_open')], [],
+            $asked ? [new ToolApprovalRequest('apr_01MA4B4TWZ939Q8Z39EJZVXK7C', 'fc_open')] : []));
+        $row->save();
+    });
+    Exceptions::fake();
+
+    resumeLockSettle($how)($session);
+
+    Exceptions::assertNothingReported();
+    expect($session->run()['id'])->toBe($parked)
+        ->and(pwire()->models())->toBe(['gpt-a'])
+        ->and(resumeLockRows())->toHaveCount(4);
+})->with(['an open call' => false, 'an asked call' => true])->with('settled by');

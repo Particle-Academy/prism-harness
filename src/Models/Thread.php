@@ -1316,6 +1316,23 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The run that wrote the newest stored row, when the runtime wrote it;
+     * null for a host row or an empty thread.
+     *
+     * @internal Read by the runtime before a turn resumes after its tools.
+     */
+    public function lastRowRunId(): ?string
+    {
+        $rows = $this->view()->rows;
+        if ($rows === []) {
+            return null;
+        }
+        $row = $rows[array_key_last($rows)];
+
+        return ($row['harness'] ?? false) === true && is_string($row['run_id'] ?? null) && $row['run_id'] !== '' ? $row['run_id'] : null;
+    }
+
+    /**
      * The highest stored position (0 for an empty thread).
      *
      * @internal Read by the runtime when a run reads its history (round 16).
