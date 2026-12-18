@@ -7,6 +7,7 @@ namespace Prism\Harness\Support;
 use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
@@ -143,8 +144,30 @@ final class HostValues
         if ($artifacts === null) {
             throw UnmappableContent::unserialisableValue();
         }
+        self::artifacts($result->artifacts, $artifacts);
 
         return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $artifacts));
+    }
+
+    /**
+     * Each artifact as given checked against its plain copy, in order: an
+     * artifact subclass whose serialised form says other than its properties
+     * is refused, as the tool result that holds it. The plain copies are what
+     * is sent and stored, so a disagreeing artifact would otherwise be stored
+     * as its properties, whatever its own serialised form says.
+     *
+     * @param  array<array-key, mixed>  $artifacts  the artifacts as given
+     * @param  list<Artifact>  $plain  their plain copies ({@see JsonCarried::artifacts()})
+     *
+     * @throws InconsistentHostValue
+     */
+    public static function artifacts(array $artifacts, array $plain): void
+    {
+        foreach (array_values($artifacts) as $at => $artifact) {
+            if ($artifact instanceof Artifact && isset($plain[$at])) {
+                self::same('tool result', $artifact, $plain[$at]);
+            }
+        }
     }
 
     /**

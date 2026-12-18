@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
@@ -21,6 +22,11 @@ use Prism\Prism\ValueObjects\ToolResult;
  * same message the thread stores. Only a tool's own return: a host's result
  * holding such a value is refused, never stored as a failure
  * ({@see HostValues::assertSerialisable()}).
+ *
+ * A returned artifact whose serialised form disagrees with its own
+ * properties is the tool failing the same way, with the bare
+ * inconsistent_host_value message ({@see HostValues::artifacts()}); a host's
+ * result holding one is refused with that code.
  *
  * @internal
  */
@@ -40,6 +46,16 @@ final class UnserialisableResult
         $artifacts = JsonCarried::artifacts($output->artifacts);
         if ($artifacts === null) {
             return new ToolError(self::MESSAGE);
+        }
+
+        // An artifact whose serialised form says other than its properties
+        // is the tool failing, with the bare inconsistent_host_value message:
+        // the model is sent, and the thread stores, that text and nothing of
+        // the artifact.
+        try {
+            HostValues::artifacts($output->artifacts, $artifacts);
+        } catch (InconsistentHostValue $refused) {
+            return new ToolError($refused->getMessage());
         }
 
         // Measured against the row it is stored in, not the bare value: the
