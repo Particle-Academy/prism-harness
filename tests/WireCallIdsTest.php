@@ -656,11 +656,90 @@ it('refuses a run\'s request once the model calls an id a history result answere
 
     expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
         // The run's first request (the id once) is sent; the next, carrying both calls, is not.
-        ->and(Http::recorded())->toHaveCount($before + 1);
+        ->and(Http::recorded())->toHaveCount($before + 1)
+        // The model's ungated call ran inside its own step, as core runs it,
+        // before any request carrying it was built: nothing else ran.
+        ->and($this->ran)->toBe(['echo:b']);
 })->with(['send', 'stream'])->with([
     'another tool' => [['weather', []]],
     'other arguments' => [['echo', ['text' => 'z']]],
 ]);
+
+it('refuses a decision whose resumed request would be refused before the approved call runs', function (string $route): void {
+    wireAnyTurn('send', 'Hi.');
+    // History: the id is answered once, by a result naming another tool.
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'weather', [], 'stated', 'c1')]),
+    ]);
+    // The model calls the gated tool under the same id, and the run parks.
+    G360::raw([['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Oslo"}', 'call_id' => 'c1', 'name' => 'weather']]);
+    $approvals = wireSession()->send('And?')->pendingApprovals();
+    $sent = count(Http::recorded());
+    G360::text('Done.');
+    $decide = fn () => $route === 'decide'
+        ? wireSession()->decide([new ToolApprovalResponse($approvals[0]->approvalId, true)])
+        : iterator_to_array(wireSession()->streamDecision([new ToolApprovalResponse($approvals[0]->approvalId, true)]), false);
+
+    expect($approvals)->toHaveCount(1)
+        ->and(wireRefusal($decide))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount($sent)
+        ->and($this->ran)->toBe([]);
+})->with(['decide', 'streamDecision']);
+
+it('refuses a step whose same-id results carry no tool name and stand in the other order, never placing them by arguments', function (string $route): void {
+    wireAnyTurn($route, 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('x', 'echo', ['text' => 'a'], 'x'), new ToolCall('x', 'weather', ['city' => 'Paris'], 'x')]),
+        new ToolResultMessage([new ToolResult('x', '', ['city' => 'Paris'], 'WEATHER-OUT', 'x'), new ToolResult('x', '', ['text' => 'a'], 'ECHO-OUT', 'x')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and($this->ran)->toBe([]);
+})->with(['send', 'stream']);
+
+it('replays a result of a same-id call with the tool name it was stored with, not one the readers chose', function (): void {
+    $rows = [
+        ['position' => 1, 'type' => 'user', 'run_id' => null, 'harness' => true, 'payload' => MessageMapper::toArray(new UserMessage('Go.'))],
+        ['position' => 2, 'type' => 'assistant', 'run_id' => null, 'harness' => true, 'payload' => MessageMapper::toArray(
+            new AssistantMessage('', [new ToolCall('x', 'echo', ['text' => 'a'], 'x'), new ToolCall('x', 'weather', ['city' => 'Paris'], 'x')]))],
+        ['position' => 3, 'type' => 'tool_result', 'run_id' => null, 'harness' => true, 'payload' => MessageMapper::toArray(
+            new ToolResultMessage([new ToolResult('x', '', [], 'R1', 'x'), new ToolResult('x', '', [], 'R2', 'x')]))],
+    ];
+    $results = Thread::requestView(json_decode((string) json_encode($rows), true))[2]->toolResults;
+
+    expect(array_map(fn (ToolResult $result): array => [$result->toolName, $result->result], $results))->toBe([['', 'R1'], ['', 'R2']]);
+});
+
+it('sends each replayed host item with its own call where two calls share an id and the items are in the other order', function (): void {
+    wireAnyTurn('send', 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('fc_x', 'echo', ['text' => 'a'], 'x'), new ToolCall('fc_x', 'weather', ['city' => 'Paris'], 'x')], ['output_items' => [
+            ['id' => 'fc_x', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'x', 'name' => 'weather'],
+            ['id' => 'fc_x', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"a"}', 'call_id' => 'x', 'name' => 'echo'],
+        ]]),
+        new ToolResultMessage([new ToolResult('fc_x', 'echo', ['text' => 'a'], 'ECHO-OUT', 'x'), new ToolResult('fc_x', 'weather', ['city' => 'Paris'], 'WEATHER-OUT', 'x')]),
+    ]);
+    wireAnyTurn('send', 'And?');
+    $body = wireRequests()[array_key_last(wireRequests())]['body'];
+    $outputs = [];
+    foreach ($body['input'] as $item) {
+        if (($item['type'] ?? null) === 'function_call_output') {
+            $outputs[$item['call_id']] = $item['output'];
+        }
+    }
+    $told = [];
+    foreach ($body['input'] as $item) {
+        if (($item['type'] ?? null) === 'function_call') {
+            $told[] = [$item['name'], json_decode($item['arguments'], true), $outputs[$item['call_id']] ?? null];
+        }
+    }
+    sort($told);
+
+    expect(wireDuplicates(wireRequests()[array_key_last(wireRequests())]))->toBe([])
+        ->and($told)->toBe([['echo', ['text' => 'a'], 'ECHO-OUT'], ['weather', ['city' => 'Paris'], 'WEATHER-OUT']]);
+});
 
 it('sends a run\'s request where the model calls an id a history result answered as its own call', function (string $route): void {
     wireAnyTurn($route, 'Hi.');

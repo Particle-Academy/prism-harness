@@ -84,7 +84,8 @@ const PP_REGRESSION_SEEDS = [2034523272, 232174035, 2060958372];
 /**
  * Seeds whose host-recorded result lands on a call whose id another call of
  * the request shares (in its step or another) and contradicts the call it is
- * paired with: the request is refused, nothing is sent.
+ * paired with: the request is refused, nothing is sent, and nothing of the
+ * refused turn runs.
  */
 const PP_REFUSED_SEEDS = [
     // Two calls of the step it lands in share its id.
@@ -92,6 +93,9 @@ const PP_REFUSED_SEEDS = [
     // A later step's one call reuses an earlier step's id, and the result
     // recorded after it states the earlier call's arguments.
     2389856091,
+    // The same, with the later step's approved call: it must not run before
+    // the request is refused.
+    4176949837,
 ];
 
 /** The fixed-seed set normal CI runs; the coverage check is asserted on exactly these seeds. */
@@ -773,6 +777,14 @@ final class PpRan
 
     /** Each run (a shrink candidate included) on a session of its own, as each TS rig has fresh stores. */
     public static int $runs = 0;
+
+    /**
+     * What had run when the latest turn or streamed decision began: a
+     * refused request must have run nothing of its own.
+     *
+     * @var array{0: list<int>, 1: list<int>}|null
+     */
+    public static ?array $atTurn = null;
 }
 
 final class PpViolation extends RuntimeException {}
@@ -788,6 +800,7 @@ function ppRig(array $c): void
     PpRan::$free = [];
     PpRan::$during = null;
     PpRan::$concurrent = null;
+    PpRan::$atTurn = null;
     PpRan::$runs++;
     PpRan::$sentFrom = SentRequests::count();
     // The fake is installed once (beforeEach): Laravel invokes EVERY stub
@@ -814,6 +827,7 @@ function ppRig(array $c): void
 function ppTurn(array $c, string $path, string $prompt): array
 {
     $session = ppSession($c);
+    PpRan::$atTurn = [PpRan::$echo, PpRan::$free];
     if ($path === 'send') {
         return ['steps' => null, 'response' => $session->send($prompt)];
     }
@@ -1137,6 +1151,7 @@ function ppRunCase(array $c): void
         try {
             if ($c['recorder'] === 'streamDecision' && $first === null && ! $batch['refused'] && ($insert['when'] ?? null) !== 'after_decision'
                 && ($c['copy']['when'] ?? null) !== 'after_decision') {
+                PpRan::$atTurn = [PpRan::$echo, PpRan::$free];
                 $first = ppDrain(ppSession($c)->streamDecision($batch['decisions']));
                 $recorded = array_values(array_filter($first['steps'], fn (RunStep $step): bool => $step->type === RunStep::DECISION_RECORDED));
                 ppCheck(array_map(fn (RunStep $step): array => [$step->data['approvalId'], $step->data['verdict']], $recorded)
@@ -1615,12 +1630,20 @@ function ppFailure(array $c): ?string
     } catch (Throwable $error) {
         // A result a HOST recorded (a forged result, a cross-step result, an
         // inserted result) sits where the harness would not have written it.
-        // Where its id is shared by two calls ANYWHERE IN THE REQUEST (the
-        // step it lands in, or another step), it is paired in order with a
-        // call whose arguments it may contradict, and then the request is
-        // refused before anything is sent: arguments never place a result.
-        // Read from the input only.
-        if ($error instanceof DuplicateToolCallId && ppForgedIntoRepeatedId($c)) {
+        // Where it can be paired with a call whose arguments it contradicts
+        // ({@see ppRefusalAllowed()}), the request is refused before
+        // anything is sent: arguments never place a result. Anywhere else a
+        // refusal is an OVER-refusal, a failure. And a refused turn runs
+        // nothing of its own: no approved call runs for a request that is
+        // then refused. Read from the input only.
+        if ($error instanceof DuplicateToolCallId) {
+            if (! ppRefusalAllowed($c)) {
+                return 'over-refusal: '.$error::class.': '.$error->getMessage();
+            }
+            if (PpRan::$atTurn !== null && PpRan::$atTurn !== [PpRan::$echo, PpRan::$free]) {
+                return 'ran before the refusal: '.json_encode(['before' => PpRan::$atTurn, 'after' => [PpRan::$echo, PpRan::$free]]);
+            }
+
             return null;
         }
 
@@ -1631,35 +1654,32 @@ function ppFailure(array $c): ?string
 }
 
 /**
- * Whether a host-recorded result lands on a call whose id two calls of the
- * whole request share: the step it lands in, or the first step and a later
- * one together (the reorder rule's contradiction check covers the request).
+ * Whether a host-recorded result can be paired with a call it contradicts,
+ * read from the input only. A result forged or inserted for a call carries
+ * that call's own id, tool and arguments: it can be paired with another
+ * call only where another call of the step it lands in shares its id (every
+ * call has a token of its own, so that call's arguments differ). A
+ * cross-step result carries an EARLIER call's arguments into a later step:
+ * it never states its own call's arguments, so it may always be refused.
+ * A later step merely reusing the id makes no refusal here: each forged
+ * result is still its own call's.
  */
-function ppForgedIntoRepeatedId(array $c): bool
+function ppRefusalAllowed(array $c): bool
 {
     $later = $c['later']['calls'] ?? null;
-    $everyCall = array_column([...$c['calls'], ...($later ?? [])], 'id');
-    $landing = [];
-    if (($c['insert']['kind'] ?? null) === 'tool_result') {
-        $landing[] = $c['calls'][$c['insert']['call']]['id'];
+    $sharesInStep = fn (array $calls, int $at): bool => count(array_filter($calls, fn (array $call): bool => $call['id'] === $calls[$at]['id'])) > 1;
+    if (($c['insert']['kind'] ?? null) === 'tool_result' && $sharesInStep($c['calls'], $c['insert']['call'])) {
+        return true;
     }
     $forge = $c['forge'] ?? null;
-    if (($forge['segment'] ?? null) === 'earlier') {
-        $landing[] = $c['calls'][$forge['call']]['id'];
+    if (($forge['segment'] ?? null) === 'earlier' && $sharesInStep($c['calls'], $forge['call'])) {
+        return true;
     }
-    if (($forge['segment'] ?? null) === 'later' && $later !== null) {
-        $landing[] = $later[$forge['call']]['id'];
-    }
-    if (($c['cross'] ?? null) !== null && $later !== null) {
-        $landing[] = $c['calls'][$c['cross']['call']]['id'];
-    }
-    foreach ($landing as $id) {
-        if (count(array_keys($everyCall, $id, true)) > 1) {
-            return true;
-        }
+    if (($forge['segment'] ?? null) === 'later' && $later !== null && $sharesInStep($later, $forge['call'])) {
+        return true;
     }
 
-    return false;
+    return ($c['cross'] ?? null) !== null && $later !== null;
 }
 
 function ppInvariant(string $reason): string
@@ -1783,7 +1803,7 @@ it('refuses the seeds whose host-recorded result contradicts a call whose id rep
         DB::rollBack();
     }
 
-    expect(ppForgedIntoRepeatedId($c))->toBeTrue()
+    expect(ppRefusalAllowed($c))->toBeTrue()
         ->and($refused)->toBe('duplicate_tool_call_id');
     expect(ppFailure($c))->toBeNull();
 })->with(PP_REFUSED_SEEDS);

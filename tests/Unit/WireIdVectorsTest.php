@@ -6,6 +6,8 @@ use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Support\WireIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\CacheStability;
+use Prism\Prism\Providers\Anthropic\Maps\MessageMap as AnthropicMessageMap;
+use Prism\Prism\Providers\OpenAI\Maps\MessageMap as OpenAIMessageMap;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
@@ -150,6 +152,87 @@ it('refuses, in the request view, a core vector whose result contradicts a call 
     expect(array_column($vectors, 'id'))->toBe(WIRE_ID_WHOLE_REQUEST);
 
     return array_combine(array_column($vectors, 'id'), array_map(static fn (array $vector): array => [$vector], $vectors));
+});
+
+/**
+ * The `core` vectors whose request the harness's view decides on the
+ * vendored core: each is sent through the view and then core's own map, and
+ * the body must be the vector's. (The other `core` vectors pin behaviour of
+ * a later core than the one vendored here.)
+ */
+const WIRE_ID_THROUGH_CORE = [
+    'core-anthropic-stored-blocks-follow-their-calls',
+    'core-anthropic-stored-block-ties-by-id-and-arguments',
+    'core-stored-item-without-call-repeated',
+    'core-anthropic-stored-block-without-call-repeated',
+];
+
+it('sends a core vector through the harness view and core\'s map as the vector records', function (array $vector): void {
+    $wire = WireIds::messages(wireIdMessages($vector['messages']));
+    $body = $vector['provider'] === 'anthropic'
+        ? ['messages' => AnthropicMessageMap::map($wire)]
+        : ['items' => (new OpenAIMessageMap($wire, []))()];
+
+    expect(json_encode($body))->toBe(json_encode($vector['expected']));
+})->with(function (): array {
+    $vectors = array_values(array_filter(wireIdVectors()['core']['vectors'], static fn (array $vector): bool => in_array($vector['id'], WIRE_ID_THROUGH_CORE, true)));
+    expect(array_column($vectors, 'id'))->toEqualCanonicalizing(WIRE_ID_THROUGH_CORE);
+
+    return array_combine(array_column($vectors, 'id'), array_map(static fn (array $vector): array => [$vector], $vectors));
+});
+
+it('sends each replayed block with its own call\'s wire id and result where two calls share an id, whatever the blocks\' order', function (): void {
+    $calls = [new ToolCall('c1', 'read', ['p' => 'a']), new ToolCall('c1', 'delete', ['p' => 'b'])];
+    $sent = AnthropicMessageMap::map(WireIds::messages([
+        new UserMessage('go'),
+        new AssistantMessage('', $calls, ['content_blocks' => [
+            ['type' => 'tool_use', 'id' => 'c1', 'name' => 'delete', 'input' => ['p' => 'b']],
+            ['type' => 'tool_use', 'id' => 'c1', 'name' => 'read', 'input' => ['p' => 'a']],
+        ]]),
+        new ToolResultMessage([new ToolResult('c1', 'read', ['p' => 'a'], 'READ-OUTPUT'), new ToolResult('c1', 'delete', ['p' => 'b'], 'DELETE-OUTPUT')]),
+    ]));
+    $outputs = array_column($sent[2]['content'], 'content', 'tool_use_id');
+    $told = array_map(static fn (array $block): array => [$block['name'], $block['input'], $outputs[$block['id']] ?? null], $sent[1]['content']);
+
+    expect($told)->toBe([['delete', ['p' => 'b'], 'DELETE-OUTPUT'], ['read', ['p' => 'a'], 'READ-OUTPUT']]);
+});
+
+it('claims a stored item holding no call, so a later call reusing its ids is sent under ids of its own', function (): void {
+    $sent = (new OpenAIMessageMap(WireIds::messages([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('fc_a', 'echo', ['text' => 'a'], 'a')], ['output_items' => [
+            ['type' => 'function_call', 'id' => 'fc_a', 'call_id' => 'a', 'name' => 'echo', 'arguments' => '{"text":"a"}'],
+            ['type' => 'function_call', 'id' => 'fc_z', 'call_id' => 'z', 'name' => 'weather', 'arguments' => '{"city":"X"}'],
+        ]]),
+        new ToolResultMessage([new ToolResult('fc_a', 'echo', ['text' => 'a'], 'A-OUT', 'a')]),
+        new AssistantMessage('', [new ToolCall('fc_z', 'echo', ['text' => 'b'], 'z')]),
+        new ToolResultMessage([new ToolResult('fc_z', 'echo', ['text' => 'b'], 'B-OUT', 'z')]),
+    ]), []))();
+    $calls = array_values(array_filter($sent, static fn (array $item): bool => ($item['type'] ?? null) === 'function_call'));
+    $outputs = array_column(array_filter($sent, static fn (array $item): bool => ($item['type'] ?? null) === 'function_call_output'), 'output', 'call_id');
+
+    expect(array_map(static fn (array $item): array => [$item['id'], $item['call_id']], $calls))->toBe([['fc_a', 'a'], ['fc_z', 'z'], ['fc_z_1', 'z_1']])
+        ->and($outputs)->toBe(['a' => 'A-OUT', 'z_1' => 'B-OUT']);
+});
+
+it('compares a result naming a stored item that holds no call beside a call of its step, where the item\'s id repeats', function (): void {
+    $refused = null;
+    try {
+        WireIds::messages([
+            new UserMessage('go'),
+            new AssistantMessage('', [new ToolCall('a', 'echo', ['text' => 'a'])], ['content_blocks' => [
+                ['type' => 'tool_use', 'id' => 'a', 'name' => 'echo', 'input' => ['text' => 'a']],
+                ['type' => 'tool_use', 'id' => 'z', 'name' => 'echo', 'input' => ['text' => 'x']],
+            ]]),
+            new ToolResultMessage([new ToolResult('a', 'echo', ['text' => 'a'], 'A'), new ToolResult('z', 'echo', ['text' => 'y'], 'Z')]),
+            new AssistantMessage('', [new ToolCall('z', 'echo', ['text' => 'y'])]),
+            new ToolResultMessage([new ToolResult('z', 'echo', ['text' => 'y'], 'Z2')]),
+        ]);
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e->code();
+    }
+
+    expect($refused)->toBe('duplicate_tool_call_id');
 });
 
 it('returns a message nothing renames as the same object', function (): void {
