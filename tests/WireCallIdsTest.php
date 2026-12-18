@@ -580,6 +580,68 @@ it('never sends a result of an earlier message\'s call recorded beside a later s
     }
 })->with(['same tool', 'same id']);
 
+it('refuses a later step\'s result that states an earlier same-id call\'s arguments, on every route, sending nothing', function (string $route, string $earlier): void {
+    if ($earlier === 'model') {
+        // The model's call ran in its own turn.
+        G360::raw([['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"a"}', 'call_id' => 'c1', 'name' => 'echo']]);
+        wireAnyTurn($route === 'structured' ? 'send' : $route, 'Echo a.');
+    } else {
+        wireAnyTurn($route, 'Hi.');
+        wireSession()->thread()->record([
+            new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+            new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'ok a', 'c1')]),
+        ]);
+    }
+    $sent = count(Http::recorded());
+    $ran = $this->ran;
+    // A later step whose one call reuses the id, answered with the earlier call's arguments.
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'ok a again', 'c1')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount($sent)
+        ->and($this->ran)->toBe($ran);
+})->with(['send', 'streamSteps', 'stream', 'structured'])->with(['host', 'model']);
+
+it('refuses an earlier step\'s result that contradicts its call when a later step reuses the id, sending nothing', function (string $route, array $result): void {
+    wireAnyTurn($route, 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', $result[0], $result[1], 'stated', 'c1')]),
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'b'], 'ok b', 'c1')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and($this->ran)->toBe([]);
+})->with(['send', 'stream'])->with([
+    'other arguments' => [['echo', ['text' => 'z']]],
+    'another tool' => [['weather', []]],
+]);
+
+it('sends each step its own result where a later step reuses an id and every result agrees with its call', function (string $route, array $args): void {
+    wireAnyTurn($route, 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'ok a', 'c1')]),
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', $args, 'ok b', 'c1')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBeNull();
+    $last = wireRequests()[array_key_last(wireRequests())];
+    expect(Http::recorded())->toHaveCount(2)
+        ->and(wireDuplicates($last))->toBe([])
+        ->and(collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+        ->toBe([['a', ['ok a']], ['b', ['ok b']]]);
+})->with(['send', 'stream'])->with([
+    'its own arguments' => [['text' => 'b']],
+    'no arguments' => [[]],
+]);
+
 it('refuses a request that carries a prompt or a thread beside its messages when it would send an id twice, sending nothing', function (string $route, string $carries): void {
     $history = [
         new UserMessage('Go.'),

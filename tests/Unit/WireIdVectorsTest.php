@@ -8,16 +8,23 @@ use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\CacheStability;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 
 /**
  * The shared wire-id vectors from `prism-parity` (harness-wire-ids-v1), byte
  * for byte, pinned by hash: what each request sends, and which it refuses.
- * The `responses` and `mistral` sections are core's (its own maps), not the
- * harness's request view.
+ * Vendored from prism-parity 9c6664c,
+ * tools/harness-wire-ids/wire-id-vectors.json. The `responses`, `mistral`
+ * and `core` sections are core's (its own maps), not the harness's request
+ * view; the `core` vectors whose call id repeats across steps are also run
+ * through the harness's view, which refuses them before core sees them.
  */
-const WIRE_ID_VECTORS_SHA256 = '9af4fdc3da63db146f19b6565053ac25bc1d6dd02d88603fca3b6bdb4f9631ca';
+const WIRE_ID_VECTORS_SHA256 = '45d166adde4b552a7debfa476819a384b8ef2641e3cf3f75919b4ff135342f82';
+
+/** The `core` vectors whose call id repeats in another step: the whole-request contradiction check. */
+const WIRE_ID_ACROSS_STEPS = ['core-repeated-id-across-steps-contradiction-anthropic', 'core-repeated-id-across-steps-contradiction-openai-chat'];
 
 function wireIdVectors(): array
 {
@@ -25,7 +32,8 @@ function wireIdVectors(): array
 }
 
 /**
- * A vector's abstract messages as Prism messages. A Responses call's result
+ * A vector's abstract messages as Prism messages; a user message is its
+ * text. A Responses call's result
  * names it by its call id; a harness result carries both. A result's tool
  * name and arguments are carried when the vector gives them: no name is the
  * empty name, no arguments are none.
@@ -37,6 +45,11 @@ function wireIdMessages(array $messages): array
     $out = [];
     $calls = [];
     foreach ($messages as $message) {
+        if ($message['role'] === 'user') {
+            $out[] = new UserMessage($message['content']);
+
+            continue;
+        }
         if ($message['role'] === 'assistant') {
             $calls = array_map(static fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['arguments'], $call['call_id'] ?? null), $message['tool_calls']);
             $out[] = new AssistantMessage('', $calls, isset($message['content_blocks']) ? ['content_blocks' => $message['content_blocks']] : []);
@@ -110,6 +123,24 @@ it('sends or refuses each request as the vector records', function (array $vecto
     array_column(wireIdVectors()['vectors'], 'id'),
     array_map(static fn (array $vector): array => [$vector], wireIdVectors()['vectors']),
 ));
+
+it('refuses, in the request view, a core vector whose result contradicts a call whose id repeats in another step', function (array $vector): void {
+    $messages = wireIdMessages($vector['messages']);
+    $refused = null;
+    try {
+        WireIds::messages($messages);
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e;
+    }
+
+    expect($vector['expected'])->toBe(['refused' => 'duplicate_tool_call_id'])
+        ->and($refused?->code())->toBe($vector['expected']['refused']);
+})->with(function (): array {
+    $vectors = array_values(array_filter(wireIdVectors()['core']['vectors'], static fn (array $vector): bool => in_array($vector['id'], WIRE_ID_ACROSS_STEPS, true)));
+    expect(array_column($vectors, 'id'))->toBe(WIRE_ID_ACROSS_STEPS);
+
+    return array_combine(array_column($vectors, 'id'), array_map(static fn (array $vector): array => [$vector], $vectors));
+});
 
 it('returns a message nothing renames as the same object', function (): void {
     $messages = wireIdMessages(wireIdVectors()['vectors'][1]['messages']);
