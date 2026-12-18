@@ -11,6 +11,8 @@ use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\ProviderItems;
+use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\StoredPayload;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Harness\Voice\VoiceExchange;
@@ -697,3 +699,140 @@ it('refuses on read, through the thread, a stored provider tool call naming any 
     'Prism\Prism\Enums\ToolChoice',
     'App\Elsewhere',
 ]);
+
+// A stored tool call's arguments are replayed with the container types they
+// were stored with: an empty object nested in them is sent as `{}`, a list as
+// a list, whichever way the provider carries arguments. What a tool handler,
+// an approval check and an approval binding read is unchanged: the arguments
+// as associative arrays.
+
+const STORED_ARGUMENTS = '{"q":"h","opts":{},"l":[],"deep":{"x":{},"y":[{}]}}';
+
+/** @return array{0: Session, 1: Closure(): stdClass} a thread holding a call with STORED_ARGUMENTS, and a next turn read off the wire */
+function storedArgumentsThread(string $provider): array
+{
+    $model = ['anthropic' => 'claude-sonnet-5-5', 'openai chat' => 'gpt-5', 'openai responses' => 'gpt-5', 'mistral' => 'mistral-large-latest'][$provider];
+    $name = str_starts_with($provider, 'openai') ? 'openai' : $provider;
+    config()->set("prism.providers.{$name}.api_key", 'sk-test');
+    if ($provider === 'openai chat') {
+        config()->set('prism.providers.openai.api_format', 'chat_completions');
+    }
+    config()->set('prism-harness.agent.provider', $name);
+    config()->set('prism-harness.agent.model', $model);
+    config()->set('prism-harness.agent.modes.chat.system_prompt', 'p');
+    config()->set('prism-harness.agent.modes.chat.tools', ['lookup']);
+    app(ToolRegistry::class)->registerMany([(new Tool)->as('lookup')->for('Look up')->withStringParameter('q', 'Q')->using(fn (string $q): string => 'found')]);
+
+    $usage = ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2];
+    $reply = match ($provider) {
+        'anthropic' => storedReply('ok'),
+        'openai responses' => (string) json_encode(['id' => 'resp_1', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => $model,
+            'output' => [['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => 'ok', 'annotations' => []]]]],
+            'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]]),
+        default => (string) json_encode(['id' => 'c1', 'object' => 'chat.completion', 'created' => 1, 'model' => $model,
+            'choices' => [['index' => 0, 'message' => ['role' => 'assistant', 'content' => 'ok'], 'finish_reason' => 'stop']], 'usage' => $usage]),
+    };
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push($reply);
+
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([
+        new UserMessage('Do.'),
+        new AssistantMessage('', [new ToolCall('fc_h', 'lookup', STORED_ARGUMENTS, 'call_h')]),
+        new ToolResultMessage([new ToolResult('fc_h', 'lookup', ['q' => 'h'], 'found', 'call_h')]),
+    ]);
+
+    return [$session, function () use ($session): stdClass {
+        $session->send('next');
+        $body = json_decode((string) Http::recorded()->all()[0][0]->body());
+        expect($body)->toBeInstanceOf(stdClass::class);
+
+        return $body;
+    }];
+}
+
+/** The replayed call's arguments as the request carries them, encoded. */
+function storedSentArguments(string $provider, stdClass $body): string
+{
+    foreach ($provider === 'openai responses' ? $body->input : $body->messages as $item) {
+        if ($provider === 'anthropic' && ($item->role ?? null) === 'assistant') {
+            foreach ($item->content as $block) {
+                if ($block->type === 'tool_use') {
+                    return (string) json_encode($block->input);
+                }
+            }
+        }
+        if ($provider === 'openai responses' && ($item->type ?? null) === 'function_call') {
+            return $item->arguments;
+        }
+        if (in_array($provider, ['openai chat', 'mistral'], true) && ($item->role ?? null) === 'assistant' && isset($item->tool_calls)) {
+            return $item->tool_calls[0]->function->arguments;
+        }
+    }
+    throw new RuntimeException('no replayed call was sent: '.json_encode($body));
+}
+
+it('replays a stored call with the container types its arguments were stored with, to each provider', function (string $provider): void {
+    [, $next] = storedArgumentsThread($provider);
+
+    $stored = DB::table('harness_thread_messages')->where('type', 'assistant')->value('payload');
+
+    expect(json_encode(json_decode((string) $stored)->tool_calls[0]->arguments))->toBe(STORED_ARGUMENTS)
+        ->and(storedSentArguments($provider, $next()))->toBe(STORED_ARGUMENTS);
+})->with(['anthropic', 'openai chat', 'openai responses', 'mistral']);
+
+it('reads a stored call back with the same arguments for handlers and approvals, and its container types for the wire', function (): void {
+    [$session] = storedArgumentsThread('anthropic');
+
+    $call = iterator_to_array($session->thread()->messages(), false)[1]->toolCalls[0];
+    $plain = ['q' => 'h', 'opts' => [], 'l' => [], 'deep' => ['x' => [], 'y' => [[]]]];
+    $payload = StoredPayload::decode('assistant', (string) DB::table('harness_thread_messages')->where('type', 'assistant')->value('payload'));
+
+    expect($call->arguments())->toBe($plain)
+        ->and($call->argumentsAsJson())->toBe(STORED_ARGUMENTS)
+        // What an approval binds to: the digest of the arguments as arrays.
+        ->and(StepRows::argsDigest($payload['tool_calls'][0]['arguments']))->toBe(StepRows::argsDigest($plain))
+        ->and(ProviderItems::canonicalArguments($payload['tool_calls'][0]['arguments']))->toBe($plain);
+});
+
+it('reads an empty object directly under a provider content key back as an empty object', function (): void {
+    $messages = storedThreadRead([
+        ['user', ['content' => 'hi', 'additional_content' => []]],
+        ['assistant', ['content' => 'a', 'tool_calls' => [], 'tool_approval_requests' => [], 'additional_content' => ['e' => new stdClass, 'l' => []]]],
+    ]);
+
+    expect(json_encode($messages[1]->additionalContent))->toBe('{"e":{},"l":[]}');
+});
+
+it('reads an object keyed 0, 1 in order back as an object, in provider content and in a tool result', function (): void {
+    $map = (object) ['0' => 'a', '1' => 'b'];
+    $messages = storedThreadRead([
+        ['user', ['content' => 'hi', 'additional_content' => []]],
+        ['assistant', ['content' => '', 'tool_calls' => [['id' => 'c1', 'name' => 'lookup', 'arguments' => ['q' => 'h'], 'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null]],
+            'tool_approval_requests' => [], 'additional_content' => ['x' => $map, 'deep' => ['y' => [$map]]]]],
+        ['tool_result', ['tool_results' => [['tool_call_id' => 'c1', 'tool_name' => 'lookup', 'args' => ['q' => 'h'], 'result' => ['r' => $map, 'e' => new stdClass],
+            'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => []]],
+    ]);
+
+    expect(json_encode($messages[1]->additionalContent))->toBe('{"x":{"0":"a","1":"b"},"deep":{"y":[{"0":"a","1":"b"}]}}')
+        ->and(json_encode($messages[2]->toolResults[0]->result))->toBe('{"r":{"0":"a","1":"b"},"e":{}}');
+});
+
+it('reads a tool result and artifact metadata shaped like a stored value object back as data', function (): void {
+    $record = ['__prism_class' => 'Prism\Prism\ValueObjects\Usage', '__prism_props' => ['promptTokens' => 1, 'completionTokens' => 2]];
+    $foreign = ['__prism_class' => 'App\Evil', '__prism_props' => []];
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $session->thread()->record([
+        new UserMessage('Do.'),
+        new AssistantMessage('', [new ToolCall('c1', 'lookup', ['q' => 'h'])]),
+        new ToolResultMessage([new ToolResult('c1', 'lookup', ['q' => 'h'], ['r' => $record, 'f' => $foreign],
+            null, [new Artifact('ZA==', 'text/plain', ['m' => $record, 'f' => $foreign])])]),
+    ]);
+
+    $result = iterator_to_array($session->thread()->messages(), false)[2]->toolResults[0];
+
+    expect($result->result)->toBe(['r' => $record, 'f' => $foreign])
+        ->and(json_encode($result->artifacts[0]->metadata))->toBe(json_encode(['m' => $record, 'f' => $foreign]))
+        ->and($result->artifacts[0]->metadata['m'])->toBeInstanceOf(stdClass::class)
+        ->and(get_object_vars($result->artifacts[0]->metadata['m']))->toEqual(['__prism_class' => $record['__prism_class'], '__prism_props' => (object) $record['__prism_props']]);
+});

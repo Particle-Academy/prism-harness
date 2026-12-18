@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -64,6 +65,18 @@ final class ToolOutputMetadataItself implements JsonSerializable
     }
 }
 
+/** An artifact whose serialised form says other than its properties. */
+readonly class ToolOutputMetadataDisagreeing extends Artifact
+{
+    public function toArray(): array
+    {
+        return [...parent::toArray(), 'metadata' => (object) ['stored' => 'other']];
+    }
+}
+
+/** An artifact subclass whose serialised form agrees with its properties. */
+readonly class ToolOutputMetadataAgreeing extends Artifact {}
+
 enum ToolOutputMetadataBacked: string
 {
     case One = 'one';
@@ -80,7 +93,7 @@ function toolOutputMetadataSession(): Session
 }
 
 /** @return array{0: list<array<string, mixed>>, 1: array<string, int>} the tool_result blocks of each request, and the handler runs */
-function toolOutputMetadataSend(Closure $metadata, bool $concurrent = false): array
+function toolOutputMetadataSend(Closure $metadata, bool $concurrent = false, ?Closure $output = null): array
 {
     config()->set('prism.providers.anthropic.api_key', 'sk-test');
     config()->set('prism-harness.agent.provider', 'anthropic');
@@ -91,10 +104,10 @@ function toolOutputMetadataSend(Closure $metadata, bool $concurrent = false): ar
 
     $runs = ['report' => 0, 'lookup' => 0];
     $report = (new Tool)->as('report')->for('Report.')->withStringParameter('q', 'Q')
-        ->using(function (string $q) use (&$runs, $metadata): ToolOutput {
+        ->using(function (string $q) use (&$runs, $metadata, $output): ToolOutput {
             $runs['report']++;
 
-            return new ToolOutput('report text', [new Artifact('ZGF0YQ==', 'text/plain', $metadata())]);
+            return $output instanceof Closure ? $output() : new ToolOutput('report text', [new Artifact('ZGF0YQ==', 'text/plain', $metadata())]);
         });
     $lookup = (new Tool)->as('lookup')->for('Look up.')->withStringParameter('q', 'Q')
         ->using(function (string $q) use (&$runs): string {
@@ -375,3 +388,48 @@ it("refuses a host's tool result whose metadata the stored row could not read ba
     'one level deeper' => [507, false],
     'two levels deeper' => [508, false],
 ]);
+
+// A tool's returned artifact whose serialised form disagrees with its own
+// properties is the tool failing, with the bare inconsistent_host_value
+// message: what the thread stores and what the model is sent is that text,
+// never the artifact read one way or the other. Its sibling keeps its result.
+it('records a tool whose returned artifact disagrees with its own serialised form as the tool failing, with the bare message', function (): void {
+    $message = InconsistentHostValue::of('tool result')->getMessage();
+    [$sent, $runs] = toolOutputMetadataSend(fn (): array => [], output: fn (): ToolOutput => new ToolOutput('report text',
+        [new ToolOutputMetadataDisagreeing('ZGF0YQ==', 'text/plain', ['real' => 1])]));
+
+    $expected = ['toolu_report' => $message, 'toolu_lookup' => 'found'];
+    expect($message)->toBe('The tool result passed to the harness does not match its own serialised form, so it was refused.')
+        ->and($runs)->toBe(['report' => 1, 'lookup' => 1])
+        ->and($sent[1])->toBe($expected)
+        ->and($sent[2])->toBe($expected)
+        ->and(toolOutputMetadataStored('toolu_report'))->toBeNull()
+        ->and(DB::table('harness_thread_messages')->where('type', 'tool_result')->value('payload'))->not->toContain('real')
+        ->and(DB::table('harness_thread_messages')->where('type', 'tool_result')->value('payload'))->not->toContain('other');
+});
+
+it('keeps a returned artifact subclass that agrees with its own serialised form', function (): void {
+    [$sent] = toolOutputMetadataSend(fn (): array => [], output: fn (): ToolOutput => new ToolOutput('report text',
+        [new ToolOutputMetadataAgreeing('ZGF0YQ==', 'text/plain', ['real' => 1])]));
+
+    expect($sent[1])->toBe(['toolu_report' => 'report text', 'toolu_lookup' => 'found'])
+        ->and(toolOutputMetadataStoredJson('toolu_report'))->toBe('{"real":1}');
+});
+
+it("refuses a host's tool result holding an artifact that disagrees with its own serialised form, and writes nothing", function (): void {
+    $refusal = null;
+    try {
+        toolOutputMetadataSession()->thread()->record([
+            new UserMessage('Do.'),
+            new AssistantMessage('', [new ToolCall('call_h', 'lookup', ['q' => 'h'])]),
+            new ToolResultMessage([new ToolResult('call_h', 'lookup', ['q' => 'h'], 'host', null,
+                [new ToolOutputMetadataDisagreeing('ZGF0YQ==', 'text/plain', ['real' => 1])])]),
+        ]);
+    } catch (InconsistentHostValue $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal?->code())->toBe('inconsistent_host_value')
+        ->and($refusal?->getMessage())->toBe('The tool result passed to the harness does not match its own serialised form, so it was refused.')
+        ->and(toolOutputMetadataRawRows())->toBe([]);
+});
