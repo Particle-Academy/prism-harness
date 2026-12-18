@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Prism\Harness\PrismHarnessServiceProvider;
+use Prism\Harness\Support\ThreadReads;
 use Prism\Prism\PrismServiceProvider;
 
 abstract class TestCase extends Orchestra
@@ -33,6 +34,21 @@ abstract class TestCase extends Orchestra
         parent::setUp();
 
         Http::preventStrayRequests();
+    }
+
+    /**
+     * A test that simulates a killed worker holds a session lock it never
+     * releases, as a SIGKILL runs no finally. A real kill ends the process
+     * and its statics with it; here the process lives on, so the read scope
+     * that lock entered is reset, or every later test reads inside it.
+     */
+    protected function tearDown(): void
+    {
+        $reads = new \ReflectionClass(ThreadReads::class);
+        $reads->setStaticPropertyValue('depth', 0);
+        $reads->setStaticPropertyValue('kept', []);
+
+        parent::tearDown();
     }
 
     /** Point every proxy variable at {@see self::BLOCKED_PROXY}, with no exemptions. */
