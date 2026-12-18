@@ -17,6 +17,16 @@ use Prism\Harness\Models\Thread;
  * ({@see RunLeases}). A write with no lease is the host's own, and is not
  * fenced.
  *
+ * The lease is checked inside a transaction on the thread tables'
+ * connection, before and after `$write`, with the lease row locked until it
+ * commits. A store writing on that connection is inside the transaction, so
+ * a refused write leaves nothing behind. A store on any other backend (Redis,
+ * or a database on another connection) is not: when the lease expires by
+ * time while `$write` runs, the write can land and the run still gets
+ * SessionLockLost. A takeover is ordered after the write either way, as
+ * taking the session blocks on the locked lease row. A fenced write never
+ * extends the lease.
+ *
  * @internal Resolved from the container at every fenced write. Replacing this
  * binding removes stale-run protection.
  */

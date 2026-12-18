@@ -2412,7 +2412,9 @@ must move to the UUID-based fenced capability; those old helpers are removed.
 
 Set the lease duration above the longest supported synchronous callback. A
 rejected terminal write discards the stale result; it cannot cancel external
-side effects that the callback already performed. Fencing does not renew leases.
+side effects that the callback already performed. A fenced write checks the lease and never
+extends it; a run renews its lease only before each model step and each tool call (see
+[How long a run holds the session](#how-long-a-run-holds-the-session)).
 
 Custom stores must supply `withFencedLock()` and atomic `putIfOwned()`: the latter
 writes this session's ephemeral state only while its UUID owns an unexpired lease.
@@ -2448,6 +2450,16 @@ lapsed, or another request has taken the session, the run throws `SessionLockLos
 further provider call and writes nothing more. A subagent's run writes only while every run above
 it still holds its own session, and its renewals renew those runs' leases on the same terms.
 Budgets are the one asymmetry: a run that has lost its lease can still be charged for a step it started, never credited.
+
+The runtime's durable writes made on a run's behalf (its held tools, run tree, child binding,
+tasks, plan, and a settle or refund of a shared budget) check the run lease in a transaction on
+the thread tables' connection, once before the write and once after it, and hold the lease row
+locked until that transaction commits, so a worker taking the session waits for the write. Such a
+write is all-or-nothing only when its store writes on that same connection (the bundled database
+store on the thread tables' connection). On any other store (Redis, or a database on another
+connection) the write is outside that transaction: a write racing the lease's expiry by time can
+land, and the run still gets `SessionLockLost`. A takeover is still ordered after the write,
+because taking the session blocks on the locked lease row.
 
 There is no renewal during a call. **A single model call or tool call that takes longer than
 `lock_ttl` loses the session**, so set `lock_ttl` above your longest single call, and use

@@ -4174,7 +4174,15 @@ final readonly class AgentRuntime
 
             return $run;
         } catch (Throwable $failure) {
-            if (! $begun || ($failure instanceof SessionLockLost && $failure->isWriteRejected())) {
+            if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
+                // The lease is lost: the session is another worker's, so this
+                // run settles nothing. What it holds of the run tree is
+                // charged in full once it expires.
+                app(RunTrees::class)->lost($session, $runId);
+
+                throw $failure;
+            }
+            if (! $begun) {
                 // No run state to close, so nothing else settles what the
                 // run tree holds for this run: return it now rather than let
                 // it be charged in full when it expires.
