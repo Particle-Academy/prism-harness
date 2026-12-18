@@ -643,48 +643,67 @@ it('sends each step its own result where a later step reuses an id and every res
 ]);
 
 /**
- * A host's assistant row holding a stored function_call item and no call,
- * and the result recorded for it; then a later step whose one call shares
- * the item's id (or only its call_id), answered with `$later`.
+ * Messages replaying a stored function_call item that holds no call, and the
+ * result recorded for it; then a later step whose one call shares the
+ * item's id (or only its call_id), answered with `$later`.
  *
  * @param  array<string, string>  $stated  the arguments the stored item's result states
  * @param  array<string, string>  $later  the arguments the later call's result states
+ * @return list<\Prism\Prism\Contracts\Message>
  */
-function wireStoredItemThenLaterCall(string $itemId, string $callId, string $laterId, array $stated, array $later): void
+function wireStoredItemThenLaterCall(string $shares, array $stated, array $later): array
 {
-    wireSession()->thread()->record([
+    [$itemId, $callId, $laterId] = $shares === 'its id' ? ['c1', 'c1', 'c1'] : ['fc_s', 'call_x', 'fc_2'];
+
+    return [
+        new UserMessage('Go.'),
         new AssistantMessage('', [], ['output_items' => [[
             'id' => $itemId, 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"a"}', 'call_id' => $callId, 'name' => 'echo',
         ]]]),
         new ToolResultMessage([new ToolResult($itemId, 'echo', $stated, 'ok a', $callId)]),
         new AssistantMessage('', [new ToolCall($laterId, 'echo', ['text' => 'b'], $callId)]),
         new ToolResultMessage([new ToolResult($laterId, 'echo', $later, 'ok b', $callId)]),
-    ]);
+        new UserMessage('Again.'),
+    ];
 }
 
-it('refuses a result that contradicts a stored item holding no call, or the later call sharing its id, sending nothing', function (string $route, string $shares, array $stated, array $later): void {
-    wireAnyTurn($route, 'Hi.');
-    $sent = count(Http::recorded());
-    [$itemId, $laterId] = $shares === 'its id' ? ['c1', 'c1'] : ['fc_s', 'fc_2'];
-    wireStoredItemThenLaterCall($itemId, $shares === 'its id' ? 'c1' : 'call_x', $laterId, $stated, $later);
+/** One model request a run sends by its step calls (text or stream), of exactly `$messages`. */
+function wireStepCall(string $route, array $messages): void
+{
+    G360::text('Done.');
+    $generation = Prism::text()->using('openai', 'gpt-4o')->withMessages($messages);
+    $run = RunContext::root('wire-stored-'.$route, new RunBudget(3));
+    $calls = new StepCalls;
+    $route === 'text'
+        ? $calls->text($generation, $run, function (): void {}, function (): void {})
+        : iterator_to_array($calls->stream($generation, $run, function (): void {}, function (): void {}), false);
+}
 
-    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
-        ->and(Http::recorded())->toHaveCount($sent)
-        ->and($this->ran)->toBe([]);
-})->with(['send', 'stream'])->with(['its id', 'only its call_id'])->with([
+it('refuses a request whose result contradicts a replayed stored item holding no call, or the later call sharing its id, sending nothing', function (string $route, string $shares, array $stated, array $later): void {
+    expect(wireRefusal(fn () => wireStepCall($route, wireStoredItemThenLaterCall($shares, $stated, $later))))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(0);
+})->with(['text', 'stream'])->with(['its id', 'only its call_id'])->with([
     'the later result states the stored item\'s arguments' => [[], ['text' => 'a']],
     'the stored item\'s result states the later call\'s arguments' => [['text' => 'b'], []],
+    'the stored item\'s result names another tool' => [['city' => 'Oslo'], []],
 ]);
 
-it('sends a stored item holding no call and a later call sharing its id when every result agrees', function (string $shares): void {
-    wireAnyTurn('send', 'Hi.');
-    [$itemId, $laterId] = $shares === 'its id' ? ['c1', 'c1'] : ['fc_s', 'fc_2'];
-    wireStoredItemThenLaterCall($itemId, $shares === 'its id' ? 'c1' : 'call_x', $laterId, ['text' => 'a'], ['text' => 'b']);
+it('sends a replayed stored item holding no call and a later call sharing its id when every result agrees, under ids of their own', function (string $route, string $shares): void {
+    expect(wireRefusal(fn () => wireStepCall($route, wireStoredItemThenLaterCall($shares, ['text' => 'a'], ['text' => 'b']))))->toBeNull()
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and(wireDuplicates(wireRequests()[0]))->toBe([]);
+})->with(['text', 'stream'])->with(['its id', 'only its call_id']);
 
-    expect(wireRefusal(fn () => wireAnyTurn('send', 'And?')))->toBeNull()
-        ->and(Http::recorded())->toHaveCount(2)
-        ->and(wireDuplicates(wireRequests()[1]))->toBe([]);
-})->with(['its id', 'only its call_id']);
+it('never sends a host row\'s stored item that holds no call, whatever its result states, so a later call sharing its id is sent alone', function (string $route): void {
+    wireAnyTurn($route, 'Hi.');
+    $messages = wireStoredItemThenLaterCall('its id', [], ['text' => 'a']);
+    wireSession()->thread()->record(array_slice($messages, 1, 4));
+    wireAnyTurn($route, 'And?');
+    $last = wireRequests()[array_key_last(wireRequests())];
+
+    expect(wireDuplicates($last))->toBe([])
+        ->and(array_column($last['calls'], 'arguments'))->toBe(['{"text":"b"}']);
+})->with(['send', 'stream']);
 
 it('refuses a request that carries a prompt or a thread beside its messages when it would send an id twice, sending nothing', function (string $route, string $carries): void {
     $history = [
