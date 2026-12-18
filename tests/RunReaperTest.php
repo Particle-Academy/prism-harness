@@ -39,6 +39,7 @@ use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
@@ -1367,6 +1368,62 @@ it('gives the caller the rejected-write lease loss when the failed mark of a lap
         ->and(g391RunRecord($worker->key())[$runId]['ended'] ?? null)->toBeNull()
         ->and(g391Names($this->events))->not->toContain('RunFailed');
 })->with(['failed', 'completed'])->with(['contended', 'store error']);
+
+/** A fence that lets the run lease lapse as the run record's fenced write is about to open, once armed. */
+final class LeaseLapsesAtRecordFence extends DurableFence
+{
+    public bool $armed = false;
+
+    public int $lapsed = 0;
+
+    #[Override]
+    protected function beforeTransaction(array $lease, string $storeKey): void
+    {
+        if ($this->armed && str_ends_with($storeKey, ':run-trees')) {
+            $this->armed = false;
+            $this->lapsed++;
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        }
+    }
+}
+
+// The lease lapses AFTER a failing run's end passed its first lapse check and
+// before its fenced failed mark is written: the fence refuses the mark, and
+// the end is then refused as a lapsed one. The run is still marked failed
+// (the slot still holds it running, its lease is still its own), the slot is
+// left running and indexed for the reaper, and the caller gets the
+// rejected-write lease loss.
+it('marks a failing run failed when its lease lapses between its lapse check and its fenced failed mark', function (): void {
+    $participant = Participant::query()->firstOrCreate(['name' => 'Ada']);
+    $worker = app(PrismHarness::class)->for($participant)->session('chat');
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    $fence = new LeaseLapsesAtRecordFence;
+    app()->instance(DurableFence::class, $fence);
+    $fence->armed = true;
+
+    $caught = null;
+    try {
+        $worker->failRun($runId, 'boom');
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $durable = app(SessionStoreManager::class)->durable();
+    $record = $durable->get($key.':run-trees');
+    $observer = new Session($participant, 'chat', new DatabaseSessionStore(DB::connection()),
+        new DatabaseSessionStore(DB::connection()), runtime: app(AgentRuntime::class));
+    expect($fence->lapsed)->toBe(1)
+        ->and($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught instanceof SessionLockLost && $caught->isWriteRejected())->toBeTrue()
+        ->and($observer->run()['id'] ?? null)->toBe($runId)
+        ->and($observer->run()['status'] ?? null)->toBe('running')
+        ->and(RunIndex::all($durable)[$key]['run'] ?? null)->toBe($runId)
+        ->and($record['runs'][$runId]['ended'] ?? null)->toBe('failed')
+        ->and(array_map(fn (object $event): string => class_basename($event), $this->events))->not->toContain('RunFailed');
+});
 
 /** A durable store whose first read of a run tree's record meets a lease loss: the run lease lapsed, the write refused. */
 final class G391TreeReadLosesLeaseStore extends DatabaseSessionStore
