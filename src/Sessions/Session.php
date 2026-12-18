@@ -1733,8 +1733,12 @@ class Session
                 $awaiting = true;
                 $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                     $this->agent(), $tag('turn_id'), 'awaiting_tool');
-                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
-                    $this->agent(), $tag('turn_id'));
+                // Its one RunCancelled is announced here (G-501): the claim
+                // stops the settle that ends it from announcing a second.
+                if ($this->claimCancelAnnouncement($runId)) {
+                    $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                        $this->agent(), $tag('turn_id'));
+                }
 
                 return CancelOutcome::Ok;
             }
@@ -2203,6 +2207,10 @@ class Session
      * Its own key, never the session lock, which the running run holds. The
      * order is always session lock, then cancel lock, so they cannot deadlock.
      *
+     * NOT re-entrant: work run under it must not call anything that takes it
+     * again. A section that also ends a run calls writeRunEnd(), which
+     * expects the lock already held, never finishRun() (G-501).
+     *
      * @template T
      *
      * @param  Closure(): T  $work
@@ -2238,6 +2246,74 @@ class Session
     private function cancelKey(): string
     {
         return $this->key().':cancel';
+    }
+
+    /**
+     * End a run that waited on tools that outlast its turn (G-391.6) and
+     * that a cancel reached (G-501): its own, or its run tree's.
+     *
+     * Under the cancel lock, the STORED status moves from `awaiting_tool`
+     * to `cancelled` here at most once, and the run's one RunCancelled is
+     * claimed with it. Whoever settles it (a completion, an expiry, a new
+     * request) and however they race, exactly one of them is told to
+     * announce it, and none is when its own cancel already did.
+     *
+     * @internal Called by the runtime when it settles a waiting run's tools.
+     * When it returns non-null the caller runs afterCancelledAwaiting()
+     * next, and announces RunCancelled (when told to) whatever that throws.
+     *
+     * @return bool|null null when nothing was ended; otherwise whether the caller announces RunCancelled
+     */
+    public function closeCancelledAwaiting(string $runId): ?bool
+    {
+        // One acquisition: the status check, the end and the claim are one
+        // section, and the run's end is written by writeRunEnd(), which
+        // expects the lock held, so the lock is never taken twice.
+        return $this->underCancelLock(function () use ($runId): ?bool {
+            if ($this->runStatus($runId) !== 'awaiting_tool' || ! $this->cancelRequestedFor($runId)) {
+                return null;
+            }
+            $this->runToFinish($runId);
+            $this->writeRunEnd($runId, 'cancelled', ['failure' => 'cancelled']);
+
+            return $this->claimCancelAnnouncement($runId);
+        });
+    }
+
+    /**
+     * What follows the end closeCancelledAwaiting() wrote, outside the
+     * cancel lock: the plan's reconcile, the run tree's settle and the
+     * reaper's index. Kept apart so a failure here never costs the run the
+     * announcement its claim already took.
+     *
+     * @internal Called by the runtime right after closeCancelledAwaiting().
+     */
+    public function afterCancelledAwaiting(string $runId): void
+    {
+        // Only after an end that was written: the stored run is that run, cancelled.
+        if ($this->runStatus($runId) !== 'cancelled') {
+            return;
+        }
+        $this->afterRunEnd($runId);
+    }
+
+    /**
+     * Claim a cancelled run's one RunCancelled (G-501): true the first time
+     * for a run, false ever after. Durable, beside the cancel flags under
+     * a key of its own, and bounded like them. Called under the cancel lock.
+     */
+    private function claimCancelAnnouncement(string $runId): bool
+    {
+        $key = $this->key().':cancel-announced';
+        $record = $this->durable->get($key) ?? [];
+        $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
+        if (array_key_exists($runId, $runs)) {
+            return false;
+        }
+        $runs[$runId] = now()->toIso8601String();
+        $this->durable->put($key, ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]);
+
+        return true;
     }
 
     /**
@@ -2726,37 +2802,64 @@ class Session
     /** @param array<string, mixed> $details */
     protected function finishRun(string $id, string $status, array $details): self
     {
-        // The run as stored: a runner start's provisional run is still this run.
+        $this->runToFinish($id);
+        // Under the cancel lock (G-285): a cancel that set the flag before
+        // this point ends the run cancelled, even when its last step had
+        // already finished, so a cancel that returned `ok` is never followed
+        // by a run that reads `completed`.
+        $this->underCancelLock(fn () => $this->writeRunEnd($id, $status, $details));
+
+        return $this->afterRunEnd($id);
+    }
+
+    /**
+     * The run as stored, the one being finished: a runner start's
+     * provisional run is still this run.
+     *
+     * @return array<string, mixed>
+     */
+    private function runToFinish(string $id): array
+    {
         $stored = $this->storedRun();
         $run = $stored === null ? null : $this->withCancel($stored);
         if (! is_array($run) || ($run['id'] ?? null) !== $id) {
             throw new \LogicException('Harness run state changed while the run was active.');
         }
 
-        // Under the cancel lock (G-285): a cancel that set the flag before
-        // this point ends the run cancelled, even when its last step had
-        // already finished, so a cancel that returned `ok` is never followed
-        // by a run that reads `completed`.
-        $this->underCancelLock(function () use ($id, $status, $details): void {
-            if ($status !== 'cancelled' && $this->cancelRequestedFor($id)) {
-                $details = ['failure' => 'cancelled', 'ended_as' => $status];
-                $status = 'cancelled';
-            }
-            $finishedAt = now()->toIso8601String();
-            // Built from the run AS STORED at the write, never from the copy
-            // read above: a run slot dropped meanwhile stays dropped, and a
-            // field written meanwhile is kept.
-            $this->changeState(function (array $state) use ($id, $details, $status, $finishedAt): array {
-                $stored = $state['run'] ?? null;
-                if (! is_array($stored) || ($stored['id'] ?? null) !== $id) {
-                    return $state;
-                }
-                $state['run'] = [...$this->withCancel($stored), ...$details, 'status' => $status, 'finished_at' => $finishedAt];
+        return $run;
+    }
 
+    /**
+     * Write a run's end. The CALLER holds the cancel lock: finishRun() takes
+     * it for this alone, closeCancelledAwaiting() for this and its claim
+     * together, so neither takes it twice.
+     *
+     * @param  array<string, mixed>  $details
+     */
+    private function writeRunEnd(string $id, string $status, array $details): void
+    {
+        if ($status !== 'cancelled' && $this->cancelRequestedFor($id)) {
+            $details = ['failure' => 'cancelled', 'ended_as' => $status];
+            $status = 'cancelled';
+        }
+        $finishedAt = now()->toIso8601String();
+        // Built from the run AS STORED at the write, never from a copy read
+        // earlier: a run slot dropped meanwhile stays dropped, and a field
+        // written meanwhile is kept.
+        $this->changeState(function (array $state) use ($id, $details, $status, $finishedAt): array {
+            $stored = $state['run'] ?? null;
+            if (! is_array($stored) || ($stored['id'] ?? null) !== $id) {
                 return $state;
-            });
-        });
+            }
+            $state['run'] = [...$this->withCancel($stored), ...$details, 'status' => $status, 'finished_at' => $finishedAt];
 
+            return $state;
+        });
+    }
+
+    /** What follows a run's end, outside the cancel lock. */
+    private function afterRunEnd(string $id): self
+    {
         // No longer a candidate for the reaper (G-391.5).
         if (app(RunOwners::class)->enabled()) {
             RunIndex::remove($this->runIndexStore(), $this->key(), $id);

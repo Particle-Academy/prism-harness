@@ -3424,6 +3424,41 @@ final readonly class AgentRuntime
      * step (it died before) is dropped: no run holds the lock, so none is
      * starting one.
      */
+    /**
+     * A cancelled waiting run whose calls were settled but whose end was not
+     * written (G-501): its settle was refused while another holder had the
+     * cancel lock. Whoever next finds its settled, cancelled record (a
+     * completion, an expiry, a request) ends it here, under the session lock,
+     * and announces its one RunCancelled if it claims it. A run already
+     * ended, or never cancelled, is left alone and announced by no one.
+     *
+     * @param  array<string, mixed>  $record
+     */
+    private function endCancelledWaiting(Session $session, array $record): void
+    {
+        $runId = $record['run_id'] ?? null;
+        if (($record['cancelled'] ?? false) !== true || ! is_string($runId)) {
+            return;
+        }
+        $claimed = $session->closeCancelledAwaiting($runId);
+        if ($claimed === null) {
+            return;
+        }
+        $tags = [];
+        try {
+            // The tags as the end left them, read before anything after it can fail.
+            $run = $session->run();
+            $tags = is_array($run) && ($run['id'] ?? null) === $runId ? $run : [];
+            $session->afterCancelledAwaiting($runId);
+        } finally {
+            // The claim is taken: announced whatever the steps after the end throw.
+            if ($claimed) {
+                $tag = static fn (string $key): ?string => is_string($tags[$key] ?? null) ? $tags[$key] : null;
+                event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+            }
+        }
+    }
+
     private function settleOrRefuse(Session $session): void
     {
         $record = $session->pendingToolRecord();
@@ -3431,6 +3466,7 @@ final readonly class AgentRuntime
             return;
         }
         if (($record['held'] ?? []) === []) {
+            $this->endCancelledWaiting($session, $record);
             $session->putPendingToolRecord(null);
 
             return;
@@ -3519,6 +3555,8 @@ final readonly class AgentRuntime
                 return CompleteOutcome::Unknown;
             }
             if (($record['held'] ?? []) === []) {
+                $this->endCancelledWaiting($session, $record);
+
                 // A cancelled run's hashes stay until the next request
                 // (review F3): its capabilities read as already used.
                 return ($record['cancelled'] ?? false) === true && PendingTools::callFor($record, $capability) !== null
@@ -3584,7 +3622,12 @@ final readonly class AgentRuntime
         $resume = null;
         $count = $session->fencedLock(function (Session $session) use ($actor, &$resume): int {
             $record = $session->pendingToolRecord();
-            if ($record === null || ($record['held'] ?? []) === []) {
+            if ($record === null) {
+                return 0;
+            }
+            if (($record['held'] ?? []) === []) {
+                $this->endCancelledWaiting($session, $record);
+
                 return 0;
             }
             [$record, $expired] = $this->dueCalls($session, $record, $actor ?? PendingTools::HOST_ACTOR);
@@ -3776,9 +3819,29 @@ final readonly class AgentRuntime
         // The STORED status: run() already reports a requested cancel as
         // cancelled, so it never reads awaiting_tool here (G-489 review).
         if ($session->runStatus($runId) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
-            // A run cancelled while it waited ends cancelled, and never resumes.
-            $session->cancelRun($runId);
-            $announce();
+            // A run cancelled while it waited ends cancelled, and never
+            // resumes. A cancel of its run tree announced nothing for it, so
+            // its end is announced here, once (G-501): the claim is taken
+            // with the status change, under the cancel lock.
+            // The calls are settled and recorded whatever happens to the end:
+            // their events fire even when the end is refused (another holder
+            // has the cancel lock; the next settle ends and announces it), and
+            // RunCancelled fires, last, whenever this settle took the claim.
+            $claimed = null;
+            try {
+                $claimed = $session->closeCancelledAwaiting($runId);
+                if ($claimed !== null) {
+                    $session->afterCancelledAwaiting($runId);
+                }
+            } finally {
+                try {
+                    $announce();
+                } finally {
+                    if ($claimed === true) {
+                        event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+                    }
+                }
+            }
 
             return null;
         }
