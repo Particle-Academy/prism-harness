@@ -899,6 +899,50 @@ it('refuses a request that carries a prompt or a thread beside its messages when
         ->and(Http::recorded())->toHaveCount(0);
 })->with(['text', 'stream'])->with(['a prompt', 'only a thread']);
 
+it('sends a request that carries a prompt or a thread beside its messages when its only want is a call id, as it was given', function (string $route, string $carries): void {
+    $history = [
+        new UserMessage('Go.'),
+        new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'one'])]),
+        new ToolResultMessage([new ToolResult('h1', 'echo', ['text' => 'one'], 'r1')]),
+    ];
+    $thread = new class($history) implements ThreadContract
+    {
+        public function __construct(private readonly array $history) {}
+
+        public function messages(): array
+        {
+            return $this->history;
+        }
+    };
+    $generation = Prism::text()->using('openai', 'gpt-4o')->withThread($thread);
+    if ($carries === 'a prompt') {
+        $generation->withPrompt('And?');
+    }
+    G360::text('Done.');
+    $run = RunContext::root('wire-'.$route, new RunBudget(3));
+    $calls = new StepCalls;
+
+    expect(wireRefusal(fn () => $route === 'text'
+        ? $calls->text($generation, $run, function (): void {}, function (): void {})
+        : iterator_to_array($calls->stream($generation, $run, function (): void {}, function (): void {}), false)))->toBeNull()
+        ->and(Http::recorded())->toHaveCount(1);
+})->with(['text', 'stream'])->with(['a prompt', 'only a thread']);
+
+it('never replays a host row\'s stored item stating other arguments than the row\'s call, so the call is sent with its own', function (): void {
+    wireAnyTurn('send', 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('fc_h', 'echo', ['text' => 'a'], 'h')], ['output_items' => [
+            ['id' => 'fc_h', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"b"}', 'call_id' => 'h', 'name' => 'echo'],
+        ]]),
+        new ToolResultMessage([new ToolResult('fc_h', 'echo', ['text' => 'a'], 'A-OUT', 'h')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn('send', 'And?')))->toBeNull();
+    $last = wireRequests()[array_key_last(wireRequests())];
+
+    expect(wireOwnResults($last))->toBe([['{"text":"a"}', ['A-OUT']]]);
+});
+
 it('sends a replayed item\'s call id under its call\'s wire id where the call carries no result id', function (): void {
     wireAnyTurn('send', 'Hi.');
     wireSession()->thread()->record([

@@ -45,39 +45,6 @@ final class WireRequest
      */
     public static function text(TextPending $generation, Closure $send): TextResponse
     {
-        $response = self::sentText($generation, $send);
-        foreach ($response->steps as $step) {
-            UnusableCalls::keepStep(array_values($step->toolCalls), $step->messages);
-        }
-        UnusableCalls::keepStep(array_values($response->toolCalls), $response->messages->all());
-
-        return $response;
-    }
-
-    /**
-     * @param  Closure(): StructuredResponse  $send  core's call on `$generation`
-     *
-     * @throws DuplicateToolCallId
-     * @throws UnreplayableStoredContent
-     */
-    public static function structured(StructuredPending $generation, Closure $send): StructuredResponse
-    {
-        $response = self::sentStructured($generation, $send);
-        foreach ($response->steps as $step) {
-            UnusableCalls::keepStep(array_values($step->toolCalls), $step->messages);
-        }
-
-        return $response;
-    }
-
-    /**
-     * @param  Closure(): TextResponse  $send
-     *
-     * @throws DuplicateToolCallId
-     * @throws UnreplayableStoredContent
-     */
-    private static function sentText(TextPending $generation, Closure $send): TextResponse
-    {
         $swap = self::swap(UnusableCalls::messages($generation->toRequest()), $generation->toRequest()->prompt());
         if ($swap === null) {
             return $send();
@@ -102,12 +69,12 @@ final class WireRequest
     }
 
     /**
-     * @param  Closure(): StructuredResponse  $send
+     * @param  Closure(): StructuredResponse  $send  core's call on `$generation`
      *
      * @throws DuplicateToolCallId
      * @throws UnreplayableStoredContent
      */
-    private static function sentStructured(StructuredPending $generation, Closure $send): StructuredResponse
+    public static function structured(StructuredPending $generation, Closure $send): StructuredResponse
     {
         $swap = self::swap(UnusableCalls::messages($generation->toRequest()), $generation->toRequest()->prompt());
         if ($swap === null) {

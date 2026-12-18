@@ -21,7 +21,7 @@ use WeakMap;
  * arguments ({@see ReplayableMessages}), and the copy carries nothing that
  * says what it replaced: it reads exactly like a call made with none. The
  * harness reads both lists where core hands it both (the request's own
- * messages beside the ones it sends, a step's calls beside its messages) and
+ * messages beside the ones it sends) and
  * keeps each such copy here, so every later reader can tell the call is the
  * unusable one: its provider item is paired with it, and it is stored as
  * core stores a malformed call. A call made with no arguments is never in
@@ -85,27 +85,6 @@ final class UnusableCalls
                 $map = self::$copies ?? new WeakMap;
                 $map[$copy] = true;
                 self::$copies = $map;
-            }
-        }
-    }
-
-    /**
-     * Keeps core's copies in a step's messages: the last assistant message
-     * with calls is the step's own, its calls the step's calls.
-     *
-     * @param  list<ToolCall>  $calls  the step's calls as the model made them
-     * @param  array<array-key, Message>  $messages
-     */
-    public static function keepStep(array $calls, array $messages): void
-    {
-        if ($calls === []) {
-            return;
-        }
-        foreach (array_reverse($messages) as $message) {
-            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
-                self::keep($calls, $message);
-
-                return;
             }
         }
     }
