@@ -48,8 +48,8 @@ final class WireRequest
             return $send();
         }
         [$original, $wire, $back] = $swap;
-        $generation->withMessages($wire);
         try {
+            self::hold($generation, $wire);
             $response = $send();
         } finally {
             $generation->withMessages($original);
@@ -76,8 +76,8 @@ final class WireRequest
             return $send();
         }
         [$original, $wire, $back] = $swap;
-        $generation->withMessages($wire);
         try {
+            self::hold($generation, $wire);
             $response = $send();
         } finally {
             $generation->withMessages($original);
@@ -111,8 +111,9 @@ final class WireRequest
             return yield from $open();
         }
         [$original] = $swap;
-        $generation->withMessages($swap[1]);
         try {
+            self::hold($generation, $swap[1]);
+
             return yield from $open();
         } finally {
             $generation->withMessages($original);
@@ -148,7 +149,12 @@ final class WireRequest
     /**
      * The request's messages, the same under wire ids, and each renamed
      * message's original by the renamed object; null when nothing is
-     * renamed, or the request carries a prompt beside its messages.
+     * renamed.
+     *
+     * Only a generation whose request is exactly its own messages can be
+     * sent under wire ids: a prompt, or a thread ({@see self::hold()}),
+     * beside them is part of the request and cannot be replaced. Such a
+     * generation is refused rather than sent under the ids it holds.
      *
      * @param  array<int, Message>  $messages
      * @return array{0: list<Message>, 1: list<Message>, 2: SplObjectStorage<Message, Message>}|null
@@ -159,8 +165,11 @@ final class WireRequest
     {
         $original = array_values($messages);
         $wire = WireIds::messages($original);
-        if ($wire === $original || ($prompt !== null && $prompt !== '')) {
+        if ($wire === $original) {
             return null;
+        }
+        if ($prompt !== null && $prompt !== '') {
+            throw DuplicateToolCallId::unsendable();
         }
         /** @var SplObjectStorage<Message, Message> $back */
         $back = new SplObjectStorage;
@@ -171,6 +180,23 @@ final class WireRequest
         }
 
         return [$original, $wire, $back];
+    }
+
+    /**
+     * `$generation` holding `$wire` as its messages, and its request exactly
+     * those: otherwise (a thread beside them) refused before anything is
+     * sent.
+     *
+     * @param  list<Message>  $wire
+     *
+     * @throws DuplicateToolCallId
+     */
+    private static function hold(TextPending|StructuredPending $generation, array $wire): void
+    {
+        $generation->withMessages($wire);
+        if (array_values($generation->toRequest()->messages()) !== $wire) {
+            throw DuplicateToolCallId::unsendable();
+        }
     }
 
     /**

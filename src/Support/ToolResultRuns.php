@@ -129,6 +129,10 @@ class ToolResultRuns
         }
         $calls = array_values($step->toolCalls);
         $pairs = CallPairing::ofCalls($calls);
+        $shared = [];
+        foreach ($calls as $call) {
+            $shared[$call->id] = isset($shared[$call->id]);
+        }
         $results = [];
         /** @var array<string, ToolApprovalResponse> $decisions */
         $decisions = [];
@@ -146,10 +150,14 @@ class ToolResultRuns
                 // and its tool name (round 18, A11): the readers count it as
                 // that call's outcome (the id-only last resort included), so
                 // it is sent as that call's, and a provider that pairs by name
-                // pairs it right.
+                // pairs it right. Except where another call of the step shares
+                // the call's id: there the result keeps the tool name it was
+                // stored with, since what is sent is placed and checked by
+                // that name ({@see WireIds}), never by one this assignment chose.
                 $call = $calls[$at];
-                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $call->name) {
-                    $result = new ToolResult($call->id, $call->name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                $name = $shared[$call->id] ? $result->toolName : $call->name;
+                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $name) {
+                    $result = new ToolResult($call->id, $name, $result->args, $result->result, $call->resultId, $result->artifacts);
                 }
                 $results[] = $result;
             }

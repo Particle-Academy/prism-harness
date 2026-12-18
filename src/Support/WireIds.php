@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -25,13 +26,18 @@ use Prism\Prism\ValueObjects\ToolResult;
  *
  * Each result is sent with its call's ids. A result pairs only with the
  * latest assistant message with calls before it (a text-only message does
- * not change which), the way the readers pair a row ({@see CallPairing}):
- * same-id results answer that id's calls in order. A tool-result message
- * that answers some but not all of the calls sharing an id, or more of them
- * than there are, or that names no call of its step under an id the request
- * already used, is refused before anything is sent
- * ({@see DuplicateToolCallId}). A result naming no call of its step under an
- * unused id is sent under its own id, which joins USED.
+ * not change which): that message and every tool-result message after it, up
+ * to the next assistant message with calls, are one STEP, and its results
+ * are placed together ({@see self::placed()}), then paired with the step's
+ * calls strictly in order: the n-th result naming an id answers the n-th
+ * call with that id. A step is refused before anything is sent
+ * ({@see DuplicateToolCallId}) when its results answer some but not all of
+ * the calls sharing an id, or more of them than there are; when a result
+ * paired with a call whose id another call of the step shares names another
+ * tool, or carries other arguments (absent or empty arguments make no
+ * claim); or when a result names no call of its step under an id the
+ * request already used. A result naming no call of its step under an unused
+ * id is sent under its own id, which joins USED.
  *
  * Approval requests in the messages name their call's wire id, and replayed
  * provider content (Anthropic `content_blocks` tool_use blocks, OpenAI
@@ -61,6 +67,8 @@ final class WireIds
         $used = [];
         /** @var array{calls: list<ToolCall>, wire: list<array{0: string, 1: ?string}>}|null $step */
         $step = null;
+        /** @var array<int, list<array{0: ToolResult, 1: int|null}>> $answers by message index, each result of the step as placed, with the call it answers */
+        $answers = [];
         $out = [];
         foreach ($messages as $at => $message) {
             if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
@@ -76,12 +84,13 @@ final class WireIds
                     $wire[] = [$id, $result];
                 }
                 $step = ['calls' => $calls, 'wire' => $wire];
+                $answers = self::step($messages, $at, $calls);
                 $out[] = self::assistant($message, $calls, $wire, self::ranAfter($messages, $at, $calls));
 
                 continue;
             }
             if ($message instanceof ToolResultMessage) {
-                $out[] = self::results($message, $step, $used);
+                $out[] = self::results($message, $step, $answers[$at] ?? null, $used);
 
                 continue;
             }
@@ -89,6 +98,152 @@ final class WireIds
         }
 
         return $out;
+    }
+
+    /**
+     * The results of the step whose calls are at `$at`, by the message that
+     * holds them: placed ({@see self::placed()}) across all of the step's
+     * tool-result messages, then given back to those messages in the places
+     * they held, each message keeping its number of results; and each with
+     * the call it answers, paired strictly in order. Refused when the
+     * pairing is ambiguous or contradicted.
+     *
+     * @param  list<Message>  $messages
+     * @param  list<ToolCall>  $calls
+     * @return array<int, list<array{0: ToolResult, 1: int|null}>>
+     *
+     * @throws DuplicateToolCallId
+     */
+    private static function step(array $messages, int $at, array $calls): array
+    {
+        $holders = [];
+        $results = [];
+        for ($i = $at + 1, $n = count($messages); $i < $n; $i++) {
+            $message = $messages[$i];
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                break;
+            }
+            if ($message instanceof ToolResultMessage) {
+                foreach (array_values($message->toolResults) as $result) {
+                    $holders[] = $i;
+                    $results[] = $result;
+                }
+            }
+        }
+        $placed = self::placed($calls, $results);
+        $takers = self::inOrder($calls, $placed);
+
+        $called = [];
+        foreach ($calls as $call) {
+            $called[$call->id] = ($called[$call->id] ?? 0) + 1;
+        }
+        $naming = [];
+        foreach ($placed as $k => $result) {
+            if (isset($called[$result->toolCallId])) {
+                $naming[$result->toolCallId] = ($naming[$result->toolCallId] ?? 0) + 1;
+            }
+            $taker = $takers[$k];
+            if ($taker !== null && $called[$calls[$taker]->id] > 1 && self::contradicts($calls[$taker], $result)) {
+                throw DuplicateToolCallId::ambiguous();
+            }
+        }
+        foreach ($naming as $id => $count) {
+            if ($count !== $called[$id]) {
+                throw DuplicateToolCallId::ambiguous();
+            }
+        }
+
+        $out = [];
+        foreach ($placed as $k => $result) {
+            $out[$holders[$k]][] = [$result, $takers[$k]];
+        }
+
+        return $out;
+    }
+
+    /**
+     * One step's results in the order they are sent (the reorder rule, the
+     * same in every language). A step whose call ids are all distinct keeps
+     * its row order. Otherwise a result whose id has one call in the step
+     * goes to that call; where the id repeats, the results with that id and
+     * the tool name they are STORED with fill the calls with that id and that
+     * name in row order. A result is unplaceable when its id repeats and it
+     * has no name, when no call of the step has its id, or when its (id,
+     * name) group has more results than calls; then the whole step keeps its
+     * row order. The results are sorted by the call each goes to, stably.
+     * Arguments never place a result.
+     *
+     * @param  list<ToolCall>  $calls
+     * @param  list<ToolResult>  $results
+     * @return list<ToolResult>
+     */
+    private static function placed(array $calls, array $results): array
+    {
+        $ids = array_map(static fn (ToolCall $call): string => $call->id, $calls);
+        if (count(array_unique($ids)) === count($ids)) {
+            return $results;
+        }
+        $filled = [];
+        $places = [];
+        foreach ($results as $k => $result) {
+            $withId = array_keys($ids, $result->toolCallId, true);
+            if ($withId === [] || (count($withId) > 1 && $result->toolName === '')) {
+                return $results;
+            }
+            $group = count($withId) === 1 ? $withId
+                : array_values(array_filter($withId, static fn (int $at): bool => $calls[$at]->name === $result->toolName));
+            // By id alone where the id has one call, else by id and name.
+            $key = strlen($result->toolCallId).':'.$result->toolCallId.(count($withId) === 1 ? '' : ':'.$result->toolName);
+            $next = $filled[$key] ?? 0;
+            if ($next >= count($group)) {
+                return $results;
+            }
+            $filled[$key] = $next + 1;
+            $places[$k] = $group[$next];
+        }
+        $order = array_keys($results);
+        usort($order, static fn (int $a, int $b): int => [$places[$a], $a] <=> [$places[$b], $b]);
+
+        return array_map(static fn (int $k): ToolResult => $results[$k], $order);
+    }
+
+    /**
+     * The call each result answers, strictly in order: the n-th result
+     * naming an id answers the n-th call with that id, or none.
+     *
+     * @param  list<ToolCall>  $calls
+     * @param  list<ToolResult>  $results
+     * @return list<int|null>
+     */
+    private static function inOrder(array $calls, array $results): array
+    {
+        $taken = [];
+        $out = [];
+        foreach ($results as $result) {
+            $id = $result->toolCallId;
+            $nth = $taken[$id] = ($taken[$id] ?? 0) + 1;
+            $out[] = self::nthCall($calls, $id, $nth);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Whether a result names a tool other than its call's, or carries
+     * arguments other than its call's. A result with no tool name, or with
+     * absent or empty arguments, makes no claim through them; nor does a
+     * call whose arguments are not usable.
+     */
+    private static function contradicts(ToolCall $call, ToolResult $result): bool
+    {
+        if ($result->toolName !== '' && $result->toolName !== $call->name) {
+            return true;
+        }
+        if ($result->args === [] || $call->hasMalformedArguments()) {
+            return false;
+        }
+
+        return CanonicalJson::digest($result->args) !== CanonicalJson::digest($call->arguments());
     }
 
     /**
@@ -239,7 +394,11 @@ final class WireIds
                 break;
             }
             if ($message instanceof ToolResultMessage) {
-                CallPairing::assignRow(CallPairing::ofCalls($calls), CallPairing::ofResults(array_values($message->toolResults)), $answered);
+                foreach (self::inOrder($calls, self::placed($calls, array_values($message->toolResults))) as $taker) {
+                    if ($taker !== null) {
+                        $answered[$taker] = true;
+                    }
+                }
 
                 break;
             }
@@ -252,34 +411,22 @@ final class WireIds
      * The results with their calls' wire ids.
      *
      * @param  array{calls: list<ToolCall>, wire: list<array{0: string, 1: ?string}>}|null  $step
+     * @param  list<array{0: ToolResult, 1: int|null}>|null  $answers  this message's results as its step placed them ({@see self::step()})
      * @param  array<string, true>  $used
      *
      * @throws DuplicateToolCallId
      */
-    private static function results(ToolResultMessage $message, ?array $step, array &$used): ToolResultMessage
+    private static function results(ToolResultMessage $message, ?array $step, ?array $answers, array &$used): ToolResultMessage
     {
-        $results = array_values($message->toolResults);
+        $given = array_values($message->toolResults);
         $calls = $step['calls'] ?? [];
-        $answered = array_fill(0, count($calls), false);
-        $takers = CallPairing::assignRow(CallPairing::ofCalls($calls), CallPairing::ofResults($results), $answered);
+        // The step's results as placed, in the places this message held;
+        // before any step, its own results, answering no call.
+        $answers ??= array_map(static fn (ToolResult $result): array => [$result, null], $given);
+        $results = array_column($answers, 0);
+        $takers = array_column($answers, 1);
 
-        $called = [];
-        foreach ($calls as $call) {
-            $called[$call->id] = ($called[$call->id] ?? 0) + 1;
-        }
-        $naming = [];
-        foreach ($results as $result) {
-            if (isset($called[$result->toolCallId])) {
-                $naming[$result->toolCallId] = ($naming[$result->toolCallId] ?? 0) + 1;
-            }
-        }
-        foreach ($naming as $id => $count) {
-            if ($count !== $called[$id]) {
-                throw DuplicateToolCallId::ambiguous();
-            }
-        }
-
-        $renamed = false;
+        $renamed = $results !== $given;
         foreach ($results as $r => $result) {
             $at = $takers[$r];
             if ($at === null) {
