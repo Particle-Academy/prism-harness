@@ -1216,7 +1216,7 @@ class Session
         $thread = $this->thread();
         $runId = $this->run()['id'] ?? null;
         // Stored as the harness's own decision row: only decisions recorded
-        // here authorize a call to run on a step this build stored.
+        // here authorize a call to run, on every step.
         $write = $lease === null
             ? static fn () => $thread->record($row, $runId)
             : static fn () => $thread->recordUnderLease($row, $runId, $lease);

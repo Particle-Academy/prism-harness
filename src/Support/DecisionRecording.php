@@ -17,8 +17,8 @@ use Closure;
  * finds it already taken and is outside.
  *
  * A decision stored any other way (Thread::record() with approval responses,
- * by a host or an import) is kept as history and authorizes nothing on a
- * step this build stored.
+ * by a host or an import) is kept as history and authorizes nothing, on
+ * every step, including one an earlier build stored.
  *
  * @internal
  */

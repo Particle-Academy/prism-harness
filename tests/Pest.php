@@ -76,8 +76,7 @@ if (! class_exists('FancyFlow\Runtime\ExecutionContext')) {
 | Decisions recorded as decide() records them
 |--------------------------------------------------------------------------
 |
-| Only the session's own decision rows authorize a call on a step this build
-| stored. A test that must record a person's decision where decide() cannot
+| Only the session's own decision rows authorize a call, on every step. A test that must record a person's decision where decide() cannot
 | be called (inside a run that holds the session, say) records it through
 | the same private window decide() uses.
 |
