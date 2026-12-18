@@ -18,6 +18,10 @@ use Prism\Harness\Contracts\HasErrorCode;
  * event fires. Only the fields core defines are compared; a subclass may add
  * fields of its own.
  *
+ * A host's tool call is also refused when its arguments, as stored, would be
+ * sent back to a provider as something else: an object keyed `0`, `1`, ... in
+ * order nested in them is stored as that object and sent as a list.
+ *
  * The code is `inconsistent_host_value`, and the message names only the kind
  * of value, never a value it carries; both are spelled as in the ports.
  */

@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\PrismHarness;
@@ -933,4 +934,50 @@ it('still stores provider tool calls keyed from 1, as core builds them after a r
     $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['provider_tool_calls' => [1 => $call]])]);
 
     expect($session->thread()->storedMessages()->count())->toBe(2);
+});
+
+// A host's tool call is stored as the object it runs with, and replayed from
+// that stored form. An object keyed 0, 1, ... in order, nested in arguments a
+// host gives as an array, would be stored as that object and sent back as a
+// list, so the call is refused when it is recorded. A model's arguments, read
+// from provider text, never hold one.
+it('refuses a host tool call whose arguments nest an object keyed 0, 1 in order, with the code and nothing written', function (Closure $arguments): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->record([new UserMessage('hi'), new AssistantMessage('', [new ToolCall('toolu_1', 'lookup', $arguments())]),
+            new ToolResultMessage([new ToolResult('toolu_1', 'lookup', [], 'found')])]);
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(InconsistentHostValue::class)
+        ->and($refusal instanceof HasErrorCode ? $refusal->code() : null)->toBe('inconsistent_host_value')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+})->with([
+    'directly under a key' => [fn (): array => ['q' => (object) ['a', 'b']]],
+    'with one key, 0' => [fn (): array => ['q' => (object) ['a']]],
+    'keyed by the strings 0 and 1' => [fn (): array => ['q' => (object) ['0' => 'a', '1' => 'b']]],
+    'inside a list' => [fn (): array => ['q' => [['r' => (object) ['a', 'b']]]]],
+    'inside another object' => [fn (): array => ['q' => (object) ['r' => (object) [(object) ['a']]]]],
+]);
+
+it('records host tool-call arguments holding an empty object or an object not keyed 0, 1 in order, and replays them as themselves', function (): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $arguments = ['e' => (object) [], 'm' => (object) ['a' => 1], 'o' => (object) [1 => 'x', 0 => 'y'], 'f' => (object) ['1' => 'z'], 'l' => ['a', 'b']];
+
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('', [new ToolCall('toolu_1', 'lookup', $arguments)]),
+        new ToolResultMessage([new ToolResult('toolu_1', 'lookup', [], 'found')])]);
+    $session->send('next');
+
+    $body = json_decode((string) Http::recorded()->all()[0][0]->body());
+    expect($session->thread()->storedMessages()->count())->toBe(5)
+        ->and(json_encode(storedSentBlock($body, 'tool_use')->input))->toBe('{"e":{},"m":{"a":1},"o":{"1":"x","0":"y"},"f":{"1":"z"},"l":["a","b"]}');
 });

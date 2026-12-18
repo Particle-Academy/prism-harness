@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use JsonException;
 use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Support\Json;
 use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -95,6 +97,53 @@ final class HostValues
             if (! StoredPayload::fits(MessageMapper::toArray($message))) {
                 throw UnmappableContent::unserialisableValue();
             }
+        }
+    }
+
+    /**
+     * Refuse a host's tool call whose arguments, stored, would be sent back
+     * to a provider as something else, before anything is written. A call is
+     * stored as the object it runs with, and core decodes the stored text for
+     * the wire folding every populated object into an array, so an object
+     * keyed `0`, `1`, ... in order nested in arguments given as an array
+     * would be stored as that object and sent as a list. A model's arguments
+     * are decoded from provider text with that fold already, so only a
+     * host's call can hold one.
+     *
+     * @param  list<Message>  $messages
+     *
+     * @throws InconsistentHostValue
+     */
+    public static function assertReplayable(array $messages): void
+    {
+        foreach ($messages as $message) {
+            foreach ($message instanceof AssistantMessage ? $message->toolCalls : [] as $call) {
+                if (! self::replaysAsStored($call)) {
+                    throw InconsistentHostValue::of('tool call');
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether a call's stored arguments are sent as themselves once read
+     * back. Arguments core refuses are stored as its marker, so they are not
+     * asked; a row JSON cannot write or read back has already been refused
+     * as unserialisable, so any other failure here refuses the call.
+     */
+    private static function replaysAsStored(ToolCall $call): bool
+    {
+        if ($call->hasMalformedArguments()) {
+            return true;
+        }
+        try {
+            $stored = json_encode($call->argumentsAsObject(), JSON_THROW_ON_ERROR);
+
+            // A populated map encodes as the object it was: core refuses
+            // arguments keyed by integers, so the top level is never a list.
+            return json_encode(Json::decode($stored, preservingContainerTypes: true), JSON_THROW_ON_ERROR) === $stored;
+        } catch (JsonException) {
+            return false;
         }
     }
 

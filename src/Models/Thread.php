@@ -586,6 +586,7 @@ class Thread extends Model implements ThreadContract
         }
         if ($inRun === null) {
             HostValues::assertSerialisable($messages);
+            HostValues::assertReplayable($messages);
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
