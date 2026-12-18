@@ -79,13 +79,15 @@ if (! class_exists('FancyFlow\Runtime\ExecutionContext')) {
 | Only the session's own decision rows authorize a call on a step this build
 | stored. A test that must record a person's decision where decide() cannot
 | be called (inside a run that holds the session, say) records it through
-| the same private window decide() uses.
+| the same private window decide() uses, bound to the paused step as it is
+| now, as decide() binds its write to the step it judged.
 |
 */
 
 function recordAsDecided(Thread $thread, array $messages): void
 {
+    $judged = $thread->pausedStepIdentity();
     $during = Closure::bind(static fn (): mixed => DecisionRecording::during(
-        Thread::decisionKey($thread), static fn () => $thread->record($messages)), null, DecisionRecording::class);
+        Thread::decisionKey($thread), static fn () => $thread->recordUnderLease(array_values($messages), null, null, $judged)), null, DecisionRecording::class);
     $during();
 }

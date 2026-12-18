@@ -692,8 +692,10 @@ class Thread extends Model implements ThreadContract
             // Decisions are bound to the step they were judged on: read again
             // under the row lock, a paused step that is not that step (a row
             // a host wrote since, which needs no session lock) refuses them,
-            // before anything is written.
-            if ($judged !== null && $this->pausedStepIdentity() !== $judged) {
+            // before anything is written. The session's own decision write
+            // with no judged step to bind to is refused the same way, never
+            // written unchecked.
+            if (($decisions && $judged === null) || ($judged !== null && $this->pausedStepIdentity() !== $judged)) {
                 throw ApprovalNotPending::forId(self::firstDecisionId($messages));
             }
 
