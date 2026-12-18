@@ -18,11 +18,10 @@ use Prism\Harness\Stores\DatabaseSessionStore;
 
 require_once __DIR__.'/Support/PendingFixtures.php';
 
-// Settling a turn's last pending tool and resuming that turn happen under one
-// hold of the session lock. Each row enters where a host enters
-// (Session::completeTool / Session::expirePendingTools) and puts another
-// request at the first session-lock acquire after the settle: it must never
-// run between the two, and the turn must never be left waiting on nothing.
+// Completing a turn's last pending tool and resuming that turn are one locked
+// turn. Each row enters where a host enters (Session::completeTool /
+// Session::expirePendingTools); a later request is made at the first
+// session-lock acquire after the tool completes.
 
 final class ResumeLockStore extends DatabaseSessionStore
 {
@@ -124,7 +123,7 @@ function resumeLockRows(): array
 
 dataset('settled by', ['completed' => 'complete', 'expired' => 'expire']);
 
-it('resumes the turn before any other request can run on the session', function (string $how): void {
+it('completes the tool and resumes its run in one locked turn', function (string $how): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))
         ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'second answer'))->install();
@@ -147,16 +146,16 @@ it('resumes the turn before any other request can run on the session', function 
         ->and($session->run()['status'])->toBe('completed')
         ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 
-    // The session is free once the resumed turn ends.
+    // A later turn follows the resumed one.
     ResumeLockStore::$afterSettle = null;
     resumeLockTurn('another prompt')();
     expect(ResumeLockOutcomes::$outcomes)->toContain('ran')
         ->and(resumeLockRows()[4])->toBe('user:another prompt');
 })->with('settled by');
 
-it('never answers an approval another request is waiting on', function (string $how): void {
+it('leaves a later turn\'s own approvals to that turn', function (string $how): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['tick']);
-    // Whichever turn runs next asks for a call that needs a person.
+    // The next step asks for a call that needs a person.
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, openaiTick('gpt-a', 'call_tick'))
         ->reply('gpt-a', 200, openaiTick('gpt-a', 'call_tick2'))
@@ -187,7 +186,7 @@ it('never answers an approval another request is waiting on', function (string $
         ->and(ResumeLockOutcomes::$outcomes)->not->toContain('ran');
 })->with('settled by');
 
-it('never leaves the turn waiting on nothing when another request takes the session', function (string $how): void {
+it('finishes the resumed run when a later request wants the session', function (string $how): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
     $session = pendingSession();
@@ -207,15 +206,14 @@ it('never leaves the turn waiting on nothing when another request takes the sess
     }
 
     $run = $session->run();
-    // Either the turn resumed, or it still lists what it waits on and a
-    // later completion resumes it: never awaiting a tool with none pending.
+    // The run reads awaiting_tool only while it lists a pending call.
     expect(($run['status'] ?? null) === 'awaiting_tool' && $session->pendingTools() === [])->toBeFalse()
         ->and($run['status'] ?? null)->toBe('completed')
         ->and(pwire()->models())->toBe(['gpt-a', 'gpt-a'])
         ->and(resumeLockRows()[3])->toBe('assistant:resumed answer calls=0');
 })->with('settled by');
 
-it('refuses a settle while another request holds the session, writing nothing, and resumes on retry', function (string $how): void {
+it('keeps the call pending when the session is busy, and resumes on retry', function (string $how): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
     $session = pendingSession();
@@ -241,7 +239,7 @@ it('refuses a settle while another request holds the session, writing nothing, a
         ->and(resumeLockRows()[3])->toBe('assistant:resumed answer calls=0');
 })->with('settled by');
 
-it('ends the settled run when its resume cannot begin, never leaving it waiting on nothing', function (string $how): void {
+it('ends the run as failed when its resumed run cannot begin', function (string $how): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
     $session->send('write the q3 report');
@@ -259,13 +257,13 @@ it('ends the settled run when its resume cannot begin, never leaving it waiting 
         ->and(resumeLockRows()[2])->toStartWith('tool_result:');
 })->with('settled by');
 
-it('resumes nothing once the settled run is no longer the one awaiting its tools', function (string $how): void {
+it('re-reads the run under the lock and resumes only the run that is still awaiting its tools', function (string $how): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
         ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
     $session = pendingSession();
     $session->send('write the q3 report');
     $parked = $session->run()['id'];
-    // A cancel lands while the settle is announced, before the resume.
+    // The run is cancelled while its completion is announced.
     Event::listen(PendingToolSettled::class, function () use ($parked): void {
         pendingSession()->cancel($parked);
     });
@@ -273,7 +271,7 @@ it('resumes nothing once the settled run is no longer the one awaiting its tools
 
     resumeLockSettle($how)($session);
 
-    // Refused before it was tried: no resume was attempted and failed.
+    // Nothing was attempted, so nothing was reported.
     Exceptions::assertNothingReported();
     expect($session->run()['id'])->toBe($parked)
         ->and($session->run()['status'])->toBe('cancelled')
@@ -281,7 +279,7 @@ it('resumes nothing once the settled run is no longer the one awaiting its tools
         ->and(resumeLockRows())->toHaveCount(3);
 })->with('settled by');
 
-it('leaves a resume that began and failed to its own run, ending nothing else', function (string $how): void {
+it('records a resumed run that fails as that run\'s own failure', function (string $how): void {
     // Nothing is scripted for the resumed step: its provider call fails.
     pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
     $session = pendingSession();
