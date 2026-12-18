@@ -1629,7 +1629,8 @@ it('stores a function_call item\'s nested function.arguments as its call\'s stor
         ->and($this->ran)->toBe($ran)
         ->and($calls[0]['arguments_malformed'] ?? null)->toBe($form === ']' ? true : null)
         ->and($item['arguments'])->toBe($form)
-        ->and($item['function']['arguments'])->toBe($form);
+        // A sealed item keeps no nested function object at all.
+        ->and($item['function']['arguments'] ?? null)->toBe($form === ']' ? null : $form);
 })->with([
     'malformed top level' => ['SECRETRAW top', [], ']'],
     'valid top level' => ['{"text":"x"}', ['x'], '{"text":"x"}'],
@@ -1656,8 +1657,9 @@ it('stores a host row\'s Chat Completions tool_calls function.arguments as its c
     $entry = r18StoredContent()['tool_calls'][0];
 
     expect($raw)->not->toContain('SECRETRAW')
-        ->and($entry['function']['arguments'])->toBe($stored)
-        ->and($entry['function']['name'])->toBe('echo')
+        // A sealed entry keeps no nested function object at all.
+        ->and($entry['function']['arguments'] ?? null)->toBe($stored === ']' ? null : $stored)
+        ->and($entry['function']['name'] ?? null)->toBe($stored === ']' ? null : 'echo')
         ->and($calls[0]['arguments_malformed'] ?? null)->toBe($stored === ']' ? true : null);
 })->with([
     'malformed' => ['SECRETRAW chat {', ']'],
@@ -1805,9 +1807,8 @@ it('seals every argument field of an item that names a malformed call, whatever 
         ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue()
         ->and(array_intersect_key($stored, array_flip(['arguments', 'input', 'partial_json'])))->each->toBe(']')
         ->and($content[$list][1])->toBe($control);
-    if (isset($item['function'])) {
-        expect($stored['function']['arguments'])->toBe(']');
-    }
+    // A sealed item keeps no nested function object at all.
+    expect($stored)->not->toHaveKey('function');
 })->with([
     'OpenAI Function_Call' => ['output_items', ['id' => 'fc_m', 'type' => 'Function_Call', 'call_id' => 'call_m', 'name' => 'echo', 'arguments' => 'SECRETRAW not json {']],
     'OpenAI unknown type' => ['output_items', ['id' => 'fc_m', 'type' => 'tool_invocation', 'call_id' => 'call_m', 'arguments' => 'SECRETRAW not json {', 'input' => 'SECRETRAW x']],
@@ -1825,8 +1826,11 @@ it('carries its call\'s stored form in every argument field of a call item, not 
     $block = $content['content_blocks'][0];
 
     expect($raw)->not->toContain('SECRETRAW')
-        ->and($block['arguments'])->toBe($form)
-        ->and($block['function']['arguments'])->toBe($form);
+        // A sealed tool_use block keeps only its input, as the marker: no
+        // other arguments field and no nested function object.
+        ->and($block['input'])->toBe($form === ']' ? ']' : ['text' => 'x'])
+        ->and($block['arguments'] ?? null)->toBe($form === ']' ? null : $form)
+        ->and($block['function']['arguments'] ?? null)->toBe($form === ']' ? null : $form);
 })->with([
     'a usable call' => [['text' => 'x'], '{"text":"x"}'],
     'a malformed call' => ['SECRETRAW not json {', ']'],
@@ -1849,7 +1853,7 @@ it('seals the three provider lists and stores any other additional content byte 
 
     expect($content['output_items'][0]['arguments'])->toBe(']')
         ->and($content['content_blocks'][0]['input'])->toBe(']')
-        ->and($content['tool_calls'][0]['function']['arguments'])->toBe(']')
+        ->and($content['tool_calls'][0])->not->toHaveKey('function')
         ->and(array_diff_key($content, array_flip(['output_items', 'content_blocks', 'tool_calls'])))->toBe($extra)
         ->and((string) $stored)->toContain((string) json_encode($extra['raw_response']));
 });
@@ -1867,9 +1871,8 @@ it('seals a call-typed item that names a malformed call only through the crossed
         ->and($raw)->not->toContain('SECRETRAW')
         ->and($calls[0]['arguments_malformed'] ?? null)->toBeTrue()
         ->and(array_intersect_key($stored, array_flip(['arguments', 'input', 'partial_json'])))->each->toBe(']');
-    if (isset($item['function'])) {
-        expect($stored['function']['arguments'])->toBe(']');
-    }
+    // A sealed item keeps no nested function object at all.
+    expect($stored)->not->toHaveKey('function');
 })->with([
     'a tool_use block whose id is the result id' => ['content_blocks', ['type' => 'tool_use', 'id' => 'r1', 'name' => 'echo', 'input' => ['q' => 'ZQXBAD-1']]],
     'a Chat entry whose id is the result id' => ['tool_calls', ['id' => 'r1', 'type' => 'function', 'function' => ['name' => 'echo', 'arguments' => '{"q":"ZQXBAD-2"}']]],

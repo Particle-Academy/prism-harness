@@ -63,9 +63,9 @@ final class ValueObjectMapper
         'Prism\\Prism\\Enums\\',
     ];
 
-    private const CLASS_KEY = '__prism_class';
+    public const CLASS_KEY = '__prism_class';
 
-    private const PROPS_KEY = '__prism_props';
+    public const PROPS_KEY = '__prism_props';
 
     /**
      * Encode a value for storage, descending into arrays and objects.
