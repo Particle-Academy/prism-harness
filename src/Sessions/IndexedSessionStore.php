@@ -7,11 +7,12 @@ namespace Prism\Harness\Sessions;
 use Closure;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
+use Prism\Harness\Contracts\MergesOwnedState;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\Durability;
 
 /** Records logical resources before their first write; reads never allocate an index entry. */
-final readonly class IndexedSessionStore implements HeldSessionLocks
+final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwnedState
 {
     public function __construct(
         private SessionStore $inner,
@@ -20,6 +21,16 @@ final readonly class IndexedSessionStore implements HeldSessionLocks
         private string $slot,
         private string $kind = 'state',
     ) {}
+
+    /**
+     * The store this one wraps. For records that belong to no address, such
+     * as the run reaper's index (G-391.5): written through the wrapper, they
+     * would be counted as this address's resources.
+     */
+    public function inner(): SessionStore
+    {
+        return $this->inner;
+    }
 
     public function forTasks(): self
     {
@@ -113,5 +124,24 @@ final readonly class IndexedSessionStore implements HeldSessionLocks
         $this->index->resource($this->address, $this->slot, $this->kind, $sessionKey.':ephemeral');
 
         return true;
+    }
+
+    /**
+     * The inner store's merge (G-472, W2a); an inner store without one is
+     * written by a fresh read and `putIfOwned()`.
+     */
+    public function mergeIfOwned(string $sessionKey, string $token, Closure $change, ?int $ttlSeconds = null): ?array
+    {
+        if ($this->inner instanceof MergesOwnedState) {
+            $state = $this->inner->mergeIfOwned($sessionKey, $token, $change, $ttlSeconds);
+            if ($state !== null) {
+                $this->index->resource($this->address, $this->slot, $this->kind, $sessionKey.':ephemeral');
+            }
+
+            return $state;
+        }
+        $state = $change($this->inner->get($sessionKey.':ephemeral'));
+
+        return $this->putIfOwned($sessionKey, $token, $state, $ttlSeconds) ? $state : null;
     }
 }

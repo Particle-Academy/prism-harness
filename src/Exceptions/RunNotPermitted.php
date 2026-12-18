@@ -48,6 +48,46 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $this->reason;
     }
 
+    /**
+     * The text a streamed model step had already delivered when its run ran
+     * out of time or was cancelled mid-step (G-430); null when there was none.
+     *
+     * It is NOT in the thread: the step never finished, so nothing of it is
+     * recorded or replayed as an answer. It is here so a caller can use it,
+     * for example in a closing no-tools call made with time it held back.
+     * It is model output: treat it as untrusted data.
+     */
+    private ?string $partialText = null;
+
+    public function partialText(): ?string
+    {
+        return $this->partialText;
+    }
+
+    /** The class label of the transport failure a step deadline replaced (G-430), never its message. */
+    private ?string $deadlineFailure = null;
+
+    public function deadlineFailure(): ?string
+    {
+        return $this->deadlineFailure;
+    }
+
+    /** @internal Set by StepDeadline::failure(). */
+    public function withDeadlineFailure(?string $label): self
+    {
+        $this->deadlineFailure = $label;
+
+        return $this;
+    }
+
+    /** @internal Set by the step loop on the refusal it throws mid-stream. */
+    public function withPartialText(?string $text): self
+    {
+        $this->partialText = $text === '' ? null : $text;
+
+        return $this;
+    }
+
     public static function exhausted(string $reason): self
     {
         $failure = new self("This run may not proceed: {$reason}.");
@@ -127,6 +167,16 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
     public static function notMigrated(): self
     {
         $failure = new self('This run may not start (schema_not_migrated): the harness_thread_messages.harness_written column is missing. Run the prism-harness migrations.');
+        $failure->errorCode = 'schema_not_migrated';
+        $failure->reason = 'schema_not_migrated';
+
+        return $failure;
+    }
+
+    /** No run starts while the run-lease table is missing (G-472): its writes could not be fenced. */
+    public static function leasesNotMigrated(): self
+    {
+        $failure = new self('This run may not start (schema_not_migrated): the harness_run_leases table is missing. Run the prism-harness migrations.');
         $failure->errorCode = 'schema_not_migrated';
         $failure->reason = 'schema_not_migrated';
 

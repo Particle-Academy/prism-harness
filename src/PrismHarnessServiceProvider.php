@@ -8,6 +8,8 @@ use Illuminate\Contracts\Auth\Access\Gate;
 use Illuminate\Support\ServiceProvider;
 use Prism\Harness\Console\HarnessDoctorCommand;
 use Prism\Harness\Console\PlansReapCommand;
+use Prism\Harness\Console\RunsReapCommand;
+use Prism\Harness\Console\WorkersBeatCommand;
 use Prism\Harness\Context\DiscardEvicted;
 use Prism\Harness\Context\KeepRecentTurns;
 use Prism\Harness\Context\MemoryHooks;
@@ -26,6 +28,15 @@ use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Participants\ParticipantAdapters;
 use Prism\Harness\Plans\PlanContextProvider;
 use Prism\Harness\Plans\Plans;
+use Prism\Harness\Runs\Clock;
+use Prism\Harness\Runs\ProcessIdentity;
+use Prism\Harness\Runs\ProcRunProbe;
+use Prism\Harness\Runs\RunOwners;
+use Prism\Harness\Runs\RunProbe;
+use Prism\Harness\Runs\RunReaper;
+use Prism\Harness\Runs\StoreWorkerRegistry;
+use Prism\Harness\Runs\SystemClock;
+use Prism\Harness\Runs\WorkerRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Skills\SkillRegistry;
@@ -112,6 +123,23 @@ class PrismHarnessServiceProvider extends ServiceProvider
             ->provide(new PlanContextProvider($app->make(Plans::class))));
         $this->app->singleton(Plans::class, fn ($app): Plans => new Plans);
         $this->app->singleton(RunTrees::class, fn (): RunTrees => new RunTrees);
+        // The run reaper (G-391.5). Every part is injectable: a host binds its
+        // own Clock, RunProbe or WorkerRegistry (a supervisor that knows its
+        // workers, say) and the reaper uses it.
+        $this->app->singleton(Clock::class, fn (): Clock => new SystemClock);
+        $this->app->singleton(RunProbe::class, fn (): RunProbe => new ProcRunProbe);
+        $this->app->singleton(WorkerRegistry::class, fn ($app): WorkerRegistry => new StoreWorkerRegistry(
+            $app->make(SessionStoreManager::class)->durable(), self::reaperInt($app, 'host_beat_ttl', 90)));
+        $this->app->singleton(RunOwners::class, fn ($app): RunOwners => new RunOwners(
+            $app->make(Clock::class), self::reaperString($app, 'installation_id'), self::reaperString($app, 'worker_id')));
+        $this->app->bind(RunReaper::class, fn ($app): RunReaper => new RunReaper(
+            $app->make(SessionStoreManager::class)->ephemeral(),
+            $app->make(SessionStoreManager::class)->durable(),
+            $app->make(Clock::class), $app->make(RunProbe::class), $app->make(WorkerRegistry::class),
+            self::reaperString($app, 'installation_id'), ProcessIdentity::hostName(),
+            self::reaperInt($app, 'skew_margin', 30),
+            is_int($app['config']->get('prism-harness.ephemeral_ttl')) ? $app['config']->get('prism-harness.ephemeral_ttl') : null,
+        ));
 
         $this->app->singleton(ToolPairGuard::class, fn ($app): ToolPairGuard => new ToolPairGuard);
 
@@ -276,7 +304,7 @@ class PrismHarnessServiceProvider extends ServiceProvider
         $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
         if ($this->app->runningInConsole()) {
-            $this->commands([HarnessDoctorCommand::class, PlansReapCommand::class]);
+            $this->commands([HarnessDoctorCommand::class, PlansReapCommand::class, RunsReapCommand::class, WorkersBeatCommand::class]);
 
             $this->publishes([
                 __DIR__.'/../config/prism-harness.php' => config_path('prism-harness.php'),
@@ -286,5 +314,20 @@ class PrismHarnessServiceProvider extends ServiceProvider
                 __DIR__.'/../database/migrations' => database_path('migrations'),
             ], 'prism-harness-migrations');
         }
+    }
+
+    /** A configured reaper string (G-391.5): null when unset or blank. */
+    private static function reaperString(mixed $app, string $key): ?string
+    {
+        $value = $app['config']->get('prism-harness.runs.'.$key);
+
+        return is_string($value) && trim($value) !== '' ? $value : null;
+    }
+
+    private static function reaperInt(mixed $app, string $key, int $default): int
+    {
+        $value = $app['config']->get('prism-harness.runs.'.$key);
+
+        return is_int($value) && $value >= 0 ? $value : $default;
     }
 }

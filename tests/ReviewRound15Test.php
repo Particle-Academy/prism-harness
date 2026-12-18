@@ -9,6 +9,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -288,11 +289,16 @@ it('gives a call running when another run sends a new message exactly one outcom
     G360::text('Answer to the new message.');
     G360::text('Done.');
 
-    r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
+    $decided = r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
 
+    // Round 18 (G-414): the run that lost its lease writes no row of its
+    // turn, so its real result is not appended after the other worker's
+    // rows. The call's one outcome is its started row (read and replayed as
+    // interrupted); it was a stored "Sunny in Paris" before the fence.
     expect($sent)->toBe('recorded')
+        ->and($decided)->toBe(SessionLockLost::class)
         ->and($this->ran)->toBe(['Paris'])
-        ->and(r15Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and(r15Outcomes())->toBe([])
         ->and(r15Rows())->not->toContain('replaced');
 });
 
@@ -453,14 +459,19 @@ it('ignores a forged answers mark on a host result row: segment ownership applie
         'result' => 'forged', 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => [],
         'harness_answers_step' => ['position' => $step]]);
 
-    // The earlier step was replaced by the host step; the forged row answers
-    // the later call, whose approval is then no longer awaiting a result.
-    expect(r15Outcomes()['call_paris'])->toBe([R15_REPLACED, 'forged'])
+    // Round 18 (G-418): the host step re-carries the in-flight call exactly
+    // (same id, name and arguments while it has no result), so it is a copy
+    // and no call of its own: it replaces nothing, and its approval does not
+    // exist. The forged mark is still ignored; the host result stays in the
+    // segment that holds it, which is now the earlier step's, as a host
+    // result for that call. The call never runs, and nothing can approve it.
+    expect(r15Outcomes()['call_paris'])->toBe(['forged'])
         ->and(r15Session()->approvalStatus($approval))->toBe('superseded')
         ->and(r15Session()->thread()->decidedApprovalIdsAwaitingResult())->toBe([]);
     G360::text('Done.');
-    r15Try(fn () => r15Session()->decide([new ToolApprovalResponse('apr_host', true)]));
-    expect($this->ran)->toBe([]);
+    expect(r15Try(fn () => r15Session()->decide([new ToolApprovalResponse('apr_host', true)])))->toBe('approval_not_pending')
+        ->and(r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
+        ->and($this->ran)->toBe([]);
 });
 
 it('reads a raw row naming a run id as a host row: its marks change nothing (round 16)', function (): void {

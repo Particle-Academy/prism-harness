@@ -1,0 +1,4 @@
+{
+  "source": "v0.26.11 src/Models/Thread.php Thread::startedPayload('call_paris', 'weather', '{{approval_id}}', 999999), run from the tag (git show v0.26.11:src/Models/Thread.php) by sandbox tooling; stored by recordStarted() as the payload of a tool_result row under the run's id",
+  "payload": {"tool_results":[],"tool_approval_responses":[],"harness_started":{"tool_call_id":"call_paris","tool_name":"weather","approval_id":"{{approval_id}}"},"harness_answers_step":{"position":999999}}
+}
