@@ -73,10 +73,10 @@ final class UnusableArguments
      * Which calls are refused is decided PER CALL (fail closed): the calls
      * whose own arguments core refuses (or that carry the stored marker, or
      * are core's copy of such a call); each call no item holds that an item
-     * belonging to no call names while carrying arguments core refuses; and,
-     * until stable, the call of an item that names a refused call by an
-     * identity its own call does not carry (its id one call's, its call_id
-     * another's). An item names a call when its `id` or `call_id` is the
+     * belonging to no call names while carrying arguments core refuses; and
+     * the call of an item that names a refused call by an identity its own
+     * call does not carry (its id one call's, its call_id another's): such
+     * an item refuses its call too, fail closed. An item names a call when its `id` or `call_id` is the
      * call's id or result id. A call item belonging to a call carries that
      * call's stored form; any other item naming a refused call carries the
      * marker. Every call not refused keeps exactly the arguments it runs
@@ -152,9 +152,9 @@ final class UnusableArguments
                 }
             }
         }
-        // 3. Until stable: an item that names a refused call by an identity
-        // its own call does not carry (its id one call's, its call_id
-        // another's) is no record of one call, so its call is refused too.
+        // 3. An item naming a refused call by an identity its own call does
+        // not carry (its id one call's, its call_id another's) refuses its
+        // call too, fail closed, also where that call is refused here.
         do {
             $grew = false;
             foreach ($items as $entry) {

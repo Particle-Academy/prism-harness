@@ -14,18 +14,12 @@ use Prism\Prism\ValueObjects\ToolCall;
 use WeakMap;
 
 /**
- * Which calls of a run are the model's calls with arguments core refused,
- * after core has sent them back without them.
- *
- * Once a result answers such a call, core replaces it with a copy holding no
- * arguments ({@see ReplayableMessages}), and the copy carries nothing that
- * says what it replaced: it reads exactly like a call made with none. The
- * harness reads both lists where core hands it both (the request's own
- * messages beside the ones it sends) and
- * keeps each such copy here, so every later reader can tell the call is the
- * unusable one: its provider item is paired with it, and it is stored as
- * core stores a malformed call. A call made with no arguments is never in
- * here, so an unusable item is never paired with it.
+ * Which calls of a run are core's copies of a model call whose arguments
+ * core refused, as core sends them back once a result answers them
+ * ({@see ReplayableMessages}). It keeps each such copy, read from the
+ * request's own messages beside the ones core sends, so each is paired with
+ * its own provider item and stored as a refused call. A call made with no
+ * arguments is never among them.
  *
  * @internal
  */
