@@ -3331,12 +3331,24 @@ final readonly class AgentRuntime
     private function endCancelledWaiting(Session $session, array $record): void
     {
         $runId = $record['run_id'] ?? null;
-        if (($record['cancelled'] ?? false) !== true || ! is_string($runId) || ! $session->closeCancelledAwaiting($runId)) {
+        if (($record['cancelled'] ?? false) !== true || ! is_string($runId)) {
             return;
         }
+        $claimed = $session->closeCancelledAwaiting($runId);
+        if ($claimed === null) {
+            return;
+        }
+        // The tags as the end left them, read before anything after it can fail.
         $run = $session->run();
         $tag = static fn (string $key): ?string => is_array($run) && ($run['id'] ?? null) === $runId && is_string($run[$key] ?? null) ? $run[$key] : null;
-        event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+        try {
+            $session->afterCancelledAwaiting($runId);
+        } finally {
+            // The claim is taken: announced whatever the steps after the end throw.
+            if ($claimed) {
+                event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+            }
+        }
     }
 
     private function settleOrRefuse(Session $session): void
@@ -3703,12 +3715,23 @@ final readonly class AgentRuntime
             // resumes. A cancel of its run tree announced nothing for it, so
             // its end is announced here, once (G-501): the claim is taken
             // with the status change, under the cancel lock.
-            $announceEnd = $session->closeCancelledAwaiting($runId);
+            // The calls are settled and recorded whatever happens to the end:
+            // their events fire even when the end is refused (another holder
+            // has the cancel lock; the next settle ends and announces it), and
+            // RunCancelled fires, last, whenever this settle took the claim.
+            $claimed = null;
             try {
-                $announce();
+                $claimed = $session->closeCancelledAwaiting($runId);
+                if ($claimed !== null) {
+                    $session->afterCancelledAwaiting($runId);
+                }
             } finally {
-                if ($announceEnd) {
-                    event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+                try {
+                    $announce();
+                } finally {
+                    if ($claimed === true) {
+                        event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+                    }
                 }
             }
 

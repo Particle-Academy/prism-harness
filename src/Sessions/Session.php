@@ -2231,15 +2231,17 @@ class Session
      * announce it, and none is when its own cancel already did.
      *
      * @internal Called by the runtime when it settles a waiting run's tools.
+     * When it returns non-null the caller runs afterCancelledAwaiting()
+     * next, and announces RunCancelled (when told to) whatever that throws.
      *
-     * @return bool whether the caller announces RunCancelled
+     * @return bool|null null when nothing was ended; otherwise whether the caller announces RunCancelled
      */
-    public function closeCancelledAwaiting(string $runId): bool
+    public function closeCancelledAwaiting(string $runId): ?bool
     {
         // One acquisition: the status check, the end and the claim are one
         // section, and the run's end is written by writeRunEnd(), which
         // expects the lock held, so the lock is never taken twice.
-        $claimed = $this->underCancelLock(function () use ($runId): ?bool {
+        return $this->underCancelLock(function () use ($runId): ?bool {
             if ($this->runStatus($runId) !== 'awaiting_tool' || ! $this->cancelRequestedFor($runId)) {
                 return null;
             }
@@ -2248,12 +2250,19 @@ class Session
 
             return $this->claimCancelAnnouncement($runId);
         });
-        if ($claimed === null) {
-            return false;
-        }
-        $this->afterRunEnd($runId);
+    }
 
-        return $claimed;
+    /**
+     * What follows the end closeCancelledAwaiting() wrote, outside the
+     * cancel lock: the plan's reconcile, the run tree's settle and the
+     * reaper's index. Kept apart so a failure here never costs the run the
+     * announcement its claim already took.
+     *
+     * @internal Called by the runtime right after closeCancelledAwaiting().
+     */
+    public function afterCancelledAwaiting(string $runId): void
+    {
+        $this->afterRunEnd($runId);
     }
 
     /**
