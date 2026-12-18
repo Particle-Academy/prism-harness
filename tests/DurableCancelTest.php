@@ -18,8 +18,8 @@ use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\WorkflowBudgetExhausted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
-use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -1444,7 +1444,9 @@ it('makes the waiting root\'s end wait for a cancel lock another instance holds,
         $release();
     }
 
-    expect(microtime(true) - $started)->toBeGreaterThan(1.5)
+    // The lease expires on a whole second, so the wait is between 1 and 2 s;
+    // an uncontended settle takes about 0.1 s.
+    expect(microtime(true) - $started)->toBeGreaterThan(0.9)
         ->and(g285Web()->runStatus($root))->toBe('cancelled')
         ->and(g501Cancelled($this->events, $root))->toBe(1);
 });
