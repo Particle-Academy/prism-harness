@@ -2,8 +2,8 @@
     "suite": "harness-media-bound",
     "schema_version": 1,
     "corpus_version": "0.1.0",
-    "generated_by": "sandbox/g387/g391-1-corpus/generate.php against prism-harness (PHP, the reference). Every expected value is execution output.",
-    "pins_note": "The reservation a capped call makes for document, audio and video input, and the refusal code when no bound is justified. Under-reservation is the vulnerability: a language that reserves less than another for the same part lets an attachment push spend past the cap. A part with no justified upper bound is refused in every language.",
+    "generated_by": "prism-harness (PHP, the reference). Every expected value is execution output.",
+    "pins_note": "The reservation a capped call makes for document, audio and video input, and the refusal code when no bound is justified. Every language reserves the same amount for the same part, and a part with no justified upper bound is refused in every language.",
     "contract": {
         "function": "php MediaInputBound::compute / ts mediaInputBound / py media_input_bound",
         "inspector": "per part: {pages?, seconds?} units, null (unknown), \"throws\", or a non-units value",
