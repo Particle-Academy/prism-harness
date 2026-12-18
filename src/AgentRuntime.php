@@ -723,6 +723,8 @@ final readonly class AgentRuntime
     {
         $this->settleStart($runId);
         if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
+            self::markLapsed($session, $runId);
+
             return;
         }
         try {
@@ -1642,6 +1644,7 @@ final readonly class AgentRuntime
         $awaitingApproval = false;
         $reportedCost = null;
         $completedCall = false;
+        $threw = false;
         try {
             $run = $this->observedRun($run);
             // A new message supersedes the paused step (DECISION B): it is
@@ -1700,6 +1703,9 @@ final readonly class AgentRuntime
                     $recorded = true;
                 }, $this->starter($session, $runId)));
         } catch (Throwable $failure) {
+            // A throw is in flight: the run's end is failRunOn's alone. One it
+            // refused (a lost lease) is never written or announced below.
+            $threw = true;
             $this->failRunOn($session, $runId, $run, $failure);
 
             throw $failure;
@@ -1708,7 +1714,7 @@ final readonly class AgentRuntime
             if ($completedCall) {
                 $run->ledger->recordCost($reportedCost);
             }
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $threw && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
@@ -1789,6 +1795,7 @@ final readonly class AgentRuntime
         $finish = FinishReason::Unknown;
         $steps = 0;
         $awaitingApproval = false;
+        $threw = false;
         try {
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run);
@@ -1841,12 +1848,15 @@ final readonly class AgentRuntime
                     $recorded = true;
                 }, $this->starter($session, $runId)));
         } catch (Throwable $failure) {
+            // A throw is in flight: the run's end is failRunOn's alone. One it
+            // refused (a lost lease) is never written or announced below.
+            $threw = true;
             $this->failRunOn($session, $runId, $run, $failure);
 
             throw $failure;
         } finally {
             $unwatch();
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $threw && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
@@ -1964,13 +1974,32 @@ final readonly class AgentRuntime
             : $lost;
     }
 
+    /**
+     * A run whose write was refused for a lost lease writes no end; it is
+     * marked failed only while its own run lease, lapsed, was taken by no
+     * one and the session is provably still this worker's
+     * ({@see Session::markLapsedRunFailed()}). A mark that cannot be written
+     * is the reaper's, or the next run's, to write: never in the caller's way.
+     */
+    private static function markLapsed(Session $session, string $runId): void
+    {
+        try {
+            $session->markLapsedRunFailed($runId);
+        } catch (Throwable) {
+            // The lease loss the caller gets is the failure that matters.
+        }
+    }
+
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
     {
         // A runner start is settled before its end is written or announced.
         $this->settleStart($runId);
         if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
             // The lease is lost (G-414): the session is another worker's, so
-            // this run writes nothing more, not even its end (as closeRun).
+            // this run writes nothing more, not even its end (as closeRun),
+            // but its failed mark while the session is provably still its own.
+            self::markLapsed($session, $runId);
+
             return;
         }
         // Only a real cancel (G-285 R6): the code alone is not one. An end
@@ -3489,6 +3518,9 @@ final readonly class AgentRuntime
                 // run tree holds for this run: return it now rather than let
                 // it be charged in full when it expires.
                 app(RunTrees::class)->finished($session, $runId);
+                if ($begun) {
+                    self::markLapsed($session, $runId);
+                }
 
                 throw $failure;
             }

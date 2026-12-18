@@ -1401,6 +1401,17 @@ class Session
         $prior = $this->storedRun();
         $continues = is_array($prior) && ($prior['status'] ?? null) !== 'running' && is_string($prior['id'] ?? null)
             && $prior['id'] !== $id ? $prior['id'] : null;
+        // A run the slot still says is running, under this session's fenced
+        // lock, is one whose worker lost the session before it could end it:
+        // no live run holds a slot it cannot hold the lock of. It is taken
+        // over unreaped, so it is marked failed first, as the reaper would
+        // (never one parked on a person, which the reaper never ends either),
+        // and an approval decided into it never runs on a later resume.
+        if ($this->runLease() !== null && is_array($prior) && ($prior['status'] ?? null) === 'running'
+            && is_string($prior['id'] ?? null) && $prior['id'] !== $id && ! $this->parkedUntouched($prior['id'])
+            && $this->slotStillRunning($prior['id'])) {
+            $this->rememberRunFailed($prior['id']);
+        }
         $this->rememberRunTree($id, $membership, $continues);
         // Who owns the run, and until when (G-391.5): read by the run reaper,
         // written only here, under the session's fenced lock.
@@ -2069,26 +2080,7 @@ class Session
     /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
     public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        // Kept DURABLY by run id beside its run tree (G-500): an approval
-        // decided into this run never runs on a later resume, whatever the
-        // thread kept of the failed run's own answers. Written BEFORE the
-        // slot says the run ended, and only while the slot holds this run
-        // (finishRun() refuses any other): a mark that cannot be written
-        // ends nothing, and the slot never says failed while the record
-        // lacks the mark. A run whose run lease is no longer held writes
-        // nothing more, not even its end: the lease can lapse (on this
-        // process's clock) while the session lock is still held (on the
-        // store's), so the end is refused whole, never written unmarked. The
-        // slot stays running and indexed, and the reaper marks the run before
-        // it ends it.
-        $lease = $this->runLease();
-        if ($lease !== null && ! RunLeases::held($lease)) {
-            throw SessionLockLost::afterRejectedWrite($lease['key']);
-        }
-        if (($this->storedRun()['id'] ?? null) === $id) {
-            $this->rememberRunFailed($id);
-        }
-
+        // Marked failed DURABLY before the slot says so ({@see self::finishRun()}).
         return $this->finishRun($id, 'failed', [
             'failure' => $failure,
             ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
@@ -2234,6 +2226,88 @@ class Session
     private function rememberRunFailed(string $id): void
     {
         self::recordRunEndedFailed($this->durable, $this->key(), $id);
+    }
+
+    /**
+     * Mark run `$id` ended failed when its run lease has lapsed but is still
+     * its own (no other holder took it), the slot still holds it running,
+     * and the session lock is proved this worker's by an owned write of the
+     * state as stored, made immediately before the mark. Anything less
+     * writes nothing: a mark written after another owner took the session
+     * could drop that owner's run record entry. The reaper, or the next run
+     * to take the slot ({@see self::beginRun()}), marks it then.
+     *
+     * @internal Called by the runtime when a write of a failing run was
+     *           refused for a lapsed lease, as {@see self::finishRun()} does.
+     */
+    public function markLapsedRunFailed(string $id): void
+    {
+        $lease = $this->runLease();
+        if ($lease === null || RunLeases::held($lease) || RunLeases::current($lease['key']) !== $lease['token']
+            || ! $this->slotStillRunning($id)) {
+            return;
+        }
+        $this->rememberRunFailed($id);
+    }
+
+    /**
+     * Whether run `$id` is still parked on a person, untouched: it asked an
+     * approval nobody has decided (the reaper never ends such a run), or its
+     * decided approvals wait for a result while no call of its approvals was
+     * left started without one, and it took up no other run's: it never
+     * acted on a decision, and the person's decision still runs them. A run
+     * that began acting on its decisions is never read as parked.
+     */
+    private function parkedUntouched(string $id): bool
+    {
+        $thread = $this->thread();
+        foreach ($thread->pendingApprovalIds() as $approvalId) {
+            if ($thread->approvalRunId($approvalId) === $id) {
+                return true;
+            }
+        }
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$id] ?? null) : null;
+        if (is_array($entry) && is_string($entry['resolves'] ?? null)) {
+            return false;
+        }
+        foreach (array_keys($thread->approvalDecisions()) as $approvalId) {
+            if ($thread->approvalRunId($approvalId) === $id && $thread->interrupted($approvalId)) {
+                return false;
+            }
+        }
+        foreach ($thread->decidedApprovalIdsAwaitingResult() as $approvalId) {
+            if ($thread->approvalRunId($approvalId) === $id) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the run slot, as stored, still holds run `$id` running, proved
+     * by an owned write of that state unchanged: false when the session lock
+     * is no longer this worker's, or when no fenced lock is held at all.
+     */
+    private function slotStillRunning(string $id): bool
+    {
+        if ($this->mergeFence === null && $this->writeFence === null) {
+            return false;
+        }
+        $holds = false;
+        try {
+            $this->changeState(static function (array $state) use ($id, &$holds): array {
+                $run = is_array($state['run'] ?? null) ? $state['run'] : [];
+                $holds = ($run['id'] ?? null) === $id && ($run['status'] ?? null) === 'running';
+
+                return $state;
+            });
+        } catch (SessionLockLost) {
+            return false;
+        }
+
+        return $holds;
     }
 
     /**
@@ -2570,11 +2644,39 @@ class Session
     /** @param array<string, mixed> $details */
     protected function finishRun(string $id, string $status, array $details): self
     {
+        // A run whose run lease is no longer held writes no end at all,
+        // completed, cancelled or failed: the lease can lapse (on this
+        // process's clock) while the session lock is still held (on the
+        // store's), and an end written then would be one no lease covers.
+        // The end is refused whole: nothing announced, the slot left running
+        // and indexed for the reaper. A run refused its end can never end as
+        // it meant to, so it is marked failed first, while the session is
+        // provably still this worker's: its decided approvals never run on a
+        // later turn, whether or not a reaper ever ends it.
+        $lease = $this->runLease();
+        if ($lease !== null && ! RunLeases::held($lease)) {
+            // Marked as the reaper would end it: failed, unless a cancel ends
+            // it or it is parked on a person (whose decision still runs it).
+            if ($status === 'failed' || ($status === 'completed' && ! $this->cancelRequestedFor($id) && ! $this->parkedUntouched($id))) {
+                $this->markLapsedRunFailed($id);
+            }
+
+            throw SessionLockLost::afterRejectedWrite($lease['key']);
+        }
         // The run as stored: a runner start's provisional run is still this run.
         $stored = $this->storedRun();
         $run = $stored === null ? null : $this->withCancel($stored);
         if (! is_array($run) || ($run['id'] ?? null) !== $id) {
             throw new \LogicException('Harness run state changed while the run was active.');
+        }
+        // Kept DURABLY by run id beside its run tree (G-500): an approval
+        // decided into a failed run never runs on a later resume, whatever
+        // the thread kept of its own answers. Written BEFORE the slot says
+        // the run ended, and only while the slot holds this run: a mark that
+        // cannot be written ends nothing, and the slot never says failed
+        // while the record lacks the mark.
+        if ($status === 'failed') {
+            $this->rememberRunFailed($id);
         }
 
         // Under the cancel lock (G-285): a cancel that set the flag before
