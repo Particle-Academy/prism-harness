@@ -305,3 +305,72 @@ it('refuses with the code, and stores nothing of the step, when a tool the harne
     expect($refusal?->code())->toBe('unserialisable_value')
         ->and(toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->count())->toBe(0);
 });
+
+/** @return list<string> every stored row's payload, as the database holds it */
+function toolOutputMetadataRawRows(): array
+{
+    return array_map('strval', Illuminate\Support\Facades\DB::table('harness_thread_messages')->orderBy('position')->pluck('payload')->all());
+}
+
+/** Whether every stored row reads back as JSON, as arrays and as objects alike. */
+function toolOutputMetadataRowsReadable(): bool
+{
+    foreach (toolOutputMetadataRawRows() as $raw) {
+        if (! is_array(json_decode($raw, true)) || ! json_decode($raw) instanceof stdClass) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// A tool the harness does not wrap (here, one that runs concurrently) reaches
+// the write with its value as it returned it. The write measures the ROW the
+// value sits in, so metadata the row could store but not read back is refused
+// with the code, and nothing of the step is stored: every row the thread
+// holds reads back.
+it('stores metadata from a tool the harness does not wrap only as deep as the stored row can read back', function (int $levels, bool $kept): void {
+    $refusal = null;
+    try {
+        toolOutputMetadataSend(fn (): array => toolOutputMetadataNest($levels), concurrent: true);
+    } catch (UnmappableContent $e) {
+        $refusal = $e;
+    }
+
+    $results = toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->count();
+    expect(toolOutputMetadataRowsReadable())->toBeTrue()
+        ->and($refusal?->code())->toBe($kept ? null : 'unserialisable_value')
+        ->and($refusal?->getMessage())->toBe($kept ? null : 'A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and($results)->toBe($kept ? 1 : 0)
+        ->and(json_encode(toolOutputMetadataStored('toolu_report'), 0, 1024))->toBe(json_encode($kept ? toolOutputMetadataNest($levels) : 'no stored result', 0, 1024));
+})->with([
+    'the deepest the row holds' => [506, true],
+    'one level deeper' => [507, false],
+    'two levels deeper' => [508, false],
+]);
+
+// A host's own write is measured the same way, and refused before anything
+// is written: no row of the write is stored, and the thread still reads.
+it("refuses a host's tool result whose metadata the stored row could not read back, and writes nothing", function (int $levels, bool $kept): void {
+    $refusal = null;
+    try {
+        toolOutputMetadataSession()->thread()->record([
+            new UserMessage('Do.'),
+            new AssistantMessage('', [new ToolCall('call_h', 'lookup', ['q' => 'h'])]),
+            new ToolResultMessage([new ToolResult('call_h', 'lookup', ['q' => 'h'], 'host', null,
+                [new Artifact('ZGF0YQ==', 'text/plain', toolOutputMetadataNest($levels))])]),
+        ]);
+    } catch (UnmappableContent $e) {
+        $refusal = $e;
+    }
+
+    expect(toolOutputMetadataRowsReadable())->toBeTrue()
+        ->and($refusal?->code())->toBe($kept ? null : 'unserialisable_value')
+        ->and($refusal?->getMessage())->toBe($kept ? null : 'A value in this message cannot be stored as JSON, so the message was not recorded.')
+        ->and(toolOutputMetadataRawRows())->toHaveCount($kept ? 3 : 0)
+        ->and(json_encode(toolOutputMetadataStored('call_h'), 0, 1024))->toBe(json_encode($kept ? toolOutputMetadataNest($levels) : 'no stored result', 0, 1024));
+})->with([
+    'the deepest the row holds' => [506, true],
+    'one level deeper' => [507, false],
+    'two levels deeper' => [508, false],
+]);
