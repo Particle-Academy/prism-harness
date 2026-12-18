@@ -452,7 +452,9 @@ it('never takes a lease a new holder took while the reaper stalled, nor deletes 
         // The new holder's lease is still the session's, unexpired.
         ->and(DB::table('harness_run_leases')->where('session_hash', hash('sha256', $key))->value('token'))->toBe($lease['token'])
         ->and(g391Web()->run()['id'])->toBe($runId)
-        ->and(g391Web()->run()['status'])->toBe('running');
+        ->and(g391Web()->run()['status'])->toBe('running')
+        // No mark unless the lease was taken: a run it never ended stays unmarked.
+        ->and(g391RunRecord($key)[$runId])->not->toHaveKey('ended');
 });
 
 it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {
@@ -652,6 +654,133 @@ it('marks no run failed that it did not end failed: a held run, or one it ended 
         ->and(g391Web('Bob')->run()['status'])->toBe('cancelled')
         ->and(g391RunRecord(g391Web('Bob')->key())[$cancelled])->not->toHaveKey('ended')
         ->and(g391Web('Bob')->runEndedFailed($cancelled))->toBeFalse();
+});
+
+/** A durable store whose next `$throws` writes of a session's run record fail. */
+final class G391MarkFailsStore extends DatabaseSessionStore
+{
+    public int $throws = 0;
+
+    public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+    {
+        if ($this->throws > 0 && str_ends_with($key, ':run-trees')) {
+            $this->throws--;
+            throw new RuntimeException('durable write failed');
+        }
+        parent::put($key, $payload, $ttlSeconds);
+    }
+}
+
+function g391MarkFails(int $throws = 1): G391MarkFailsStore
+{
+    $store = new G391MarkFailsStore(DB::connection());
+    $store->throws = $throws;
+
+    return $store;
+}
+
+it('writes the failed mark before it ends a run: a mark that cannot be written leaves the run running and indexed', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $reaped = null;
+    $ran = &$this->ran;
+    // The reaper's mark write fails once, while the first approved call runs.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, &$reaped, $key): string {
+                $ran['weather']++;
+                g391ExpireLease($key);
+                $reaper = new RunReaper(new DatabaseSessionStore(DB::connection()), g391MarkFails(), new G391Clock(G391_LATE),
+                    g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+                $reaped = g391Verdicts($reaper->sweep());
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    try {
+        iterator_to_array(g391Worker()->streamDecision($decisions), false);
+    } catch (SessionLockLost) {
+        // The reaper took the run's lease before its mark write failed.
+    }
+    $run = g391Web()->run();
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    // The reaper ended nothing: the slot still says running, the run is
+    // still indexed. The worker's own end, refused for the lease it lost,
+    // left only its failed mark (fail-closed), and announced no end.
+    expect($reaped)->toBe([])
+        ->and([$run['id'], $run['status']])->toBe([$askedRunId, 'running'])
+        ->and($indexed[$key]['run'] ?? null)->toBe($askedRunId)
+        ->and(g391RunRecord($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and(g391Names($this->events))->not->toContain('RunFailed')
+        ->and(g391Names($this->events))->not->toContain('RunReaped')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    // The next sweep ends it, marked; a later turn runs none of the rest.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired'])
+        ->and(g391RunRecord($key)[$askedRunId]['ended'] ?? null)->toBe('failed');
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(g391Results(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+it('writes a failing run’s mark before its end: the slot never says failed while the record lacks the mark', function (): void {
+    $participant = Participant::query()->firstOrCreate(['name' => 'Ada']);
+    $durable = g391MarkFails(0);
+    $seen = [];
+    $ephemeral = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public ?Closure $onPut = null;
+
+        public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+        {
+            if ($this->onPut !== null) {
+                ($this->onPut)($key, $payload);
+            }
+            parent::put($key, $payload, $ttlSeconds);
+        }
+    };
+    $session = new Session($participant, 'chat', $ephemeral, $durable, runtime: app(AgentRuntime::class));
+    $session->beginRun('run_fails', 'chat', 'openai', 'gpt-4o');
+    $key = $session->key();
+    $durable->throws = 1;
+    $ephemeral->onPut = function (string $stored, array $payload) use (&$seen, $key): void {
+        $run = is_array($payload['run'] ?? null) ? $payload['run'] : [];
+        if ($stored === $key.':ephemeral' && ($run['status'] ?? null) === 'failed') {
+            $seen[] = (g391RunRecord($key)[$run['id']]['ended'] ?? null) === 'failed';
+        }
+    };
+
+    // The mark cannot be written: nothing ends, the slot still says running.
+    expect(fn () => $session->failRun('run_fails', 'boom'))->toThrow(RuntimeException::class, 'durable write failed');
+    expect(g391Web()->run()['status'])->toBe('running')
+        ->and(g391RunRecord($key)['run_fails'])->not->toHaveKey('ended')
+        ->and($seen)->toBe([]);
+
+    // Once it can be, the mark is there before the write that ends the run.
+    $session->failRun('run_fails', 'boom');
+    expect(g391Web()->run()['status'])->toBe('failed')
+        ->and(g391RunRecord($key)['run_fails']['ended'] ?? null)->toBe('failed')
+        ->and($seen)->toBe([true]);
+
+    // A run the slot does not hold is never marked.
+    $session->beginRun('run_held', 'chat', 'openai', 'gpt-4o');
+    expect(fn () => $session->failRun('run_other', 'boom'))->toThrow(LogicException::class)
+        ->and(g391RunRecord($key))->not->toHaveKey('run_other')
+        ->and(g391RunRecord($key)['run_held'])->not->toHaveKey('ended');
 });
 
 it('ends a dead run whose cancel was requested as cancelled, never as failed', function (): void {
