@@ -31,6 +31,7 @@ use Prism\Harness\Runs\WorkerRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -712,12 +713,12 @@ it('writes the failed mark before it ends a run: a mark that cannot be written l
     $run = g391Web()->run();
     $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
     // The reaper ended nothing: the slot still says running, the run is
-    // still indexed. The worker's own end, refused for the lease it lost,
-    // left only its failed mark (fail-closed), and announced no end.
+    // still indexed. The worker lost the lease, so it wrote nothing: no
+    // mark and no end (fail-closed), and it announced no end either.
     expect($reaped)->toBe([])
         ->and([$run['id'], $run['status']])->toBe([$askedRunId, 'running'])
         ->and($indexed[$key]['run'] ?? null)->toBe($askedRunId)
-        ->and(g391RunRecord($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and(g391RunRecord($key)[$askedRunId] ?? [])->not->toHaveKey('ended')
         ->and(g391Names($this->events))->not->toContain('RunFailed')
         ->and(g391Names($this->events))->not->toContain('RunReaped')
         ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
@@ -781,6 +782,28 @@ it('writes a failing run’s mark before its end: the slot never says failed whi
     expect(fn () => $session->failRun('run_other', 'boom'))->toThrow(LogicException::class)
         ->and(g391RunRecord($key))->not->toHaveKey('run_other')
         ->and(g391RunRecord($key)['run_held'])->not->toHaveKey('ended');
+});
+
+it('writes nothing to the run record from a worker that lost its run lease', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    // Another owner holds the run lease now, and its run's entry is stored.
+    RunLeases::take($key, 'another-owner', RunLeases::nowMs() + 300_000);
+    $durable = app(SessionStoreManager::class)->durable();
+    $durable->put($key.':run-trees', ['seq' => 7, 'runs' => ['run_next' => ['tree' => 'tree_next', 'depth' => 1, 'seq' => 7]]]);
+    $before = json_encode($durable->get($key.':run-trees'));
+
+    try {
+        $worker->failRun($runId, 'boom');
+    } catch (Throwable) {
+        // The end itself is refused for the lost lease; the reaper ends it.
+    }
+
+    expect(json_encode($durable->get($key.':run-trees')))->toBe($before)
+        ->and(g391RunRecord($key))->not->toHaveKey($runId);
 });
 
 it('ends a dead run whose cancel was requested as cancelled, never as failed', function (): void {
