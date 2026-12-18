@@ -18,6 +18,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * Turns a Prism message into a storable array and back again.
@@ -204,6 +205,21 @@ final class MessageMapper
     {
         $encoded = ValueObjectMapper::encode($content);
         if (is_array($encoded)) {
+            // Each is a list core builds, and an object keyed 0, 1, ... in
+            // order there is that list, stored as one. What core cannot read
+            // there is refused, so no later call replays it: core indexes
+            // `citations` as a list, and iterates `provider_tool_calls`,
+            // which it builds keyed from 1 after a reasoning item itself.
+            foreach (['citations' => 'a list', 'provider_tool_calls' => 'an array'] as $key => $required) {
+                $value = $encoded[$key] ?? null;
+                if ($value instanceof stdClass && array_is_list(get_object_vars($value))) {
+                    $encoded[$key] = $value = get_object_vars($value);
+                }
+                $readable = $key === 'citations' ? is_array($value) && array_is_list($value) : is_array($value) || $value instanceof stdClass;
+                if ($value !== null && ! $readable) {
+                    throw UnmappableContent::unreadableShape($key, $required);
+                }
+            }
             self::storedAdditionalContent($encoded);
         }
 

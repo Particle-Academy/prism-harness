@@ -14,6 +14,7 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\StoredPayload;
+use Prism\Harness\Support\ValueObjectMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Harness\Voice\VoiceExchange;
 use Prism\Prism\Audio\AudioResponse;
@@ -24,6 +25,7 @@ use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicCitation;
 use Prism\Prism\Providers\Anthropic\ValueObjects\LegacyAnthropicMessagePartWithCitations;
 use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
 use Prism\Prism\Providers\Gemini\ValueObjects\SearchGrounding;
+use Prism\Prism\Providers\OpenAI\Maps\CitationsMapper;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Citation;
@@ -837,11 +839,12 @@ it('reads a tool result and artifact metadata shaped like a stored value object 
         ->and(get_object_vars($result->artifacts[0]->metadata['m']))->toEqual(['__prism_class' => $record['__prism_class'], '__prism_props' => (object) $record['__prism_props']]);
 });
 
-// An assistant row's `citations` and `provider_tool_calls` are lists by
-// definition: core builds each from a reply and indexes it as a list. One a
-// host records as an object keyed 0, 1, ... in order is that list, and is
-// stored and replayed as it; anything else there that is not a list is
-// refused when it is recorded, so no later call is sent one.
+// An assistant row's `citations` and `provider_tool_calls` are lists core
+// builds from a reply. One a host records as an object keyed 0, 1, ... in
+// order is that list, and is stored and replayed as it. What core cannot read
+// there is refused when it is recorded, so no later call is sent it: core
+// indexes `citations` as a list, and iterates `provider_tool_calls`, which it
+// builds keyed from 1 itself when a reasoning item comes first.
 
 function storedOpenAiSetUp(): void
 {
@@ -875,7 +878,7 @@ it('replays citations a host recorded as an object keyed 0 as the list core send
 
     expect($sent)->toHaveCount(1)
         ->and($assistant['content'][0]['annotations'] ?? null)
-        ->toBe(\Prism\Prism\Providers\OpenAI\Maps\CitationsMapper::mapToOpenAI($part)['annotations'])
+        ->toBe(CitationsMapper::mapToOpenAI($part)['annotations'])
         ->and(iterator_to_array($session->thread()->messages(), false)[1]->additionalContent['citations'])->toEqual([$part])
         ->and(json_decode((string) $row?->getRawOriginal('payload'))->additional_content->citations)->toBeArray();
 });
@@ -883,7 +886,7 @@ it('replays citations a host recorded as an object keyed 0 as the list core send
 it('reads a stored citations or provider tool calls object keyed 0, 1 in order as the list it is', function (): void {
     $part = new MessagePartWithCitations('x', [new Citation(CitationSourceType::Url, 'https://a')]);
     $call = new ProviderToolCall('srv_1', 'web_search_call', 'completed', ['action' => ['type' => 'search']]);
-    $encoded = fn (object $value): array => json_decode((string) json_encode(\Prism\Harness\Support\ValueObjectMapper::encode($value)), true);
+    $encoded = fn (object $value): array => json_decode((string) json_encode(ValueObjectMapper::encode($value)), true);
 
     $messages = storedThreadRead([
         ['user', ['content' => 'hi', 'additional_content' => []]],
@@ -897,7 +900,7 @@ it('reads a stored citations or provider tool calls object keyed 0, 1 in order a
         ->and($messages[1]->additionalContent['provider_tool_calls'])->toEqual([$call]);
 });
 
-it('refuses a host turn whose citations or provider tool calls are not a list, before anything is written', function (string $key, Closure $value): void {
+it('refuses a host turn whose citations core cannot read as a list, or provider tool calls core cannot iterate, before anything is written', function (string $key, Closure $value): void {
     storedOpenAiSetUp();
     Http::preventStrayRequests();
     $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
@@ -919,7 +922,15 @@ it('refuses a host turn whose citations or provider tool calls are not a list, b
     'citations as a keyed object' => ['citations', fn (): object => (object) ['a' => new MessagePartWithCitations('x', [])]],
     'citations as an object keyed out of order' => ['citations', fn (): object => (object) ['1' => new MessagePartWithCitations('x', []), '0' => new MessagePartWithCitations('y', [])]],
     'citations as text' => ['citations', fn (): string => 'cited'],
-    'provider tool calls as a keyed array' => ['provider_tool_calls', fn (): array => ['a' => new ProviderToolCall('s', 't', 'completed', [])]],
-    'provider tool calls as a keyed object' => ['provider_tool_calls', fn (): object => (object) ['a' => new ProviderToolCall('s', 't', 'completed', [])]],
+    'provider tool calls as text' => ['provider_tool_calls', fn (): string => 'called'],
     'provider tool calls as a number' => ['provider_tool_calls', fn (): int => 1],
 ]);
+
+it('still stores provider tool calls keyed from 1, as core builds them after a reasoning item', function (): void {
+    $call = new ProviderToolCall('srv_1', 'web_search_call', 'completed', ['action' => ['type' => 'search']]);
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['provider_tool_calls' => [1 => $call]])]);
+
+    expect($session->thread()->storedMessages()->count())->toBe(2);
+});

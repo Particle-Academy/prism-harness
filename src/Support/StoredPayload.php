@@ -29,11 +29,18 @@ use stdClass;
  *    handler, an approval check or a binding as the same arrays as before;
  *  - a tool result's artifact metadata: see {@see self::withArtifactMetadata()}.
  *
+ * An assistant turn's `citations` and `provider_tool_calls` are lists by
+ * definition, so a stored object keyed `0`, `1`, ... in order there reads as
+ * the list it is.
+ *
  * Everything else in the row, the harness's own fields, is read as plain
  * arrays, as before.
  */
 final class StoredPayload
 {
+    /** The keys of an assistant turn's additional content that hold a list core builds: read as a list. */
+    private const LISTS = ['citations', 'provider_tool_calls'];
+
     /**
      * @return array<array-key, mixed>
      */
@@ -55,7 +62,12 @@ final class StoredPayload
                 foreach (array_keys($payload['additional_content']) as $key) {
                     $value = self::field(self::field($objects, 'additional_content'), $key);
                     if (is_array($value) || $value instanceof stdClass) {
-                        $payload['additional_content'][$key] = self::kept($value);
+                        $kept = self::kept($value);
+                        // A list by definition, which core indexes as one: an
+                        // object keyed 0, 1, ... in order there is that list.
+                        $payload['additional_content'][$key] = $kept instanceof stdClass && in_array($key, self::LISTS, true)
+                            ? get_object_vars($kept)
+                            : $kept;
                     }
                 }
             }

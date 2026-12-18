@@ -260,9 +260,14 @@ container types kept. The harness's own fields in a row read back as plain array
   a list. A JSON object comes back as an associative array, except an object an array cannot
   hold as an object, which comes back as a `stdClass`: an empty object `{}`, and an object
   whose keys are `0`, `1`, ... in order. That holds at every level, including the value
-  directly under an `additionalContent` key. A tool result's `result` is itself an array, as
-  core's `ToolResult` holds one, so a stored `result` that is itself `{}` comes back as `[]`,
-  and one keyed `0`, `1`, ... in order comes back as a list.
+  directly under an `additionalContent` key, except `citations` and `provider_tool_calls`:
+  each is a list core builds, so an object keyed `0`, `1`, ... in order there (or `{}`) comes
+  back as that list. A host's `record()` of such an object stores it as the list, and of a
+  `citations` that is not a list, or a `provider_tool_calls` that is not an array or object,
+  throws `UnmappableContent` with the code `unmappable_content`, and nothing of the write is
+  stored. A tool result's `result` is itself an array, as core's `ToolResult` holds one, so a
+  stored `result` that is itself `{}` comes back as `[]`, and one keyed `0`, `1`, ... in order
+  comes back as a list.
 - **A tool result's artifact metadata.** Every JSON object in it comes back as a `stdClass`
   and every list as a list. The metadata itself is an array, so its own top-level keys are
   array keys, and top-level keys `0`, `1`, ... in order make it a list.
