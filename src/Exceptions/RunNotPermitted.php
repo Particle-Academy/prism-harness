@@ -204,6 +204,8 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
             'budget_unpriced' => 'The capped provider/model needs finite, non-negative input and output prices.',
             'budget_unbounded_output' => 'The capped call needs a positive maxOutputTokensPerCall.',
             'budget_input_unbounded' => 'The capped call contains input without a configured token bound.',
+            'media_unsupported' => 'The capped call contains media this provider does not accept.',
+            'budget_overrun' => 'An earlier call in this run spent more than it reserved; no further call is admitted.',
             'budget_compaction_unmetered' => 'Model-based compaction is not metered; disable it before using a hard cost cap.',
             'budget_observer_uncapped' => 'A call cost observer requires a hard cost cap.',
             'agent_spend_ceiling_exceeded' => "The next model call would exceed this agent's spend ceiling.",

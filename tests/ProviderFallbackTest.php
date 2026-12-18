@@ -16,6 +16,7 @@ use Prism\Harness\Fallback\LimitWindows;
 use Prism\Harness\Fallback\PortableHistory;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismProviderOverloadedException;
@@ -354,3 +355,40 @@ it('changes nothing for a mode with no fallback list', function (): void {
     expect($assistant)->toBeNull();
     Event::assertNotDispatched(RunFellBack::class);
 });
+
+it('bounds a fallback binding\'s media at its own price, and refuses one with no media bound before calling it', function (bool $bounded): void {
+    wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'read it'))->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    $observer = new CostObserver;
+    $pricing = fallbackPricing();
+    $pricing['anthropic']['claude-a'] += ['documentPageTokenBound' => 1000, 'maxDocumentPagesPerRequest' => 10];
+    if ($bounded) {
+        $pricing['openai']['gpt-a'] += ['documentPageTokenBound' => 3000, 'maxDocumentPagesPerRequest' => 20];
+    }
+    $run = RunContext::root('fallback-media', new RunBudget(10, 1.0, maxOutputTokensPerCall: 10), $pricing, observer: $observer);
+    $pdf = Document::fromBase64(base64_encode('%PDF-1.7 '.str_repeat('x', 2000)), 'application/pdf', 'Report');
+
+    if (! $bounded) {
+        // The fallback's own price has no document bound: its attempt is
+        // refused before any request reaches it, never sent unbounded.
+        expect(fn () => $session->send('read it', additionalContent: [$pdf], context: $run))
+            ->toThrow(RunNotPermitted::class);
+        expect(wire()->models())->toBe(['claude-a'])
+            ->and($observer->reservations)->toHaveCount(1)
+            ->and($run->ledger->reservedCostUsd())->toBe(0.0);
+
+        return;
+    }
+
+    expect($session->send('read it', additionalContent: [$pdf], context: $run)->text())->toBe('read it')
+        ->and(wire()->models())->toBe(['claude-a', 'gpt-a'])
+        ->and($observer->reservations)->toHaveCount(2)
+        // Each attempt is bounded by ITS binding's media rates.
+        ->and($observer->reservations[0]->provider)->toBe('anthropic')
+        ->and($observer->reservations[0]->media)->not->toBe([])
+        ->and($observer->reservations[0]->inputTokenBound)->toBeGreaterThanOrEqual(10 * 1000)
+        ->and($observer->reservations[1]->provider)->toBe('openai')
+        ->and($observer->reservations[1]->media)->not->toBe([])
+        ->and($observer->reservations[1]->inputTokenBound)->toBeGreaterThanOrEqual(20 * 3000)
+        ->and($run->ledger->reservedCostUsd())->toBe(0.0);
+})->with(['bounded' => [true], 'unbounded' => [false]]);

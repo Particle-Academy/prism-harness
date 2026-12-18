@@ -104,9 +104,11 @@ it('does NOT spend a turn when it heard nothing', function (): void {
 
 it('does not synthesise silence when a turn produced no prose', function (): void {
     // A tool-only turn legitimately says nothing. Asking a TTS provider to read
-    // an empty string is a billed request for a silent file.
+    // an empty string is a billed request for a silent file. An empty answer
+    // is a blank end_turn (G-391.3): the run asks once more, and ends empty.
     Prism::fake([
         new TranscriptResponse(text: 'run the probe'),
+        TextResponseFake::make()->withText(''),
         TextResponseFake::make()->withText(''),
     ]);
 
