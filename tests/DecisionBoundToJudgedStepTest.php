@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\Events\TransactionBeginning;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
@@ -31,7 +32,8 @@ use Tests\Fixtures\Participant;
 // announced, nothing run and no provider call. The host step is written here
 // at the start of the decision's write transaction, the last point a write
 // that does not hold the thread row can land; and, for a judgement read late,
-// while the decided calls are being judged, before the write begins. Every
+// on the first read of the thread the decision makes after the judged step,
+// before any other judgement and before the write begins. Every
 // part of the step is pinned: its arguments, its tool names and its position,
 // each changed alone with its approval ids kept.
 
@@ -236,23 +238,26 @@ function boundEditPausedStep(string $from, string $to): Closure
 }
 
 /**
- * Runs `$write` once from a host's tool provider when the session resolves
- * the decided calls' tools to announce them: after the paused step is read
- * for judgement, before the decision's write begins.
+ * Runs `$write` once, on the first read of the thread's rows the session's
+ * decision makes after reading the step it judges: the pending check, the
+ * first point a host can act once a decision is under way. Every later
+ * judgement, and the write, comes after it.
  *
  * @return Closure(): bool whether the write ran
  */
-function boundHostWritesWhileJudging(Closure $write): Closure
+function boundHostWritesAtFirstRead(Closure $write): Closure
 {
     $fired = false;
-    app(ToolRegistry::class)->registerProvider(function () use (&$fired, $write): array {
-        $frames = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
-        if (! $fired && in_array('recordToolDecisions', $frames, true) && ! in_array('recordRows', $frames, true)) {
-            $fired = true;
-            $write();
+    DB::listen(function (QueryExecuted $query) use (&$fired, $write): void {
+        if ($fired || ! str_starts_with(strtolower(ltrim($query->sql)), 'select') || ! str_contains($query->sql, 'harness_thread_messages')) {
+            return;
         }
-
-        return [];
+        $frames = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
+        if (! in_array('recordDecisions', $frames, true) || in_array('pausedStepIdentity', $frames, true)) {
+            return;
+        }
+        $fired = true;
+        $write();
     });
 
     return function () use (&$fired): bool {
@@ -305,10 +310,10 @@ it('refuses a decision when the paused step moves with its payload and approval 
         ->and($seen['position'])->toBe($judged['position'] + 7);
 });
 
-it('refuses a decision when a host writes the paused step while it is being judged, before the write begins', function (string $write): void {
+it('refuses a decision when a host writes the paused step on the first read the decision makes after the judged step', function (string $write): void {
     $ids = boundParkedRuntimeStep();
     $judged = boundSession()->thread()->pausedStepIdentity();
-    $fired = boundHostWritesWhileJudging($write === 'edit'
+    $fired = boundHostWritesAtFirstRead($write === 'edit'
         ? boundEditPausedStep('Paris', 'Quito')
         : fn () => boundSession()->thread()->record([boundHostStep($ids, 'j')]));
 
