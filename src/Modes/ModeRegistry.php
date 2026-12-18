@@ -10,6 +10,7 @@ use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Fallback\FallbackChain;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\Subagent;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\RegistrationOwner;
 use Prism\Harness\Support\StepDeadline;
 
@@ -175,7 +176,33 @@ final class ModeRegistry
             $plans,
             FallbackChain::parse($mode['fallback'] ?? [], sprintf('Harness mode [%s]', $name)),
             StepDeadline::parse($mode['step_deadline'] ?? null, sprintf('harness mode [%s]', $name)),
+            ...self::blankContinuationsFor($name, $mode),
         );
+    }
+
+    /**
+     * A mode's blank end_turn continuation (G-391.3): `blank_continuations`, a
+     * whole number from 0 to BlankTurns::MAX (default 1), and
+     * `continuation_text`, a string with visible text (default "Please
+     * continue."). Anything else is refused, never coerced: a string "3" or a
+     * 4 would otherwise lift the bound a model that always answers blank is
+     * held to.
+     *
+     * @param  array<array-key, mixed>  $mode
+     * @return array{blankContinuations: int, continuationText: string}
+     */
+    private static function blankContinuationsFor(string $name, array $mode): array
+    {
+        $limit = $mode['blank_continuations'] ?? BlankTurns::DEFAULT_LIMIT;
+        if (! is_int($limit) || $limit < 0 || $limit > BlankTurns::MAX) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed blank_continuations: expected a whole number from 0 to %d.', $name, BlankTurns::MAX));
+        }
+        $text = $mode['continuation_text'] ?? BlankTurns::DEFAULT_TEXT;
+        if (! is_string($text) || BlankTurns::visiblyEmpty($text)) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed continuation_text: expected a string with visible text.', $name));
+        }
+
+        return ['blankContinuations' => $limit, 'continuationText' => $text];
     }
 
     /**

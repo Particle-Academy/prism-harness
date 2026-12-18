@@ -552,6 +552,76 @@ A run whose provider step failed now ends with `FinishReason::Error` or
 `FinishReason::Unknown` instead of `Stop`; pending approvals from that step are
 refused. Raw provider stream events and existing cost settlement remain available.
 
+## Blank end_turn: an answer with nothing in it
+
+A provider can end a step cleanly with nothing in it, most often straight after tool
+results. That means no text a person can see, no tool call, sometimes only a thinking
+block. The run used to complete as `stop` with an empty answer. Now that step is
+**blank**, and the run handles it in three ways:
+
+- **It asks again, a bounded number of times.** The harness sends a continuation and
+  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
+  always wins. The continuation is `continuation_text` (default `Please continue.`), a
+  constant from config, never built from the turn.
+- **It ends `empty` when the continuations do not recover it.**
+  - `$response->isEmpty()` is true, `outcome()` is `empty`, `stopReason()` is
+    `end_turn` and `isError()` is false.
+  - The legacy finish reason never reads as a clean stop. `RunFinished::$finishReason`
+    and the run row read `empty`, and `$response->response->finishReason` is `Other`.
+  - **Read `isEmpty()` or `outcome()`.** A host that reads neither shows the person an
+    empty answer.
+- **It keeps the record honest.** The blank turn is kept in the thread, flagged
+  `harness_blank: true`. The continuation is stored as a user row with
+  `harness_origin: harness` and `harness_reason: blank_end_turn`, written by the
+  runtime, so it is never mistaken for the person's words. Only the runtime's own write
+  can set these keys.
+- **It sends the blank turn as `(no reply)`.** The request carries one assistant turn
+  holding exactly that text, then the continuation. The thread still stores the turn as
+  it was: empty, and flagged. A later turn sends that row as `(no reply)` again, so a
+  replay sends the same bytes as the live run. The placeholder keeps the harness's own
+  text from following tool results directly, which is the documented cause of a blank
+  turn. Only a row the runtime wrote is sent this way.
+
+```php
+'modes' => [
+    'chat' => [
+        'blank_continuations' => 1,          // 0 (off) to 3; default 1
+        'continuation_text' => 'Please continue.',
+    ],
+],
+
+$session->usingBlankContinuations(0);       // a run may LOWER it; asking for more is refused
+```
+
+A step is blank when all of these hold:
+
+- it ended cleanly (Anthropic `end_turn`);
+- it called no tool, client or server;
+- the document, if one was asked for, is absent;
+- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
+  U+200D, U+2060 and U+FEFF.
+
+That set is the same one the TypeScript and Python harnesses use, never a language's
+own `trim()`. A length stop, a refusal and a pause are never blank.
+
+Every response and `RunFinished` also carry the following. `RunContinued` (reason,
+attempt, max, and no text) fires before each continuation.
+
+| field | values |
+|---|---|
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure |
+| `providerStopReason` | the provider's own stop reason, raw |
+| `blankContinuations` | continuations the run took |
+
+With step events on, the `RunStepped` for a blank step's `step_finish` has
+`$event->blank === true`. Every other step has `false`. The flag is on the event, not in
+the step's data, so the step wire contract is unchanged.
+
+A blank **structured** step currently fails the run: core raises
+`PrismStructuredDecodingException` before the step reaches the harness. That failure
+is loud, never a clean stop.
+
 ## Attachments
 
 A turn can carry media alongside its prompt, on `send()` and `stream()` alike:
@@ -852,7 +922,8 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
 - **The step is held.** The run takes no further model step. The step's other calls run as
   usual, and the step is recorded once every pending call has settled. The run ends with status
   `awaiting_tool` and `RunAwaitingTool` (not `RunFinished`), and
-  `AgentResponse::awaitingTool()` lists the calls. In a stream, the pending call's
+  `AgentResponse::awaitingTool()` lists the calls. Its `outcome()` is `awaiting_tool` and its
+  `stopReason()` is `end_turn`: never `completed`, `empty` or `max_steps`. In a stream, the pending call's
   `ToolResultEvent` reads `Pending: this tool is still running; its result will follow when it
   completes.`
 - **The session waits.** Until every pending call settles, every send, stream, structured turn
@@ -1399,7 +1470,7 @@ tools: [booking]
 
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished`, `RunFailed`, `RunContinued`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read
@@ -1833,8 +1904,8 @@ inline image base64 matched once, in order, to an image part is excluded from th
 text byte count. JSON framing and data-URI prefixes remain counted, as does identical
 base64 appearing as text. URL/file-id images, unmatched inline data and unknown
 projectors retain their complete byte count plus the image charge.
-Documents, audio and video are refused
-under a cap. Tools require `toolOverheadTokens` because their hidden provider system
+Documents, audio and video are bounded by structural units, never by their bytes
+(see [Documents, audio and video under a cap](#documents-audio-and-video-under-a-cap)). Tools require `toolOverheadTokens` because their hidden provider system
 prompt is absent from the request text. Provider toolsets require
 `serverToolOverheadTokens` keyed by their exact type; hosted MCP input is refused.
 These are trusted upper-bound assertions; prices and bounds must cover the selected
@@ -1892,7 +1963,9 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 | `call_budget_exceeded` | the next call's worst case cannot fit |
 | `budget_unpriced` | missing or invalid provider/model pricing |
 | `budget_unbounded_output` | no positive per-call output ceiling |
-| `budget_input_unbounded` | unsupported media or missing image/tool overhead bound |
+| `budget_input_unbounded` | media with no justified bound, an invalid media key, or a missing image/tool overhead bound |
+| `media_unsupported` | media the provider does not accept at all (Anthropic audio and video), before any request |
+| `budget_overrun` | an earlier call in the run spent more than it reserved; every further call is refused |
 | `budget_compaction_unmetered` | model-based summarising compaction is configured |
 | `budget_observer_uncapped` | a cost observer was supplied without a hard cap |
 | `call_refused_by_host` | an observer's admission callback threw without a valid host refusal code |
@@ -1901,6 +1974,69 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 reading the history. Free compaction remains supported; uncapped compaction is unchanged.
 Application-supplied compaction and tool callbacks are trusted extensions. Their own
 model calls or external billing outside the harness are not metered by this ledger.
+
+### Documents, audio and video under a cap
+
+Every provider bills a document by the page and audio or video by the second, never
+by the bytes it was sent as. Base64 over-counts wildly, and a file id or URL is a few
+local bytes the provider expands into a whole document. So each document, audio or
+video part (in the prompt, or as a PDF/audio/video tool artifact) is reserved at the
+**smallest upper bound the harness can justify**, and the call is then capped by the
+model's context window:
+
+```
+units(part)  = min(inspector units, ceil(bytes / minBytesPerSecond), provider cap)
+tokens(part) = units x per-unit tokens, else contextWindowTokens, else REFUSED
+input        = min(other input + sum(tokens), contextWindowTokens)
+```
+
+Every input to `min()` is an upper bound, never an estimate. The harness ships **no
+media parser**: page and duration truth comes from your inspector or from provider caps.
+These keys sit in the same trusted price entry as the rates; no defaults are shipped:
+
+```php
+$prices = ['anthropic' => [$model => [
+    // ...rates as above...
+    'documentPageTokenBound' => 4568,     // tokens per PDF page (text + page image)
+    'maxDocumentPagesPerRequest' => 100,  // the provider's page limit for this model
+    'contextWindowTokens' => 200000,      // a request over the window is rejected unbilled
+]]];
+```
+
+| key | meaning |
+|---|---|
+| `documentPageTokenBound`, `audioSecondTokenBound`, `videoSecondTokenBound` | tokens per page / second |
+| `maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`, `maxVideoSecondsPerRequest` | the provider's per-request limit |
+| `audioMinBytesPerSecond`, `videoMinBytesPerSecond` | opt-in: inline bytes bound the duration (no default; a hostile file can sit below any rate) |
+| `contextWindowTokens` | the backstop; not used when the request carries server tools, which loop inside one request |
+| `documentPerPageUsd`, `audioInputPerMinuteUsd` | unit-billed USD (per page, per started minute), reserved and charged in full |
+| `countPolicy`, `countMargin` | `'provider'` asks your `InputTokenCounter`; default `'structural'`, margin `0.25` |
+
+A part with no structural bound and no usable window is refused with
+`budget_input_unbounded`, as is any media key that is present but invalid (zero,
+negative, fractional, a string). A plain-text or chunked document is text, and is
+bounded by its bytes like any text. Inline media base64 is matched once, in order, in
+a user message's non-text block and charged by its units instead of its bytes.
+
+Two optional contracts tighten the bound. Bind them in the container:
+
+- `Prism\Harness\Contracts\MediaInspector::units(Media $part): ?MediaUnits` returns
+  pages or seconds. One that throws, or reports zero, a negative or a non-finite count,
+  is ignored (`media_inspector_failed`).
+- `Prism\Harness\Contracts\InputTokenCounter::count(Request $r): ?int` counts a request
+  holding one media part. Its count only ever **lowers** a safe bound:
+  `min(structural, ceil(count x (1 + countMargin)))`. A failure falls back to the
+  structural bound (`input_counter_failed`). Counts are cached per run by digest, never
+  globally, so a count cannot tell one tenant what another sent.
+
+Settlement still uses actual usage. When actual input exceeds the reservation, an
+inspector lied or a configured rate is wrong: the call is charged in full, its
+`CallSettlement` carries `budget_overrun`, and the run's further calls are refused.
+`CallReservation` reports `inputTokenBound`, `mediaUsd` and one `MediaPartBound` per part,
+whose `source` is `inspector`, `bytes`, `provider_cap`, `context_window` or `counted`.
+
+The same bound ships as a pure function in prism-harness-ts (`mediaInputBound`) and
+prism-harness-py (`media_input_bound`), pinned by the `harness-media-bound` corpus.
 
 ### Projected image formats and diagnostics
 

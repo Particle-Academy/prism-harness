@@ -6,6 +6,7 @@ namespace Prism\Harness;
 
 use Prism\Harness\Enums\Durability;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\RunOutcome;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Text\Response;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
@@ -60,6 +61,15 @@ final readonly class AgentResponse
          * {@see self::awaitingApproval()} is true with no pending approvals.
          */
         public bool $decidedAwaitingResume = false,
+        /** Blank end_turn continuations the run took (G-391.3). */
+        public int $blankContinuations = 0,
+        /**
+         * The run ended EMPTY (G-391.3): its last step was a blank end_turn
+         * and the bounded continuations did not recover it. Not an error, and
+         * never a clean finish: read {@see self::isEmpty()} or
+         * {@see self::outcome()}.
+         */
+        public bool $empty = false,
         /**
          * The calls this turn waits on, each a tool that outlasts the turn
          * (G-391.6 A). Never a hash or a capability.
@@ -84,6 +94,45 @@ final readonly class AgentResponse
     public function awaitingTool(): array
     {
         return $this->awaitingTool;
+    }
+
+    /**
+     * Whether the run ended with nothing for the person (G-391.3): a blank
+     * end_turn its continuations did not recover. A host MUST check this (or
+     * {@see self::outcome()}); the text is empty and it is not success.
+     */
+    public function isEmpty(): bool
+    {
+        return $this->empty;
+    }
+
+    /**
+     * What the host must do with the run: `completed`, `empty`,
+     * `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`,
+     * `refusal` or `failed`. A run holding a call that outlasts the turn
+     * (G-391.6 A) reads `awaiting_tool`, never `completed` or `max_steps`.
+     */
+    public function outcome(): string
+    {
+        return RunOutcome::outcome($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
+    }
+
+    /** Normalised provider truth: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure. */
+    public function stopReason(): ?string
+    {
+        return RunOutcome::stopReason($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
+    }
+
+    /** The provider's own stop reason, raw, or null when it gave none. */
+    public function providerStopReason(): ?string
+    {
+        return RunOutcome::providerStopReason($this->response->raw);
+    }
+
+    /** True only for a run that failed; an empty run is not an error. */
+    public function isError(): bool
+    {
+        return RunOutcome::isError($this->response->finishReason);
     }
 
     public function text(): string

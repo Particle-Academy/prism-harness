@@ -344,6 +344,9 @@ it('holds a structured turn whose call went pending, and records only the real o
 
     expect($response->awaitingTool())->toHaveCount(1)
         ->and($response->awaitingTool()[0]['toolCallId'])->toBe('fc_w')
+        ->and($response->outcome())->toBe('awaiting_tool')
+        ->and($response->stopReason())->toBe('end_turn')
+        ->and($response->isEmpty())->toBeFalse()
         ->and($session->run()['status'])->toBe('awaiting_tool')
         ->and(json_encode(pendingRows()))->not->toContain(PendingTools::MARKER);
     expect(fn () => $session->send('hello'))->toThrow(RunNotPermitted::class);

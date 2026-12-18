@@ -40,6 +40,7 @@ use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
@@ -720,6 +721,33 @@ class Session
     public function usingMaxSteps(int $steps): self
     {
         return $this->write('max_steps', max(1, $steps));
+    }
+
+    /**
+     * The blank end_turn continuations this session's runs asked for, if they
+     * asked (G-391.3). Null: the mode's own limit.
+     */
+    public function blankContinuations(): ?int
+    {
+        $limit = $this->state()['blank_continuations'] ?? null;
+
+        return is_int($limit) && $limit >= 0 && $limit <= BlankTurns::MAX ? $limit : null;
+    }
+
+    /**
+     * Ask for fewer blank end_turn continuations than the mode allows (G-391.3).
+     * A LOWER bound only: a run that asks for more than its mode allows is
+     * refused when it starts, never given the larger number.
+     *
+     * @throws \InvalidArgumentException outside 0..BlankTurns::MAX
+     */
+    public function usingBlankContinuations(int $limit): self
+    {
+        if ($limit < 0 || $limit > BlankTurns::MAX) {
+            throw new \InvalidArgumentException(sprintf('blank_continuations must be a whole number from 0 to %d.', BlankTurns::MAX));
+        }
+
+        return $this->write('blank_continuations', $limit);
     }
 
     /**

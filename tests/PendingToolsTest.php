@@ -50,6 +50,12 @@ it('holds the step of a 15-minute writer and completes it exactly once', functio
         ->and($response->awaitingTool())->toBe([['toolCallId' => 'fc_w', 'toolName' => 'write_report',
             'deadlineAt' => 1_800_000_000 + 900, 'handle' => 'job-1']])
         ->and($session->run()['status'])->toBe('awaiting_tool')
+        // A held turn is neither a clean finish, a step limit nor a blank
+        // answer: it reads awaiting_tool, its turn ended on the call.
+        ->and($response->outcome())->toBe('awaiting_tool')
+        ->and($response->stopReason())->toBe('end_turn')
+        ->and($response->isEmpty())->toBeFalse()
+        ->and($response->isError())->toBeFalse()
         ->and(pwire()->models())->toBe(['gpt-a'])
         // The step is HELD: only the prompt is in the thread, and the
         // journal row of the call that went pending.
@@ -73,6 +79,9 @@ it('holds the step of a 15-minute writer and completes it exactly once', functio
         ->and($results[0]['payload']['tool_results'][0]['tool_call_id'])->toBe('fc_w')
         ->and(array_column(pendingRows(), 'type'))->toBe(['user', 'assistant', 'tool_result', 'assistant']);
     Event::assertDispatched(RunFinished::class, 1);
+    // The resumed turn answered: it ends completed, never empty.
+    Event::assertDispatched(RunFinished::class, fn (RunFinished $event): bool => $event->outcome === 'completed'
+        && $event->stopReason === 'end_turn' && $event->blankContinuations === 0);
 
     // A second completion with the same capability writes nothing.
     expect($session->completeTool(probe()->capabilities[0], 'again'))->toBe(CompleteOutcome::Unknown)

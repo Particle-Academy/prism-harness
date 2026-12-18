@@ -9,6 +9,7 @@ use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
@@ -51,8 +52,10 @@ final readonly class BudgetedCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null): TextResponse
+    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): TextResponse
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $builder = new TextBuilder;
         $approved = new ApprovedTools;
         try {
@@ -132,7 +135,12 @@ final readonly class BudgetedCalls
                                 }
                             }
                             $combined = $builder->toResponse();
-                            $generation->withMessages($combined->messages->all());
+                            // A blank end_turn (G-391.3): the blank turn is kept, flagged,
+                            // and the run asks again only within its bounds.
+                            $continuation = $blank->after(BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls,
+                                $response->additionalContent), BlankTurns::lastAssistant($combined->messages), $run);
+                            $generation->withMessages($continuation === null ? $combined->messages->all()
+                                : $blank->continueWith($combined->messages->all(), $continuation));
                         }
                     } finally {
                         $this->settle($run, $reservation, $call, $usage, $outcome, additionalContent: $billing, price: $price);
@@ -141,9 +149,9 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
                 || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
-                && $run->ledger->steps() < $run->budget->maxSteps);
+                && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $combined;
         } finally {
@@ -151,7 +159,10 @@ final readonly class BudgetedCalls
             $approved->announce();
             // Includes completed calls when admission refuses the NEXT call.
             if ($builder->steps->isNotEmpty()) {
-                $record($builder->toResponse());
+                $final = $builder->toResponse();
+                // The run's last turn, rebuilt here: flagged when it ended blank.
+                $blank->flagFinal($final->messages);
+                $record($final);
             }
         }
     }
@@ -160,8 +171,10 @@ final readonly class BudgetedCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null): StructuredResponse
+    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): StructuredResponse
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $builder = new StructuredBuilder;
         $approved = new ApprovedTools;
         try {
@@ -259,6 +272,22 @@ final readonly class BudgetedCalls
                                     }
                                     $messages[] = new ToolResultMessage($last->toolResults);
                                 }
+                                // A blank end_turn (G-391.3): the blank turn is kept (its own
+                                // assistant message, added when the step did not carry one),
+                                // flagged, and the run asks again only within its bounds.
+                                $continuation = null;
+                                if (BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls, $response->additionalContent,
+                                    $response->structured ?? [])) {
+                                    if (! end($messages) instanceof AssistantMessage) {
+                                        $messages[] = new AssistantMessage($last->text, [], $last->additionalContent);
+                                    }
+                                    $continuation = $blank->after(true, BlankTurns::lastAssistant($messages), $run);
+                                    if ($continuation !== null) {
+                                        $messages = $blank->continueWith(array_values($messages), $continuation);
+                                    }
+                                } else {
+                                    $blank->after(false, null, $run);
+                                }
                                 $generation->withMessages(array_values($messages));
                             }
                         }
@@ -269,8 +298,8 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
-                && $run->ledger->steps() < $run->budget->maxSteps);
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+                && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $builder->steps->isEmpty() ? $response : $builder->toResponse();
         } finally {
@@ -290,8 +319,10 @@ final readonly class BudgetedCalls
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      * @return Generator<StreamEvent>
      */
-    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null): Generator
+    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): Generator
     {
+        $blank ??= BlankTurns::off();
+        $continuation = null;
         $approved = new ApprovedTools;
         try {
             do {
@@ -437,8 +468,21 @@ final readonly class BudgetedCalls
                                 }
                             }
                         }
-                        $record($messages, $response);
-                        $generation->withMessages([...$request->messages(), ...$messages]);
+                        // A blank end_turn (G-391.3): the blank turn is recorded, flagged,
+                        // with the continuation after it in the same write; the run asks
+                        // again only within its bounds.
+                        $isBlank = $final && ! $failed && $approvals === []
+                            && BlankTurns::isBlank($response->finishReason, $response->text, $response->toolCalls, $response->additionalContent);
+                        if ($isBlank && ! end($messages) instanceof AssistantMessage) {
+                            // Core's collector keeps no message for a step with nothing
+                            // in it: the blank turn is kept, so it is added here.
+                            $messages[] = new AssistantMessage($response->text, [], $response->additionalContent);
+                        }
+                        $continuation = $blank->after($isBlank, $isBlank ? BlankTurns::lastAssistant($messages) : null, $run);
+                        $sent = $continuation === null ? [...$request->messages(), ...$messages]
+                            : $blank->continueWith([...$request->messages(), ...$messages], $continuation);
+                        $record($continuation === null ? $messages : [...$messages, $continuation], $response);
+                        $generation->withMessages($sent);
                     } catch (Throwable $failure) {
                         $outcome = 'failed';
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,
@@ -459,7 +503,7 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while ($final && ! $failed && $approvals === [] && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+            } while ($continuation !== null || $final && ! $failed && $approvals === [] && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
                     || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } finally {
@@ -520,7 +564,8 @@ final readonly class BudgetedCalls
         $providerKey = $request->provider() ?? throw new \LogicException('A capped call needs a provider.');
         $model = $request->model();
         $estimate = ($price ?? $this->price)->estimate($request, $provider, $kind);
-        $call = new CallReservation($callId, $providerKey, $model, $estimate->worstCaseUsd, $kind, $estimate->diagnostics);
+        $call = new CallReservation($callId, $providerKey, $model, $estimate->worstCaseUsd, $kind, $estimate->diagnostics,
+            $estimate->inputTokenBound, $estimate->media, $estimate->mediaUsd);
         $reservation = $run->ledger->reserveCost($run->budget, $call->worstCaseUsd, $run->agent, $run->agentCeilingUsd);
         try {
             $run->observer?->reserving($call, $run);
@@ -543,8 +588,23 @@ final readonly class BudgetedCalls
     public function settle(RunContext $run, int $reservation, CallReservation $call, ?Usage $usage, string $outcome, bool $trusted = true, array $additionalContent = [], ?CallBudget $price = null): void
     {
         $cost = $trusted ? ($price ?? $this->price)->costOf($usage, $additionalContent) : null;
+        // Unit-billed media (per page, per minute) is not in token usage. It
+        // is charged at what was reserved, since its actual units are unknown.
+        if ($cost !== null) {
+            $cost += $call->mediaUsd;
+        }
+        // Actual spend above the reservation means a host inspector lied or a
+        // configured rate is wrong (G-391.1). Charge it in full, say so, and
+        // refuse the run's further calls rather than reserving low again.
+        $overrun = $cost !== null && ($cost > $call->worstCaseUsd * (1 + 1e-9) + 1e-12
+            || ($usage !== null && $call->inputTokenBound !== null
+                && $usage->promptTokens + ($usage->cacheWriteInputTokens ?? 0) + ($usage->cacheReadInputTokens ?? 0) > $call->inputTokenBound));
         $charged = $run->ledger->chargeReservation($reservation, $cost);
-        $run->observer?->settled(new CallSettlement($call->callId, $charged, $cost !== null, $usage, $outcome), $run);
+        if ($overrun) {
+            $run->ledger->recordOverrun();
+        }
+        $run->observer?->settled(new CallSettlement($call->callId, $charged, $cost !== null, $usage, $outcome,
+            $overrun ? [CallBudgetDiagnostic::BudgetOverrun] : []), $run);
     }
 
     /**
