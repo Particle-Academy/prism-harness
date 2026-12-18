@@ -162,7 +162,6 @@ it('refuses, in the request view, a core vector whose result contradicts a call 
  */
 const WIRE_ID_THROUGH_CORE = [
     'core-anthropic-stored-blocks-follow-their-calls',
-    'core-anthropic-stored-block-ties-by-id-and-arguments',
     'core-stored-item-without-call-repeated',
     'core-anthropic-stored-block-without-call-repeated',
 ];
@@ -195,6 +194,19 @@ it('sends each replayed block with its own call\'s wire id and result where two 
     $told = array_map(static fn (array $block): array => [$block['name'], $block['input'], $outputs[$block['id']] ?? null], $sent[1]['content']);
 
     expect($told)->toBe([['delete', ['p' => 'b'], 'DELETE-OUTPUT'], ['read', ['p' => 'a'], 'READ-OUTPUT']]);
+});
+
+it('holds a stored block for a call only by its id, its stored name and its arguments', function (): void {
+    $sent = WireIds::messages([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('toolu_1', 'probe', ['q' => 'a'])], ['content_blocks' => [
+            ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'lookup', 'input' => ['q' => 'a']],
+        ]]),
+    ]);
+
+    // The block names another tool: it holds no call, and is renamed as a call is.
+    expect($sent[1]->toolCalls[0]->id)->toBe('toolu_1')
+        ->and($sent[1]->additionalContent['content_blocks'][0]['id'])->toBe('toolu_1_1');
 });
 
 it('claims a stored item holding no call, so a later call reusing its ids is sent under ids of its own', function (): void {

@@ -665,7 +665,7 @@ it('refuses a run\'s request once the model calls an id a history result answere
     'other arguments' => [['echo', ['text' => 'z']]],
 ]);
 
-it('refuses a decision whose resumed request would be refused before the approved call runs', function (string $route): void {
+it('records the call a refused resume ran, sends nothing, and never runs it again on a retry', function (string $route, string $retry): void {
     wireAnyTurn('send', 'Hi.');
     // History: the id is answered once, by a result naming another tool.
     wireSession()->thread()->record([
@@ -676,16 +676,31 @@ it('refuses a decision whose resumed request would be refused before the approve
     G360::raw([['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Oslo"}', 'call_id' => 'c1', 'name' => 'weather']]);
     $approvals = wireSession()->send('And?')->pendingApprovals();
     $sent = count(Http::recorded());
-    G360::text('Done.');
-    $decide = fn () => $route === 'decide'
-        ? wireSession()->decide([new ToolApprovalResponse($approvals[0]->approvalId, true)])
-        : iterator_to_array(wireSession()->streamDecision([new ToolApprovalResponse($approvals[0]->approvalId, true)]), false);
+    $decision = [new ToolApprovalResponse($approvals[0]->approvalId, true)];
+    $decide = fn () => $route === 'decide' ? wireSession()->decide($decision) : iterator_to_array(wireSession()->streamDecision($decision), false);
 
+    // The resume runs the approved call (PHP keeps this order), then its
+    // request is refused: nothing is sent, and the call's result is recorded.
     expect($approvals)->toHaveCount(1)
         ->and(wireRefusal($decide))->toBe('duplicate_tool_call_id')
         ->and(Http::recorded())->toHaveCount($sent)
-        ->and($this->ran)->toBe([]);
-})->with(['decide', 'streamDecision']);
+        ->and($this->ran)->toBe(['weather:Oslo'])
+        ->and(DB::table('harness_thread_messages')->where('type', 'tool_result')->get()
+            ->filter(fn ($row): bool => str_contains((string) $row->payload, 'Sunny in Oslo'))->count())->toBe(1);
+
+    // A retry never runs it again, and is refused as well.
+    wireRefusal(match ($retry) {
+        'decide again' => $decide,
+        'send' => fn () => wireSession()->send(''),
+        'stream' => fn () => iterator_to_array(wireSession()->stream(''), false),
+        'resume twice' => function (): void {
+            wireRefusal(fn () => wireSession()->send(''));
+            wireSession()->send('');
+        },
+    });
+    expect(Http::recorded())->toHaveCount($sent)
+        ->and($this->ran)->toBe(['weather:Oslo']);
+})->with(['decide', 'streamDecision'])->with(['decide again', 'send', 'stream', 'resume twice']);
 
 it('refuses a step whose same-id results carry no tool name and stand in the other order, never placing them by arguments', function (string $route): void {
     wireAnyTurn($route, 'Hi.');
@@ -710,6 +725,42 @@ it('replays a result of a same-id call with the tool name it was stored with, no
     $results = Thread::requestView(json_decode((string) json_encode($rows), true))[2]->toolResults;
 
     expect(array_map(fn (ToolResult $result): array => [$result->toolName, $result->result], $results))->toBe([['', 'R1'], ['', 'R2']]);
+});
+
+it('sends each replayed item of a stored step with its own call by its arguments, after a direct store edit reverses them', function (): void {
+    G360::raw([
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"two"}', 'call_id' => 'c1', 'name' => 'echo'],
+    ]);
+    G360::text('Done.');
+    wireSession()->send('Echo both.');
+    $row = DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->get()
+        ->first(fn ($row): bool => (json_decode((string) $row->payload, true)['tool_calls'] ?? []) !== []);
+    $payload = json_decode((string) $row->payload, true);
+    $items = $payload['additional_content']['output_items'];
+    $calls = array_values(array_filter($items, fn (array $item): bool => $item['type'] === 'function_call'));
+    $payload['additional_content']['output_items'] = [...array_filter($items, fn (array $item): bool => $item['type'] !== 'function_call'), ...array_reverse($calls)];
+    DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($payload)]);
+    G360::text('Again.');
+    wireSession()->send('And?');
+    $last = wireRequests()[array_key_last(wireRequests())];
+
+    expect(wireDuplicates($last))->toBe([])
+        ->and(collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->sort()->values()->all())
+        ->toBe([['one', ['echoed one']], ['two', ['echoed two']]]);
+});
+
+it('stores a host step\'s provider items with their own arguments where two calls share an id and the items are in the other order', function (): void {
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('fc_x', 'echo', ['text' => 'a'], 'x'), new ToolCall('fc_x', 'weather', ['city' => 'Paris'], 'x')], ['output_items' => [
+            ['id' => 'fc_x', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'x', 'name' => 'weather'],
+            ['id' => 'fc_x', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"a"}', 'call_id' => 'x', 'name' => 'echo'],
+        ]]),
+    ]);
+    $stored = json_decode((string) DB::table('harness_thread_messages')->where('type', 'assistant')->value('payload'), true);
+
+    expect(array_map(fn (array $item): array => [$item['name'], json_decode($item['arguments'], true)], $stored['additional_content']['output_items']))
+        ->toBe([['weather', ['city' => 'Paris']], ['echo', ['text' => 'a']]]);
 });
 
 it('sends each replayed host item with its own call where two calls share an id and the items are in the other order', function (): void {

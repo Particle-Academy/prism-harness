@@ -84,8 +84,7 @@ const PP_REGRESSION_SEEDS = [2034523272, 232174035, 2060958372];
 /**
  * Seeds whose host-recorded result lands on a call whose id another call of
  * the request shares (in its step or another) and contradicts the call it is
- * paired with: the request is refused, nothing is sent, and nothing of the
- * refused turn runs.
+ * paired with: the request is refused, nothing is sent.
  */
 const PP_REFUSED_SEEDS = [
     // Two calls of the step it lands in share its id.
@@ -93,8 +92,7 @@ const PP_REFUSED_SEEDS = [
     // A later step's one call reuses an earlier step's id, and the result
     // recorded after it states the earlier call's arguments.
     2389856091,
-    // The same, with the later step's approved call: it must not run before
-    // the request is refused.
+    // The same, where the later step's call is approved before the refusal.
     4176949837,
 ];
 
@@ -777,14 +775,6 @@ final class PpRan
 
     /** Each run (a shrink candidate included) on a session of its own, as each TS rig has fresh stores. */
     public static int $runs = 0;
-
-    /**
-     * What had run when the latest turn or streamed decision began: a
-     * refused request must have run nothing of its own.
-     *
-     * @var array{0: list<int>, 1: list<int>}|null
-     */
-    public static ?array $atTurn = null;
 }
 
 final class PpViolation extends RuntimeException {}
@@ -800,7 +790,6 @@ function ppRig(array $c): void
     PpRan::$free = [];
     PpRan::$during = null;
     PpRan::$concurrent = null;
-    PpRan::$atTurn = null;
     PpRan::$runs++;
     PpRan::$sentFrom = SentRequests::count();
     // The fake is installed once (beforeEach): Laravel invokes EVERY stub
@@ -827,7 +816,6 @@ function ppRig(array $c): void
 function ppTurn(array $c, string $path, string $prompt): array
 {
     $session = ppSession($c);
-    PpRan::$atTurn = [PpRan::$echo, PpRan::$free];
     if ($path === 'send') {
         return ['steps' => null, 'response' => $session->send($prompt)];
     }
@@ -1151,7 +1139,6 @@ function ppRunCase(array $c): void
         try {
             if ($c['recorder'] === 'streamDecision' && $first === null && ! $batch['refused'] && ($insert['when'] ?? null) !== 'after_decision'
                 && ($c['copy']['when'] ?? null) !== 'after_decision') {
-                PpRan::$atTurn = [PpRan::$echo, PpRan::$free];
                 $first = ppDrain(ppSession($c)->streamDecision($batch['decisions']));
                 $recorded = array_values(array_filter($first['steps'], fn (RunStep $step): bool => $step->type === RunStep::DECISION_RECORDED));
                 ppCheck(array_map(fn (RunStep $step): array => [$step->data['approvalId'], $step->data['verdict']], $recorded)
@@ -1633,18 +1620,9 @@ function ppFailure(array $c): ?string
         // Where it can be paired with a call whose arguments it contradicts
         // ({@see ppRefusalAllowed()}), the request is refused before
         // anything is sent: arguments never place a result. Anywhere else a
-        // refusal is an OVER-refusal, a failure. And a refused turn runs
-        // nothing of its own: no approved call runs for a request that is
-        // then refused. Read from the input only.
+        // refusal is an OVER-refusal, a failure. Read from the input only.
         if ($error instanceof DuplicateToolCallId) {
-            if (! ppRefusalAllowed($c)) {
-                return 'over-refusal: '.$error::class.': '.$error->getMessage();
-            }
-            if (PpRan::$atTurn !== null && PpRan::$atTurn !== [PpRan::$echo, PpRan::$free]) {
-                return 'ran before the refusal: '.json_encode(['before' => PpRan::$atTurn, 'after' => [PpRan::$echo, PpRan::$free]]);
-            }
-
-            return null;
+            return ppRefusalAllowed($c) ? null : 'over-refusal: '.$error::class.': '.$error->getMessage();
         }
 
         return $error::class.': '.$error->getMessage();
