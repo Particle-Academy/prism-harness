@@ -41,6 +41,12 @@ final readonly class AgentMode
          * @var list<FallbackBinding>
          */
         public array $fallback = [],
+        /**
+         * The longest one model step in this mode may take, in seconds (G-430);
+         * null leaves it to the agent or app `step_deadline`. Never longer than
+         * the run's remaining `max_seconds`.
+         */
+        public ?float $stepDeadline = null,
     ) {}
 
     /**

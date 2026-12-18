@@ -23,6 +23,16 @@ final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwne
         private string $kind = 'state',
     ) {}
 
+    /**
+     * The store this one wraps. For records that belong to no address, such
+     * as the run reaper's index (G-391.5): written through the wrapper, they
+     * would be counted as this address's resources.
+     */
+    public function inner(): SessionStore
+    {
+        return $this->inner;
+    }
+
     public function forTasks(): self
     {
         return new self($this->inner, $this->index, $this->address, $this->slot, 'tasks');

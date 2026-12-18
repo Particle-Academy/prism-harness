@@ -4,16 +4,20 @@ declare(strict_types=1);
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Enums\Durability;
+use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Fallback\FallbackTimer;
 use Prism\Harness\Fallback\LimitWindows;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Subagents\RunBudget;
+use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
@@ -355,3 +359,21 @@ it('keeps a run on a store that cannot renew to lock_ttl from its start, extendi
     expect(fn () => $session->send('go'))->toThrow(SessionLockLost::class);
     expect(pwire()->models())->toBe(['gpt-a', 'gpt-a']);
 });
+
+it('checks the lease before a fallback attempt, so a run that lost it asks no other provider', function (bool $capped): void {
+    pwire()->reply('gpt-a', 500, ['error' => ['message' => 'boom', 'type' => 'server_error']])
+        ->reply('gpt-b', 200, fakeOpenaiText('gpt-b', 'never asked'))->install();
+    $session = fallbackSession('openai', 'gpt-a', [['provider' => 'openai', 'model' => 'gpt-b']], ['tick'], 'renewal-fallback');
+    $rows = null;
+    // Between the failed attempt and the next: another worker takes the session.
+    Event::listen(RunFellBack::class, function () use ($session, &$rows): void {
+        $rows = leaseRowCount();
+        RunLeases::take($session->key(), 'another-worker', RunLeases::nowMs() + 600_000);
+    });
+
+    expect(fn () => $session->send('go', context: $capped ? fallbackContext() : RunContext::root('renewal-uncapped', new RunBudget(8), fallbackPricing())))->toThrow(SessionLockLost::class);
+    expect(pwire()->models())->toBe(['gpt-a'])
+        ->and($rows)->not->toBeNull()
+        ->and(leaseRowCount())->toBe($rows)
+        ->and(DB::table('harness_run_leases')->value('token'))->toBe('another-worker');
+})->with(['uncapped' => false, 'capped' => true]);

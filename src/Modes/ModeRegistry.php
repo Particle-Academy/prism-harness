@@ -11,6 +11,7 @@ use Prism\Harness\Fallback\FallbackChain;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\Subagent;
 use Prism\Harness\Support\RegistrationOwner;
+use Prism\Harness\Support\StepDeadline;
 
 final class ModeRegistry
 {
@@ -173,6 +174,7 @@ final class ModeRegistry
             $agents,
             $plans,
             FallbackChain::parse($mode['fallback'] ?? [], sprintf('Harness mode [%s]', $name)),
+            StepDeadline::parse($mode['step_deadline'] ?? null, sprintf('harness mode [%s]', $name)),
         );
     }
 

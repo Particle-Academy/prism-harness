@@ -67,6 +67,12 @@ final readonly class AgentResponse
          * @var list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
          */
         public array $awaitingTool = [],
+        /**
+         * How many injected messages (G-391.4) were still undelivered when
+         * the run ended: the turn finished before a step boundary took them.
+         * They are not lost: the session's next turn opens with them.
+         */
+        public int $injectionsCarried = 0,
     ) {}
 
     /**
