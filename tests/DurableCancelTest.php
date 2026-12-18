@@ -2,11 +2,13 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunFailed;
@@ -26,6 +28,7 @@ use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Harness\Tools\PendingTool;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
@@ -1259,3 +1262,154 @@ it('announces no RunFailed when a run that threw lost its lease before its end',
         ->and(g285Web()->state()['run'])->toBe($before)
         ->and($before['status'])->toBe('running');
 })->with(['send', 'streamSteps']);
+
+// G-501: a run waiting on a tool that outlasts its turn (G-391.6), cancelled
+// through its RUN TREE, must announce RunCancelled exactly once, whichever of
+// its tool's completion, its expiry or a new request settles it, and never a
+// second time on a later completion, expiry or re-cancel. Its own cancel
+// (direct) already announces at cancel time; it must not announce again.
+
+/** A root waiting on a tool that outlasts its turn, with a subagent child parked on an approval: one run tree. */
+function g501AwaitingRoot(ArrayObject $capabilities, int $deadline = 900): array
+{
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', ['write_report']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    app(ToolRegistry::class)->register((new Tool)->as('write_report')->for('Write a long report.')
+        ->withStringParameter('topic', 'Topic')
+        ->using(fn (string $topic): PendingTool => PendingTool::start(function (string $capability) use ($capabilities): void {
+            $capabilities[] = $capability;
+        }, $deadline)));
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::calls([['write_report', ['topic' => 'billing']]]);
+    g285Worker()->send('go');
+
+    $root = g285RunId();
+    $child = g285ChildWeb()->run()['id'] ?? null;
+    expect(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and($child)->toBeString()
+        ->and($child)->not->toBe($root)
+        ->and(g285ChildWeb()->thread()->pendingApprovalIds())->toHaveCount(1)
+        ->and($capabilities->getArrayCopy())->toHaveCount(1);
+
+    return [$root, $child];
+}
+
+/** How many RunCancelled events name this run. */
+function g501Cancelled(array $events, string $runId): int
+{
+    return count(array_filter($events, fn (object $event): bool => $event instanceof RunCancelled && $event->runId === $runId));
+}
+
+it('announces RunCancelled once for a waiting root whose run tree is cancelled, when its tool completes', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok)
+        ->and(g501Cancelled($this->events, $child))->toBe(1);
+
+    expect(g285Worker()->completeTool($capabilities[0], 'The report.'))->toBe(CompleteOutcome::AlreadyDone);
+    expect(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+
+    // Never a second: a late completion, an expiry, a re-cancel.
+    Carbon::setTestNow(now()->addSeconds(3600));
+    expect(g285Worker()->completeTool($capabilities[0], 'Again.'))->not->toBe(CompleteOutcome::Completed);
+    g285Worker()->expirePendingTools();
+    expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::NotRunning)
+        ->and(g501Cancelled($this->events, $root))->toBe(1)
+        ->and(g501Cancelled($this->events, $child))->toBe(1)
+        ->and($this->ran['weather'])->toBe(0);
+});
+
+it('announces RunCancelled once for a waiting root whose run tree is cancelled, when its tool expires', function (): void {
+    $capabilities = new ArrayObject;
+    Carbon::setTestNow(Carbon::createFromTimestamp(1_800_000_000));
+    [$root, $child] = g501AwaitingRoot($capabilities, 60);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    Carbon::setTestNow(Carbon::createFromTimestamp(1_800_000_120));
+    g285Worker()->expirePendingTools();
+    expect(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+
+    // The completion that raced the expiry, landing after it: nothing more.
+    g285Worker()->completeTool($capabilities[0], 'Too late.');
+    g285Worker()->expirePendingTools();
+    expect(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('announces RunCancelled once for a waiting root whose run tree is cancelled, when a new request settles it', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    G360::text('A new request.');
+    try {
+        g285Worker()->send('Something else');
+    } catch (Throwable) {
+    }
+    // The request settled the cancelled root first (it is no longer the
+    // session's current run, so its end is read from the event).
+    expect(g501Cancelled($this->events, $root))->toBe(1);
+
+    g285Worker()->completeTool($capabilities[0], 'Too late.');
+    expect(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('announces RunCancelled once when a waiting root is re-cancelled after its run tree was cancelled', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    // The tree already holds the cancel: the root's own cancel adds nothing,
+    // and the run still ends announced exactly once when its tool settles.
+    g285Cancel(g285Web(), $root);
+    g285Cancel(g285Web(), $root);
+    g285Worker()->completeTool($capabilities[0], 'The report.');
+    g285Cancel(g285Web(), $root);
+    expect(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('announces RunCancelled once for a waiting root cancelled directly, whatever settles it afterwards', function (): void {
+    $capabilities = new ArrayObject;
+    [$root] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+
+    expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::Ok)
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+    g285Worker()->completeTool($capabilities[0], 'The report.');
+    Carbon::setTestNow(now()->addSeconds(3600));
+    g285Worker()->expirePendingTools();
+    expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('announces RunCancelled once for a waiting root cancelled directly while its session is busy', function (): void {
+    $capabilities = new ArrayObject;
+    [$root] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+
+    $release = g285Worker()->holdFencedLock(30, 0);
+    try {
+        expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::Ok);
+    } finally {
+        $release();
+    }
+    expect(g501Cancelled($this->events, $root))->toBe(1);
+    g285Worker()->completeTool($capabilities[0], 'The report.');
+    g285Worker()->completeTool($capabilities[0], 'Again.');
+    expect(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+});
