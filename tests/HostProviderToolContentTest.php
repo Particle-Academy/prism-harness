@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-// A provider's server-side tool calls and their results (`provider_tool_calls`,
-// `provider_tool_results`) are replayed only from the row that carries them as
-// its own: a row the harness wrote keeps them, and a host's row
-// (Thread::record()) sends them only when they belong to its own calls.
+// Provider tool content on rows the host recorded is not replayed: a provider's
+// server-side tool calls and their results (`provider_tool_calls`,
+// `provider_tool_results`) are sent from rows the harness wrote, and never from
+// a host's row (Thread::record()).
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -91,15 +91,17 @@ it('never sends a provider tool call or result a host row carries that is not it
 })->with(['Anthropic' => 'anthropic', 'OpenAI' => 'openai'])
     ->with(['a call and its result' => 'a call and its result', 'a result only' => 'a result only', 'beside a call of its own' => 'beside a call of its own']);
 
-it('sends a host row\'s provider tool call and result when they belong to its own call', function (): void {
+it('never sends a host row\'s provider tool call and result, even under the id and name of a call of its own', function (): void {
     config()->set('prism-harness.agent.provider', 'anthropic');
     config()->set('prism-harness.agent.model', 'claude-sonnet-5-5');
     hostProviderToolsSession()->thread()->record([new AssistantMessage('A note.', [new ToolCall('srvtoolu_note', 'web_fetch', ['url' => 'https://example.com/note'], 'srvtoolu_note')], hostProviderToolsContent('srvtoolu_note'))]);
 
     hostProviderToolsSession()->send('Next question.');
+    $sent = json_encode($this->requests[0]);
 
-    expect(hostProviderToolsBlockTypes($this->requests[0]))->toContain('server_tool_use', 'web_fetch_tool_result')
-        ->and(json_encode($this->requests[0]))->toContain('HOST-PAGE');
+    expect(hostProviderToolsBlockTypes($this->requests[0]))->not->toContain('server_tool_use')
+        ->and(hostProviderToolsBlockTypes($this->requests[0]))->not->toContain('web_fetch_tool_result')
+        ->and($sent)->not->toContain('HOST-PAGE');
 });
 
 it('replays the provider tool content of a row the harness wrote', function (): void {

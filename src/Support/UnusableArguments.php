@@ -64,19 +64,30 @@ final class UnusableArguments
     /** Every field a provider item can carry a call's arguments in. */
     private const ARGUMENT_FIELDS = [['arguments'], ['input'], ['partial_json'], ['function', 'arguments']];
 
+    /**
+     * The deepest nesting walked, counting the list as 1 and its entries as
+     * 2: the JSON encoder's own ceiling. A row that holds a refused call
+     * stores a value nested deeper as the marker, whole, rather than walk it.
+     */
+    private const SEAL_DEPTH = 512;
+
     /** The provider-native lists of a row's additional content. */
     private const ITEM_LISTS = ['output_items', 'content_blocks', 'tool_calls'];
 
-    /** Every key that can carry a call's arguments, at any depth of a sealed item. */
-    private const SEALED_ARGUMENTS = ['arguments', 'input', 'partial_json', 'args', 'parameters'];
+    /**
+     * The keys a sealed item keeps: what identifies it and pairs it with its
+     * call or result when core replays it (an OpenAI `function_call` item,
+     * an Anthropic `tool_use` block, a server tool's result block).
+     */
+    public const SEALED_KEEPS = ['type', 'id', 'call_id', 'name', 'status', 'tool_use_id'];
 
     /**
-     * The keys a sealed item keeps besides its arguments: what identifies it
-     * and what a provider needs to accept it replayed (an OpenAI
-     * `function_call` item, an Anthropic `tool_use` block, a Chat
-     * Completions entry).
+     * The arguments field a sealed item keeps, holding the marker, by its
+     * type matched exactly: an Anthropic tool use block's `input`, an OpenAI
+     * `function_call` item's `arguments`. An item of any other type keeps no
+     * arguments field.
      */
-    private const SEALED_KEEPS = ['type', 'id', 'call_id', 'toolUseId', 'name', 'status'];
+    public const SEALED_ARGUMENTS = ['tool_use' => 'input', 'server_tool_use' => 'input', 'mcp_tool_use' => 'input', 'function_call' => 'arguments'];
 
     /**
      * The calls and additional content of an assistant row as stored.
@@ -87,14 +98,14 @@ final class UnusableArguments
      * item that names a refused call, or carries arguments core refuses in a
      * field core reads a call from, is sealed, and EVERY call it names is
      * refused too. An item names a call when its `id`, `call_id` or
-     * `toolUseId` is the call's id or result id; one item may name several
+     * `tool_use_id` is the call's id or result id; one item may name several
      * calls. Every call not refused keeps exactly the arguments it runs with.
      *
      * An item is every entry of a replayed list, and every object nested at
-     * any depth inside one that carries an identity and an arguments field
-     * of its own: a call item wrapped in another item is sealed as itself.
-     * A sealed item keeps only what identifies it, every arguments field it
-     * carries holding the marker ({@see self::sealedItem()}).
+     * any depth inside one that carries an identity of its own: a call item
+     * wrapped in another item is sealed as itself. A sealed item keeps only
+     * what identifies it, and the arguments field its type carries holding
+     * the marker ({@see self::sealedItem()}).
      *
      * One pass, stored as is: sealing a stored row again changes nothing (a
      * sealed item carries the marker, which is refused, and names only calls
@@ -180,18 +191,29 @@ final class UnusableArguments
     /**
      * An assistant message of the run in flight as its next request may
      * carry it: unchanged unless a call of it is refused, and then with its
-     * additional content as it is stored, so a refused call's argument text
-     * is no more sent than it is stored. Its calls are kept as they are:
-     * core replays a refused call without its arguments.
+     * additional content and its refused calls as they are stored, so a
+     * refused call's argument text is no more sent than it is stored. A
+     * refused call carries the marker its sealed items carry, under its own
+     * id and name, so core pairs each sealed item with its call and sends
+     * the call once, without arguments.
      */
     public static function sealedMessage(AssistantMessage $message): AssistantMessage
     {
-        [$stored, $content] = self::sealed(array_values($message->toolCalls), ValueObjectMapper::encode($message->additionalContent));
-        if (array_filter($stored, static fn (array $call): bool => ($call['arguments_malformed'] ?? false) === true) === []) {
+        $calls = array_values($message->toolCalls);
+        [$stored, $content] = self::sealed($calls, ValueObjectMapper::encode($message->additionalContent));
+        $refused = false;
+        foreach ($stored as $k => $row) {
+            if (($row['arguments_malformed'] ?? false) === true) {
+                $refused = true;
+                $call = $calls[$k];
+                $calls[$k] = new ToolCall($call->id, $call->name, self::MARKER, $call->resultId, $call->reasoningId, $call->reasoningSummary);
+            }
+        }
+        if (! $refused) {
             return $message;
         }
 
-        return new AssistantMessage($message->content, $message->toolCalls, ValueObjectMapper::decode($content), $message->toolApprovalRequests);
+        return new AssistantMessage($message->content, $calls, ValueObjectMapper::decode($content), $message->toolApprovalRequests);
     }
 
     /**
@@ -232,7 +254,7 @@ final class UnusableArguments
             ];
         }
         foreach ($node as $key => $inner) {
-            if (is_array($inner)) {
+            if (is_array($inner) && count($path) + 1 < self::SEAL_DEPTH) {
                 self::collect($inner, [...$path, $key], false, $calls, $claimed, $items);
             }
         }
@@ -258,7 +280,9 @@ final class UnusableArguments
         }
         foreach ($node as $key => $inner) {
             if (is_array($inner)) {
-                $node[$key] = self::seal($inner, [...$path, $key], $items, $calls, $refused);
+                $node[$key] = $refused !== [] && count($path) + 1 >= self::SEAL_DEPTH
+                    ? self::MARKER
+                    : self::seal($inner, [...$path, $key], $items, $calls, $refused);
             }
         }
         if ($entry === null) {
@@ -293,22 +317,22 @@ final class UnusableArguments
 
     /**
      * An item that holds a refused call's arguments, as stored: only the
-     * keys that identify it and that a provider needs to accept it replayed
-     * ({@see self::SEALED_KEEPS}), each scalar, and every arguments field
-     * ({@see self::SEALED_ARGUMENTS}) holding the marker, under `function`
-     * too. Every other key goes: whatever it holds, it is not sent again.
+     * keys that identify it ({@see self::SEALED_KEEPS}), each scalar, and
+     * the arguments field its type carries ({@see self::SEALED_ARGUMENTS})
+     * holding the marker. Every other key goes, at every depth: whatever it
+     * holds, it is not sent again.
      *
      * @param  array<array-key, mixed>  $item
      * @return array<array-key, mixed>
      */
     private static function sealedItem(array $item): array
     {
+        $type = $item['type'] ?? null;
+        $sealed = is_string($type) ? (self::SEALED_ARGUMENTS[$type] ?? null) : null;
         $out = [];
         foreach ($item as $key => $value) {
-            if (in_array($key, self::SEALED_ARGUMENTS, true)) {
+            if ($key === $sealed) {
                 $out[$key] = self::MARKER;
-            } elseif ($key === 'function' && is_array($value)) {
-                $out[$key] = self::sealedItem($value);
             } elseif (in_array($key, self::SEALED_KEEPS, true) && (is_scalar($value) || $value === null)) {
                 $out[$key] = $value;
             }
@@ -319,22 +343,13 @@ final class UnusableArguments
 
     /**
      * Whether a nested object is an item in its own right: it carries an
-     * identity and an arguments field of its own.
+     * identity of its own ({@see self::names()}).
      *
      * @param  array<array-key, mixed>  $node
      */
     private static function isNestedItem(array $node): bool
     {
-        if (self::names($node) === []) {
-            return false;
-        }
-        foreach (self::SEALED_ARGUMENTS as $key) {
-            if (array_key_exists($key, $node)) {
-                return true;
-            }
-        }
-
-        return is_array($node['function'] ?? null) && array_key_exists('arguments', $node['function']);
+        return self::names($node) !== [];
     }
 
     /**
@@ -369,7 +384,7 @@ final class UnusableArguments
     }
 
     /**
-     * Whether `$item` names `$call`: its id, call_id or toolUseId is the
+     * Whether `$item` names `$call`: its id, call_id or tool_use_id is the
      * call's id or result id.
      *
      * @param  array<array-key, mixed>  $item
@@ -449,7 +464,7 @@ final class UnusableArguments
     private static function names(array $item): array
     {
         $names = [];
-        foreach (['id', 'call_id', 'toolUseId'] as $field) {
+        foreach (['id', 'call_id', 'tool_use_id'] as $field) {
             if (is_string($item[$field] ?? null) && $item[$field] !== '') {
                 $names[] = $item[$field];
             }
