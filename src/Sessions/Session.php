@@ -2262,6 +2262,10 @@ class Session
      */
     public function afterCancelledAwaiting(string $runId): void
     {
+        // Only after an end that was written: the stored run is that run, cancelled.
+        if ($this->runStatus($runId) !== 'cancelled') {
+            return;
+        }
         $this->afterRunEnd($runId);
     }
 

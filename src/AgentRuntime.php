@@ -3338,14 +3338,16 @@ final readonly class AgentRuntime
         if ($claimed === null) {
             return;
         }
-        // The tags as the end left them, read before anything after it can fail.
-        $run = $session->run();
-        $tag = static fn (string $key): ?string => is_array($run) && ($run['id'] ?? null) === $runId && is_string($run[$key] ?? null) ? $run[$key] : null;
+        $tags = [];
         try {
+            // The tags as the end left them, read before anything after it can fail.
+            $run = $session->run();
+            $tags = is_array($run) && ($run['id'] ?? null) === $runId ? $run : [];
             $session->afterCancelledAwaiting($runId);
         } finally {
             // The claim is taken: announced whatever the steps after the end throw.
             if ($claimed) {
+                $tag = static fn (string $key): ?string => is_string($tags[$key] ?? null) ? $tags[$key] : null;
                 event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
             }
         }
