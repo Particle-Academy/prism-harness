@@ -207,7 +207,10 @@ final class ProviderItems
      * A row's tool calls with each stored string of arguments that decodes
      * to a JSON object or list replayed as that value, and an empty string
      * as `{}`, so a provider is sent one shape however the row was stored.
-     * Other values are left as stored.
+     * Arguments that arrays would lose a container type of (an empty object
+     * nested in them, say) are replayed as their JSON text, written once in
+     * one form, so core sends them with their container types
+     * ({@see StoredPayload::argumentsText()}). Other values are left as stored.
      *
      * @param  array<array-key, mixed>  $payload
      * @return array<array-key, mixed>
@@ -221,7 +224,7 @@ final class ProviderItems
             if (is_array($call) && is_string($call['arguments'] ?? null)) {
                 $decoded = $call['arguments'] === '' ? [] : json_decode($call['arguments'], true);
                 if (is_array($decoded)) {
-                    $payload['tool_calls'][$k]['arguments'] = $decoded;
+                    $payload['tool_calls'][$k]['arguments'] = StoredPayload::argumentsText(json_decode($call['arguments']), $decoded) ?? $decoded;
                 }
             }
         }

@@ -4,24 +4,33 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
-use JsonException;
-use Prism\Prism\Support\Json;
 use stdClass;
 
 /**
  * A stored thread row's payload, read back.
  *
  * Rows are stored as JSON. Read as PHP arrays, an empty JSON object `{}` and
- * an empty list `[]` become the same `[]`, so a turn replayed from storage
- * could send `[]` where the provider's reply, or a tool's output, held `{}`.
+ * an empty list `[]` become the same `[]`, and an object keyed `0`, `1`, ...
+ * in order becomes a list, so a turn replayed from storage could send a list
+ * where the provider's reply, or a tool's output, held an object.
  *
  * So the parts of a row that are replayed to the provider as they were
- * stored, an assistant turn's provider content and a tool result's output,
- * are read with their container types kept: an empty object nested in them is
- * a `stdClass`, and every list, empty or not, stays a list. Everything else in
- * the row, the harness's own fields, is read as plain arrays, as before. The
- * replayed value itself is an array, as core sends one, so only what is
- * nested inside it can be an object.
+ * stored are read with their container types kept:
+ *
+ *  - an assistant turn's provider content and a tool result's output: a JSON
+ *    object comes back as a `stdClass` when an array cannot hold it as an
+ *    object (it is empty, or keyed `0`, `1`, ... in order) and as an
+ *    associative array otherwise; every list stays a list. The tool output
+ *    itself is an array, as core's ToolResult holds one, so only what is
+ *    nested inside it can be an object;
+ *  - a tool call's arguments, when reading them as arrays would lose a
+ *    container type: they come back as the JSON text they were stored as, so
+ *    core decodes them for the wire with their container types and for a
+ *    handler, an approval check or a binding as the same arrays as before;
+ *  - a tool result's artifact metadata: see {@see self::withArtifactMetadata()}.
+ *
+ * Everything else in the row, the harness's own fields, is read as plain
+ * arrays, as before.
  */
 final class StoredPayload
 {
@@ -39,31 +48,38 @@ final class StoredPayload
             return [];
         }
 
-        try {
-            $kept = Json::decode($raw, preservingContainerTypes: true);
-        } catch (JsonException) {
-            return $payload;
-        }
-        if (! is_array($kept)) {
-            return $payload;
-        }
+        $objects = json_decode($raw);
 
-        if ($type === MessageMapper::TYPE_ASSISTANT && is_array($payload['additional_content'] ?? null) && is_array($kept['additional_content'] ?? null)) {
-            foreach (array_keys($payload['additional_content']) as $key) {
-                if (is_array($kept['additional_content'][$key] ?? null)) {
-                    $payload['additional_content'][$key] = $kept['additional_content'][$key];
+        if ($type === MessageMapper::TYPE_ASSISTANT) {
+            if (is_array($payload['additional_content'] ?? null)) {
+                foreach (array_keys($payload['additional_content']) as $key) {
+                    $value = self::field(self::field($objects, 'additional_content'), $key);
+                    if (is_array($value) || $value instanceof stdClass) {
+                        $payload['additional_content'][$key] = self::kept($value);
+                    }
+                }
+            }
+            if (is_array($payload['tool_calls'] ?? null)) {
+                foreach ($payload['tool_calls'] as $index => $call) {
+                    $text = is_array($call) && is_array($call['arguments'] ?? null)
+                        ? self::argumentsText(self::field(self::field(self::field($objects, 'tool_calls'), $index), 'arguments'), $call['arguments'])
+                        : null;
+                    if ($text !== null) {
+                        $payload['tool_calls'][$index]['arguments'] = $text;
+                    }
                 }
             }
         }
 
-        if ($type === MessageMapper::TYPE_TOOL_RESULT && is_array($payload['tool_results'] ?? null) && is_array($kept['tool_results'] ?? null)) {
+        if ($type === MessageMapper::TYPE_TOOL_RESULT && is_array($payload['tool_results'] ?? null)) {
             foreach ($payload['tool_results'] as $index => $result) {
-                $output = $kept['tool_results'][$index]['result'] ?? null;
-                if (is_array($result) && is_array($kept['tool_results'][$index] ?? null) && is_array($output)) {
-                    $payload['tool_results'][$index]['result'] = $output;
+                $output = self::field(self::field(self::field($objects, 'tool_results'), $index), 'result');
+                if (is_array($result) && (is_array($output) || $output instanceof stdClass)) {
+                    // An array at the top, as a ToolResult holds one.
+                    $payload['tool_results'][$index]['result'] = array_map(self::kept(...), $output instanceof stdClass ? get_object_vars($output) : $output);
                 }
             }
-            $payload = self::withArtifactMetadata($payload, $raw);
+            $payload = self::withArtifactMetadata($payload, $objects);
         }
 
         return $payload;
@@ -103,15 +119,13 @@ final class StoredPayload
      * @param  array<array-key, mixed>  $payload
      * @return array<array-key, mixed>
      */
-    private static function withArtifactMetadata(array $payload, string $raw): array
+    private static function withArtifactMetadata(array $payload, mixed $objects): array
     {
-        $objects = null;
         foreach ($payload['tool_results'] as $index => $result) {
             foreach (is_array($result) && is_array($result['artifacts'] ?? null) ? $result['artifacts'] : [] as $at => $artifact) {
                 if (! is_array($artifact) || ! array_key_exists('metadata', $artifact)) {
                     continue;
                 }
-                $objects ??= json_decode($raw);
                 $metadata = self::field(self::field(self::field(self::field($objects, 'tool_results'), $index), 'artifacts'), $at);
                 $metadata = self::field($metadata, 'metadata');
                 if ($metadata instanceof stdClass) {
@@ -125,6 +139,46 @@ final class StoredPayload
         return $payload;
     }
 
+    /**
+     * Stored tool-call arguments as the JSON text they were stored as, when
+     * reading them as arrays (`$plain`) would lose a container type: an empty
+     * object nested in them, or one keyed `0`, `1`, ... in order. Null when
+     * the arrays say the same, so a call that loses nothing reads as before.
+     *
+     * Text, not objects: core's ToolCall decodes text for the wire with its
+     * container types kept, and for arguments() (what a handler, an approval
+     * check and a binding's digest read) as the same arrays `$plain` holds.
+     *
+     * @param  mixed  $objects  the arguments as decoded with objects kept
+     * @param  array<array-key, mixed>  $plain  the same arguments as arrays
+     */
+    public static function argumentsText(mixed $objects, array $plain): ?string
+    {
+        if (! $objects instanceof stdClass) {
+            return null;
+        }
+        $kept = json_encode($objects);
+
+        return is_string($kept) && $kept !== json_encode((object) $plain) ? $kept : null;
+    }
+
+    /**
+     * A value decoded with objects kept, as the replayed parts of a row are
+     * read: an object an array cannot hold as an object (empty, or keyed `0`,
+     * `1`, ... in order, which an array holds as a list) stays a `stdClass`;
+     * every other object is an associative array; every list stays a list.
+     */
+    private static function kept(mixed $value): mixed
+    {
+        if ($value instanceof stdClass) {
+            $properties = array_map(self::kept(...), get_object_vars($value));
+
+            return array_is_list($properties) ? (object) $properties : $properties;
+        }
+
+        return is_array($value) ? array_map(self::kept(...), $value) : $value;
+    }
+
     /** `$key` of a decoded object's property or a decoded list's element, or null. */
     private static function field(mixed $value, int|string $key): mixed
     {
@@ -132,6 +186,6 @@ final class StoredPayload
             return $value[$key] ?? null;
         }
 
-        return $value instanceof stdClass && is_string($key) && property_exists($value, $key) ? $value->{$key} : null;
+        return $value instanceof stdClass && property_exists($value, (string) $key) ? $value->{(string) $key} : null;
     }
 }
