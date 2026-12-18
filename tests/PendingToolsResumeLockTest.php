@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\PendingToolSettled;
+use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -15,17 +16,20 @@ use Prism\Harness\Fallback\FallbackTimer;
 use Prism\Harness\Fallback\LimitWindows;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolCall;
+use Tests\Fixtures\Participant;
 
 require_once __DIR__.'/Support/PendingFixtures.php';
 
@@ -44,6 +48,18 @@ final class ResumeLockStore extends DatabaseSessionStore
 
     /** @var null|Closure(): void run once, at the first session-lock acquire after the settle */
     public static ?Closure $afterSettle = null;
+
+    /** @var null|Closure(array<array-key, mixed>): bool a write it holds true for throws */
+    public static ?Closure $refuseWrite = null;
+
+    public function putIfOwned(string $sessionKey, string $token, array $payload, ?int $ttlSeconds = null): bool
+    {
+        if (self::$refuseWrite !== null && (self::$refuseWrite)($payload)) {
+            throw new RuntimeException('The store refused the write.');
+        }
+
+        return parent::putIfOwned($sessionKey, $token, $payload, $ttlSeconds);
+    }
 
     public function acquireFencedLock(string $key, int $ttlSeconds, int $waitSeconds): string
     {
@@ -72,6 +88,7 @@ beforeEach(function (): void {
     ResumeLockStore::$armed = false;
     ResumeLockStore::$afterSettle = null;
     ResumeLockStore::$key = '';
+    ResumeLockStore::$refuseWrite = null;
     ResumeLockOutcomes::$outcomes = [];
     $store = new ResumeLockStore(DB::connection(), 'harness_session_state');
     (fn () => $this->resolved['ephemeral'] = $store)->call(app(SessionStoreManager::class));
@@ -258,19 +275,23 @@ it('ends the run as failed when its resumed run cannot begin', function (string 
     // The resumed run cannot begin: the session's mode no longer resolves.
     (fn () => $this->config['modes'] = [])->call(app(ModeRegistry::class));
     $failed = [];
-    Event::listen(RunFailed::class, function (RunFailed $event) use (&$failed, $parked): void {
-        if ($event->runId === $parked) {
-            $failed[] = $event;
-        }
+    Event::listen(RunFailed::class, function (RunFailed $event) use (&$failed, $session): void {
+        // Announced once the end is stored.
+        $failed[] = [$event, $session->runStatus($event->runId)];
     });
 
     resumeLockSettle($how)($session);
 
-    // Its end is announced once, naming only the failure's class.
+    // Its end is announced once, for the run that settled, naming only the
+    // failure's class: no run that never began is announced.
     expect($failed)->toHaveCount(1)
-        ->and($failed[0]->exception)->toBe(ClassLabel::of(new InvalidArgumentException('x')))
-        ->and($failed[0]->sessionKey)->toBe($session->key())
-        ->and($failed[0]->parentRunId)->toBeNull();
+        ->and($failed[0][0]->runId)->toBe($parked)
+        ->and($failed[0][1])->toBe('failed')
+        ->and($failed[0][0]->exception)->toBe(ClassLabel::of(new InvalidArgumentException('x')))
+        ->and($failed[0][0]->sessionKey)->toBe($session->key())
+        ->and($failed[0][0]->parentRunId)->toBeNull()
+        ->and($failed[0][0]->rootRunId)->toBe($parked)
+        ->and($failed[0][0]->harnessAgent)->toBe($session->agent());
 
     $run = $session->run();
     expect($run['id'])->toBe($parked)
@@ -496,4 +517,90 @@ it('resumes only when the newest row was written by the run itself', function (s
     expect($session->run()['id'])->toBe($parked)
         ->and(pwire()->models())->toBe(['gpt-a'])
         ->and(resumeLockRows())->toHaveCount(4);
+})->with('settled by');
+
+it('announces nothing for a run whose end could not be stored', function (string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    (fn () => $this->config['modes'] = [])->call(app(ModeRegistry::class));
+    ResumeLockStore::$refuseWrite = static fn (array $state): bool => is_array($state['run'] ?? null)
+        && ($state['run']['id'] ?? null) === $parked && ($state['run']['status'] ?? null) === 'failed';
+    $failed = [];
+    Event::listen(RunFailed::class, function (RunFailed $event) use (&$failed): void {
+        $failed[] = $event->runId;
+    });
+    Exceptions::fake();
+
+    resumeLockSettle($how)($session);
+    ResumeLockStore::$refuseWrite = null;
+
+    Exceptions::assertReported(fn (RuntimeException $reported): bool => str_starts_with($reported->getMessage(), 'A settled run could not be ended'));
+    expect($failed)->toBe([])
+        ->and($session->run()['status'])->toBe('awaiting_tool');
+})->with('settled by');
+
+it('announces one end for a run cancelled before its resumed run begins', function (int $nth, string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    // Another process cancels the run at the nth query after its tool
+    // completes: one of them lands before the resumed run begins.
+    $armed = false;
+    $count = 0;
+    $busy = false;
+    Event::listen(PendingToolSettled::class, function () use (&$armed): void {
+        $armed = true;
+    });
+    DB::listen(function () use (&$armed, &$count, &$busy, $nth, $parked): void {
+        if (! $armed || $busy || ++$count !== $nth) {
+            return;
+        }
+        $busy = true;
+        try {
+            pendingSession()->cancel($parked);
+        } finally {
+            $busy = false;
+        }
+    });
+    $ends = [];
+    Event::listen([RunFailed::class, RunCancelled::class], function (RunFailed|RunCancelled $event) use (&$ends, $parked): void {
+        if ($event->runId === $parked) {
+            $ends[] = class_basename($event);
+        }
+    });
+
+    resumeLockSettle($how)($session);
+
+    expect(count($ends))->toBeLessThanOrEqual(1);
+    if ($session->runStatus($parked) === 'cancelled') {
+        expect($ends)->toBe(['RunCancelled']);
+    }
+})->with(range(1, 16))->with('settled by');
+
+it('announces the end of a named agent\'s run under that agent', function (string $how): void {
+    config()->set('prism-harness.agents', ['scout' => ['default' => 'chat', 'owner' => 'host.resume-test', 'modes' => ['chat' => ['tools' => ['write_report']]]]]);
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))->install();
+    pendingSession();
+    $writer = (fn () => $this->tools['write_report'])->call(app(ToolRegistry::class));
+    app(ToolRegistry::class)->forAgent('scout')->register($writer, 'host.resume-test');
+    $session = app(PrismHarness::class)->forAgent('scout')->for(Participant::firstOrCreate(['name' => 'Fallback']))->session('pending');
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    (fn () => $this->config['modes'] = [])->call(app(ModeRegistry::class)->forAgent('scout'));
+    $failed = [];
+    Event::listen(RunFailed::class, function (RunFailed $event) use (&$failed): void {
+        $failed[] = $event;
+    });
+
+    resumeLockSettle($how)($session);
+
+    expect($session->agent())->toBe('scout')
+        ->and($failed)->toHaveCount(1)
+        ->and($failed[0]->runId)->toBe($parked)
+        ->and($failed[0]->harnessAgent)->toBe('scout')
+        ->and($failed[0]->rootRunId)->toBe($parked);
 })->with('settled by');

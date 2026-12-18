@@ -347,8 +347,10 @@ final readonly class AgentRuntime
      * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, run_id: string}|null  $resumeBudget
      *
      * @param-out string $runId  the new run's id, once one is to begin
+     *
+     * @param  bool  $announceUnbegun  whether a run that fails before it begins is announced; a resume announces the end of the run it continues instead
      */
-    private function sendHeld(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun, ?array $start, ?array $resumeBudget, ?string $actor): AgentResponse
+    private function sendHeld(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun, ?array $start, ?array $resumeBudget, ?string $actor, bool $announceUnbegun = true): AgentResponse
     {
         self::nestBeneathParent($session, $context);
         // A turn waiting on a tool that outlasts it takes nothing new
@@ -453,14 +455,16 @@ final readonly class AgentRuntime
             // "run state changed while the run was active". The event is
             // the whole point of this block; there is no run state to
             // transition, because there is no run.
-            event(new RunFailed(
-                sessionKey: $session->key(),
-                runId: $runId,
-                exception: ClassLabel::of($failure),
-                parentRunId: $context?->parentRunId,
-                rootRunId: $context?->rootRunId(),
-                harnessAgent: $session->agent(),
-            ));
+            if ($announceUnbegun) {
+                event(new RunFailed(
+                    sessionKey: $session->key(),
+                    runId: $runId,
+                    exception: ClassLabel::of($failure),
+                    parentRunId: $context?->parentRunId,
+                    rootRunId: $context?->rootRunId(),
+                    harnessAgent: $session->agent(),
+                ));
+            }
 
             throw $failure;
         }
@@ -3843,7 +3847,7 @@ final readonly class AgentRuntime
         }
         $runId = null;
         $send = function () use ($session, $resume, &$runId): void {
-            $this->sendHeld($session, '', $resume['tool_names'], null, [], $runId, null, null, $resume, $resume['actor']);
+            $this->sendHeld($session, '', $resume['tool_names'], null, [], $runId, null, null, $resume, $resume['actor'], announceUnbegun: false);
         };
         try {
             $send();
@@ -3876,8 +3880,9 @@ final readonly class AgentRuntime
     /**
      * A resume that failed before its own run began leaves the settled run
      * in the run slot, awaiting tools that are no longer pending: it is
-     * ended as failed, and its end announced, naming only the failure's
-     * class.
+     * ended as failed, and its end announced once it is stored as failed,
+     * naming only the failure's class. A cancel that landed first ends it
+     * cancelled, and the cancel announced that end.
      */
     private function endUnresumed(Session $session, string $settled, Throwable $failure): void
     {
@@ -3887,9 +3892,15 @@ final readonly class AgentRuntime
             }
             $run = $session->run();
             $session->failRun($settled, self::failureOf($failure, null));
+            // Read back: a cancel that landed first stores the end as cancelled.
+            $after = $session->run();
+            $ended = ($after['id'] ?? null) === $settled ? ($after['status'] ?? null) : null;
         } catch (Throwable $unwritten) {
             report(new RuntimeException('A settled run could not be ended: '.ClassLabel::of($unwritten).'.'));
 
+            return;
+        }
+        if ($ended !== 'failed') {
             return;
         }
         $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
