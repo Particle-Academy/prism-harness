@@ -31,6 +31,8 @@ use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
+use Prism\Harness\Runs\RunIndex;
+use Prism\Harness\Runs\RunOwners;
 use Prism\Harness\Steps\RunStep;
 use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
@@ -1378,7 +1380,7 @@ class Session
     /**
      * @param  array{tree: array{session: string, run: string}|'host'|'none', depth: int}|null  $tree  the run tree the run belongs to, as it began (G-381)
      */
-    public function beginRun(string $id, string $mode, string $provider, string $model, ?string $parentRunId = null, ?string $rootRunId = null, ?string $turnId = null, ?array $tree = null, bool $provisional = false): self
+    public function beginRun(string $id, string $mode, string $provider, string $model, ?string $parentRunId = null, ?string $rootRunId = null, ?string $turnId = null, ?array $tree = null, bool $provisional = false, ?int $leaseSeconds = null): self
     {
         // No run starts on a schema without the trust column (G-387 round
         // 17): before it writes, reads or runs anything.
@@ -1406,10 +1408,14 @@ class Session
         $continues = is_array($prior) && ($prior['status'] ?? null) !== 'running' && is_string($prior['id'] ?? null)
             && $prior['id'] !== $id ? $prior['id'] : null;
         $this->rememberRunTree($id, $membership, $continues);
+        // Who owns the run, and until when (G-391.5): read by the run reaper,
+        // written only here, under the session's fenced lock.
+        $owners = app(RunOwners::class);
+        $owner = $owners->owner($leaseSeconds ?? (int) config('prism-harness.agent.lock_ttl', 300));
 
-        return $this->writeAll([
+        $this->writeAll([
             'run' => [
-                'id' => $id, 'status' => 'running', 'mode' => $mode,
+                'id' => $id, 'status' => 'running', 'mode' => $mode, 'owner' => $owner->toArray(),
                 'provider' => $provider, 'model' => $model, 'started_at' => now()->toIso8601String(),
                 // The run's tags, so a cancel from another process carries them.
                 'parent_run_id' => $parentRunId, 'root_run_id' => $rootRunId, 'turn_id' => $turnId,
@@ -1421,6 +1427,35 @@ class Session
             ],
             'run_history' => $history,
         ]);
+        // A candidate for the reaper, only on an installation that reaps.
+        if ($owners->enabled()) {
+            RunIndex::add($this->runIndexStore(), $this->key(), $id, $this->threadIdForIndex(), $this->agent());
+        }
+
+        return $this;
+    }
+
+    /**
+     * Where this session's runs are indexed for the reaper (G-391.5): its OWN
+     * durable store, beside the state its runs live in, so a reaper over the
+     * same stores reaches every run, whichever stores the session was built
+     * on. Never through the address wrapper: the index belongs to no address.
+     */
+    private function runIndexStore(): SessionStore
+    {
+        return $this->durable instanceof IndexedSessionStore ? $this->durable->inner() : $this->durable;
+    }
+
+    /** The thread's id, for the reaper's parked check; null when it cannot be read. */
+    private function threadIdForIndex(): ?int
+    {
+        try {
+            $id = $this->thread()->getKey();
+
+            return is_int($id) ? $id : (is_numeric($id) ? (int) $id : null);
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     /**
@@ -2524,6 +2559,11 @@ class Session
                 ...$run, ...$details, 'status' => $status, 'finished_at' => now()->toIso8601String(),
             ]);
         });
+
+        // No longer a candidate for the reaper (G-391.5).
+        if (app(RunOwners::class)->enabled()) {
+            RunIndex::remove($this->runIndexStore(), $this->key(), $id);
+        }
 
         // G-360: when the run is over, the plan reads the thread it left:
         // the approvals the run staged, and the ones a new message ended.
