@@ -963,8 +963,12 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   that is already running is **not interrupted**: it finishes, its result is recorded, and the
   next tool or step is refused with `Not run: the run was cancelled.` The run then ends
   `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
-  `run_cancelled`. A cancel that lands during the run's last model call still ends the run
-  `cancelled`; the answer that call produced is kept in the thread. Three kinds of tool are
+  `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
+  250 ms, so a Stop ends it within a chunk of the next read, while it has produced no tool call;
+  what it had delivered is on the refusal as `partialText()` and is not recorded in the thread.
+  A step that has produced a tool call always finishes and is recorded. A cancel that lands during the
+  run's last non-streamed model call still ends the run `cancelled`; the answer that call
+  produced is kept in the thread. Three kinds of tool are
   not checked one by one inside a step, and are stopped by the check before the next model
   step instead: tools marked `concurrent()` (they start together), Laravel MCP tools, and a
   `Tool` subclass that overrides any of `Tool`'s methods other than `handle()` or declares
@@ -972,17 +976,38 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
 - **Events.** `RunCancelRequested` fires the moment the flag is written, in the process that
   wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
   Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
-  `turnId` when the run serves an ACP turn.
+  `turnId` when the run serves an ACP turn. `RunCancelled` fires once per run. A run whose
+  session another worker took (its lock lapsed) writes no end and announces none, cancelled
+  or failed; the caller gets `SessionLockLost`.
+- **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
+  end a run. A listener should treat the first one it receives for a `run_id` as final and
+  ignore any later one for the same id. During a deploy that mixes this release with an
+  earlier one, an old process does not read the cancel flag: its run continues to its own end
+  and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
+  cancel was recorded first. Drain every process on an earlier release before relying on
+  cancel. Until every older harness process is drained, cancel does not stop runs on those
+  processes: their tools keep running to the run's own end.
 - **A run parked on an approval** is cancelled at once. Its approvals read
   `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
   `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
-  resumes: an empty-prompt turn that would continue it throws `run_cancelled`.
+  resumes: an empty-prompt turn that would continue it throws `run_cancelled` before anything
+  begins (no run, no row, no event), whether the run was parked or stopped while running. A
+  cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
+  approvals a person already decided, but that no resume has acted on yet (a decision stream
+  dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
+  the approved call never runs, and its approval reads `cancelled`, because it never ran.
+- **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
+  handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
+  `cancelled` only when its durable flag, its tree's, or its own ledger says so.
 - **The whole tree stops.** Cancelling a run stops the run tree it belongs to: its
   subagents' child runs, and the workflow it is a node of (every later node and worker is refused). A
   subagent child parked on an approval, in its own session, is cancelled with the tree: its
   approvals read `cancelled` and cannot be decided, and no later turn on the child continues
   that tree. A plan whose step turn was cancelled, or whose step is held on an approval of a
   cancelled run, is blocked with `run_cancelled`, and `resume()` continues it with a new run.
+  A turn that would continue a cancelled run tree (a later turn on one of its children, say)
+  begins, makes no provider call, and ends `cancelled` with its own `RunCancelled`, so the
+  attempt is in the record and a listener waiting on that run hears its end.
 - **The outcome.** `ok`: the flag is set. `not-running`: one of this session's runs that has
   already ended; nothing changed, and cancelling twice is `ok` then `not-running`. `no-turn`:
   the session has no run. `unsupported`: the ephemeral store cannot hold a lock outside a
@@ -996,6 +1021,138 @@ question only your application can answer. Authorize before calling, as for `app
 **One model step per provider request.** So that the flag can be read between steps, every
 run takes one model step per provider request. The provider receives the same requests as
 before; telemetry reports one generation per model step.
+
+## Reaping runs whose worker died
+
+A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
+its run reading `running`. `harness:runs:reap` ends such runs. It is off until you name this
+deployment:
+
+```
+HARNESS_INSTALLATION_ID=billing-prod   # stable, and different from every other deployment sharing the store
+```
+
+```php
+// On one host, as often as you like:
+Schedule::command('harness:runs:reap')->everyMinute();
+
+// On EVERY worker host, as its own scheduled process (never inside a worker):
+Schedule::command('harness:workers:beat')->everyMinute();
+```
+
+Each run records its owner when it begins: the installation id, host, pid, the process's
+start identity, a lease id, and when its lease ends (the run's `lock_ttl`). The reaper ends a
+run only when **all** of these hold:
+
+1. it is still `running`, and it is **this installation's**. Another installation's run, or a
+   run with no owner, is never touched;
+2. it is **not parked** on a person's decision;
+3. its lease has ended, on the reaper's clock, by more than `skew_margin` seconds (30);
+4. there is a **positive death signal**. On the reaper's own host: the `{pid, process start}`
+   pair the run recorded no longer exists, so a pid the OS has reused for another process
+   never counts as the owner. A pid that is merely invisible (`/proc` mounted with `hidepid`,
+   which hides other users' processes) is never read as gone. On another host: that host's `harness:workers:beat` heartbeat
+   has lapsed (`host_beat_ttl`, 90 s, expired by the store's own clock), or your supervisor
+   says the worker is gone;
+5. the reaper can take the session's lock **without waiting**. The store decides that by its
+   own clock, so a run (or a resume) still holding its lease is never ended, whatever any
+   clock or heartbeat says.
+
+A run whose lease has ended with no death signal is **suspect**: reported and announced with
+`RunSuspect`, never ended. A tool that blocks for twenty minutes on a live host is suspect, not
+dead.
+
+Ending a run writes through the session lock's fence: status `failed`, failure `reaped`, and
+`RunReaped` (instead of `RunFailed`) with the death signal as its `reason`. A run whose cancel
+was already requested ends `cancelled` with `RunCancelled`. A worker that wakes after its run
+was reaped can no longer write the run's state: its next write throws `SessionLockLost`.
+Approvals are never changed by the reaper, and spend is never settled by it: a run tree hold
+the dead run held is charged in full when it expires, never as zero.
+
+`--dry-run` lists every decision and changes nothing. `harness:doctor` fails when an
+installation id is set and the reaper has not run in 15 minutes. The reaper settles records
+only: nothing in the harness signals or kills a process. The `Clock`, `RunProbe` and
+`WorkerRegistry` it uses are container bindings, so a host supervisor that knows its workers
+can answer `gone` itself.
+
+The reaper finds runs through an index of running runs, kept in the same durable store as the
+session's own state. A named agent's session is indexed like any other. A `Session` you build
+yourself, on stores of your own, is indexed in ITS durable store: reap it with a `RunReaper`
+built over those same stores.
+
+The index holds at most 5000 runs (`RunIndex::MAX`). Past that, the oldest entries are dropped,
+and a dropped run is never reaped. That is never silent: the next sweep fires
+`RunIndexOverflowed` once, with `dropped` (how many runs were dropped since the last
+announcement), `max` (the cap) and `sessionKey` (the index's own record key).
+
+A run whose index write fails still runs, but is never reaped. It is logged at `warning` under
+the key `prism-harness.run_index_write_failed`, with `session_key`, `run_id` and `error` (the
+exception's class, never its message): alert on that key.
+
+## Step deadlines
+
+How long one model step (one provider request, from sending it to the last byte of its body)
+may take:
+
+```php
+// config/prism-harness.php: for every run, or per mode
+'agent' => [
+    'step_deadline' => 120,
+    'modes' => ['documents' => [/* ... */ 'step_deadline' => 840]],
+],
+
+// For the calls made through this Session object only; never stored.
+$session->withStepDeadline(840)->sendStructured($prompt, $schema);
+$session->withStepDeadline(null);   // back to the mode's or the app's
+```
+
+- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
+  then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
+- **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
+  the run tree has left. With no deadline set, that remaining time only ever LOWERS Prism's own
+  `PRISM_STREAM_DEADLINE` (300 s by default) and `PRISM_REQUEST_TIMEOUT`: a run with ten minutes
+  left still stops a silent request at the operator's 30 s, and when that bound fires it fails
+  the run as it always did. Only a deadline you set replaces them. With neither, nothing is set.
+- **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
+  options, so a streamed step and a non-streamed one are both held to it.
+- **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
+  at most three decimals. Zero, negative, non-finite and malformed values are refused with an
+  `InvalidArgumentException` naming `step_deadline`, before anything is sent: by
+  `withStepDeadline()` itself, or when the mode or config is read.
+- **When it runs out.** A step's own deadline ends the run failed with `StepDeadlineExceeded`
+  (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
+  as a spent time budget does between steps: `RunNotPermitted`, reason
+  `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
+  step had delivered is on the exception (`partialText()`) for a closing call of your own, and
+  none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
+  never an argument in the exception's trace.
+- **Only a deadline is relabelled.** A failure counts as the step's deadline only when its
+  transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
+  own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
+  connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
+  a streamed step that goes through Prism's built-in streaming transport, Prism itself reports
+  any transport failure after its deadline as the deadline, so there only Prism's deadline
+  counts, judged by the time Prism measured (and once the step's own clock agrees), never by when
+  the host let the step catch it. A provider's non-streamed fallback inside a streamed step (Azure
+  falls back when a stream sends nothing), or a provider without Prism's middleware, has no
+  Prism deadline: a timeout there fails the run as a plain connection failure.
+  A failure counts only when it was built under this step, judged by where it was built (its
+  trace), never by its class. These are never this step's: one built while a tool ran, one built
+  outside any step (before the run, say), and one built by another step, whether a subagent's
+  step or a step run inside this step's own work (its transport, or a Fiber resumed there).
+  Prism's own deadline is not taken either when what it replaced came from another step. Each of
+  those steps is judged against its own deadline, so a subagent stopped by it ends with the same
+  outcome a top-level run does. This is decided from the stack, not by which request built the
+  failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
+  middleware) is read as this step's. The stack is the one the step is caught on, so a streamed
+  step or a Fiber resumed elsewhere than it started is judged where it is. When a failure is
+  relabelled, its class (never its message) is logged as a warning and written on the run row
+  as `deadline_failure`; the refusal carries the run it was built for, and only that run's row
+  takes its label. A nested step's refusal that escapes into another run fails that run as a
+  plain failure of its class.
+- **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
+  any failed call is, so the cap fails closed on it.
+- **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
 
 ## A person's message while the run works
 
@@ -1081,7 +1238,7 @@ tools: [booking]
 
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested` and `RunCancelled` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished`, `RunFailed`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read
