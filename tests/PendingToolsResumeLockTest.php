@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Exceptions;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\PendingToolSettled;
+use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Fallback\FallbackTimer;
@@ -17,6 +18,7 @@ use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
@@ -255,8 +257,20 @@ it('ends the run as failed when its resumed run cannot begin', function (string 
     $parked = $session->run()['id'];
     // The resumed run cannot begin: the session's mode no longer resolves.
     (fn () => $this->config['modes'] = [])->call(app(ModeRegistry::class));
+    $failed = [];
+    Event::listen(RunFailed::class, function (RunFailed $event) use (&$failed, $parked): void {
+        if ($event->runId === $parked) {
+            $failed[] = $event;
+        }
+    });
 
     resumeLockSettle($how)($session);
+
+    // Its end is announced once, naming only the failure's class.
+    expect($failed)->toHaveCount(1)
+        ->and($failed[0]->exception)->toBe(ClassLabel::of(new InvalidArgumentException('x')))
+        ->and($failed[0]->sessionKey)->toBe($session->key())
+        ->and($failed[0]->parentRunId)->toBeNull();
 
     $run = $session->run();
     expect($run['id'])->toBe($parked)
@@ -425,3 +439,61 @@ it('resumes only when nothing in the thread is unresolved', function (bool $aske
         ->and(pwire()->models())->toBe(['gpt-a'])
         ->and(resumeLockRows())->toHaveCount(4);
 })->with(['an open call' => false, 'an asked call' => true])->with('settled by');
+
+it('resumes only the run the stored run slot and pending record still describe', function (string $change, string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    // The stored state changes while the completion is announced, inside the
+    // hold the completion took.
+    Event::listen(PendingToolSettled::class, function () use ($session, $change, $parked): void {
+        if ($change === 'a pending record') {
+            $session->putPendingToolRecord(['run_id' => $parked, 'held' => [], 'calls' => []]);
+
+            return;
+        }
+        (function () use ($change): void {
+            $run = $this->storedRun();
+            $this->write('run', [...$run, ...match ($change) {
+                'another run id' => ['id' => 'run_'.str_repeat('0', 24)],
+                'not resumable' => ['resumable' => false],
+                'a child run' => ['parent_run_id' => 'run_'.str_repeat('1', 24)],
+            }]);
+        })->call($session);
+    });
+    Exceptions::fake();
+
+    resumeLockSettle($how)($session);
+
+    Exceptions::assertNothingReported();
+    expect(pwire()->models())->toBe(['gpt-a'])
+        ->and(resumeLockRows())->toHaveCount(3);
+})->with(['another run id', 'not resumable', 'a child run', 'a pending record'])->with('settled by');
+
+it('resumes only when the newest row was written by the run itself', function (string $how): void {
+    pwire()->reply('gpt-a', 200, fakeOpenaiCall('write_report'))
+        ->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'resumed answer'))->install();
+    $session = pendingSession();
+    $session->send('write the q3 report');
+    $parked = $session->run()['id'];
+    // A row the host wrote, tagged with the run's id.
+    Event::listen(PendingToolSettled::class, function (): void {
+        $rows = Thread::query()->firstOrFail()->storedMessages();
+        $row = $rows->orderByDesc('position')->firstOrFail()->replicate();
+        $row->position = (int) Thread::query()->firstOrFail()->storedMessages()->max('position') + 1;
+        $row->type = MessageMapper::TYPE_USER;
+        $row->payload = MessageMapper::toArray(new UserMessage('A note from the host.'));
+        $row->harness_written = false;
+        $row->save();
+    });
+    Exceptions::fake();
+
+    resumeLockSettle($how)($session);
+
+    Exceptions::assertNothingReported();
+    expect($session->run()['id'])->toBe($parked)
+        ->and(pwire()->models())->toBe(['gpt-a'])
+        ->and(resumeLockRows())->toHaveCount(4);
+})->with('settled by');

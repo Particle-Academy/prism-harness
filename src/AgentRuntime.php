@@ -3876,17 +3876,24 @@ final readonly class AgentRuntime
     /**
      * A resume that failed before its own run began leaves the settled run
      * in the run slot, awaiting tools that are no longer pending: it is
-     * ended as failed, naming only the failure's class.
+     * ended as failed, and its end announced, naming only the failure's
+     * class.
      */
     private function endUnresumed(Session $session, string $settled, Throwable $failure): void
     {
         try {
-            if ($session->runStatus($settled) === 'awaiting_tool') {
-                $session->failRun($settled, self::failureOf($failure, null));
+            if ($session->runStatus($settled) !== 'awaiting_tool') {
+                return;
             }
+            $run = $session->run();
+            $session->failRun($settled, self::failureOf($failure, null));
         } catch (Throwable $unwritten) {
             report(new RuntimeException('A settled run could not be ended: '.ClassLabel::of($unwritten).'.'));
+
+            return;
         }
+        $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
+        event(new RunFailed($session->key(), $settled, ClassLabel::of($failure), $tag('parent_run_id'), $tag('root_run_id'), $session->agent()));
     }
 
     /**
