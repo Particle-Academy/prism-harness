@@ -22,6 +22,7 @@ use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\EvictionSink;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
@@ -607,19 +608,25 @@ class Thread extends Model implements ThreadContract
 
     /**
      * Record `$messages` as {@see self::record()} records a host's rows, but
-     * only while `$lease` still holds its session's run lease, checked inside
-     * the write's own transaction (G-472): a person's decisions, written by a
-     * resumer under the session's fenced lock. A resumer whose lease lapsed
-     * after its pending check writes nothing (SessionLockLost), so another
-     * worker's decision for the same approval is the only one stored.
-     * Passing a lease only adds a refusal; the rows are a host's rows.
+     * only while `$lease` (when given) still holds its session's run lease,
+     * and only while the paused step is still `$judged`, both checked inside
+     * the write's own transaction, after the thread row is locked (G-472): a
+     * person's decisions, written by a resumer under the session's fenced
+     * lock. A resumer whose lease lapsed after its pending check writes
+     * nothing (SessionLockLost), so another worker's decision for the same
+     * approval is the only one stored. A paused step that is no longer the
+     * one the decisions were judged on (a host may write rows without the
+     * session lock) refuses them with ApprovalNotPending, writing nothing.
+     * Passing a lease or a judged step only adds a refusal; the rows are a
+     * host's rows.
      *
      * @internal Called by the session when it records decisions.
      *
      * @param  list<Message>  $messages
-     * @param  array{key: string, token: string}  $lease
+     * @param  array{key: string, token: string}|null  $lease
+     * @param  array<string, mixed>|null  $judged  {@see self::pausedStepIdentity()} as the decisions were judged
      */
-    public function recordUnderLease(array $messages, ?string $runId, array $lease): self
+    public function recordUnderLease(array $messages, ?string $runId, ?array $lease, ?array $judged = null): self
     {
         // Claimed on entry, before any host value is read: a record() made
         // while this write converts the messages is outside.
@@ -627,7 +634,7 @@ class Thread extends Model implements ThreadContract
         $messages = HostValues::messages($messages);
         HostValues::assertSerialisable($messages);
 
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), [], $decisions);
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), [], $decisions, $judged);
     }
 
     /**
@@ -649,8 +656,9 @@ class Thread extends Model implements ThreadContract
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
      * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
      * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
+     * @param  array<string, mixed>|null  $judged  the paused step the decisions in this write were judged on
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], bool $decisions = false): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], bool $decisions = false, ?array $judged = null): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -674,12 +682,20 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $decisions): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $decisions, $judged): self {
             self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
             // cannot exercise this and why the guarantee lives in the database.
             static::query()->whereKey($this->getKey())->lockForUpdate()->first();
+
+            // Decisions are bound to the step they were judged on: read again
+            // under the row lock, a paused step that is not that step (a row
+            // a host wrote since, which needs no session lock) refuses them,
+            // before anything is written.
+            if ($judged !== null && $this->pausedStepIdentity() !== $judged) {
+                throw ApprovalNotPending::forId(self::firstDecisionId($messages));
+            }
 
             if ($inRun !== null && $journal !== []) {
                 // The journal rows of the calls whose results this write
@@ -781,6 +797,22 @@ class Thread extends Model implements ThreadContract
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * The approval id the first decision in `$messages` names ('' for none).
+     *
+     * @param  list<Message>  $messages
+     */
+    private static function firstDecisionId(array $messages): string
+    {
+        foreach ($messages as $message) {
+            if ($message instanceof ToolResultMessage && $message->toolApprovalResponses !== []) {
+                return $message->toolApprovalResponses[0]->approvalId;
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -1599,7 +1631,17 @@ class Thread extends Model implements ThreadContract
      */
     public function approvedIdsAwaitingRun(): array
     {
-        $paused = $this->pausedStep();
+        return self::awaitingOf($this->view());
+    }
+
+    /**
+     * {@see self::approvedIdsAwaitingRun()} over a view.
+     *
+     * @return list<string>
+     */
+    private static function awaitingOf(ThreadView $view): array
+    {
+        $paused = self::pausedOf($view);
         if ($paused === null) {
             return [];
         }
@@ -1614,6 +1656,43 @@ class Thread extends Model implements ThreadContract
         }
 
         return array_values(array_unique($ids));
+    }
+
+    /**
+     * Which paused step a decision is judged on, read from one view of the
+     * thread: the position of its row, whether the runtime wrote it, the
+     * digest of its offer record, a digest of the step and of the result
+     * rows that belong to it, the approval ids still pending on it and those
+     * approved whose call has not run. Every field is null or empty when
+     * nothing is paused.
+     *
+     * The session reads it before it judges decisions, and the decision
+     * write reads it again under the thread row lock: any difference refuses
+     * the decisions with nothing written.
+     *
+     * @internal
+     *
+     * @return array{position: ?int, harness: bool, offer: ?string, step: ?string, results: ?string, pending: list<string>, awaiting: list<string>}
+     */
+    public function pausedStepIdentity(): array
+    {
+        $view = $this->view();
+        $paused = self::pausedOf($view);
+        $row = $view->paused === null ? null : $view->rows[$view->paused];
+        if ($paused === null || $row === null) {
+            return ['position' => null, 'harness' => false, 'offer' => null, 'step' => null, 'results' => null, 'pending' => [], 'awaiting' => []];
+        }
+        $digest = static fn (mixed $value): string => hash('sha256', (string) json_encode(self::canonical($value), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+
+        return [
+            'position' => $paused['position'],
+            'harness' => $paused['harness'],
+            'offer' => self::offerDigest($row['payload']),
+            'step' => $digest($row['payload']),
+            'results' => $digest($paused['results']),
+            'pending' => self::pendingOf($view),
+            'awaiting' => self::awaitingOf($view),
+        ];
     }
 
     /**

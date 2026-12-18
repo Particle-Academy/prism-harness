@@ -1198,6 +1198,9 @@ class Session
     {
         // A subclass may call this directly: the same plain values.
         $decisions = HostValues::decisions($decisions);
+        // The paused step every judgement below is made on, read first: the
+        // write stores the decisions only while it is still the paused step.
+        $judged = $this->thread()->pausedStepIdentity();
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
@@ -1217,18 +1220,18 @@ class Session
 
         // Announced only once written (G-472): see AgentRuntime::recordToolDecisions().
         $announce = $this->runtime?->recordToolDecisions($this, $decisions, $policyDenied);
-        // Under the run lease the resumer holds (G-472): checked inside the
-        // write's transaction, so a resumer whose lease lapsed after the
-        // pending check above writes no decision.
+        // Under the run lease the resumer holds (G-472), and bound to the
+        // step judged above: both checked inside the write's transaction,
+        // under the thread row lock, so a resumer whose lease lapsed after
+        // the pending check, or a paused step that is no longer the one
+        // judged, writes no decision and announces none.
         $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
         $lease = $this->runLease();
         $thread = $this->thread();
         $runId = $this->run()['id'] ?? null;
         // Stored as the harness's own decision row: only decisions recorded
         // here authorize a call to run on a step this build stored.
-        $write = $lease === null
-            ? static fn () => $thread->record($row, $runId)
-            : static fn () => $thread->recordUnderLease($row, $runId, $lease);
+        $write = static fn () => $thread->recordUnderLease($row, $runId, $lease, $judged);
         /** @var Closure(): mixed $during */
         $during = Closure::bind(static fn (): mixed => DecisionRecording::during(Thread::decisionKey($thread), $write), null, DecisionRecording::class);
         $during();
