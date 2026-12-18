@@ -1633,13 +1633,13 @@ function ppFailure(array $c): ?string
 
 /**
  * Whether a host-recorded result can be paired with a call it contradicts,
- * read from the input only. A result forged or inserted for a call carries
+ * read from the input only. A result a host records for a call carries
  * that call's own id, tool and arguments: it can be paired with another
  * call only where another call of the step it lands in shares its id (every
  * call has a token of its own, so that call's arguments differ). A
  * cross-step result carries an EARLIER call's arguments into a later step:
  * it never states its own call's arguments, so it may always be refused.
- * A later step merely reusing the id makes no refusal here: each forged
+ * A later step merely reusing the id makes no refusal here: each such
  * result is still its own call's.
  */
 function ppRefusalAllowed(array $c): bool

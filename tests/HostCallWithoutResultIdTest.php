@@ -15,6 +15,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\WireIds;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
@@ -138,4 +139,16 @@ it('sends a host call with no result id on Chat Completions paired by its wire i
     expect($calls)->toBe([['h1', 'a'], ['h2', 'b'], ['h2_1', 'c']])
         ->and($results)->toBe([['h1', 'A-OUT'], ['h2', 'B-OUT'], ['h2_1', 'C-OUT']])
         ->and(json_encode(end($requests)))->not->toContain('"call_id"');
+});
+
+it('gives a call with no call id its wire id as one in the messages a provider is sent, and its result the same', function (): void {
+    $sent = WireIds::sent([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('h1', 'lookup', ['q' => 'a']), new ToolCall('h1', 'lookup', ['q' => 'b'])]),
+        new ToolResultMessage([new ToolResult('h1', 'lookup', ['q' => 'a'], 'A-OUT'), new ToolResult('h1', 'lookup', ['q' => 'b'], 'B-OUT')]),
+    ]);
+
+    expect(array_map(fn (ToolCall $call): array => [$call->id, $call->resultId], $sent[1]->toolCalls))->toBe([['h1', 'h1'], ['h1_1', 'h1_1']])
+        ->and(array_map(fn (ToolResult $result): array => [$result->toolCallId, $result->toolCallResultId], $sent[2]->toolResults))
+        ->toBe([['h1', 'h1'], ['h1_1', 'h1_1']]);
 });
