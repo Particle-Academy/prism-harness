@@ -33,7 +33,9 @@ use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
@@ -551,6 +553,105 @@ it('keeps a decided approval of a reaped run exactly as it was: interrupted call
     G360::text('Later turn.');
     g391Worker()->send('');
     expect($this->ran['weather'])->toBe(1);
+});
+
+/** The session's durable run record, by run id. */
+function g391RunRecord(string $sessionKey): array
+{
+    $stored = app(SessionStoreManager::class)->durable()->get($sessionKey.':run-trees');
+
+    return is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+}
+
+/** Every tool result in the thread, as [tool name, result], oldest first. */
+function g391Results(): array
+{
+    $results = [];
+    foreach (g391Web()->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[] = [$result->toolName, $result->result];
+            }
+        }
+    }
+
+    return $results;
+}
+
+it('ends the approvals of a stream-continued run it reaps: a later continue runs none of the rest', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $reaped = null;
+    $ran = &$this->ran;
+    // The first approved call is running when its worker's lease lapses and its host dies.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, &$reaped): string {
+                $ran['weather']++;
+                g391ExpireLease(g391Web()->key());
+                $reaped = g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep());
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    // Streamed: the run that asked the approvals is the run that resolves them.
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision($decisions), false))->toThrow(SessionLockLost::class);
+    $run = g391Web()->run();
+    expect($reaped)->toBe(['reaped:host_expired'])
+        ->and([$run['id'], $run['status'], $run['failure']])->toBe([$askedRunId, 'failed', 'reaped'])
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    // A later turn takes the run slot, and continues.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(g391Results(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+it('keeps a run it reaped failed in the durable run record once a later run takes the slot', function (): void {
+    $earlier = g391Web();
+    $earlier->beginRun('run_earlier', 'chat', 'openai', 'gpt-4o');
+    $earlier->completeRun('run_earlier', 'stop');
+    $runId = g391Crashed();
+    $before = g391RunRecord(g391Web()->key());
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    $after = g391RunRecord(g391Web()->key());
+    // Only the reaped run's entry changes, and only by its failed mark.
+    expect($after)->toBe([...$before, $runId => [...$before[$runId], 'ended' => 'failed']]);
+
+    g391Web()->beginRun('run_later', 'chat', 'openai', 'gpt-4o');
+    expect(g391Web()->runEndedFailed($runId))->toBeTrue()
+        ->and(g391Web()->approvalsEndedFailed($runId))->toBeTrue()
+        ->and(g391Web()->approvalsEndedFailed('run_earlier'))->toBeFalse()
+        ->and(g391Web()->approvalsEndedFailed('run_later'))->toBeFalse();
+});
+
+it('marks no run failed that it did not end failed: a held run, or one it ended cancelled', function (): void {
+    $runId = g391Crashed();
+    $release = g391Web()->holdFencedLock(300, 0);
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['held:host_expired'])
+        ->and(g391RunRecord(g391Web()->key())[$runId])->not->toHaveKey('ended');
+    $release();
+
+    $cancelled = g391Crashed('Bob');
+    expect(g391Web('Bob')->cancel($cancelled))->toBe(CancelOutcome::Ok)
+        ->and(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired', 'reaped:host_expired'])
+        ->and(g391Web('Bob')->run()['status'])->toBe('cancelled')
+        ->and(g391RunRecord(g391Web('Bob')->key())[$cancelled])->not->toHaveKey('ended')
+        ->and(g391Web('Bob')->runEndedFailed($cancelled))->toBeFalse();
 });
 
 it('ends a dead run whose cancel was requested as cancelled, never as failed', function (): void {
