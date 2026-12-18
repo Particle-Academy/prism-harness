@@ -177,7 +177,7 @@ final class RunReaper
         $owned = RunOwner::fromRecord($run['owner'] ?? null);
         $parked = $owned !== null && $this->installationId !== null && $owned->installationId === $this->installationId
             && ($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'running'
-            && $this->parkedOn($entry['thread'], $runId);
+            && $this->parkedOn($entry['thread'], $sessionKey, $runId);
         [$verdict, $reason] = self::decide($run, $runId, $this->installationId, $this->localHost, $this->clock->now(),
             $this->skewMargin, $parked, $this->probe, $this->registry);
         if ($verdict === 'gone') {
@@ -302,20 +302,20 @@ final class RunReaper
         return is_array($state) && is_array($state['run'] ?? null) ? $state['run'] : null;
     }
 
-    /** Whether the run's thread is parked on an approval this run asked for and nobody has decided. */
-    private function parkedOn(?int $threadId, string $runId): bool
+    /**
+     * Whether the run is parked on a person, untouched: it asked an approval
+     * nobody has decided, and none of its decided approvals has been acted
+     * on ({@see Session::untouchedPark()}). Only such a run is never reaped.
+     * A run that acted on any decision is ended, and marked, failed once it
+     * is dead, however many of its approvals are still pending: a decision
+     * into it never runs on a later turn. A run whose approvals are all
+     * decided waits on no person, so it is not parked either.
+     */
+    private function parkedOn(?int $threadId, string $sessionKey, string $runId): bool
     {
         $thread = $threadId === null ? null : Thread::query()->find($threadId);
-        if (! $thread instanceof Thread) {
-            return false;
-        }
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $runId) {
-                return true;
-            }
-        }
 
-        return false;
+        return $thread instanceof Thread && Session::untouchedPark($thread, $this->durable, $sessionKey, $runId, false);
     }
 
     /**

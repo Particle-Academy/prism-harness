@@ -33,6 +33,7 @@ use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
 use Prism\Harness\Runs\RunIndex;
 use Prism\Harness\Runs\RunOwners;
+use Prism\Harness\Runs\RunReaper;
 use Prism\Harness\Steps\RunStep;
 use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
@@ -1959,11 +1960,6 @@ class Session
     private function rememberRunTree(string $id, array $membership, ?string $continues = null): void
     {
         $this->assertWritableResolution();
-        $stored = $this->durable->get($this->runTreesKey()) ?? [];
-        $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
-        $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] + 1 : 1;
-        $runs[$id] = [...(is_array($runs[$id] ?? null) ? $runs[$id] : []), ...$membership, 'seq' => $seq,
-            ...($continues !== null ? ['continues' => $continues] : [])];
         $parked = [];
         $thread = $this->thread();
         foreach ($thread->pausedApprovalIds() as $approvalId) {
@@ -1972,6 +1968,26 @@ class Session
                 $parked[$runId] = true;
             }
         }
+        // Read and written under the record's own lock, as every write of it
+        // is ({@see self::mergeRunRecord()}): a failed mark written by a
+        // worker that lost the session meanwhile is merged with this entry,
+        // never written over it.
+        $this->durable->withLock($this->runTreesKey(), function () use ($id, $membership, $continues, $parked): void {
+            $this->writeRunTree($id, $membership, $continues, $parked);
+        });
+    }
+
+    /**
+     * @param  array{tree: mixed, depth: mixed}  $membership
+     * @param  array<string, true>  $parked  the runs the thread is parked on
+     */
+    private function writeRunTree(string $id, array $membership, ?string $continues, array $parked): void
+    {
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+        $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] + 1 : 1;
+        $runs[$id] = [...(is_array($runs[$id] ?? null) ? $runs[$id] : []), ...$membership, 'seq' => $seq,
+            ...($continues !== null ? ['continues' => $continues] : [])];
         $order = [];
         foreach ($runs as $runId => $entry) {
             $order[(string) $runId] = is_array($entry) && is_int($entry['seq'] ?? null) ? $entry['seq'] : 0;
@@ -2233,9 +2249,13 @@ class Session
      * its own (no other holder took it), the slot still holds it running,
      * and the session lock is proved this worker's by an owned write of the
      * state as stored, made immediately before the mark. Anything less
-     * writes nothing: a mark written after another owner took the session
-     * could drop that owner's run record entry. The reaper, or the next run
-     * to take the slot ({@see self::beginRun()}), marks it then.
+     * writes nothing: the reaper, or the next run to take the slot
+     * ({@see self::beginRun()}), marks it then. The mark itself is merged
+     * under the run record's own lock ({@see self::mergeRunRecord()}), so
+     * another owner that takes the session between the probe and the mark
+     * keeps its own entry: what that window still allows is only this
+     * run's own failed mark landing after the session changed hands, for a
+     * run that could no longer end as anything but failed.
      *
      * @internal Called by the runtime when a write of a failing run was
      *           refused for a lapsed lease, as {@see self::finishRun()} does.
@@ -2251,33 +2271,48 @@ class Session
     }
 
     /**
-     * Whether run `$id` is still parked on a person, untouched: it asked an
-     * approval nobody has decided (the reaper never ends such a run), or its
-     * decided approvals wait for a result while no call of its approvals was
-     * left started without one, and it took up no other run's: it never
-     * acted on a decision, and the person's decision still runs them. A run
-     * that began acting on its decisions is never read as parked.
+     * Whether run `$id` is still parked on a person, untouched
+     * ({@see self::untouchedPark()}): the reaper never ends such a run, and
+     * the person's decision still runs it. Decided approvals waiting for a
+     * result count as parked here: a resume records its decisions before it
+     * begins its run, and a parked run whose worker died is resumed by them.
      */
     private function parkedUntouched(string $id): bool
     {
-        $thread = $this->thread();
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $id) {
-                return true;
-            }
-        }
-        $stored = $this->durable->get($this->runTreesKey()) ?? [];
-        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$id] ?? null) : null;
+        return self::untouchedPark($this->thread(), $this->durable, $this->key(), $id, true);
+    }
+
+    /**
+     * Whether run `$runId` of session `$sessionKey` is parked on a person and
+     * untouched: it asked an approval nobody has decided (or, with
+     * `$decidedWaits`, one decided whose call has no outcome yet), it took up
+     * no other run's approvals (no `resolves` in its record), and NOT ONE of
+     * its decided approvals has been acted on. A decided approval whose call
+     * has an outcome (a result, or a started row with none: interrupted, it
+     * may have run) is one the run acted on, however many of its approvals
+     * are still pending: such a run is never read as parked, so once it is
+     * no longer live it is ended, and marked, failed, and nothing decided
+     * into it runs on a later turn.
+     *
+     * @internal Read by the run reaper ({@see RunReaper})
+     *           and by this session, so both read a parked run by one rule.
+     */
+    public static function untouchedPark(Thread $thread, SessionStore $durable, string $sessionKey, string $runId, bool $decidedWaits): bool
+    {
+        $stored = $durable->get($sessionKey.':run-trees') ?? [];
+        $entry = is_array($stored['runs'] ?? null) ? ($stored['runs'][$runId] ?? null) : null;
         if (is_array($entry) && is_string($entry['resolves'] ?? null)) {
             return false;
         }
+        // Only a decided call of the paused step with no outcome at all.
+        $awaiting = $thread->decidedApprovalIdsAwaitingResult();
         foreach (array_keys($thread->approvalDecisions()) as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $id && $thread->interrupted($approvalId)) {
+            if ($thread->approvalRunId($approvalId) === $runId && ! in_array($approvalId, $awaiting, true)) {
                 return false;
             }
         }
-        foreach ($thread->decidedApprovalIdsAwaitingResult() as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $id) {
+        foreach ([...$thread->pendingApprovalIds(), ...($decidedWaits ? $awaiting : [])] as $approvalId) {
+            if ($thread->approvalRunId($approvalId) === $runId) {
                 return true;
             }
         }
@@ -2333,15 +2368,26 @@ class Session
         self::mergeRunRecord($this->durable, $this->runTreesKey(), $id, $fields);
     }
 
-    /** @param array<string, string> $fields */
+    /**
+     * Merge `$fields` into run `$id`'s entry of the run record at `$key`,
+     * read and written under the record's own lock in the durable store, as
+     * every write of the record is ({@see self::rememberRunTree()}). The
+     * session lock lives in the ephemeral store, so it cannot fence this
+     * write: a mark written just after another worker took the session is
+     * still merged with that worker's own entry, never written over it.
+     *
+     * @param  array<string, string>  $fields
+     */
     private static function mergeRunRecord(SessionStore $durable, string $key, string $id, array $fields): void
     {
-        $stored = $durable->get($key) ?? [];
-        $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
-        $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] : 0;
-        $entry = is_array($runs[$id] ?? null) ? $runs[$id] : ['tree' => 'none', 'depth' => 0, 'seq' => $seq];
-        $runs[$id] = [...$entry, ...$fields];
-        $durable->put($key, ['seq' => $seq, 'runs' => $runs]);
+        $durable->withLock($key, static function () use ($durable, $key, $id, $fields): void {
+            $stored = $durable->get($key) ?? [];
+            $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+            $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] : 0;
+            $entry = is_array($runs[$id] ?? null) ? $runs[$id] : ['tree' => 'none', 'depth' => 0, 'seq' => $seq];
+            $runs[$id] = [...$entry, ...$fields];
+            $durable->put($key, ['seq' => $seq, 'runs' => $runs]);
+        });
     }
 
     /**

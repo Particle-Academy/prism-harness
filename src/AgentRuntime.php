@@ -3516,11 +3516,11 @@ final readonly class AgentRuntime
             if (! $begun || ($failure instanceof SessionLockLost && $failure->isWriteRejected())) {
                 // No run state to close, so nothing else settles what the
                 // run tree holds for this run: return it now rather than let
-                // it be charged in full when it expires.
+                // it be charged in full when it expires. A begun run's failed
+                // mark is its caller's: every caller that began the run closes
+                // it ({@see self::closeRun()}), which marks a run whose lease
+                // lapsed, so a second mark here could never be the one written.
                 app(RunTrees::class)->finished($session, $runId);
-                if ($begun) {
-                    self::markLapsed($session, $runId);
-                }
 
                 throw $failure;
             }
