@@ -17,8 +17,9 @@ use Tests\Fixtures\Participant;
 
 /*
 | Only decisions made through decide() authorize a call to run. Approval
-| responses written into the thread any other way are kept as history: on a
-| step this build stored, the call they answer is not run.
+| responses written into the thread any other way are kept as history: on
+| every step, including one an earlier build stored, the call they answer is
+| not run.
 */
 
 /** An OpenAI response asking for `$names`, one call each. */
@@ -145,7 +146,7 @@ it('lets a host deny through the thread, as before', function (): void {
         ->and(g530Results($session))->toBe(['alpha' => 'No.', 'bravo' => 'No.']);
 });
 
-it('keeps an approval written into a step an earlier build stored', function (): void {
+it('never runs a call whose approval a host wrote into a step an earlier build stored', function (): void {
     $session = g530Session();
     $session->send('go');
     $pending = $session->thread()->pendingApprovalIds();
@@ -157,10 +158,28 @@ it('keeps an approval written into a step an earlier build stored', function ():
             DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($payload)]);
         }
     }
-    // Approvals a pre-upgrade decide() wrote were host rows: they still stand.
+    // Not decide(): approvals written straight into the thread are history
+    // on every step, whichever build stored it.
     $session->thread()->record([new ToolResultMessage(toolApprovalResponses: array_map(
         fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $pending))]);
     g530Continue($session);
+
+    expect($GLOBALS['g530']['handlers'])->toBe(['alpha' => 0, 'bravo' => 0])
+        ->and(g530Results($session))->toBe(['alpha' => Thread::HISTORY_APPROVAL_RESULT, 'bravo' => Thread::HISTORY_APPROVAL_RESULT]);
+});
+
+it('runs a call decided through decide() on a step an earlier build stored', function (): void {
+    $session = g530Session();
+    $session->send('go');
+    $pending = $session->thread()->pendingApprovalIds();
+    foreach ($session->thread()->storedMessages()->get() as $row) {
+        if (($row->payload['tool_approval_requests'] ?? []) !== []) {
+            $payload = $row->payload;
+            unset($payload[Thread::UNSUPPLIED_AT_PARK], $payload[Thread::PARK_MARK]);
+            DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($payload)]);
+        }
+    }
+    $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $pending));
 
     expect($GLOBALS['g530']['handlers'])->toBe(['alpha' => 1, 'bravo' => 1]);
 });

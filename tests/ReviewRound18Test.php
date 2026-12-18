@@ -422,8 +422,11 @@ it('never runs again a call v0.26.11 started before the upgrade (F1)', function 
         expect($this->ran)->toBe([])
             ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']]);
     } else {
-        // Approved and never started: the resume runs it, once.
-        expect($this->ran)->toBe(['Paris']);
+        // Approved and never started: the approval row carries no mark of
+        // the harness, so it is history like any approval a host wrote, and
+        // the call never runs.
+        expect($this->ran)->toBe([])
+            ->and(r18SentOutputs())->toBe(['call_paris' => [Thread::HISTORY_APPROVAL_RESULT]]);
     }
 })->with(['with its started row' => true, 'approved, never started' => false]);
 

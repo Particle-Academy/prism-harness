@@ -1842,8 +1842,8 @@ class Thread extends Model implements ThreadContract
 
     /**
      * What a call reads when its approval was written into the thread other
-     * than through decide(), on a step this build stored: kept as history,
-     * it authorizes nothing.
+     * than through decide(), on any step (one an earlier build stored
+     * included): kept as history, it authorizes nothing.
      */
     public const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
 

@@ -89,11 +89,11 @@ final class ThreadView
         $this->firstAsker = $firstAsker;
         $this->owners = StepRows::owners($rows);
         // Only decisions the session recorded through decide() authorize a
-        // call on a step this build stored: an approval on any other row of
-        // that step is history, read as a denial with its own fixed text.
+        // call: an approval on any other row of a step is history, read as a
+        // denial with its own fixed text, on every step, including one an
+        // earlier build stored.
         foreach ($this->owners as $index => $owner) {
-            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])
-                && array_key_exists(Thread::UNSUPPLIED_AT_PARK, $rows[$owner]['payload'])) {
+            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])) {
                 $honoured[$index] = self::approvalsAsHistory($honoured[$index]);
             }
         }
