@@ -145,6 +145,18 @@ function fakeOpenaiText(string $model, string $text): array
     ]];
 }
 
+/** A Responses API stream of one text step that ends with its usage. */
+function openaiStream(string $model, string $text): string
+{
+    return implode('', array_map(fn (array $event): string => 'event: '.$event['type']."\ndata: ".json_encode($event)."\n\n", [
+        ['type' => 'response.created', 'response' => ['id' => 'resp_s', 'model' => $model, 'created_at' => 1]],
+        ['type' => 'response.output_text.delta', 'item_id' => 'msg_s', 'output_index' => 0, 'content_index' => 0, 'delta' => $text],
+        ['type' => 'response.completed', 'response' => ['id' => 'resp_s', 'model' => $model, 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [
+            ['id' => 'msg_s', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => $text, 'annotations' => []]]],
+        ]]],
+    ]));
+}
+
 /** @return array<string, mixed> */
 function openaiTick(string $model, string $call = 'call_1'): array
 {

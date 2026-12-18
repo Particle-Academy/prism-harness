@@ -313,13 +313,7 @@ it('waits through the injected timer between attempts', function (): void {
 
 it('falls back in a stream when nothing reached the host yet', function (bool $capped): void {
     wire()->reply('claude-a', 529, overloaded())
-        ->reply('gpt-a', 200, implode('', array_map(fn (array $event): string => 'event: '.$event['type']."\ndata: ".json_encode($event)."\n\n", [
-            ['type' => 'response.created', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'created_at' => 1]],
-            ['type' => 'response.output_text.delta', 'item_id' => 'msg_s', 'output_index' => 0, 'content_index' => 0, 'delta' => 'streamed'],
-            ['type' => 'response.completed', 'response' => ['id' => 'resp_s', 'model' => 'gpt-a', 'status' => 'completed', 'usage' => openaiUsage(), 'output' => [
-                ['id' => 'msg_s', 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => 'streamed', 'annotations' => []]]],
-            ]]],
-        ])), ['Content-Type' => 'text/event-stream'])->install();
+        ->reply('gpt-a', 200, openaiStream('gpt-a', 'streamed'), ['Content-Type' => 'text/event-stream'])->install();
     $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
     Event::fake([RunFellBack::class]);
 
@@ -333,6 +327,35 @@ it('falls back in a stream when nothing reached the host yet', function (bool $c
     expect($text)->toBe('streamed')->and(wire()->models())->toBe(['claude-a', 'gpt-a']);
     Event::assertDispatched(RunFellBack::class, 1);
 })->with(['uncapped' => false, 'capped' => true]);
+
+it('settles the answering fallback attempt at its own binding\'s rates, not the primary\'s', function (string $path): void {
+    $body = $path === 'stream' ? openaiStream('gpt-a', 'ok') : fakeOpenaiText('gpt-a', $path === 'structured' ? '{"ok":true}' : 'ok');
+    wire()->reply('claude-a', 529, overloaded())
+        ->reply('gpt-a', 200, $body, $path === 'stream' ? ['Content-Type' => 'text/event-stream'] : [])->install();
+    $session = fallbackSession('anthropic', 'claude-a', [['provider' => 'openai', 'model' => 'gpt-a']]);
+    $pricing = fallbackPricing();
+    // The fallback is pricier than the primary on both input and output.
+    $pricing['openai']['gpt-a'] = ['inputPerMTok' => 1000, 'outputPerMTok' => 20000, 'toolOverheadTokens' => 286];
+    $observer = new CostObserver;
+    $run = RunContext::root('fallback-price', new RunBudget(10, 10.0, maxOutputTokensPerCall: 10), $pricing, observer: $observer);
+
+    match ($path) {
+        'text' => $session->send('go', context: $run),
+        'structured' => $session->sendStructured('go', new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']), context: $run),
+        'stream' => iterator_to_array($session->stream('go', context: $run), false),
+    };
+
+    // openaiUsage(): one input token and one output token, complete and trusted.
+    $fallbackRate = (1 * 1000 + 1 * 20000) / 1_000_000;
+    $primaryRate = (1 * 0 + 1 * 10000) / 1_000_000;
+    expect(wire()->models())->toBe(['claude-a', 'gpt-a'])
+        ->and($observer->settlements)->toHaveCount(2)
+        ->and($observer->settlements[1]->outcome)->toBe('completed')
+        ->and($observer->settlements[1]->usageKnown)->toBeTrue()
+        ->and($observer->settlements[1]->chargedUsd)->toEqualWithDelta($fallbackRate, 1e-12)
+        ->and($observer->settlements[1]->chargedUsd)->not->toEqualWithDelta($primaryRate, 1e-9)
+        ->and($run->ledger->reservedCostUsd())->toBe(0.0);
+})->with(['text', 'structured', 'stream']);
 
 it('falls back in a structured turn', function (): void {
     wire()->reply('claude-a', 529, overloaded())->reply('gpt-a', 200, fakeOpenaiText('gpt-a', '{"ok":true}'))->install();
