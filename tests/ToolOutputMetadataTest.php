@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\PrismHarness;
@@ -309,7 +310,7 @@ it('refuses with the code, and stores nothing of the step, when a tool the harne
 /** @return list<string> every stored row's payload, as the database holds it */
 function toolOutputMetadataRawRows(): array
 {
-    return array_map('strval', Illuminate\Support\Facades\DB::table('harness_thread_messages')->orderBy('position')->pluck('payload')->all());
+    return array_map('strval', DB::table('harness_thread_messages')->orderBy('position')->pluck('payload')->all());
 }
 
 /** Whether every stored row reads back as JSON, as arrays and as objects alike. */
