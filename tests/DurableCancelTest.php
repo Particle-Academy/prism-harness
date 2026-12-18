@@ -1541,6 +1541,79 @@ it('announces RunCancelled once for a waiting root whose run tree is cancelled, 
     expect(g501Cancelled($this->events, $root))->toBe(1);
 });
 
+it('announces RunCancelled once when the settle that finishes a refused end fails after the end', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    // The first settle's end is refused: another instance holds the cancel lock.
+    $release = g501HoldCancelLock(60);
+    try {
+        g285Worker()->completeTool($capabilities[0], 'The report.');
+    } catch (SessionLocked) {
+    } finally {
+        $release();
+    }
+    expect(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and(g501Cancelled($this->events, $root))->toBe(0);
+
+    // The next settle ends it; the plan reconcile after the end fails.
+    $plans = app(Plans::class);
+    app()->instance(Plans::class, new class
+    {
+        public function afterTurn(Session $session): void
+        {
+            throw new RuntimeException('The plan reconcile failed.');
+        }
+    });
+    $failed = null;
+    Carbon::setTestNow(now()->addSeconds(3600));
+    try {
+        g285Worker()->expirePendingTools();
+    } catch (RuntimeException $thrown) {
+        $failed = $thrown->getMessage();
+    } finally {
+        app()->instance(Plans::class, $plans);
+    }
+
+    expect($failed)->toBe('The plan reconcile failed.')
+        ->and(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+
+    G360::text('A new request.');
+    try {
+        g285Worker()->send('Something else');
+    } catch (Throwable) {
+    }
+    expect(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('does nothing after a waiting run\'s end for a run that has not ended cancelled', function (): void {
+    $capabilities = new ArrayObject;
+    [$root] = g501AwaitingRoot($capabilities);
+    $plans = app(Plans::class);
+    $reconciled = new ArrayObject;
+    app()->instance(Plans::class, new class($reconciled)
+    {
+        public function __construct(private ArrayObject $reconciled) {}
+
+        public function afterTurn(Session $session): void
+        {
+            $this->reconciled[] = $session->key();
+        }
+    });
+    try {
+        g285Web()->afterCancelledAwaiting($root);
+        g285Web()->afterCancelledAwaiting('run_'.str_repeat('0', 24));
+    } finally {
+        app()->instance(Plans::class, $plans);
+    }
+
+    expect(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and($reconciled->getArrayCopy())->toBe([]);
+});
+
 it('announces a run-tree-cancelled waiting root\'s settled calls before its RunCancelled, and RunCancelled whatever their listener throws', function (): void {
     $capabilities = new ArrayObject;
     [$root, $child] = g501AwaitingRoot($capabilities);
