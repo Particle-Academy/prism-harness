@@ -394,6 +394,33 @@ return [
     |
     */
 
+    /*
+    |--------------------------------------------------------------------------
+    | Run reaper (G-391.5)
+    |--------------------------------------------------------------------------
+    |
+    | A worker killed mid-run (a SIGKILL, an OOM, a lost host) leaves its run
+    | `running`. `harness:runs:reap` ends such runs, but only ones this
+    | installation started, whose lease has expired by more than
+    | `skew_margin` seconds, AND whose worker is provably dead: on the same
+    | host, the {pid, process start} pair the run recorded is gone; on another
+    | host, that host's heartbeat (`harness:workers:beat`) lapsed more than
+    | `host_beat_ttl` seconds ago. Anything else is reported `suspect`, never
+    | ended. It settles records only and never signals a process.
+    |
+    | Off until `installation_id` is set: a stable id for THIS deployment,
+    | different from any other deployment sharing the store. A run started
+    | with no installation id is never reaped by anyone.
+    |
+    */
+
+    'runs' => [
+        'installation_id' => env('HARNESS_INSTALLATION_ID'),
+        'worker_id' => env('HARNESS_WORKER_ID'),
+        'skew_margin' => (int) env('HARNESS_REAPER_SKEW_MARGIN', 30),
+        'host_beat_ttl' => (int) env('HARNESS_HOST_BEAT_TTL', 90),
+    ],
+
     'plans' => [
         'enabled' => (bool) env('HARNESS_PLANS', false),
         'require_approval' => true,
