@@ -9,10 +9,13 @@ use Illuminate\Support\Carbon;
 use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Plans\PlanView;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Harness\Tools\ToolRefusals;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Streaming\Events\ErrorEvent;
+use Prism\Prism\Streaming\Events\ProviderToolEvent;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StepStartEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
@@ -79,6 +82,9 @@ final class RunStepTagger
 
     /** Tool calls observed in the current model step. */
     private int $stepCalls = 0;
+
+    /** Whether the current model step used a provider-side tool. */
+    private bool $stepProviderTool = false;
 
     private readonly bool $resuming;
 
@@ -206,12 +212,19 @@ final class RunStepTagger
                 'code' => $event->errorType,
                 'message' => 'The model stream reported an error.',
             ]]);
+        } elseif ($event instanceof ProviderToolEvent) {
+            $this->stepProviderTool = true;
         } elseif ($event instanceof StepStartEvent) {
             $this->stepText = '';
             $this->stepCalls = 0;
+            $this->stepProviderTool = false;
             $this->emit(RunStep::STEP_START, []);
         } elseif ($event instanceof StepFinishEvent) {
-            $this->emit(RunStep::STEP_FINISH, ['text' => $this->stepText]);
+            // The same rule the run loop applies (BlankTurns::isBlank), read
+            // from what this stream observed of the step.
+            $blank = $event->finishReason === FinishReason::Stop && $this->stepCalls === 0
+                && ! $this->stepProviderTool && BlankTurns::visiblyEmpty($this->stepText);
+            $this->emit(RunStep::STEP_FINISH, ['text' => $this->stepText], blank: $blank);
             $this->stepText = '';
         }
 
@@ -329,7 +342,7 @@ final class RunStepTagger
     }
 
     /** @param array<string, mixed> $data */
-    private function emit(string $type, array $data, string $contractVersion = RunStep::CONTRACT_VERSION): void
+    private function emit(string $type, array $data, string $contractVersion = RunStep::CONTRACT_VERSION, bool $blank = false): void
     {
         if ($this->planSource !== null && ! $this->planStarted) {
             $this->planStarted = true;
@@ -364,7 +377,7 @@ final class RunStepTagger
         }
 
         try {
-            event(new RunStepped($this->sessionKey ?? '', $step, $this->harnessAgent));
+            event(new RunStepped($this->sessionKey ?? '', $step, $this->harnessAgent, $blank));
         } catch (Throwable $listenerFailure) {
             // Observation only. A listener that throws must not stop or alter
             // the run it is watching.
