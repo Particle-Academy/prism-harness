@@ -48,7 +48,7 @@ final class AuthorizedTool
             $arguments = $args;
 
             if (! $authorizer->allowsCall($session, $tool, $arguments)) {
-                // A SUBAGENT fails closed instead (G-479). Its tools are a
+                // A SUBAGENT fails closed instead. Its tools are a
                 // grant from the parent, and a refusal withdraws it: the child
                 // run fails at this call, no tool runs after it, and the child
                 // makes no further provider request, as in the TypeScript and

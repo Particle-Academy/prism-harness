@@ -121,9 +121,9 @@ final class ApprovedTools
         try {
             $this->collect($request, $announcement, $events, $answered);
         } catch (Throwable $failure) {
-            // A linked child's approved call the policy refused (G-479,
-            // G-492): the refused call and every LATER call of the step are
-            // answered, so none stays open for a later resume to run.
+            // A linked child's approved call the policy refused: the refused
+            // call and every LATER call of the step are answered, so none
+            // stays open for a later resume to run.
             $ended = $failure instanceof CallNotAuthorized ? self::endAfterRefusal($request, $announcement, $events) : [];
             $partial = self::merged($request->messages(), $events);
             if ($partial !== null) {
@@ -251,10 +251,10 @@ final class ApprovedTools
 
     /**
      * Answer the call the policy refused, and every call ordered after it in
-     * the paused step that has no result yet (G-479, G-492): the child's run
+     * the paused step that has no result yet: the child's run
      * ends at the refusal, so none of them runs now or on any later resume.
      * Calls ordered BEFORE the refused one already ran and keep their results
-     * (G-485). The texts are the ports', exactly. Appended to `$events` as
+     *. The texts are the ports', exactly. Appended to `$events` as
      * failed results; returns the later calls, for their `tool_denied`.
      *
      * @param  list<StreamEvent>  $events

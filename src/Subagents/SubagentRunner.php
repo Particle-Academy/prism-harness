@@ -95,7 +95,7 @@ final readonly class SubagentRunner
                 $childRunId,
                 $parentRunId,
                 sprintf('The subagent failed with %s. The details are in the application log.', ClassLabel::of($e)),
-                // A policy refusal is the same on a retry (G-479).
+                // A policy refusal is the same on a retry.
                 retryable: $e instanceof CallNotAuthorized ? false : null,
             );
         }
