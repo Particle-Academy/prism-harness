@@ -155,7 +155,7 @@ final readonly class AgentRuntime
 
     /**
      * The asking run whose approvals each live run has recorded, durably,
-     * that it is resolving (G-500): written once per run, before its first
+     * that it is resolving: written once per run, before its first
      * approved call runs.
      *
      * @var \ArrayObject<string, string>
@@ -522,10 +522,10 @@ final readonly class AgentRuntime
     /** What a call the child was parked on reads when a runner start ends it (G-387). */
     private const ENDED_BY_START = 'Not run: the delegation this call was proposed under ended.';
 
-    /** What an approved call reads when the run it was approved in has since ended failed (G-500). */
+    /** What an approved call reads when the run it was approved in has since ended failed. */
     public const FAILED_RUN_APPROVAL = 'Not run: the run this call was approved in ended failed.';
 
-    /** What an approved call reads when the run it was approved in cannot be accounted for (G-500). */
+    /** What an approved call reads when the run it was approved in cannot be accounted for. */
     public const UNACCOUNTED_APPROVAL = 'Not run: the run this call was approved in cannot be accounted for.';
 
     /**
@@ -642,7 +642,7 @@ final readonly class AgentRuntime
             $arguments = $call->argumentsForResult();
 
             // An approval decided into a run that has since ended FAILED never
-            // runs (G-500): the run that asked it ended, and its approvals end
+            // runs: the run that asked it ended, and its approvals end
             // with it. Read from the run's durable record, never from whether
             // the failed run's own answers were written.
             $asked = $thread->stepRunId($position);
@@ -698,7 +698,7 @@ final readonly class AgentRuntime
         Thread::takeParkedIn($runId);
         $result = $during();
         // A park this write made carries a fresh mark: the run's durable
-        // record carries the same one (G-500), and the digest of the offer
+        // record carries the same one, and the digest of the offer
         // record it parked with, both as the write made them (never read
         // back from the row), so a record recreated or rewritten without
         // them, or a row whose offer record changed, never resumes.
@@ -2157,7 +2157,7 @@ final readonly class AgentRuntime
 
             return;
         }
-        // Only a real cancel (G-285 R6): the code alone is not one. An end
+        // Only a real cancel: the code alone is not one. An end
         // refused for a lost lease is left to its holder, announced by
         // nothing here; the caller gets the lease loss, caused by $failure.
         try {
@@ -2169,7 +2169,7 @@ final readonly class AgentRuntime
         } catch (SessionLockLost $lost) {
             throw self::leaseLostEnding($session, $lost, $failure);
         }
-        // The later calls of a step a child's refused call ended (G-492),
+        // The later calls of a step a child's refused call ended,
         // already answered in the thread: each denied by policy, before the
         // run's end, as the ports announce them.
         if ($failure instanceof CallNotAuthorized) {
@@ -2979,7 +2979,7 @@ final readonly class AgentRuntime
                 ? $this->gated($session, $tool, $runId) : $tool, $offered);
         }
 
-        // A HOST step, with no offer the runtime recorded (round 18, A2): the
+        // A HOST step, with no offer the runtime recorded: the
         // tools it asked a person about are offered so its resolution can
         // answer each request, and each needs a person for the WHOLE resumed
         // run, whatever the mode or the host policy says.

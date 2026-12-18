@@ -741,7 +741,7 @@ class Thread extends Model implements ThreadContract
                     $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
                     if ($inRun !== null) {
                         // The run's own park carries a fresh mark, written
-                        // into the run's record too (G-500): a record that does
+                        // into the run's record too: a record that does
                         // not carry the same mark is not the record of the run
                         // that parked here.
                         $payload[self::PARK_MARK] = bin2hex(random_bytes(16));
@@ -1849,7 +1849,7 @@ class Thread extends Model implements ThreadContract
 
     /**
      * A park the runtime wrote carries a fresh random mark under this key, and
-     * the parking run's durable record carries the same one (G-500). A step
+     * the parking run's durable record carries the same one. A step
      * stored with {@see self::UNSUPPLIED_AT_PARK} but no mark was written by
      * this build or later and lost it: it is never read as legacy.
      */
@@ -2265,7 +2265,7 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The park mark of the step stored at `$position`, read only from a row
-     * the runtime wrote (G-500). `stamped` is whether the step was written by
+     * the runtime wrote. `stamped` is whether the step was written by
      * a build that writes the mark, so a missing mark there is never legacy.
      * Null for a host row or no step.
      *
@@ -2372,7 +2372,7 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Whether a row the runtime wrote names run `$runId` (G-500): a run of
+     * Whether a row the runtime wrote names run `$runId`: a run of
      * this thread that has been, so its id is never begun again.
      *
      * @internal
@@ -2390,9 +2390,9 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The run that took the step stored at `$position`: the run its approval
-     * requests were asked, and decided, in (G-500). Null when no step is
+     * requests were asked, and decided, in. Null when no step is
      * stored there, or the step is a host row: a run id a host wrote is never
-     * a trust signal (G-387 round 16), so it names no run of ours.
+     * a trust signal, so it names no run of ours.
      *
      * @internal
      */

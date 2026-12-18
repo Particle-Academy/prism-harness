@@ -51,7 +51,7 @@ final readonly class SubagentResult
         public ?string $reason = null,
         public array $usage = [],
         // Null: the outcome decides. Set only where the cause is known not to
-        // change on a retry (a policy refusal, G-479).
+        // change on a retry (a policy refusal).
         public ?bool $retryable = null,
     ) {}
 

@@ -1559,7 +1559,7 @@ class Session
             throw RunNotPermitted::notMigrated();
         }
         // A run id a step the runtime wrote already names is never begun
-        // again (G-500), so its record never comes back without the marks
+        // again, so its record never comes back without the marks
         // that keep that step's approvals from running twice. The one
         // exception is a stream resume continuing the stopped run the slot
         // holds, under that run's own id, when it did not fail.
@@ -1573,7 +1573,7 @@ class Session
         // the ephemeral half has expired, for as long as the run id is one
         // this session remembers.
         $membership = ['tree' => $tree['tree'] ?? 'none', 'depth' => $tree['depth'] ?? 0];
-        // The run this one continues (G-500): the run the slot held, when that
+        // The run this one continues: the run the slot held, when that
         // run had stopped. Read when an approval's run has no record left.
         $prior = $this->storedRun();
         $continues = is_array($prior) && ($prior['status'] ?? null) !== 'running' && is_string($prior['id'] ?? null)
@@ -1642,7 +1642,7 @@ class Session
 
     /**
      * Whether beginning run `$id` continues the stopped run the slot holds,
-     * under that run's own id (G-500), as a stream resume does: the slot's
+     * under that run's own id, as a stream resume does: the slot's
      * run, stopped without failing, and not marked failed in its durable
      * record. Not narrowed to the writer of the paused step: a stream resume
      * of a later step the run did not write continues the slot's run too.
@@ -2195,7 +2195,7 @@ class Session
      * the thread is still parked on is never dropped: a resume that keeps
      * failing must not forget the tree it resumes.
      *
-     * An existing entry is MERGED, never replaced (G-500): a run id begun
+     * An existing entry is MERGED, never replaced: a run id begun
      * again keeps its `ended` and `resolves` marks.
      *
      * @param  array{tree: mixed, depth: mixed}  $membership
@@ -2237,7 +2237,7 @@ class Session
         }
         arsort($order, SORT_NUMERIC);
         // One run that ended failed while resolving approvals the thread is
-        // still parked on is never dropped either (G-500), the newest, ONE per
+        // still parked on is never dropped either, the newest, ONE per
         // parked run however many there are: its failed mark is what keeps
         // those approvals from running on a later resume.
         $pinned = [];
@@ -2430,7 +2430,7 @@ class Session
     }
 
     /**
-     * Whether this session's run `$id` ended failed (G-500), read from the
+     * Whether this session's run `$id` ended failed, read from the
      * durable run record, or from the run slot while it still holds that run.
      *
      * @internal Read by the runtime before an approved call runs.
@@ -2448,7 +2448,7 @@ class Session
 
     /**
      * Whether the approvals asked in run `$askedRunId` were decided into a
-     * run that has since ended failed (G-500): the asking run itself, or a
+     * run that has since ended failed: the asking run itself, or a
      * run that took up resolving them ({@see self::rememberResolving()}).
      *
      * @internal Read by the runtime before an approved call runs.
@@ -2470,7 +2470,7 @@ class Session
 
     /**
      * Record DURABLY, before it runs any of them, that run `$runId` is
-     * resolving the approvals asked in run `$askedRunId` (G-500): if it then
+     * resolving the approvals asked in run `$askedRunId`: if it then
      * ends failed, those approvals end with it.
      *
      * @internal Written by the runtime before an approved call runs.
@@ -2483,7 +2483,7 @@ class Session
 
     /**
      * Whether the approvals asked in run `$askedRunId` cannot be accounted
-     * for by run `$runId`, about to run one (G-500), so it must not: the
+     * for by run `$runId`, about to run one, so it must not: the
      * asking run has no record left and is not the run `$runId` continues,
      * or another run already took them up (and, the step still being open,
      * did not finish them).
@@ -2515,7 +2515,7 @@ class Session
     }
 
     /**
-     * Record DURABLY the mark of the step run `$runId` parked on (G-500),
+     * Record DURABLY the mark of the step run `$runId` parked on,
      * the same mark the step row carries, and the digest of the offer record
      * it parked with ({@see Thread::offerDigest()}), both as the parking
      * write made them: taken from {@see Thread::takeParkedIn()}, never from
@@ -3198,7 +3198,7 @@ class Session
         // written, the failed mark included, and again by writeRunEnd().
         $this->refuseLapsedEnd($id, $status);
         $this->runToFinish($id);
-        // Kept DURABLY by run id beside its run tree (G-500): an approval
+        // Kept DURABLY by run id beside its run tree: an approval
         // decided into a failed run never runs on a later resume, whatever
         // the thread kept of its own answers. Written BEFORE the slot says
         // the run ended, and only while the slot holds this run: a mark that
