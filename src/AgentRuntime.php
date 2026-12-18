@@ -4100,49 +4100,20 @@ final readonly class AgentRuntime
     {
         $sent = [];
 
-        foreach ($history as $at => $message) {
-            $sent[spl_object_id($message)] = $at;
+        foreach ($history as $message) {
+            $sent[spl_object_id($message)] = true;
         }
 
         // A request copy made for a fallback binding is the stored message it
         // was made from (G-391.6): never recorded again, and never recorded
         // stripped of the content its own provider gave it.
-        //
-        // So is core's replay copy of a stored step (a refused call, once
-        // answered, sent with no arguments; rebuilt on every read): it is
-        // matched IN ORDER to the next history message not yet seen, each
-        // history message once, so a new step is never taken for an old one.
-        $new = [];
-        $seen = -1;
-        foreach ($messages as $message) {
-            $original = PortableHistory::original($message);
-            $at = $sent[spl_object_id($original)] ?? self::replayedAt($original, $history, $seen);
-            if ($at !== null) {
-                $seen = max($seen, $at);
-
-                continue;
-            }
-            $new[] = $original;
-        }
-
-        return $new;
-    }
-
-    /**
-     * Where in `$history`, after `$seen`, the stored step `$message` is core's
-     * replay copy of; null when it is none.
-     *
-     * @param  list<Message>  $history
-     */
-    private static function replayedAt(Message $message, array $history, int $seen): ?int
-    {
-        for ($at = $seen + 1, $n = count($history); $at < $n; $at++) {
-            if (PortableHistory::replays($message, $history[$at])) {
-                return $at;
-            }
-        }
-
-        return null;
+        return array_values(array_map(
+            static fn (Message $message): Message => PortableHistory::original($message),
+            array_filter(
+                $messages,
+                fn (Message $message): bool => ! isset($sent[spl_object_id(PortableHistory::original($message))]),
+            ),
+        ));
     }
 
     /**
