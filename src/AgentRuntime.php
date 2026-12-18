@@ -3670,9 +3670,18 @@ final readonly class AgentRuntime
         // The STORED status: run() already reports a requested cancel as
         // cancelled, so it never reads awaiting_tool here (G-489 review).
         if ($session->runStatus($runId) === 'awaiting_tool' && $session->cancelRequestedFor($runId)) {
-            // A run cancelled while it waited ends cancelled, and never resumes.
-            $session->cancelRun($runId);
-            $announce();
+            // A run cancelled while it waited ends cancelled, and never
+            // resumes. A cancel of its run tree announced nothing for it, so
+            // its end is announced here, once (G-501): the claim is taken
+            // with the status change, under the cancel lock.
+            $announceEnd = $session->closeCancelledAwaiting($runId);
+            try {
+                $announce();
+            } finally {
+                if ($announceEnd) {
+                    event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+                }
+            }
 
             return null;
         }

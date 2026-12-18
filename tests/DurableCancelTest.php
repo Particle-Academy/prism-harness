@@ -1320,7 +1320,7 @@ it('announces RunCancelled once for a waiting root whose run tree is cancelled, 
 
     // Never a second: a late completion, an expiry, a re-cancel.
     Carbon::setTestNow(now()->addSeconds(3600));
-    expect(g285Worker()->completeTool($capabilities[0], 'Again.'))->not->toBe(CompleteOutcome::Completed);
+    expect(g285Worker()->completeTool($capabilities[0], 'Again.'))->not->toBe(CompleteOutcome::Ok);
     g285Worker()->expirePendingTools();
     expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::NotRunning)
         ->and(g501Cancelled($this->events, $root))->toBe(1)

@@ -1519,6 +1519,9 @@ class Session
      */
     private const RUN_HISTORY = 20;
 
+    /** How deep this instance is inside its own cancel lock (G-501). */
+    private int $cancelLockDepth = 0;
+
     /**
      * @param  array{tree: array{session: string, run: string}|'host'|'none', depth: int}|null  $tree  the run tree the run belongs to, as it began (G-381)
      */
@@ -1705,8 +1708,12 @@ class Session
                 $awaiting = true;
                 $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                     $this->agent(), $tag('turn_id'), 'awaiting_tool');
-                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
-                    $this->agent(), $tag('turn_id'));
+                // Its one RunCancelled is announced here (G-501): the claim
+                // stops the settle that ends it from announcing a second.
+                if ($this->claimCancelAnnouncement($runId)) {
+                    $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                        $this->agent(), $tag('turn_id'));
+                }
 
                 return CancelOutcome::Ok;
             }
@@ -2175,6 +2182,10 @@ class Session
      * Its own key, never the session lock, which the running run holds. The
      * order is always session lock, then cancel lock, so they cannot deadlock.
      *
+     * Re-entrant within this Session instance (G-501): a decision that also
+     * ends the run (its end takes this lock too) runs as one section, instead
+     * of waiting out its own lock.
+     *
      * @template T
      *
      * @param  Closure(): T  $work
@@ -2183,14 +2194,16 @@ class Session
     private function underCancelLock(Closure $work): mixed
     {
         $store = $this->heldLocks();
-        if ($store === null) {
+        if ($store === null || $this->cancelLockDepth > 0) {
             return $work();
         }
         $key = $this->key().':cancel-lock';
         $token = $store->acquireFencedLock($key, 10, 10);
+        $this->cancelLockDepth++;
         try {
             return $work();
         } finally {
+            $this->cancelLockDepth--;
             $store->releaseFencedLock($key, $token);
         }
     }
@@ -2210,6 +2223,51 @@ class Session
     private function cancelKey(): string
     {
         return $this->key().':cancel';
+    }
+
+    /**
+     * End a run that waited on tools that outlast its turn (G-391.6) and
+     * that a cancel reached (G-501): its own, or its run tree's.
+     *
+     * Under the cancel lock, the STORED status moves from `awaiting_tool`
+     * to `cancelled` here at most once, and the run's one RunCancelled is
+     * claimed with it. Whoever settles it (a completion, an expiry, a new
+     * request) and however they race, exactly one of them is told to
+     * announce it, and none is when its own cancel already did.
+     *
+     * @internal Called by the runtime when it settles a waiting run's tools.
+     *
+     * @return bool whether the caller announces RunCancelled
+     */
+    public function closeCancelledAwaiting(string $runId): bool
+    {
+        return $this->underCancelLock(function () use ($runId): bool {
+            if ($this->runStatus($runId) !== 'awaiting_tool' || ! $this->cancelRequestedFor($runId)) {
+                return false;
+            }
+            $this->cancelRun($runId);
+
+            return $this->claimCancelAnnouncement($runId);
+        });
+    }
+
+    /**
+     * Claim a cancelled run's one RunCancelled (G-501): true the first time
+     * for a run, false ever after. Durable, beside the cancel flags under
+     * a key of its own, and bounded like them. Called under the cancel lock.
+     */
+    private function claimCancelAnnouncement(string $runId): bool
+    {
+        $key = $this->key().':cancel-announced';
+        $record = $this->durable->get($key) ?? [];
+        $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
+        if (array_key_exists($runId, $runs)) {
+            return false;
+        }
+        $runs[$runId] = now()->toIso8601String();
+        $this->durable->put($key, ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]);
+
+        return true;
     }
 
     /**

@@ -896,7 +896,10 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   not run. It records the step and never resumes. `RunCancelRequested` comes first and
   `RunCancelled` last, whatever a listener throws. When another request holds the session lock,
   the calls are settled by the next completion, expiry or request, so their `PendingToolSettled`
-  events follow `RunCancelled`. A
+  events follow `RunCancelled`. A waiting run cancelled through its run tree (a cancel of
+  another run in that tree) is settled by its next completion, expiry or request, which ends it
+  `cancelled` and fires its `RunCancelled` then. Either way a waiting run announces
+  `RunCancelled` exactly once: a later completion, expiry or cancel never fires another. A
   later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
   step was held still blocks the session (for example, a listener of its end event threw).
   Cancel it the same way: its pending calls are settled with the same text. What is cancelled
