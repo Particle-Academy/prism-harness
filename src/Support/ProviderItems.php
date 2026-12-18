@@ -28,7 +28,10 @@ use Prism\Prism\ValueObjects\ToolCall;
  *    text. Reasoning that cannot be checked against the row (an OpenAI
  *    reasoning item, Anthropic thinking, a call naming a reasoning item) is
  *    another response's: the provider content goes entirely, and the calls
- *    are sent without reasoning.
+ *    are sent without reasoning. A provider's server-side tool calls and
+ *    their results (`provider_tool_calls`, `provider_tool_results`) are kept
+ *    only when each call is one of the row's calls and each result answers
+ *    one of them.
  *  - NO COPIED PROVIDER ITEM ID (G-418): a provider refuses a request that
  *    carries one item id twice ("Duplicate item found with id"), and the
  *    stored shape would refuse every later request of the session. A host
@@ -301,6 +304,10 @@ final class ProviderItems
         if (is_array($content['content_blocks'] ?? null) && ! self::contentBlocksAreOwn(array_values($content['content_blocks']), $multiset, $text)) {
             unset($content['content_blocks']);
         }
+        if ((array_key_exists('provider_tool_calls', $content) || array_key_exists('provider_tool_results', $content))
+            && ! self::providerToolsAreOwn($content['provider_tool_calls'] ?? [], $content['provider_tool_results'] ?? [], $multiset)) {
+            unset($content['provider_tool_calls'], $content['provider_tool_results']);
+        }
         $payload['additional_content'] = $content;
 
         return $payload;
@@ -432,6 +439,42 @@ final class ProviderItems
         $name = is_scalar($name) ? (string) $name : '';
 
         return strlen($id).':'.$id.'|'.$name;
+    }
+
+    /**
+     * A provider's server-side tool calls and their results (core replays
+     * them for Anthropic in place of content blocks) are the row's own: each
+     * call is one of the row's calls (id and name, each call once), and each
+     * result answers one of those calls. Anything else, an entry of another
+     * shape included, fails closed: both lists go.
+     *
+     * @param  list<string>  $calls
+     */
+    private static function providerToolsAreOwn(mixed $toolCalls, mixed $toolResults, array $calls): bool
+    {
+        if (! is_array($toolCalls) || ! is_array($toolResults)) {
+            return false;
+        }
+        $left = array_count_values($calls);
+        $answerable = [];
+        foreach ($toolCalls as $call) {
+            if (! is_array($call) || ! is_string($call['id'] ?? null) || $call['id'] === '') {
+                return false;
+            }
+            $key = self::key($call['id'], $call['name'] ?? '');
+            if (($left[$key] ?? 0) === 0) {
+                return false;
+            }
+            $left[$key]--;
+            $answerable[$call['id']] = true;
+        }
+        foreach ($toolResults as $result) {
+            if (! is_array($result) || ! is_string($result['tool_use_id'] ?? null) || ! isset($answerable[$result['tool_use_id']])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

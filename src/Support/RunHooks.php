@@ -9,8 +9,10 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Text\PendingRequest as TextPending;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use WeakMap;
 
 /**
@@ -174,6 +176,13 @@ final class RunHooks
     /** Right before `$run`'s next provider request is built (G-391.4). */
     public static function beforeRequest(RunContext $run, TextPending|StructuredPending $generation): void
     {
+        // The step just taken is sent as it is stored: its refused calls'
+        // provider items hold none of their argument text.
+        $messages = $generation->toRequest()->messages();
+        $sealed = array_map(static fn (Message $message): Message => $message instanceof AssistantMessage ? UnusableArguments::sealedMessage($message) : $message, $messages);
+        if ($sealed !== $messages) {
+            $generation->withMessages(array_values($sealed));
+        }
         $runId = self::$runs[$run] ?? null;
         $boundary = $runId === null ? null : (self::$hooks[$runId]['boundary'] ?? null);
         if ($boundary !== null) {
