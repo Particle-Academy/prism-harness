@@ -44,6 +44,40 @@ final readonly class CallBudget
     /** @param array<string, mixed> $configured */
     public static function forRun(RunContext $run, string $provider, string $model, array $configured): self
     {
+        [$price, $billing] = self::priced($run, $provider, $model, $configured);
+        $maxOutput = $run->budget->maxOutputTokensPerCall;
+        if ($maxOutput === null || $maxOutput < 1) {
+            throw RunNotPermitted::callBudget('budget_unbounded_output');
+        }
+
+        $container = function_exists('app') ? app() : null;
+        $inspector = $container !== null && $container->bound(MediaInspector::class) ? $container->make(MediaInspector::class) : null;
+        $counter = $container !== null && $container->bound(InputTokenCounter::class) ? $container->make(InputTokenCounter::class) : null;
+
+        return new self($price, $maxOutput, $billing === 'reported-complete', $provider, $model,
+            $inspector instanceof MediaInspector ? $inspector : null, $counter instanceof InputTokenCounter ? $counter : null);
+    }
+
+    /**
+     * Refuse a binding with no valid price (G-391.6): every binding a run
+     * may fall back to is priced before the run's first call, capped or not,
+     * so an unpriced one refuses the run at start, never at failover.
+     *
+     * @param  array<string, mixed>  $configured
+     *
+     * @throws RunNotPermitted budget_unpriced
+     */
+    public static function assertPriced(RunContext $run, string $provider, string $model, array $configured): void
+    {
+        self::priced($run, $provider, $model, $configured);
+    }
+
+    /**
+     * @param  array<string, mixed>  $configured
+     * @return array{array<string, mixed>, string}
+     */
+    private static function priced(RunContext $run, string $provider, string $model, array $configured): array
+    {
         $price = $run->pricing[$provider][$model] ?? $configured[$provider][$model] ?? null;
         if (! is_array($price)) {
             throw RunNotPermitted::callBudget('budget_unpriced');
@@ -70,17 +104,9 @@ final readonly class CallBudget
             self::validateRates($tier);
             $previous = $tier['aboveInputTokens'];
         }
-        $maxOutput = $run->budget->maxOutputTokensPerCall;
-        if ($maxOutput === null || $maxOutput < 1) {
-            throw RunNotPermitted::callBudget('budget_unbounded_output');
-        }
 
-        $container = function_exists('app') ? app() : null;
-        $inspector = $container !== null && $container->bound(MediaInspector::class) ? $container->make(MediaInspector::class) : null;
-        $counter = $container !== null && $container->bound(InputTokenCounter::class) ? $container->make(InputTokenCounter::class) : null;
-
-        return new self($price, $maxOutput, $billing === 'reported-complete', $provider, $model,
-            $inspector instanceof MediaInspector ? $inspector : null, $counter instanceof InputTokenCounter ? $counter : null);
+        /** @var array<string, mixed> $price */
+        return [$price, $billing];
     }
 
     /** The price multiplier, applied to unit-billed media USD as to token cost. */

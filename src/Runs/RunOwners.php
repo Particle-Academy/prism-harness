@@ -37,4 +37,10 @@ final class RunOwners
         return new RunOwner($this->installationId, $process->host, $process->pid, $process->processStartedAt,
             $this->workerId, bin2hex(random_bytes(16)), $this->clock->now() + max(1, $leaseSeconds));
     }
+
+    /** Where a lease renewed now for `$leaseSeconds` ends, on this worker's clock. */
+    public function leaseUntil(int $leaseSeconds): int
+    {
+        return $this->clock->now() + max(1, $leaseSeconds);
+    }
 }

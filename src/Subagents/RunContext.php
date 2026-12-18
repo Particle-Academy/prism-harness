@@ -6,6 +6,8 @@ namespace Prism\Harness\Subagents;
 
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\CallCostObserver;
+use Prism\Harness\Fallback\FallbackBinding;
+use Prism\Harness\Fallback\FallbackChain;
 
 /**
  * Where a run sits in its tree, and what the tree has left to spend.
@@ -84,6 +86,15 @@ final readonly class RunContext
          * step ceiling and what the workflow has left, then clears the flag.
          */
         public bool $workflowNode = false,
+        /**
+         * This run's narrowing of its mode's fallback list (G-391.6): only
+         * the mode's bindings this list also names may answer it. Null keeps
+         * the mode's list; an empty list turns fallback off. It can never add
+         * a binding the mode does not list. Not inherited by a child run.
+         *
+         * @var list<FallbackBinding>|null
+         */
+        public ?array $fallback = null,
     ) {
         $this->observer = $ledger->inheritCostObserver($observer);
     }
@@ -104,7 +115,7 @@ final readonly class RunContext
     {
         return new self($this->ledger, $this->budget, $this->parentRunId, $this->parentThreadId,
             $this->depth, $this->pricing, $this->observer, $turnId, $this->actor, $this->metadataOnly,
-            $this->binding, $this->agent, $this->agentCeilingUsd, $this->workflowNode);
+            $this->binding, $this->agent, $this->agentCeilingUsd, $this->workflowNode, $this->fallback);
     }
 
     /** The same run, acting for an actor the application has authorized. */
@@ -112,7 +123,7 @@ final readonly class RunContext
     {
         return new self($this->ledger, $this->budget, $this->parentRunId, $this->parentThreadId,
             $this->depth, $this->pricing, $this->observer, $this->turnId, $actor, $this->metadataOnly,
-            $this->binding, $this->agent, $this->agentCeilingUsd, $this->workflowNode);
+            $this->binding, $this->agent, $this->agentCeilingUsd, $this->workflowNode, $this->fallback);
     }
 
     /** @internal The context one workflow agent node runs under; see {@see self::$workflowNode}. */
@@ -152,11 +163,23 @@ final readonly class RunContext
      * Whether a model call in this run must be priced and reserved: a cost cap
      * on the tree, or a spend ceiling on the agent.
      */
+    /**
+     * Narrow this run's fallback to the listed bindings (G-391.6). Each entry
+     * is `{provider, model, account?}`, read as strictly as a mode's list.
+     *
+     * @param  list<array{provider: string, model: string, account?: ?string}>|null  $bindings
+     */
+    public function withFallback(?array $bindings): self
+    {
+        return $this->rebuild(fallback: $bindings === null ? null : FallbackChain::parse($bindings, 'A run context'), fallbackSet: true);
+    }
+
     public function capped(): bool
     {
         return $this->budget->maxCostUsd !== null || $this->agentCeilingUsd !== null;
     }
 
+    /** @param list<FallbackBinding>|null $fallback */
     private function rebuild(
         ?RunBudget $budget = null,
         ?CallCostObserver $observer = null,
@@ -166,6 +189,8 @@ final readonly class RunContext
         bool $labelled = false,
         ?bool $workflowNode = null,
         ?int $depth = null,
+        ?array $fallback = null,
+        bool $fallbackSet = false,
     ): self {
         return new self(
             ledger: $this->ledger,
@@ -182,6 +207,7 @@ final readonly class RunContext
             agent: $labelled ? $agent : $this->agent,
             agentCeilingUsd: $labelled ? $agentCeilingUsd : $this->agentCeilingUsd,
             workflowNode: $workflowNode ?? $this->workflowNode,
+            fallback: $fallbackSet ? $fallback : $this->fallback,
         );
     }
 

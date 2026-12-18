@@ -8,11 +8,13 @@ use Closure;
 use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Streaming\Events\ErrorEvent;
@@ -46,7 +48,7 @@ final readonly class StepCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): TextResponse
+    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): TextResponse
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
@@ -59,27 +61,58 @@ final readonly class StepCalls
                 // the person's decisions, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
                 $approved->resolve($generation, $resolved, $started);
-                // No further model step once a newer step on the session waits on approval (round 16).
-                RunHooks::beforeModelStep($run);
-                // A resolved approval may itself delegate and consume the remainder.
-                $run->ledger->assertCallAvailable($run->budget);
-                // A person's injected messages and a skill's activated tools (G-391.4).
-                RunHooks::beforeRequest($run, $generation);
-                $generation->withMaxSteps(1);
-                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
-                $request = $generation->toRequest();
-                $run->ledger->recordSteps(1);
-                // The resolution's reports go to THIS call's generation, and only it.
-                $approved->arm();
-                // Core runs the step's ungated calls inside it (their journal, round 16).
-                $generating = RunHooks::generating($run);
-                try {
-                    $response = $generation->asText();
-                } catch (Throwable $failure) {
-                    throw $deadline->failure($failure, $run) ?? $failure;
-                } finally {
-                    $generating();
-                    $approved->announce();
+                // The binding the run is on, and the conversation as it may receive it (G-391.6).
+                $fallback?->bind($generation);
+                $attempted = [];
+                $delivered = false;
+                for (; ;) {
+                    // No further model step once a newer step on the session waits on approval (round 16),
+                    // nor once the run lost its lease: before EVERY attempt, each fallback included.
+                    RunHooks::beforeModelStep($run);
+                    // A resolved approval may itself delegate and consume the remainder.
+                    // Every attempt is admitted and counted: a fallback never resets a budget (G-391.6).
+                    $run->ledger->assertCallAvailable($run->budget);
+                    if (! $delivered) {
+                        // A person's injected messages and a skill's activated tools (G-391.4), once per step.
+                        RunHooks::beforeRequest($run, $generation);
+                        $delivered = true;
+                    }
+                    $generation->withMaxSteps(1);
+                    $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
+                    $request = $generation->toRequest();
+                    $run->ledger->recordSteps(1);
+                    // The resolution's reports go to THIS call's generation, and only it.
+                    $approved->arm();
+                    $binding = $fallback?->current();
+                    if ($binding !== null) {
+                        $attempted[] = $binding;
+                    }
+                    $before = RunHooks::callsStarted($run);
+                    // Core runs the step's ungated calls inside it (their journal, round 16).
+                    $generating = RunHooks::generating($run);
+                    try {
+                        try {
+                            $response = $generation->asText();
+                        } catch (Throwable $failure) {
+                            throw $deadline->failure($failure, $run) ?? $failure;
+                        } finally {
+                            $generating();
+                            $approved->announce();
+                        }
+                    } catch (Throwable $failure) {
+                        if ($fallback === null || $fallback->next($failure, $generation, $attempted,
+                            RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
+                            throw $failure;
+                        }
+
+                        continue;
+                    }
+
+                    break;
+                }
+                if ($fallback !== null && $binding !== null) {
+                    $response = $fallback->tagText($response, $binding);
+                    $fallback->answered($binding, $response->meta->rateLimits);
                 }
                 if ($response->steps->isEmpty()) {
                     $builder->addStep(new Step($response->text, $response->finishReason, $response->toolCalls,
@@ -118,7 +151,7 @@ final readonly class StepCalls
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      */
-    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): StructuredResponse
+    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): StructuredResponse
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
@@ -135,25 +168,57 @@ final readonly class StepCalls
                 // the person's decisions, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
                 $approved->resolve($generation, $resolved, $started);
-                RunHooks::beforeModelStep($run);
-                $run->ledger->assertCallAvailable($run->budget);
-                // A person's injected messages and a skill's activated tools (G-391.4).
-                RunHooks::beforeRequest($run, $generation);
-                $generation->withMaxSteps(1);
-                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
-                $request = $generation->toRequest();
-                $run->ledger->recordSteps(1);
-                // The resolution's reports go to THIS call's generation, and only it.
-                $approved->arm();
-                // Core runs the step's ungated calls inside it (their journal, round 16).
-                $generating = RunHooks::generating($run);
-                try {
-                    $response = $generation->asStructured();
-                } catch (Throwable $failure) {
-                    throw $deadline->failure($failure, $run) ?? $failure;
-                } finally {
-                    $generating();
-                    $approved->announce();
+                $fallback?->bind($generation);
+                $attempted = [];
+                $delivered = false;
+                for (; ;) {
+                    // No further model step once a newer step on the session waits on approval (round 16),
+                    // nor once the run lost its lease: before EVERY attempt, each fallback included.
+                    RunHooks::beforeModelStep($run);
+                    // A resolved approval may itself delegate and consume the remainder.
+                    // Every attempt is admitted and counted: a fallback never resets a budget (G-391.6).
+                    $run->ledger->assertCallAvailable($run->budget);
+                    if (! $delivered) {
+                        // A person's injected messages and a skill's activated tools (G-391.4), once per step.
+                        RunHooks::beforeRequest($run, $generation);
+                        $delivered = true;
+                    }
+                    $generation->withMaxSteps(1);
+                    $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
+                    $request = $generation->toRequest();
+                    $run->ledger->recordSteps(1);
+                    // The resolution's reports go to THIS call's generation, and only it.
+                    $approved->arm();
+                    $binding = $fallback?->current();
+                    if ($binding !== null) {
+                        $attempted[] = $binding;
+                    }
+                    $before = RunHooks::callsStarted($run);
+                    // Core runs the step's ungated calls inside it (their journal, round 16).
+                    $generating = RunHooks::generating($run);
+                    try {
+                        try {
+                            $response = $generation->asStructured();
+                        } catch (Throwable $failure) {
+                            throw $deadline->failure($failure, $run) ?? $failure;
+                        } finally {
+                            $generating();
+                            $approved->announce();
+                        }
+                    } catch (Throwable $failure) {
+                        if ($fallback === null || $fallback->next($failure, $generation, $attempted,
+                            RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
+                            throw $failure;
+                        }
+
+                        continue;
+                    }
+
+                    break;
+                }
+                if ($fallback !== null && $binding !== null) {
+                    $response = $fallback->tagStructured($response, $binding);
+                    $fallback->answered($binding, $response->meta->rateLimits);
                 }
                 $single = $builder->steps->isEmpty() && $response->steps->isEmpty() ? $response : null;
                 if ($response->steps->isEmpty()) {
@@ -222,7 +287,7 @@ final readonly class StepCalls
      * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
      * @return Generator<StreamEvent>
      */
-    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?BlankTurns $blank = null): Generator
+    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): Generator
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
@@ -236,70 +301,102 @@ final readonly class StepCalls
                 foreach ($approved->resolve($generation, $resolved, $started) as $event) {
                     yield $event;
                 }
-                RunHooks::beforeModelStep($run);
-                $run->ledger->assertCallAvailable($run->budget);
-                // A person's injected messages and a skill's activated tools (G-391.4).
-                RunHooks::beforeRequest($run, $generation);
-                $generation->withMaxSteps(1);
-                $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
-                $request = $generation->toRequest();
-                $collected = null;
-                $approvals = [];
-                $final = false;
-                $failed = false;
-                $failureFinish = null;
-                $run->ledger->recordSteps(1);
-                $collector = new StreamCollector($generation->asStream(), null,
-                    function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
-                        $collected = ['messages' => $messages->all(), 'response' => $response];
-                    });
-                // The resolution's reports go to THIS stream's generation, which starts on
-                // the first advance; they are sent before any event reaches the host.
-                $approved->arm();
-                $generating = RunHooks::generating($run);
-                // What this step has delivered so far, for a refusal mid-stream (G-430).
-                $partial = '';
-                $polled = -INF;
-                $stoppable = true;
-                try {
-                    foreach ($collector->collect() as $event) {
-                        $approved->announce();
-                        if ($event instanceof TextDeltaEvent) {
-                            $partial .= $event->delta;
-                        }
-                        if ($event instanceof ErrorEvent) {
-                            $failed = true;
-                            $failureFinish = FinishReason::Error;
-                        } elseif ($event instanceof StreamEndEvent) {
-                            if (in_array($event->finishReason, [FinishReason::Error, FinishReason::Unknown], true)
-                                || $event->usage === null) {
-                                $failed = true;
-                                $failureFinish ??= $event->finishReason === FinishReason::Error
-                                    ? FinishReason::Error : FinishReason::Unknown;
-                            }
-                            $final = ! $failed;
-                        }
-                        if ($event instanceof ToolApprovalRequestEvent) {
-                            $approvals[] = $event->approvalRequest();
-                        }
-                        yield $event;
-                        // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
-                        $stoppable = $stoppable && StepDeadline::stoppable($event);
-                        if ($stoppable && StepDeadline::cancelledMidStream($run, $polled)) {
-                            throw RunNotPermitted::cancelled()->withPartialText($partial);
-                        }
+                $fallback?->bind($generation);
+                $attempted = [];
+                $delivered = false;
+                for (; ;) {
+                    RunHooks::beforeModelStep($run);
+                    $run->ledger->assertCallAvailable($run->budget);
+                    if (! $delivered) {
+                        // A person's injected messages and a skill's activated tools (G-391.4), once per step.
+                        RunHooks::beforeRequest($run, $generation);
+                        $delivered = true;
                     }
-                } catch (Throwable $failure) {
-                    // Built in THIS frame, the text set after: never an argument in the trace.
-                    throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
-                } finally {
-                    $generating();
+                    $generation->withMaxSteps(1);
+                    $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
+                    $request = $generation->toRequest();
+                    $collected = null;
+                    $approvals = [];
+                    $final = false;
+                    $failed = false;
+                    $failureFinish = null;
+                    $run->ledger->recordSteps(1);
+                    $binding = $fallback?->current();
+                    if ($binding !== null) {
+                        $attempted[] = $binding;
+                    }
+                    $before = RunHooks::callsStarted($run);
+                    // Only an attempt that gave the host NOTHING may be tried
+                    // again on another binding (G-391.6).
+                    $yielded = false;
+                    $collector = new StreamCollector($generation->asStream(), null,
+                        function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
+                            $collected = ['messages' => $messages->all(), 'response' => $response];
+                        });
+                    // The resolution's reports go to THIS stream's generation, which starts on
+                    // the first advance; they are sent before any event reaches the host.
+                    $approved->arm();
+                    $generating = RunHooks::generating($run);
+                    // What this step has delivered so far, for a refusal mid-stream (G-430).
+                    $partial = '';
+                    $polled = -INF;
+                    $stoppable = true;
+                    try {
+                        try {
+                            foreach ($collector->collect() as $event) {
+                                $approved->announce();
+                                if ($event instanceof TextDeltaEvent) {
+                                    $partial .= $event->delta;
+                                }
+                                if ($event instanceof ErrorEvent) {
+                                    $failed = true;
+                                    $failureFinish = FinishReason::Error;
+                                } elseif ($event instanceof StreamEndEvent) {
+                                    if (in_array($event->finishReason, [FinishReason::Error, FinishReason::Unknown], true)
+                                        || $event->usage === null) {
+                                        $failed = true;
+                                        $failureFinish ??= $event->finishReason === FinishReason::Error
+                                            ? FinishReason::Error : FinishReason::Unknown;
+                                    }
+                                    $final = ! $failed;
+                                }
+                                if ($event instanceof ToolApprovalRequestEvent) {
+                                    $approvals[] = $event->approvalRequest();
+                                }
+                                $yielded = true;
+                                yield PendingTools::shown($event);
+                                // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
+                                $stoppable = $stoppable && StepDeadline::stoppable($event);
+                                if ($stoppable && StepDeadline::cancelledMidStream($run, $polled)) {
+                                    throw RunNotPermitted::cancelled()->withPartialText($partial);
+                                }
+                            }
+                        } catch (Throwable $failure) {
+                            // Built in THIS frame, the text set after: never an argument in the trace.
+                            throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
+                        } finally {
+                            $generating();
+                        }
+                    } catch (Throwable $failure) {
+                        if ($fallback === null || $fallback->next($failure, $generation, $attempted,
+                            $yielded || RunHooks::callsStarted($run) !== $before || FallbackPlan::uncountedDispatch($request->tools(), $failure) || $run->ledger->cancelRequested()) === null) {
+                            throw $failure;
+                        }
+
+                        continue;
+                    }
+
+                    break;
                 }
                 if ($collected === null) {
                     return;
                 }
                 $messages = $collected['messages'];
                 $response = $collected['response'];
+                if ($fallback !== null && $binding !== null) {
+                    $messages = $fallback->tagMessages(array_values($messages), $binding);
+                    $fallback->answered($binding, $response->meta->rateLimits);
+                }
                 if ($failed || ! $final) {
                     $approvals = [];
                     [$messages, $response] = $this->refuseFailedStream($messages, $response, $failureFinish ?? FinishReason::Unknown);
@@ -399,6 +496,11 @@ final readonly class StepCalls
         // by id (G-387 round 13): a same-id sibling that ran does not answer
         // an approval-required or client-executed call, which waits for its owner.
         if (! CallPairing::allAnswered($calls, $results)) {
+            return false;
+        }
+        // A call that went pending (G-391.6 A) holds the step: the loop takes
+        // no further model step until it completes.
+        if (PendingTools::anyMarked($results)) {
             return false;
         }
 

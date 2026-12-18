@@ -20,6 +20,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunLedger;
+use Prism\Harness\Support\DurableFence;
 
 /**
  * A task list in the harness's own durable store. The default, and the one that
@@ -49,12 +50,18 @@ final class StoreTaskSource implements AgentTaskSource
      * @param  int  $leaseSeconds  Default lease. See DEFAULT_LEASE_SECONDS.
      * @param  int  $lockWaitSeconds  How long to wait for another worker to
      *                                finish its own claim before giving up.
+     * @param  array{key: string, token: string}|null  $runLease  @internal The
+     *                                                            run lease its
+     *                                                            writes are fenced
+     *                                                            by, when a run
+     *                                                            writes it.
      */
     public function __construct(
         private readonly SessionStore $store,
         private readonly string $list = 'default',
         private readonly int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
         private readonly int $lockWaitSeconds = 5,
+        private readonly ?array $runLease = null,
     ) {
         // Refused at construction rather than at the first claim. A task list
         // is durable state by definition — see the exception — and finding out
@@ -168,6 +175,50 @@ final class StoreTaskSource implements AgentTaskSource
             $records[$index] = $current->resolvedAs($outcome->toState());
 
             return [$records, null];
+        });
+    }
+
+    /**
+     * Hold every live claim `$worker` has on this list for a tool of run
+     * `$run` that outlasts its turn (G-391.6 A), until `$until`. The number
+     * held.
+     *
+     * @internal The harness runtime.
+     */
+    public function holdClaimed(string $run, string $call, int $until, string $worker): int
+    {
+        return $this->transact(function (array $records) use ($run, $call, $until, $worker): array {
+            $held = 0;
+            foreach ($records as $index => $record) {
+                // Only the worker's own live claims: never a neighbour's.
+                if ($record->state === TaskState::Claimed && $record->claimedBy === $worker) {
+                    $records[$index] = $record->heldFor($run, $call, $until);
+                    $held++;
+                }
+            }
+
+            return [$records, $held];
+        });
+    }
+
+    /**
+     * Return the tasks run `$run` held to their workers, each with a fresh
+     * lease. The number returned.
+     *
+     * @internal The harness runtime.
+     */
+    public function releaseHeld(string $run): int
+    {
+        return $this->transact(function (array $records) use ($run): array {
+            $back = 0;
+            foreach ($records as $index => $record) {
+                if ($record->state === TaskState::Held && $record->heldRun === $run && $record->claimedBy !== null) {
+                    $records[$index] = $record->heldBy($record->claimedBy, $this->now() + $this->leaseSeconds);
+                    $back++;
+                }
+            }
+
+            return [$records, $back];
         });
     }
 
@@ -327,6 +378,13 @@ final class StoreTaskSource implements AgentTaskSource
      */
     private function expire(TaskRecord $record): TaskRecord
     {
+        // A hold that outlived its tool's deadline (G-391.6 A) reads as the
+        // claim it was, with a fresh lease from the hold's end; never as a
+        // task in the queue while that lease runs.
+        if ($record->state === TaskState::Held && $record->claimedBy !== null && $record->heldUntil !== null
+            && $record->heldUntil <= $this->now()) {
+            $record = $record->heldBy($record->claimedBy, $record->heldUntil + $this->leaseSeconds);
+        }
         if ($record->state !== TaskState::Claimed) {
             return $record;
         }
@@ -378,9 +436,8 @@ final class StoreTaskSource implements AgentTaskSource
     {
         // No TTL. A task list that expires on its own is a task list that
         // reports "nothing left to do" for a reason no reader could see.
-        $this->store->put($this->key(), [
-            'tasks' => array_map(fn (TaskRecord $record): array => $record->toArray(), $records),
-        ]);
+        $payload = ['tasks' => array_map(fn (TaskRecord $record): array => $record->toArray(), $records)];
+        app(DurableFence::class)->write($this->runLease, $this->key(), fn () => $this->store->put($this->key(), $payload));
     }
 
     /**

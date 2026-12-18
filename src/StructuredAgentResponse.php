@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness;
 
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\RunOutcome;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Structured\Response;
@@ -59,6 +60,13 @@ final readonly class StructuredAgentResponse
          * {@see self::awaitingApproval()} is true with no pending approvals.
          */
         public bool $decidedAwaitingResume = false,
+        /**
+         * The calls this turn waits on, each a tool that outlasts the turn
+         * (G-391.6 A). Never a hash or a capability.
+         *
+         * @var list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
+         */
+        public array $awaitingTool = [],
         /** Blank end_turn continuations the run took (G-391.3). */
         public int $blankContinuations = 0,
         /**
@@ -69,6 +77,17 @@ final readonly class StructuredAgentResponse
          */
         public bool $empty = false,
     ) {}
+
+    /**
+     * The calls this turn waits on (G-391.6 A): empty unless the run ended
+     * `awaiting_tool`. Each completes through {@see Session::completeTool()}.
+     *
+     * @return list<array{toolCallId: string, toolName: string, deadlineAt: int, handle: ?string}>
+     */
+    public function awaitingTool(): array
+    {
+        return $this->awaitingTool;
+    }
 
     /**
      * Whether the run ended with nothing for the person (G-391.3): a blank
@@ -82,17 +101,19 @@ final readonly class StructuredAgentResponse
 
     /**
      * What the host must do with the run: `completed`, `empty`,
-     * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal` or `failed`.
+     * `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`,
+     * `refusal` or `failed`. A run holding a call that outlasts the turn
+     * (G-391.6 A) reads `awaiting_tool`, never `completed` or `max_steps`.
      */
     public function outcome(): string
     {
-        return RunOutcome::outcome($this->response->finishReason, $this->awaitingApproval(), $this->empty);
+        return RunOutcome::outcome($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
     }
 
     /** Normalised provider truth: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure. */
     public function stopReason(): ?string
     {
-        return RunOutcome::stopReason($this->response->finishReason, $this->awaitingApproval(), $this->empty);
+        return RunOutcome::stopReason($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
     }
 
     /** The provider's own stop reason, raw, or null when it gave none. */
