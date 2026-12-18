@@ -939,8 +939,8 @@ it('still stores provider tool calls keyed from 1, as core builds them after a r
 // A host's tool call is stored as the object it runs with, and replayed from
 // that stored form. An object keyed 0, 1, ... in order, nested in arguments a
 // host gives as an array, would be stored as that object and sent back as a
-// list, so the call is refused when it is recorded. A model's arguments, read
-// from provider text, never hold one.
+// list, so the call is refused when it is recorded. A built-in provider's
+// arguments, read from provider text, cannot hold one.
 it('refuses a host tool call whose arguments nest an object keyed 0, 1 in order, with the code and nothing written', function (Closure $arguments): void {
     storedSetUp();
     Http::preventStrayRequests();
@@ -980,4 +980,60 @@ it('records host tool-call arguments holding an empty object or an object not ke
     $body = json_decode((string) Http::recorded()->all()[0][0]->body());
     expect($session->thread()->storedMessages()->count())->toBe(5)
         ->and(json_encode(storedSentBlock($body, 'tool_use')->input))->toBe('{"e":{},"m":{"a":1},"o":{"1":"x","0":"y"},"f":{"1":"z"},"l":["a","b"]}');
+});
+
+it('refuses the same host tool call when recorded under a lease, with the code and nothing written', function (): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    try {
+        $session->thread()->recordUnderLease([new UserMessage('hi'), new AssistantMessage('', [new ToolCall('toolu_1', 'lookup', ['q' => (object) ['a', 'b']])]),
+            new ToolResultMessage([new ToolResult('toolu_1', 'lookup', [], 'found')])], null, []);
+        $refusal = null;
+    } catch (Throwable $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal)->toBeInstanceOf(InconsistentHostValue::class)
+        ->and($refusal instanceof HasErrorCode ? $refusal->code() : null)->toBe('inconsistent_host_value')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(Http::recorded()->all())->toBe([]);
+});
+
+// The arguments checked are the arguments stored: a host value that would
+// serialise differently when the row is written is stored as it was checked.
+it('stores host tool-call arguments as the form that was checked, however often a value in them is serialised', function (): void {
+    storedSetUp();
+    Http::preventStrayRequests();
+    Http::fakeSequence()->push(storedReply('ok'));
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+    $outside = DB::transactionLevel();
+    $value = new class($outside) implements JsonSerializable
+    {
+        public function __construct(private readonly int $outside) {}
+
+        public function jsonSerialize(): mixed
+        {
+            return DB::transactionLevel() > $this->outside ? (object) ['a', 'b'] : ['x' => 1];
+        }
+    };
+
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('', [new ToolCall('toolu_1', 'lookup', ['q' => $value])]),
+        new ToolResultMessage([new ToolResult('toolu_1', 'lookup', [], 'found')])]);
+    $session->send('next');
+
+    $row = $session->thread()->storedMessages()->where('type', 'assistant')->first();
+    $body = json_decode((string) Http::recorded()->all()[0][0]->body());
+    expect(json_encode(json_decode((string) $row?->getRawOriginal('payload'))->tool_calls[0]->arguments))->toBe('{"q":{"x":1}}')
+        ->and(json_encode(storedSentBlock($body, 'tool_use')->input))->toBe('{"q":{"x":1}}');
+});
+
+it('accepts provider tool calls a host records as an object not keyed 0, 1 in order, as core iterates them', function (): void {
+    $call = new ProviderToolCall('srv_1', 'web_search_call', 'completed', ['action' => ['type' => 'search']]);
+    $session = app(PrismHarness::class)->for(Participant::create(['name' => 'Ada']))->session('chat');
+
+    $session->thread()->record([new UserMessage('hi'), new AssistantMessage('a', [], ['provider_tool_calls' => (object) ['1' => $call]])]);
+
+    expect($session->thread()->storedMessages()->count())->toBe(2);
 });

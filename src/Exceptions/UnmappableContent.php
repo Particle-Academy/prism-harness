@@ -64,7 +64,7 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
 
     /**
      * A message's `citations` is not a list, or its `provider_tool_calls` is
-     * not an array: a shape core cannot read there, so every later call that
+     * neither an array nor an object: a shape core cannot read there, so every later call that
      * replayed the message would fail.
      *
      * @param  'citations'|'provider_tool_calls'  $position

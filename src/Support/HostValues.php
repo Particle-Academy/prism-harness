@@ -16,6 +16,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * The value objects a host hands the harness, checked against their own
@@ -102,49 +103,65 @@ final class HostValues
 
     /**
      * Refuse a host's tool call whose arguments, stored, would be sent back
-     * to a provider as something else, before anything is written. A call is
-     * stored as the object it runs with, and core decodes the stored text for
-     * the wire folding every populated object into an array, so an object
-     * keyed `0`, `1`, ... in order nested in arguments given as an array
-     * would be stored as that object and sent as a list. A model's arguments
-     * are decoded from provider text with that fold already, so only a
-     * host's call can hold one.
+     * to a provider as something else, before anything is written, and pass
+     * each call on with its arguments as that one checked encoding read back,
+     * so what was checked is what is stored. A call is stored as the object
+     * it runs with, and core decodes the stored text for the wire folding
+     * every populated object into an array, so an object keyed `0`, `1`, ...
+     * in order nested in arguments given as an array would be stored as that
+     * object and sent as a list. A model's arguments from a built-in provider
+     * are decoded from provider text with that fold already, so they cannot
+     * hold one; a custom provider's, given as an array, could.
      *
      * @param  list<Message>  $messages
+     * @return list<Message>
      *
      * @throws InconsistentHostValue
      */
-    public static function assertReplayable(array $messages): void
+    public static function replayable(array $messages): array
     {
-        foreach ($messages as $message) {
-            foreach ($message instanceof AssistantMessage ? $message->toolCalls : [] as $call) {
-                if (! self::replaysAsStored($call)) {
-                    throw InconsistentHostValue::of('tool call');
-                }
-            }
-        }
+        return array_map(static fn (Message $message): Message => $message instanceof AssistantMessage && $message->toolCalls !== []
+            ? new AssistantMessage(
+                $message->content,
+                array_map(self::replayableCall(...), $message->toolCalls),
+                $message->additionalContent,
+                $message->toolApprovalRequests,
+            )
+            : $message, $messages);
     }
 
     /**
-     * Whether a call's stored arguments are sent as themselves once read
-     * back. Arguments core refuses are stored as its marker, so they are not
-     * asked; a row JSON cannot write or read back has already been refused
-     * as unserialisable, so any other failure here refuses the call.
+     * The call, with arguments given as an array replaced by its stored
+     * encoding read back as plain data, when that encoding is sent as itself
+     * once read back. Arguments core refuses are stored as its marker, so
+     * they are passed on as they are; a row JSON cannot write or read back is
+     * refused as unserialisable after this, so any other failure here refuses
+     * the call.
+     *
+     * @throws InconsistentHostValue
      */
-    private static function replaysAsStored(ToolCall $call): bool
+    private static function replayableCall(ToolCall $call): ToolCall
     {
         if ($call->hasMalformedArguments()) {
-            return true;
+            return $call;
         }
         try {
             $stored = json_encode($call->argumentsAsObject(), JSON_THROW_ON_ERROR);
 
             // A populated map encodes as the object it was: core refuses
             // arguments keyed by integers, so the top level is never a list.
-            return json_encode(Json::decode($stored, preservingContainerTypes: true), JSON_THROW_ON_ERROR) === $stored;
+            $replayed = json_encode(Json::decode($stored, preservingContainerTypes: true), JSON_THROW_ON_ERROR) === $stored;
+            $read = is_array($call->arguments) ? json_decode($stored, false, 512, JSON_THROW_ON_ERROR) : null;
         } catch (JsonException) {
-            return false;
+            $replayed = false;
         }
+        if (! $replayed) {
+            throw InconsistentHostValue::of('tool call');
+        }
+
+        return $read instanceof stdClass
+            ? new ToolCall($call->id, $call->name, get_object_vars($read), $call->resultId, $call->reasoningId, $call->reasoningSummary)
+            : $call;
     }
 
     /**

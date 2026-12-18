@@ -585,8 +585,8 @@ class Thread extends Model implements ThreadContract
             throw new InvalidArgumentException('Only the harness runtime records a parked count or the rows a runner start ended calls with.');
         }
         if ($inRun === null) {
+            $messages = HostValues::replayable($messages);
             HostValues::assertSerialisable($messages);
-            HostValues::assertReplayable($messages);
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
@@ -636,7 +636,7 @@ class Thread extends Model implements ThreadContract
      */
     public function recordUnderLease(array $messages, ?string $runId, array $lease): self
     {
-        $messages = HostValues::messages($messages);
+        $messages = HostValues::replayable(HostValues::messages($messages));
         HostValues::assertSerialisable($messages);
 
         return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
