@@ -433,3 +433,20 @@ it("refuses a host's tool result holding an artifact that disagrees with its own
         ->and($refusal?->getMessage())->toBe('The tool result passed to the harness does not match its own serialised form, so it was refused.')
         ->and(toolOutputMetadataRawRows())->toBe([]);
 });
+
+// A tool the harness does not wrap (here, one that runs concurrently) reaches
+// the write with the artifact as it returned it: core has already run it and
+// sent its result, so the write refuses the step with the code, and nothing
+// of the step is stored.
+it('refuses with the code, and stores nothing of the step, when a tool the harness does not wrap returns a disagreeing artifact', function (): void {
+    $refusal = null;
+    try {
+        toolOutputMetadataSend(fn (): array => [], concurrent: true, output: fn (): ToolOutput => new ToolOutput('report text',
+            [new ToolOutputMetadataDisagreeing('ZGF0YQ==', 'text/plain', ['real' => 1])]));
+    } catch (InconsistentHostValue $e) {
+        $refusal = $e;
+    }
+
+    expect($refusal?->code())->toBe('inconsistent_host_value')
+        ->and(toolOutputMetadataSession()->thread()->storedMessages()->where('type', 'tool_result')->count())->toBe(0);
+});
