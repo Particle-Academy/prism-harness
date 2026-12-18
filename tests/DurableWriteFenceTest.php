@@ -43,6 +43,9 @@ final class TakeoverFence extends DurableFence
 
     public bool $stale = false;
 
+    /** The session whose lease was taken: another run's writes, under a lease it still holds, land. */
+    public ?string $taken = null;
+
     /** @var array<string, ?string> every key the stale run tried to write, with its bytes then */
     public array $after = [];
 
@@ -50,7 +53,7 @@ final class TakeoverFence extends DurableFence
     protected function beforeTransaction(array $lease, string $storeKey): void
     {
         if ($this->stale) {
-            if (! array_key_exists($storeKey, $this->after)) {
+            if ($lease['key'] === $this->taken && ! array_key_exists($storeKey, $this->after)) {
                 $this->after[$storeKey] = fenceBytes($storeKey);
             }
 
@@ -60,6 +63,7 @@ final class TakeoverFence extends DurableFence
             return;
         }
         $this->stale = true;
+        $this->taken = $lease['key'];
         RunLeases::take($lease['key'], 'another-worker', RunLeases::nowMs() + 600_000);
         if ($this->newHolder !== null) {
             ($this->newHolder)();
@@ -247,7 +251,7 @@ it('lands a cancel from a worker holding no lease while another holds the sessio
 // the child's step budget. A stale start writes none of them, and refunds
 // nothing: a hold it took before it went stale stays counted.
 
-function fenceRunnerSetup(): Session
+function fenceRunnerSetup(int $workerSteps = 2): Session
 {
     G360::reset();
     config()->set('prism.providers.openai.api_key', 'sk-test');
@@ -256,7 +260,7 @@ function fenceRunnerSetup(): Session
     config()->set('prism-harness.agent.modes.chat.tools', []);
     config()->set('prism-harness.agent.modes.chat.max_steps', 8);
     config()->set('prism-harness.agent.modes.chat.subagents', [
-        'worker' => ['description' => 'Work.', 'mode' => 'work', 'max_steps' => 2],
+        'worker' => ['description' => 'Work.', 'mode' => 'work', 'max_steps' => $workerSteps],
     ]);
     config()->set('prism-harness.agent.modes.work', [
         'system_prompt' => 'Work.', 'tools' => ['echo'], 'skills' => [], 'max_steps' => 8, 'requires_approval' => [],
@@ -347,6 +351,58 @@ it('refunds no budget hold when a stale run undoes its start', function (): void
     expect(fenceBytes($key))->toBe($held)
         ->and(json_decode((string) $held, true))->toMatchArray(['planId' => 'dlg_undo']);
 });
+
+// A run tree's budget record is credited only under the lease of the run
+// that spends from it: a hold a stale run took stays, and is charged in
+// full once it expires. Its bytes are read the moment the lease is taken.
+
+/** The run tree budget record's stored bytes (its cancel mark aside). */
+function runTreeBytes(): ?string
+{
+    $payload = DB::table('harness_session_state')->where('key', 'like', '%:run-tree:%')
+        ->where('key', 'not like', '%:cancelled')->value('payload');
+
+    return is_string($payload) ? $payload : null;
+}
+
+it('settles nothing to the run tree when a stale run ends its turn, and the run gets session_lock_lost', function (): void {
+    // Room for a turn of the host's own on the child once the runner's is done.
+    $root = fenceRunnerSetup(workerSteps: 4);
+    $root->send('Go');
+    $child = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::worker');
+    G360::text('Again.');
+    $tree = $turn = null;
+    // The child's own count is settled first as the turn ends; the session
+    // is another worker's from there on.
+    $fence = takeoverAt(fenceChildKey(':delegation-steps'), newHolder: function () use ($child, &$tree, &$turn): void {
+        $tree = runTreeBytes();
+        $turn = $child->run()['id'] ?? null;
+    });
+
+    $error = staleError(fn () => $child->send('Once more'));
+
+    expect($fence->stale)->toBeTrue()
+        // The turn holds part of the tree when the session is taken.
+        ->and(json_decode((string) $tree, true)['holds'] ?? [])->toHaveKey((string) $turn)
+        ->and(runTreeBytes())->toBe($tree)
+        ->and($error)->toBeInstanceOf(SessionLockLost::class);
+});
+
+it('returns no run tree hold when a stale start is undone, and the start fails on the lost lease', function (string $at): void {
+    $root = fenceRunnerSetup();
+    $tree = null;
+    $fence = takeoverAt(fenceChildKey($at), newHolder: function () use (&$tree): void {
+        $tree = runTreeBytes();
+    });
+
+    // The root's tool reports the start's failure to the model.
+    asStaleRun(fn () => $root->send('Go'));
+
+    expect($fence->stale)->toBeTrue()
+        ->and(json_decode((string) $tree, true)['holds'] ?? [])->not->toBe([])
+        ->and(runTreeBytes())->toBe($tree)
+        ->and(implode("\n", G360::outputs()))->toContain('SessionLockLost');
+})->with([':child', ':thread-link']);
 
 /** A plans session over the G360 fake, the session's plan key, and the run's last error. */
 function planFenceSession(): Session

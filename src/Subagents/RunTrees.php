@@ -8,6 +8,7 @@ use Closure;
 use InvalidArgumentException;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Plans\PlanBudget;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\ClassLabel;
@@ -387,18 +388,22 @@ final class RunTrees
             $store = $child->planStore();
             $recordKey = self::key($hold['tree']);
             try {
-                $store->withLock($recordKey, function () use ($store, $recordKey, $hold, $key, $opened): void {
+                $store->withLock($recordKey, static function () use ($child, $store, $recordKey, $hold, $key, $opened): void {
                     $state = $store->get($recordKey);
                     if (! is_array($state) || ($state['planId'] ?? null) !== $hold['tree']['run'] || ! isset($state['holds'][$key])) {
                         return;
                     }
                     unset($state['holds'][$key]);
-                    if ($opened && $state['holds'] === [] && (int) $state['steps'] === 0 && (int) $state['unmetered'] === 0) {
-                        $store->forget($recordKey);
+                    // A refund: made only while the child's run holds its
+                    // lease. A start that lost it returns nothing.
+                    app(DurableFence::class)->write($child->runLease(), $recordKey, static function () use ($store, $recordKey, $state, $opened): void {
+                        if ($opened && $state['holds'] === [] && (int) $state['steps'] === 0 && (int) $state['unmetered'] === 0) {
+                            $store->forget($recordKey);
 
-                        return;
-                    }
-                    $store->put($recordKey, $state);
+                            return;
+                        }
+                        $store->put($recordKey, $state);
+                    });
                 }, 10, 5);
             } catch (Throwable $failure) {
                 // The hold stays and is charged in full once it expires.
@@ -453,9 +458,13 @@ final class RunTrees
 
     /**
      * A run is over: a root run that holds part of a tree settles what the
-     * tree spent under it.
+     * tree spent under it, only while it still holds its session lease. A run
+     * that lost its lease settles nothing (its hold is charged in full once
+     * it expires) and gets SessionLockLost.
      *
      * @internal Called when a session finishes a run.
+     *
+     * @throws SessionLockLost when the run no longer holds its session lease
      */
     public function finished(Session $session, string $runId): void
     {
@@ -474,10 +483,31 @@ final class RunTrees
         $cost = $ledger->unmeteredRuns() > $entry['unmetered'] ? null : PlanBudget::micros(max(0.0, $ledger->costUsd() - $entry['cost']));
         try {
             $this->write($session->planStore(), $entry['tree'], static fn (?array $state): array => $state === null
-                ? [null, null] : [PlanBudget::settle($state, $runId, $steps, $cost), null]);
+                ? [null, null] : [PlanBudget::settle($state, $runId, $steps, $cost), null], $session->runLease());
+        } catch (SessionLockLost $lost) {
+            // Nothing was settled: the hold is charged in full once it expires.
+            throw $lost;
         } catch (Throwable $failure) {
             // The hold stays and is charged in full once it expires.
             report(new RuntimeException('A run tree budget update failed: '.ClassLabel::of($failure).'.'));
+        }
+    }
+
+    /**
+     * A run that lost its session lease is over: what this runtime kept for
+     * it in memory is dropped, and nothing is written. Its holds stay, and
+     * are charged in full once they expire.
+     *
+     * @internal Called by the runtime when a run's start fails on a lost lease.
+     */
+    public function lost(Session $session, string $runId): void
+    {
+        unset($this->members[$runId], $this->grants[$runId]);
+        if (($this->delegationHolds[$runId]['session'] ?? null) === $session->key()) {
+            unset($this->delegationHolds[$runId]);
+        }
+        if (($this->runs[$runId]['session'] ?? null) === $session->key()) {
+            unset($this->runs[$runId]);
         }
     }
 
@@ -781,21 +811,24 @@ final class RunTrees
     }
 
     /**
-     * One locked change to a tree's record.
+     * One locked change to a tree's record. A refund or a settle names the
+     * spending run's lease, and is written only while that run holds it
+     * ({@see DurableFence}); a debit names none.
      *
      * @param  array{session: string, run: string}  $tree
      * @param  Closure(array<string, mixed>|null): array{0: array<string, mixed>|null, 1: mixed}  $change
+     * @param  array{key: string, token: string}|null  $lease
      */
-    private function write(SessionStore $store, array $tree, Closure $change): mixed
+    private function write(SessionStore $store, array $tree, Closure $change, ?array $lease = null): mixed
     {
         $key = self::key($tree);
 
-        return $store->withLock($key, function () use ($store, $key, $tree, $change): mixed {
+        return $store->withLock($key, function () use ($store, $key, $tree, $change, $lease): mixed {
             $state = $store->get($key);
             $state = is_array($state) && ($state['planId'] ?? null) === $tree['run'] ? $state : null;
             [$next, $result] = $change($state);
             if ($next !== null) {
-                $store->put($key, $next);
+                app(DurableFence::class)->write($lease, $key, static fn () => $store->put($key, $next));
             }
 
             return $result;
