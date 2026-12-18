@@ -3318,6 +3318,27 @@ final readonly class AgentRuntime
      * step (it died before) is dropped: no run holds the lock, so none is
      * starting one.
      */
+    /**
+     * A cancelled waiting run whose calls were settled but whose end was not
+     * written (G-501): its settle was refused while another holder had the
+     * cancel lock. Whoever next finds its settled, cancelled record (a
+     * completion, an expiry, a request) ends it here, under the session lock,
+     * and announces its one RunCancelled if it claims it. A run already
+     * ended, or never cancelled, is left alone and announced by no one.
+     *
+     * @param  array<string, mixed>  $record
+     */
+    private function endCancelledWaiting(Session $session, array $record): void
+    {
+        $runId = $record['run_id'] ?? null;
+        if (($record['cancelled'] ?? false) !== true || ! is_string($runId) || ! $session->closeCancelledAwaiting($runId)) {
+            return;
+        }
+        $run = $session->run();
+        $tag = static fn (string $key): ?string => is_array($run) && ($run['id'] ?? null) === $runId && is_string($run[$key] ?? null) ? $run[$key] : null;
+        event(new RunCancelled($session->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'), $session->agent(), $tag('turn_id')));
+    }
+
     private function settleOrRefuse(Session $session): void
     {
         $record = $session->pendingToolRecord();
@@ -3325,6 +3346,7 @@ final readonly class AgentRuntime
             return;
         }
         if (($record['held'] ?? []) === []) {
+            $this->endCancelledWaiting($session, $record);
             $session->putPendingToolRecord(null);
 
             return;
@@ -3413,6 +3435,8 @@ final readonly class AgentRuntime
                 return CompleteOutcome::Unknown;
             }
             if (($record['held'] ?? []) === []) {
+                $this->endCancelledWaiting($session, $record);
+
                 // A cancelled run's hashes stay until the next request
                 // (review F3): its capabilities read as already used.
                 return ($record['cancelled'] ?? false) === true && PendingTools::callFor($record, $capability) !== null
@@ -3478,7 +3502,12 @@ final readonly class AgentRuntime
         $resume = null;
         $count = $session->fencedLock(function (Session $session) use ($actor, &$resume): int {
             $record = $session->pendingToolRecord();
-            if ($record === null || ($record['held'] ?? []) === []) {
+            if ($record === null) {
+                return 0;
+            }
+            if (($record['held'] ?? []) === []) {
+                $this->endCancelledWaiting($session, $record);
+
                 return 0;
             }
             [$record, $expired] = $this->dueCalls($session, $record, $actor ?? PendingTools::HOST_ACTOR);

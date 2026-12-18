@@ -19,6 +19,7 @@ use Prism\Harness\Events\WorkflowBudgetExhausted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -1412,4 +1413,69 @@ it('announces RunCancelled once for a waiting root cancelled directly while its 
     g285Worker()->completeTool($capabilities[0], 'Again.');
     expect(g285Web()->runStatus($root))->toBe('cancelled')
         ->and(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+// The section that ends a waiting run and claims its RunCancelled takes the
+// cancel lock ONCE and is not re-entrant: another holder of that lock (a
+// second Session instance, another process) makes it wait, and while it is
+// held past the wait it is refused, ending nothing and announcing nothing.
+
+/** Hold Ada's chat cancel lock from a store instance of its own, as another process would. */
+function g501HoldCancelLock(int $ttl): Closure
+{
+    $store = new DatabaseSessionStore(DB::connection());
+    $key = g285Web()->key().':cancel-lock';
+    $token = $store->acquireFencedLock($key, $ttl, 0);
+
+    return fn () => $store->releaseFencedLock($key, $token);
+}
+
+it('makes the waiting root\'s end wait for a cancel lock another instance holds, then announces it once', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    $release = g501HoldCancelLock(2);
+    $started = microtime(true);
+    try {
+        g285Worker()->completeTool($capabilities[0], 'The report.');
+    } finally {
+        $release();
+    }
+
+    expect(microtime(true) - $started)->toBeGreaterThan(1.5)
+        ->and(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1);
+});
+
+it('refuses the waiting root\'s end while another instance holds the cancel lock, ending and announcing nothing', function (): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    $release = g501HoldCancelLock(60);
+    $refused = null;
+    try {
+        g285Worker()->completeTool($capabilities[0], 'The report.');
+    } catch (SessionLocked $locked) {
+        $refused = $locked;
+    } finally {
+        $release();
+    }
+
+    expect($refused)->toBeInstanceOf(SessionLocked::class)
+        ->and(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and(g501Cancelled($this->events, $root))->toBe(0);
+
+    // Once the lock is free, the next settle ends it, announced once.
+    Carbon::setTestNow(now()->addSeconds(3600));
+    g285Worker()->expirePendingTools();
+    G360::text('A new request.');
+    try {
+        g285Worker()->send('Something else');
+    } catch (Throwable) {
+    }
+    expect(g501Cancelled($this->events, $root))->toBe(1);
 });
