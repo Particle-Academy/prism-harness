@@ -347,14 +347,17 @@ final class WireIds
     }
 
     /**
-     * Whether a result names a tool other than its call's, or carries
+     * Whether a result names a tool other than its call's (by the name it
+     * was stored with, {@see ToolResultRuns::storedName()}), or carries
      * arguments other than its call's. A result with no tool name, or with
      * absent or empty arguments, makes no claim through them; nor does a
      * call whose arguments are not usable.
      */
     private static function contradicts(ToolCall $call, ToolResult $result): bool
     {
-        if ($result->toolName !== '' && $result->toolName !== $call->name) {
+        // By the name it was stored with, not one the replay gave it.
+        $name = ToolResultRuns::storedName($result);
+        if ($name !== '' && $name !== $call->name) {
             return true;
         }
         if ($result->args === [] || $call->hasMalformedArguments()) {
@@ -385,7 +388,8 @@ final class WireIds
             array_splice($stored, $k, 1);
             $repeats = ($item['id'] !== null && ($requested['ids'][$item['id']] ?? 0) > 1)
                 || ($item['callId'] !== null && ($requested['callIds'][$item['callId']] ?? 0) > 1);
-            if ($repeats && (($result->toolName !== '' && $result->toolName !== $item['name'])
+            $name = ToolResultRuns::storedName($result);
+            if ($repeats && (($name !== '' && $name !== $item['name'])
                 || ($result->args !== [] && $item['args'] !== null && CanonicalJson::digest($result->args) !== CanonicalJson::digest($item['args'])))) {
                 throw DuplicateToolCallId::ambiguous();
             }

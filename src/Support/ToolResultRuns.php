@@ -11,6 +11,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolResult;
+use WeakMap;
 
 /**
  * Consecutive tool result rows, replayed as ONE message.
@@ -52,6 +53,22 @@ use Prism\Prism\ValueObjects\ToolResult;
  */
 class ToolResultRuns
 {
+    /**
+     * The tool name each result the fold renamed was STORED with, by the
+     * result it sent: the request check ({@see WireIds}) judges a result by
+     * that name once it sees the whole request, where a call later in the
+     * run may repeat its id.
+     *
+     * @var WeakMap<ToolResult, string>|null
+     */
+    private static ?WeakMap $storedNames = null;
+
+    /** The tool name `$result` was stored with: its own, unless the fold renamed it. */
+    public static function storedName(ToolResult $result): string
+    {
+        return self::$storedNames[$result] ?? $result->toolName;
+    }
+
     /**
      * @param  iterable<int, Message>  $messages
      * @return Generator<int, Message>
@@ -157,7 +174,12 @@ class ToolResultRuns
                 $call = $calls[$at];
                 $name = WireIds::repeats($counts, $call) ? $result->toolName : $call->name;
                 if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $name) {
+                    $stored = self::storedName($result);
                     $result = new ToolResult($call->id, $name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                    if ($stored !== $name) {
+                        self::$storedNames ??= new WeakMap;
+                        self::$storedNames[$result] = $stored;
+                    }
                 }
                 $results[] = $result;
             }
