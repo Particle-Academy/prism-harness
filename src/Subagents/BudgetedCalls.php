@@ -12,6 +12,7 @@ use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\UnusableCalls;
 use Prism\Harness\Support\WireRequest;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -91,7 +92,7 @@ final readonly class BudgetedCalls
                     // Prism::fake may omit steps. Real handlers supply one per call.
                     if ($response->steps->isEmpty()) {
                         $builder->addStep(new Step($response->text, $response->finishReason, $response->toolCalls,
-                            $response->toolResults, [], $response->usage, $response->meta, $request->messages(),
+                            $response->toolResults, [], $response->usage, $response->meta, UnusableCalls::messages($request),
                             $request->systemPrompts(), $response->additionalContent, $response->raw));
                     } else {
                         foreach ($response->steps as $step) {
@@ -161,7 +162,7 @@ final readonly class BudgetedCalls
                     $billing = $response->additionalContent;
                     $outcome = 'completed';
                     if ($response->steps->isEmpty()) {
-                        $messages = [...$request->messages(), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
+                        $messages = [...UnusableCalls::messages($request), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
                         if ($response->toolResults !== []) {
                             $messages[] = new ToolResultMessage($response->toolResults);
                         }
@@ -339,7 +340,7 @@ final readonly class BudgetedCalls
                         }
                     }
                     $record($messages, $response);
-                    $generation->withMessages([...$request->messages(), ...$messages]);
+                    $generation->withMessages([...UnusableCalls::messages($request), ...$messages]);
                 } catch (Throwable $failure) {
                     $outcome = 'failed';
                     throw $failure;

@@ -7,6 +7,7 @@ namespace Prism\Harness\Support;
 use Closure;
 use Generator;
 use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\StepCalls;
 use Prism\Prism\Contracts\Message;
@@ -40,16 +41,52 @@ final class WireRequest
      * @param  Closure(): TextResponse  $send  core's call on `$generation`
      *
      * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
      */
     public static function text(TextPending $generation, Closure $send): TextResponse
     {
-        $swap = self::swap($generation->toRequest()->messages(), $generation->toRequest()->prompt());
+        $response = self::sentText($generation, $send);
+        foreach ($response->steps as $step) {
+            UnusableCalls::keepStep(array_values($step->toolCalls), $step->messages);
+        }
+        UnusableCalls::keepStep(array_values($response->toolCalls), $response->messages->all());
+
+        return $response;
+    }
+
+    /**
+     * @param  Closure(): StructuredResponse  $send  core's call on `$generation`
+     *
+     * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
+     */
+    public static function structured(StructuredPending $generation, Closure $send): StructuredResponse
+    {
+        $response = self::sentStructured($generation, $send);
+        foreach ($response->steps as $step) {
+            UnusableCalls::keepStep(array_values($step->toolCalls), $step->messages);
+        }
+
+        return $response;
+    }
+
+    /**
+     * @param  Closure(): TextResponse  $send
+     *
+     * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
+     */
+    private static function sentText(TextPending $generation, Closure $send): TextResponse
+    {
+        $swap = self::swap(UnusableCalls::messages($generation->toRequest()), $generation->toRequest()->prompt());
         if ($swap === null) {
             return $send();
         }
-        [$original, $wire, $back] = $swap;
+        [$original, $wire, $back, $required] = $swap;
         try {
-            self::hold($generation, $wire);
+            if (! self::hold($generation, $original, $wire, $required)) {
+                return $send();
+            }
             $response = $send();
         } finally {
             $generation->withMessages($original);
@@ -65,19 +102,22 @@ final class WireRequest
     }
 
     /**
-     * @param  Closure(): StructuredResponse  $send  core's call on `$generation`
+     * @param  Closure(): StructuredResponse  $send
      *
      * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
      */
-    public static function structured(StructuredPending $generation, Closure $send): StructuredResponse
+    private static function sentStructured(StructuredPending $generation, Closure $send): StructuredResponse
     {
-        $swap = self::swap($generation->toRequest()->messages(), $generation->toRequest()->prompt());
+        $swap = self::swap(UnusableCalls::messages($generation->toRequest()), $generation->toRequest()->prompt());
         if ($swap === null) {
             return $send();
         }
-        [$original, $wire, $back] = $swap;
+        [$original, $wire, $back, $required] = $swap;
         try {
-            self::hold($generation, $wire);
+            if (! self::hold($generation, $original, $wire, $required)) {
+                return $send();
+            }
             $response = $send();
         } finally {
             $generation->withMessages($original);
@@ -103,16 +143,17 @@ final class WireRequest
      * @return Generator<TKey, TEvent>
      *
      * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
      */
     public static function stream(TextPending $generation, Closure $open): Generator
     {
-        $swap = self::swap($generation->toRequest()->messages(), $generation->toRequest()->prompt());
+        $swap = self::swap(UnusableCalls::messages($generation->toRequest()), $generation->toRequest()->prompt());
         if ($swap === null) {
             return yield from $open();
         }
-        [$original] = $swap;
+        [$original, $wire, , $required] = $swap;
         try {
-            self::hold($generation, $swap[1]);
+            self::hold($generation, $original, $wire, $required);
 
             return yield from $open();
         } finally {
@@ -135,21 +176,23 @@ final class WireRequest
              * @return list<Message>
              *
              * @throws DuplicateToolCallId
+             * @throws UnreplayableStoredContent
              */
             #[\Override]
             public function messages(): array
             {
                 $messages = $this->thread->messages();
 
-                return WireIds::messages(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
+                return WireIds::sent(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
             }
         };
     }
 
     /**
-     * The request's messages, the same under wire ids, and each renamed
-     * message's original by the renamed object; null when nothing is
-     * renamed.
+     * The request's messages, the same under wire ids with every call id
+     * filled ({@see WireIds::sent()}), and each changed message's original
+     * by the changed object; null when nothing changes, or when a request
+     * that cannot be replaced only lacks call ids.
      *
      * Only a generation whose request is exactly its own messages can be
      * sent under wire ids: a prompt, or a thread ({@see self::hold()}),
@@ -157,19 +200,27 @@ final class WireRequest
      * generation is refused rather than sent under the ids it holds.
      *
      * @param  array<int, Message>  $messages
-     * @return array{0: list<Message>, 1: list<Message>, 2: SplObjectStorage<Message, Message>}|null
+     * @return array{0: list<Message>, 1: list<Message>, 2: SplObjectStorage<Message, Message>, 3: bool}|null the last: whether the request would otherwise send an id twice
      *
      * @throws DuplicateToolCallId
+     * @throws UnreplayableStoredContent
      */
     private static function swap(array $messages, ?string $prompt): ?array
     {
         $original = array_values($messages);
-        $wire = WireIds::messages($original);
+        $renamed = WireIds::messages($original);
+        $wire = WireIds::withCallIds($renamed);
         if ($wire === $original) {
             return null;
         }
         if ($prompt !== null && $prompt !== '') {
-            throw DuplicateToolCallId::unsendable();
+            // Only a request that would send an id twice must be refused;
+            // one that only lacks call ids is sent as it was given.
+            if ($renamed !== $original) {
+                throw DuplicateToolCallId::unsendable();
+            }
+
+            return null;
         }
         /** @var SplObjectStorage<Message, Message> $back */
         $back = new SplObjectStorage;
@@ -179,24 +230,32 @@ final class WireRequest
             }
         }
 
-        return [$original, $wire, $back];
+        return [$original, $wire, $back, $renamed !== $original];
     }
 
     /**
      * `$generation` holding `$wire` as its messages, and its request exactly
-     * those: otherwise (a thread beside them) refused before anything is
-     * sent.
+     * those. Otherwise (a thread beside them) a request that would send an
+     * id twice is refused before anything is sent, and any other holds
+     * `$original` again and is sent as it was given (false).
      *
+     * @param  list<Message>  $original
      * @param  list<Message>  $wire
      *
      * @throws DuplicateToolCallId
      */
-    private static function hold(TextPending|StructuredPending $generation, array $wire): void
+    private static function hold(TextPending|StructuredPending $generation, array $original, array $wire, bool $required): bool
     {
         $generation->withMessages($wire);
-        if (array_values($generation->toRequest()->messages()) !== $wire) {
+        if (array_values($generation->toRequest()->messages()) === $wire) {
+            return true;
+        }
+        if ($required) {
             throw DuplicateToolCallId::unsendable();
         }
+        $generation->withMessages($original);
+
+        return false;
     }
 
     /**

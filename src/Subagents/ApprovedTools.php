@@ -9,6 +9,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\StepRows;
+use Prism\Harness\Support\UnusableCalls;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\TelemetryOperation;
@@ -120,7 +121,7 @@ final class ApprovedTools
         try {
             $this->collect($request, $announcement, $events, $answered);
         } catch (Throwable $failure) {
-            $partial = self::merged($request->messages(), $events);
+            $partial = self::merged(UnusableCalls::messages($request), $events);
             if ($partial !== null) {
                 try {
                     $record($partial);
@@ -139,7 +140,7 @@ final class ApprovedTools
         // Known from what was done, never from comparing the message list
         // (core rebuilds some messages on every read).
         if ($events !== [] || $answered) {
-            $messages = $request->messages();
+            $messages = UnusableCalls::messages($request);
             $record($messages);
             $generation->withMessages($messages);
         }
@@ -216,7 +217,7 @@ final class ApprovedTools
             // every paused-step reader uses (G-397): a step the conversation
             // moved past (an answer, a user turn, a system row after it) has
             // nothing a decision can still apply to, so nothing resolves it.
-            $paused = PausedStep::indexIn($request->messages());
+            $paused = PausedStep::indexIn(UnusableCalls::messages($request));
             $resolution = $paused === null
                 ? []
                 : (self::repeatsCallIds($request)
@@ -252,7 +253,7 @@ final class ApprovedTools
      */
     private static function answerUngated(TextRequest|StructuredRequest $request, int $paused): bool
     {
-        $messages = $request->messages();
+        $messages = UnusableCalls::messages($request);
         $step = $messages[$paused] ?? null;
         if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
             return false;
@@ -302,7 +303,7 @@ final class ApprovedTools
      */
     private static function answerInPlace(TextRequest|StructuredRequest $request, int $paused): void
     {
-        $messages = $request->messages();
+        $messages = UnusableCalls::messages($request);
         $last = array_key_last($messages);
         if ($last === null || $last <= $paused + 1 || ! $messages[$last] instanceof ToolResultMessage) {
             return;
@@ -393,7 +394,7 @@ final class ApprovedTools
     {
         // The paused step, by the shared rule (G-397), never merely the
         // newest step with tool calls.
-        $messages = $request->messages();
+        $messages = UnusableCalls::messages($request);
         $at = PausedStep::indexIn($messages);
         $step = $at === null ? null : $messages[$at];
 
@@ -433,7 +434,7 @@ final class ApprovedTools
         }
         [$assistant, $at] = $step;
         $tools = collect($request->tools())->keyBy(fn (Tool $tool): string => $tool->name());
-        $messages = $request->messages();
+        $messages = UnusableCalls::messages($request);
         $indexes = [];
         $rows = [];
         $results = [];
@@ -489,7 +490,7 @@ final class ApprovedTools
     /** The kind core gives the refusal of this stored call, when it gives one. */
     private static function refusalKind(TextRequest|StructuredRequest $request, ToolCall $refused): ?string
     {
-        $messages = $request->messages();
+        $messages = UnusableCalls::messages($request);
         for ($i = count($messages) - 1; $i >= 0; $i--) {
             $message = $messages[$i];
             if (! $message instanceof AssistantMessage || $message->toolCalls === []) {
