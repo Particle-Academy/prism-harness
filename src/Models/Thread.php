@@ -564,7 +564,7 @@ class Thread extends Model implements ThreadContract
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
-        // The runtime's OWN record call, and only that one (G-406): claimed
+        // The runtime's OWN record call, and only that one: claimed
         // on entry, before any host value is read, so a record() a host
         // makes while this write runs (from a model event, or a value it
         // passed, say) is outside, whatever run id it names.
@@ -738,7 +738,7 @@ class Thread extends Model implements ThreadContract
                     $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
                     if ($inRun !== null) {
                         // The run's own park carries a fresh mark, written
-                        // into the run's record too (G-500): a record that does
+                        // into the run's record too: a record that does
                         // not carry the same mark is not the record of the run
                         // that parked here.
                         $payload[self::PARK_MARK] = bin2hex(random_bytes(16));
@@ -1603,17 +1603,18 @@ class Thread extends Model implements ThreadContract
      *
      * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
-    private function pausedStep(?string $exceptStartedBy = null): ?array
+    private function pausedStep(?string $exceptStartedBy = null, bool $authorizing = false): ?array
     {
-        return self::pausedOf($this->view(), $exceptStartedBy);
+        return self::pausedOf($this->view(), $exceptStartedBy, $authorizing);
     }
 
     /**
-     * {@see self::pausedStep()} over a view.
+     * {@see self::pausedStep()} over a view. `$authorizing`: its results as
+     * the run decides on them ({@see ThreadView::$authorizing}).
      *
      * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
-    private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null): ?array
+    private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null, bool $authorizing = false): ?array
     {
         if ($view->paused === null) {
             return null;
@@ -1634,7 +1635,7 @@ class Thread extends Model implements ThreadContract
             'run_id' => ($step['harness'] ?? false) === true && is_string($step['run_id'] ?? null) && $step['run_id'] !== '' ? $step['run_id'] : null,
             'harness' => ($step['harness'] ?? false) === true,
             'assistant' => $view->step($index),
-            'results' => $view->ownedPayloads($index, $exceptStartedBy),
+            'results' => $view->ownedPayloads($index, $exceptStartedBy, $authorizing),
             'result_runs' => array_values(array_unique($runs)),
         ];
     }
@@ -1849,7 +1850,7 @@ class Thread extends Model implements ThreadContract
 
     /**
      * A park the runtime wrote carries a fresh random mark under this key, and
-     * the parking run's durable record carries the same one (G-500). A step
+     * the parking run's durable record carries the same one. A step
      * stored with {@see self::UNSUPPLIED_AT_PARK} but no mark was written by
      * this build or later and lost it: it is never read as legacy.
      */
@@ -2265,7 +2266,7 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The park mark of the step stored at `$position`, read only from a row
-     * the runtime wrote (G-500). `stamped` is whether the step was written by
+     * the runtime wrote. `stamped` is whether the step was written by
      * a build that writes the mark, so a missing mark there is never legacy.
      * Null for a host row or no step.
      *
@@ -2372,7 +2373,7 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Whether a row the runtime wrote names run `$runId` (G-500): a run of
+     * Whether a row the runtime wrote names run `$runId`: a run of
      * this thread that has been, so its id is never begun again.
      *
      * @internal
@@ -2390,9 +2391,9 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The run that took the step stored at `$position`: the run its approval
-     * requests were asked, and decided, in (G-500). Null when no step is
+     * requests were asked, and decided, in. Null when no step is
      * stored there, or the step is a host row: a run id a host wrote is never
-     * a trust signal (G-387 round 16), so it names no run of ours.
+     * a trust signal (round 16), so it names no run of ours.
      *
      * @internal
      */
@@ -2443,13 +2444,38 @@ class Thread extends Model implements ThreadContract
      * {@see self::approvalDecisions()} and in the history a provider is sent:
      * a later approval never overrides a denial.
      *
+     * Only an approval the session recorded through decide() counts: one
+     * written into the thread any other way is history, and authorizes
+     * nothing ({@see self::historyApprovedCallsAwaitingResult()}).
+     *
      * @internal The evidence a gated tool requires before it runs. `$runId`: the run asking.
      */
     public function approvedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
     {
+        return $this->approvedAwaiting($name, $argumentsDigest, $runId, true);
+    }
+
+    /**
+     * Of the calls {@see self::approvedCallsAwaitingResult()} counts as the
+     * thread RECORDS them, how many stand approved only by an approval
+     * written into the thread other than through decide(): kept as history,
+     * so the call is never run and its outcome reads
+     * {@see self::HISTORY_APPROVAL_RESULT}.
+     *
+     * @internal Read where the run decides whether a call runs.
+     */
+    public function historyApprovedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
+    {
+        return max(0, $this->approvedAwaiting($name, $argumentsDigest, $runId, false)
+            - $this->approvedAwaiting($name, $argumentsDigest, $runId, true));
+    }
+
+    /** `$authorizing`: only decisions recorded through decide() count. */
+    private function approvedAwaiting(string $name, string $argumentsDigest, ?string $runId, bool $authorizing): int
+    {
         // The run that started a call (round 15) still finds it awaiting:
         // its own started rows are left out, every other run's count.
-        $paused = $this->pausedStep($runId);
+        $paused = $this->pausedStep($runId, $authorizing);
         if ($paused === null) {
             return 0;
         }
