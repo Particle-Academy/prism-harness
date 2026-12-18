@@ -743,8 +743,9 @@ final readonly class AgentRuntime
             if ($unwritten instanceof SessionLockLost && $unwritten->isWriteRejected()) {
                 // The lease was lost meanwhile (G-414): the session is another
                 // worker's, so the end it refused is not announced either,
-                // cancelled or failed. The caller gets the lease loss.
-                throw $unwritten;
+                // cancelled or failed. The caller gets the lease loss, with
+                // the failure the run was ending with as its cause.
+                throw self::leaseLostEnding($session, $unwritten, $failure);
             }
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
             try {
@@ -843,7 +844,11 @@ final readonly class AgentRuntime
             ? new RunBudget($budget->maxSteps, maxSeconds: $budget->maxSeconds, maxToolCalls: $budget->maxToolCalls) : $budget);
         if ($stop !== null && ! $this->actsOnDecisionsFirst($session, $run, $budget, $prompt)) {
             $refusal = $run->ledger->refusal($stop);
-            $this->endRun($session, $runId, $run, $refusal->code() === 'run_cancelled' ? 'cancelled' : 'budget');
+            try {
+                $this->endRun($session, $runId, $run, $refusal->code() === 'run_cancelled' ? 'cancelled' : 'budget');
+            } catch (SessionLockLost $lost) {
+                throw self::leaseLostEnding($session, $lost, $refusal);
+            }
 
             throw $refusal;
         }
@@ -1947,6 +1952,18 @@ final readonly class AgentRuntime
             : ClassLabel::of($failure);
     }
 
+    /**
+     * A run's end refused for a lost lease, carrying the failure the run was
+     * ending with as its cause, so that failure is never lost to the caller.
+     * Anything else, or a loss that already carries a cause, is returned as is.
+     */
+    private static function leaseLostEnding(Session $session, SessionLockLost $lost, Throwable $failure): SessionLockLost
+    {
+        return $lost->isWriteRejected() && $lost->getPrevious() === null && $lost !== $failure
+            ? SessionLockLost::afterRejectedWrite($session->key(), $failure)
+            : $lost;
+    }
+
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
     {
         // A runner start is settled before its end is written or announced.
@@ -1956,11 +1973,17 @@ final readonly class AgentRuntime
             // this run writes nothing more, not even its end (as closeRun).
             return;
         }
-        // Only a real cancel (G-285 R6): the code alone is not one.
-        if ($this->cancelledBy($session, $runId, $run, $failure)) {
-            $session->cancelRun($runId);
-        } else {
-            $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
+        // Only a real cancel (G-285 R6): the code alone is not one. An end
+        // refused for a lost lease is left to its holder, announced by
+        // nothing here; the caller gets the lease loss, caused by $failure.
+        try {
+            if ($this->cancelledBy($session, $runId, $run, $failure)) {
+                $session->cancelRun($runId);
+            } else {
+                $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
+            }
+        } catch (SessionLockLost $lost) {
+            throw self::leaseLostEnding($session, $lost, $failure);
         }
         // The later calls of a step a child's refused call ended (G-492),
         // already answered in the thread: each denied by policy, before the
@@ -3480,7 +3503,11 @@ final readonly class AgentRuntime
                 throw $failure;
             }
             // Before any step of this run: a step deadline refusal here is another run's.
-            $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
+            try {
+                $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
+            } catch (SessionLockLost $lost) {
+                throw self::leaseLostEnding($session, $lost, $failure);
+            }
             if (! $refused) {
                 event(new RunFailed(
                     sessionKey: $session->key(),

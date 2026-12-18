@@ -2075,11 +2075,17 @@ class Session
         // slot says the run ended, and only while the slot holds this run
         // (finishRun() refuses any other): a mark that cannot be written
         // ends nothing, and the slot never says failed while the record
-        // lacks the mark. A run that lost its run lease writes nothing more:
-        // its slot is someone else's to write now, and the reaper marks the
-        // run before it ends it.
+        // lacks the mark. A run whose run lease is no longer held writes
+        // nothing more, not even its end: the lease can lapse (on this
+        // process's clock) while the session lock is still held (on the
+        // store's), so the end is refused whole, never written unmarked. The
+        // slot stays running and indexed, and the reaper marks the run before
+        // it ends it.
         $lease = $this->runLease();
-        if (($this->storedRun()['id'] ?? null) === $id && ($lease === null || RunLeases::held($lease))) {
+        if ($lease !== null && ! RunLeases::held($lease)) {
+            throw SessionLockLost::afterRejectedWrite($lease['key']);
+        }
+        if (($this->storedRun()['id'] ?? null) === $id) {
             $this->rememberRunFailed($id);
         }
 
