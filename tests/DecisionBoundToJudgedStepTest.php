@@ -10,11 +10,15 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -26,7 +30,10 @@ use Tests\Fixtures\Participant;
 // the decision's write, refuses the decision with nothing written, nothing
 // announced, nothing run and no provider call. The host step is written here
 // at the start of the decision's write transaction, the last point a write
-// that does not hold the thread row can land.
+// that does not hold the thread row can land; and, for a judgement read late,
+// while the decided calls are being judged, before the write begins. Every
+// part of the step is pinned: its arguments, its tool names and its position,
+// each changed alone with its approval ids kept.
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -82,12 +89,13 @@ function boundHostStep(array $ids, string $suffix): AssistantMessage
 }
 
 /**
- * Records `$step` as the host's, once, when the session's decision write
- * opens its transaction: after every judgement, before the write.
+ * Records `$step` as the host's (or runs it, when it is a closure), once,
+ * when the session's decision write opens its transaction: after every
+ * judgement, before the write.
  *
  * @return Closure(): bool whether the host step was written
  */
-function boundHostWritesAtDecisionWrite(AssistantMessage $step): Closure
+function boundHostWritesAtDecisionWrite(AssistantMessage|Closure $step): Closure
 {
     $fired = false;
     DB::connection()->getEventDispatcher()->listen(TransactionBeginning::class, function () use (&$fired, $step): void {
@@ -99,7 +107,7 @@ function boundHostWritesAtDecisionWrite(AssistantMessage $step): Closure
             return;
         }
         $fired = true;
-        boundSession()->thread()->record([$step]);
+        $step instanceof Closure ? $step() : boundSession()->thread()->record([$step]);
     });
 
     return function () use (&$fired): bool {
@@ -200,3 +208,141 @@ it('writes the decision when no other step lands before the write', function ():
         ->and($this->ran)->toBe(['weather:Paris'])
         ->and($this->requests)->toBe(2);
 });
+
+/** The stored row of the paused step (the thread's last assistant row), as a host's model reads it. */
+function boundPausedRow(): ThreadMessage
+{
+    return ThreadMessage::query()->where('thread_id', boundSession()->thread()->getKey())
+        ->where('type', 'assistant')->orderByDesc('position')->firstOrFail();
+}
+
+/**
+ * Rewrites the paused step's stored payload in place through the model,
+ * `$from` to `$to` in its JSON: the row keeps its position, its author and
+ * its approval ids.
+ *
+ * @return Closure(): void
+ */
+function boundEditPausedStep(string $from, string $to): Closure
+{
+    return function () use ($from, $to): void {
+        $row = boundPausedRow();
+        $json = (string) json_encode($row->payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $edited = str_replace($from, $to, $json);
+        expect($edited)->not->toBe($json);
+        $row->payload = json_decode($edited, true);
+        $row->save();
+    };
+}
+
+/**
+ * Runs `$write` once from a host's tool provider when the session resolves
+ * the decided calls' tools to announce them: after the paused step is read
+ * for judgement, before the decision's write begins.
+ *
+ * @return Closure(): bool whether the write ran
+ */
+function boundHostWritesWhileJudging(Closure $write): Closure
+{
+    $fired = false;
+    app(ToolRegistry::class)->registerProvider(function () use (&$fired, $write): array {
+        $frames = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
+        if (! $fired && in_array('recordToolDecisions', $frames, true) && ! in_array('recordRows', $frames, true)) {
+            $fired = true;
+            $write();
+        }
+
+        return [];
+    });
+
+    return function () use (&$fired): bool {
+        return $fired;
+    };
+}
+
+it('refuses a decision when the paused step is edited in place before the write', function (string $from, string $to): void {
+    $ids = boundParkedRuntimeStep();
+    $fired = boundHostWritesAtDecisionWrite(boundEditPausedStep($from, $to));
+
+    $thrown = boundThrown(fn () => boundSession()->decide([new ToolApprovalResponse($ids[0], true), new ToolApprovalResponse($ids[1], true)]));
+
+    expect($fired())->toBeTrue()
+        ->and($thrown)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and(boundDecisionRows())->toBe(0)
+        ->and($this->announced)->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->requests)->toBe(1)
+        // Same row, same position, same approval ids: only the step changed.
+        ->and(boundSession()->thread()->pendingApprovalIds())->toBe($ids);
+})->with([
+    'its arguments' => ['Paris', 'Quito'],
+    'its tool name' => ['"name":"weather"', '"name":"clock"'],
+]);
+
+it('refuses a decision when the paused step moves with its payload and approval ids unchanged', function (): void {
+    $ids = boundParkedRuntimeStep();
+    $judged = boundSession()->thread()->pausedStepIdentity();
+    $seen = null;
+    // Inside the decision's transaction, so read there: the refusal rolls it back.
+    $fired = boundHostWritesAtDecisionWrite(function () use (&$seen): void {
+        $row = boundPausedRow();
+        $row->position = (int) $row->position + 7;
+        $row->save();
+        $seen = boundSession()->thread()->pausedStepIdentity();
+    });
+
+    $thrown = boundThrown(fn () => boundSession()->decide([new ToolApprovalResponse($ids[0], true), new ToolApprovalResponse($ids[1], true)]));
+
+    expect($fired())->toBeTrue()
+        ->and($thrown)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and(boundDecisionRows())->toBe(0)
+        ->and($this->announced)->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->requests)->toBe(1)
+        ->and(boundSession()->thread()->pendingApprovalIds())->toBe($ids)
+        // Everything but the position is what was judged.
+        ->and(array_diff_key($seen, ['position' => true]))->toBe(array_diff_key($judged, ['position' => true]))
+        ->and($seen['position'])->toBe($judged['position'] + 7);
+});
+
+it('refuses a decision when a host writes the paused step while it is being judged, before the write begins', function (string $write): void {
+    $ids = boundParkedRuntimeStep();
+    $judged = boundSession()->thread()->pausedStepIdentity();
+    $fired = boundHostWritesWhileJudging($write === 'edit'
+        ? boundEditPausedStep('Paris', 'Quito')
+        : fn () => boundSession()->thread()->record([boundHostStep($ids, 'j')]));
+
+    $thrown = boundThrown(fn () => boundSession()->decide([new ToolApprovalResponse($ids[0], true), new ToolApprovalResponse($ids[1], true)]));
+
+    expect($fired())->toBeTrue()
+        ->and($thrown)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and(boundDecisionRows())->toBe(0)
+        ->and($this->announced)->toBe([])
+        ->and($this->ran)->toBe([])
+        ->and($this->requests)->toBe(1)
+        // Written outside the decision's transaction: it stands.
+        ->and(boundSession()->thread()->pausedStepIdentity())->not->toBe($judged);
+})->with([
+    'an in-place edit of its arguments' => ['edit'],
+    'a host step re-using its approval ids' => ['step'],
+]);
+
+it('refuses a decision write that is not bound to a judged step', function (string $via): void {
+    $ids = boundParkedRuntimeStep();
+    $thread = boundSession()->thread();
+    $row = [new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse($ids[0], true), new ToolApprovalResponse($ids[1], true)])];
+    $write = $via === 'record'
+        ? static fn (): mixed => $thread->record($row)
+        : static fn (): mixed => $thread->recordUnderLease($row, null, null);
+    $during = Closure::bind(static fn (): mixed => DecisionRecording::during(Thread::decisionKey($thread), $write), null, DecisionRecording::class);
+
+    $thrown = boundThrown($during);
+
+    expect($thrown)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and(boundDecisionRows())->toBe(0)
+        ->and($this->ran)->toBe([])
+        ->and(boundSession()->thread()->pendingApprovalIds())->toBe($ids);
+})->with([
+    'record()' => ['record'],
+    'recordUnderLease() with no judged step' => ['lease'],
+]);
