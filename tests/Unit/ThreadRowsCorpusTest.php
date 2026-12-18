@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\SubagentRunner;
@@ -282,9 +283,24 @@ it('is the whole suite, not a subset someone trimmed to green', function (): voi
     expect(threadRowsCorpus()['cases'])->toHaveCount(80);
 });
 
+/**
+ * What the reference produces for a case: its rows, or, when it refuses the
+ * case, `{"refused":"<code>"}` (the harness's own refusal code, never its
+ * message). A row value is always a JSON array, so the two cannot be confused.
+ */
+function corpusOutput(array $case): string
+{
+    try {
+        $rows = corpusRows($case);
+    } catch (HasErrorCode $refused) {
+        $rows = ['refused' => $refused->code()];
+    }
+
+    return json_encode($rows, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+}
+
 it('stores and replays every row as the corpus records for the reference', function (array $case): void {
-    expect(json_encode(corpusRows($case), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR))
-        ->toBe($case['rows']['php']);
+    expect(corpusOutput($case))->toBe($case['rows']['php']);
 })->with(fn (): array => array_map(fn (array $case): array => [$case], threadRowsCorpus()['cases']));
 
 it('agrees with both ports on every row', function (): void {

@@ -523,7 +523,7 @@ it('records the rows of a turn sent under wire ids with the ids they hold, once 
         ->toBe([['one', ['echoed one']], ['two', ['echoed two']], ['three', ['echoed three']]]);
 })->with(['send', 'streamSteps', 'stream', 'structured']);
 
-it('leaves the generation holding the messages it was given, after a send and after a failed one', function (string $kind, bool $fails): void {
+it('leaves the generation, and the response, holding the messages it was given, after a send and after a failed one', function (string $kind, bool $fails): void {
     $messages = [
         new UserMessage('Go.'),
         new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'one'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'two'], 'c1')]),
@@ -545,17 +545,23 @@ it('leaves the generation holding the messages it was given, after a send and af
         G360::text('{"ok":true}');
     }
 
+    $response = null;
     try {
-        $kind === 'text' ? WireRequest::text($generation, $send) : WireRequest::structured($generation, $send);
+        $response = $kind === 'text' ? WireRequest::text($generation, $send) : WireRequest::structured($generation, $send);
     } catch (RuntimeException $e) {
         expect($e->getMessage())->toBe('provider down');
     }
 
     expect($seen[1])->toBe(['c1', 'c1_1'])
         ->and($generation->toRequest()->messages())->toBe($messages);
+    if (! $fails) {
+        // The response's steps carry the messages the run holds, never their
+        // renamed copies: what a run records, pairs or resumes keeps its ids.
+        expect(array_slice($response?->steps->first()?->messages ?? [], 0, 3))->toBe($messages);
+    }
 })->with(['text', 'structured'])->with(['sent' => false, 'failed' => true]);
 
-it('never tells a call the result of an earlier message\'s call that shares its id', function (string $shape): void {
+it('never sends a result of an earlier message\'s call recorded beside a later step\'s own result', function (string $shape): void {
     wireAnyTurn('send', 'Hi.');
     $late = $shape === 'same tool'
         ? [new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]), new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'first', 'c1')]),

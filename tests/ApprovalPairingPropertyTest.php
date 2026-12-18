@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -79,6 +80,13 @@ const PP_PATHS = ['send', 'structured', 'streamSteps'];
 
 /** The seeds that broke the rule on prism-harness-ts main 63ccf38 (BRIEF-R13). */
 const PP_REGRESSION_SEEDS = [2034523272, 232174035, 2060958372];
+
+/**
+ * Seeds whose host-recorded result lands in a step where two calls share its
+ * id and its stored order cannot be put right by tool name alone: the
+ * request is refused, nothing is sent.
+ */
+const PP_REFUSED_SEEDS = [2368401857];
 
 /** The fixed-seed set normal CI runs; the coverage check is asserted on exactly these seeds. */
 const PP_DEFAULT_EXAMPLES = 300;
@@ -1599,10 +1607,49 @@ function ppFailure(array $c): ?string
 
         return null;
     } catch (Throwable $error) {
+        // A result a HOST recorded (a forged result, a cross-step result, an
+        // inserted result) sits where the harness would not have written it.
+        // Where its id is shared by two calls of the step it lands in, and the
+        // stored order cannot be put right by tool name alone, it is paired in
+        // order with a call whose arguments it contradicts, and the request is
+        // refused before anything is sent: arguments never place a result.
+        // Read from the input only.
+        if ($error instanceof DuplicateToolCallId && ppForgedIntoRepeatedId($c)) {
+            return null;
+        }
+
         return $error::class.': '.$error->getMessage();
     } finally {
         DB::rollBack();
     }
+}
+
+/** Whether a host-recorded result lands in a step where two calls share its id. */
+function ppForgedIntoRepeatedId(array $c): bool
+{
+    $shared = fn (array $calls, string $id): bool => count(array_filter($calls, fn (array $call): bool => $call['id'] === $id)) > 1;
+    $later = $c['later']['calls'] ?? null;
+    $landing = [];
+    if (($c['insert']['kind'] ?? null) === 'tool_result') {
+        $landing[] = [$c['calls'], $c['calls'][$c['insert']['call']]['id']];
+    }
+    $forge = $c['forge'] ?? null;
+    if (($forge['segment'] ?? null) === 'earlier') {
+        $landing[] = [$c['calls'], $c['calls'][$forge['call']]['id']];
+    }
+    if (($forge['segment'] ?? null) === 'later' && $later !== null) {
+        $landing[] = [$later, $later[$forge['call']]['id']];
+    }
+    if (($c['cross'] ?? null) !== null && $later !== null) {
+        $landing[] = [$later, $c['calls'][$c['cross']['call']]['id']];
+    }
+    foreach ($landing as [$calls, $id]) {
+        if ($shared($calls, $id)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 function ppInvariant(string $reason): string
@@ -1713,6 +1760,23 @@ it('holds for the seeds that broke the rule on TS main', function (int $seed): v
     ppHolds([$seed]);
     expect(true)->toBeTrue();
 })->with(PP_REGRESSION_SEEDS);
+
+it('refuses the seeds whose host-recorded result cannot be placed by tool name where its id repeats', function (int $seed): void {
+    $c = ppGenerate($seed);
+    $refused = null;
+    DB::beginTransaction();
+    try {
+        ppRunCase($c);
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e->code();
+    } finally {
+        DB::rollBack();
+    }
+
+    expect(ppForgedIntoRepeatedId($c))->toBeTrue()
+        ->and($refused)->toBe('duplicate_tool_call_id');
+    expect(ppFailure($c))->toBeNull();
+})->with(PP_REFUSED_SEEDS);
 
 // Round 17: seeds a wider run (400 from base 9000) found the ORACLE wrong
 // at (a later step's decisions read in the parked step's order), kept as
