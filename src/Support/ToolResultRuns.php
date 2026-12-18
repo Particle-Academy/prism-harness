@@ -59,6 +59,8 @@ class ToolResultRuns
     public static function fold(iterable $messages): Generator
     {
         $messages = static::withStandingDecisions(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
+        // Which ids repeat anywhere in the messages, as the request check counts them.
+        $counts = WireIds::counts($messages);
         /** @var list<ToolResultMessage> $run */
         $run = [];
         /** @var array<string, int> $replayed by result key, how many this segment replayed */
@@ -80,7 +82,7 @@ class ToolResultRuns
             }
 
             if ($run !== []) {
-                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
+                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent, $counts);
                 if ($merged !== null) {
                     yield $merged;
                 }
@@ -100,7 +102,7 @@ class ToolResultRuns
         }
 
         if ($run !== []) {
-            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
+            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent, $counts);
             if ($merged !== null) {
                 yield $merged;
             }
@@ -121,18 +123,15 @@ class ToolResultRuns
      * @param  array<string, true>  $decided
      * @param  array<int, bool>  $answered
      * @param  array<int, true>  $sent
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $counts  {@see WireIds::counts()} over all the messages
      */
-    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent): ?ToolResultMessage
+    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent, array $counts = ['ids' => [], 'callIds' => []]): ?ToolResultMessage
     {
         if ($step === null) {
             return static::unreplayed(static::merge($run), $replayed, $decided);
         }
         $calls = array_values($step->toolCalls);
         $pairs = CallPairing::ofCalls($calls);
-        $shared = [];
-        foreach ($calls as $call) {
-            $shared[$call->id] = isset($shared[$call->id]);
-        }
         $results = [];
         /** @var array<string, ToolApprovalResponse> $decisions */
         $decisions = [];
@@ -150,12 +149,13 @@ class ToolResultRuns
                 // and its tool name (round 18, A11): the readers count it as
                 // that call's outcome (the id-only last resort included), so
                 // it is sent as that call's, and a provider that pairs by name
-                // pairs it right. Except where another call of the step shares
-                // the call's id: there the result keeps the tool name it was
-                // stored with, since what is sent is placed and checked by
-                // that name ({@see WireIds}), never by one this assignment chose.
+                // pairs it right. Except where another call or stored item
+                // shares the call's id, in its step or in any other: there the result keeps the
+                // tool name it was stored with, since what is sent is placed
+                // and checked by that name ({@see WireIds}), never by one this
+                // assignment chose.
                 $call = $calls[$at];
-                $name = $shared[$call->id] ? $result->toolName : $call->name;
+                $name = WireIds::repeats($counts, $call) ? $result->toolName : $call->name;
                 if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $name) {
                     $result = new ToolResult($call->id, $name, $result->args, $result->result, $call->resultId, $result->artifacts);
                 }

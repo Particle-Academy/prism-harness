@@ -26,6 +26,7 @@ use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\WireRequest;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Schema\BooleanSchema;
@@ -649,7 +650,7 @@ it('sends each step its own result where a later step reuses an id and every res
  *
  * @param  array<string, string>  $stated  the arguments the stored item's result states
  * @param  array<string, string>  $later  the arguments the later call's result states
- * @return list<\Prism\Prism\Contracts\Message>
+ * @return list<Message>
  */
 function wireStoredItemThenLaterCall(string $shares, array $stated, array $later): array
 {

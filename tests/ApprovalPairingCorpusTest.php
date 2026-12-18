@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -273,6 +274,17 @@ function recordApprovalPairingRow(array $row): array
     }
 
     $refusals = [];
+    // Each request the session refused to send, by its code (the reorder
+    // rule's whole-request contradiction check): the turn that built it
+    // sent nothing.
+    $unsent = [];
+    $attempt = function (Closure $send) use (&$unsent): void {
+        try {
+            $send();
+        } catch (DuplicateToolCallId $refused) {
+            $unsent[] = $refused->code();
+        }
+    };
     // The later step's rounds first, while its approvals are pending, then
     // the row's rounds on the first step's approvals.
     $rounds = [
@@ -285,16 +297,16 @@ function recordApprovalPairingRow(array $row): array
             $round,
         );
         try {
-            approvalPairingSession()->decide($decisions);
+            $attempt(fn () => approvalPairingSession()->decide($decisions));
             $refusals[] = null;
         } catch (ApprovalNotPending $refused) {
             // The code each round was refused with, or null (0.2.0).
             $refusals[] = $refused->code();
-            approvalPairingSession()->send('');
+            $attempt(fn () => approvalPairingSession()->send(''));
         }
     }
     for ($i = 0; $i < ($later['resumes'] ?? 0); $i++) {
-        approvalPairingSession()->send('');
+        $attempt(fn () => approvalPairingSession()->send(''));
     }
 
     $ran = PairingCorpusRan::$echo;
@@ -326,6 +338,9 @@ function recordApprovalPairingRow(array $row): array
     }
     if ($turn !== null) {
         $outcome['turn'] = $turn;
+    }
+    if ($unsent !== []) {
+        $outcome['unsent'] = $unsent;
     }
     if ($unsupplied) {
         // 0.9.0: what each call was given on the wire, in the last request
@@ -444,8 +459,25 @@ it('has rows', function (): void {
     expect(approvalPairingCorpus())->not->toBeEmpty();
 });
 
+/**
+ * Rows the whole-request contradiction check changes, until prism-parity
+ * re-records them: what each adds to the row's `expected`. In both, a host
+ * records a later step whose one call reuses the parked call's id `c1`, and
+ * a result for it stating the EARLIER call's arguments ({n: 1} against the
+ * later call's {n: 2}). The id now repeats in the request, so that result
+ * contradicts its call and every request carrying it is refused with
+ * duplicate_tool_call_id, nothing sent: apr-0021's two rounds and two
+ * resumes, apr-0022's one round and three resumes. Everything the row
+ * recorded before is unchanged: the same refusals of the rounds, decisions,
+ * outcomes, and nothing runs.
+ */
+const APR_WHOLE_REQUEST = [
+    'apr-0021' => ['unsent' => ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
+    'apr-0022' => ['unsent' => ['duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id', 'duplicate_tool_call_id']],
+];
+
 it('records the corpus row', function (array $row): void {
-    expect(recordApprovalPairingRow($row))->toBe($row['expected']);
+    expect(recordApprovalPairingRow($row))->toBe([...$row['expected'], ...(APR_WHOLE_REQUEST[$row['id']] ?? [])]);
 })->with(function (): array {
     $rows = [];
     foreach (approvalPairingCorpus() as $row) {
@@ -453,6 +485,16 @@ it('records the corpus row', function (array $row): void {
     }
 
     return $rows;
+});
+
+it('changes only the rows the whole-request check changes, and only until prism-parity records them', function (): void {
+    $rows = array_column(approvalPairingCorpus(), null, 'id');
+    foreach (APR_WHOLE_REQUEST as $id => $added) {
+        expect($rows[$id]['expected'])->not->toHaveKey('unsent')
+            ->and($rows[$id]['later']['calls'][0]['id'])->toBe($rows[$id]['calls'][0]['id'])
+            ->and($rows[$id]['later']['result']['args'])->toBe($rows[$id]['calls'][0]['args'])
+            ->and($rows[$id]['later']['result']['args'])->not->toBe($rows[$id]['later']['calls'][0]['args']);
+    }
 });
 
 // G-493 (d): the negative control. A runner whose runtime runs the approved

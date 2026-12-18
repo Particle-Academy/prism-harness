@@ -82,11 +82,17 @@ const PP_PATHS = ['send', 'structured', 'streamSteps'];
 const PP_REGRESSION_SEEDS = [2034523272, 232174035, 2060958372];
 
 /**
- * Seeds whose host-recorded result lands in a step where two calls share its
- * id and its stored order cannot be put right by tool name alone: the
- * request is refused, nothing is sent.
+ * Seeds whose host-recorded result lands on a call whose id another call of
+ * the request shares (in its step or another) and contradicts the call it is
+ * paired with: the request is refused, nothing is sent.
  */
-const PP_REFUSED_SEEDS = [2368401857];
+const PP_REFUSED_SEEDS = [
+    // Two calls of the step it lands in share its id.
+    2368401857,
+    // A later step's one call reuses an earlier step's id, and the result
+    // recorded after it states the earlier call's arguments.
+    2389856091,
+];
 
 /** The fixed-seed set normal CI runs; the coverage check is asserted on exactly these seeds. */
 const PP_DEFAULT_EXAMPLES = 300;
@@ -1609,9 +1615,9 @@ function ppFailure(array $c): ?string
     } catch (Throwable $error) {
         // A result a HOST recorded (a forged result, a cross-step result, an
         // inserted result) sits where the harness would not have written it.
-        // Where its id is shared by two calls of the step it lands in, and the
-        // stored order cannot be put right by tool name alone, it is paired in
-        // order with a call whose arguments it contradicts, and the request is
+        // Where its id is shared by two calls ANYWHERE IN THE REQUEST (the
+        // step it lands in, or another step), it is paired in order with a
+        // call whose arguments it may contradict, and then the request is
         // refused before anything is sent: arguments never place a result.
         // Read from the input only.
         if ($error instanceof DuplicateToolCallId && ppForgedIntoRepeatedId($c)) {
@@ -1624,27 +1630,31 @@ function ppFailure(array $c): ?string
     }
 }
 
-/** Whether a host-recorded result lands in a step where two calls share its id. */
+/**
+ * Whether a host-recorded result lands on a call whose id two calls of the
+ * whole request share: the step it lands in, or the first step and a later
+ * one together (the reorder rule's contradiction check covers the request).
+ */
 function ppForgedIntoRepeatedId(array $c): bool
 {
-    $shared = fn (array $calls, string $id): bool => count(array_filter($calls, fn (array $call): bool => $call['id'] === $id)) > 1;
     $later = $c['later']['calls'] ?? null;
+    $everyCall = array_column([...$c['calls'], ...($later ?? [])], 'id');
     $landing = [];
     if (($c['insert']['kind'] ?? null) === 'tool_result') {
-        $landing[] = [$c['calls'], $c['calls'][$c['insert']['call']]['id']];
+        $landing[] = $c['calls'][$c['insert']['call']]['id'];
     }
     $forge = $c['forge'] ?? null;
     if (($forge['segment'] ?? null) === 'earlier') {
-        $landing[] = [$c['calls'], $c['calls'][$forge['call']]['id']];
+        $landing[] = $c['calls'][$forge['call']]['id'];
     }
     if (($forge['segment'] ?? null) === 'later' && $later !== null) {
-        $landing[] = [$later, $later[$forge['call']]['id']];
+        $landing[] = $later[$forge['call']]['id'];
     }
     if (($c['cross'] ?? null) !== null && $later !== null) {
-        $landing[] = [$later, $c['calls'][$c['cross']['call']]['id']];
+        $landing[] = $c['calls'][$c['cross']['call']]['id'];
     }
-    foreach ($landing as [$calls, $id]) {
-        if ($shared($calls, $id)) {
+    foreach ($landing as $id) {
+        if (count(array_keys($everyCall, $id, true)) > 1) {
             return true;
         }
     }
@@ -1761,7 +1771,7 @@ it('holds for the seeds that broke the rule on TS main', function (int $seed): v
     expect(true)->toBeTrue();
 })->with(PP_REGRESSION_SEEDS);
 
-it('refuses the seeds whose host-recorded result cannot be placed by tool name where its id repeats', function (int $seed): void {
+it('refuses the seeds whose host-recorded result contradicts a call whose id repeats in the request', function (int $seed): void {
     $c = ppGenerate($seed);
     $refused = null;
     DB::beginTransaction();

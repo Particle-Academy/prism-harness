@@ -33,11 +33,20 @@ use Prism\Prism\ValueObjects\ToolResult;
  * call with that id. A step is refused before anything is sent
  * ({@see DuplicateToolCallId}) when its results answer some but not all of
  * the calls sharing an id, or more of them than there are; when a result
- * paired with a call whose id another call of the step shares names another
- * tool, or carries other arguments (absent or empty arguments make no
- * claim); or when a result names no call of its step under an id the
- * request already used. A result naming no call of its step under an unused
+ * paired with a call whose id another call ANYWHERE IN THE REQUEST shares
+ * (in its own step or another) names another tool, or carries other
+ * arguments (absent or empty arguments make no claim); or when a result
+ * names no call of its step under an id the request already used. Only a
+ * call whose id appears once in the whole request leaves its result
+ * uncompared. A result naming no call of its step under an unused
  * id is sent under its own id, which joins USED.
+ *
+ * Replayed stored content that holds no call counts too
+ * ({@see self::counts()}): a stored tool_use block or function_call item
+ * that no call of its message holds counts by its id (and an item by its
+ * call_id) when finding the ids that repeat, and a result naming no call
+ * that names it is compared with its stored name and arguments where its
+ * id repeats.
  *
  * Approval requests in the messages name their call's wire id, and replayed
  * provider content (Anthropic `content_blocks` tool_use blocks, OpenAI
@@ -64,7 +73,10 @@ final class WireIds
     public static function messages(array $messages): array
     {
         $messages = array_values($messages);
+        $requested = self::counts($messages);
         $used = [];
+        /** @var list<array{id: ?string, callId: ?string, name: string, args: ?array<array-key, mixed>}> $stored the latest step's stored content holding no call, each until a result names it */
+        $stored = [];
         /** @var array{calls: list<ToolCall>, wire: list<array{0: string, 1: ?string}>}|null $step */
         $step = null;
         /** @var array<int, list<array{0: ToolResult, 1: int|null}>> $answers by message index, each result of the step as placed, with the call it answers */
@@ -84,13 +96,17 @@ final class WireIds
                     $wire[] = [$id, $result];
                 }
                 $step = ['calls' => $calls, 'wire' => $wire];
-                $answers = self::step($messages, $at, $calls);
+                $answers = self::step($messages, $at, $calls, $requested);
+                $stored = self::withoutCall($message, $calls);
                 $out[] = self::assistant($message, $calls, $wire, self::ranAfter($messages, $at, $calls));
 
                 continue;
             }
+            if ($message instanceof AssistantMessage && ($items = self::withoutCall($message, [])) !== []) {
+                $stored = $items;
+            }
             if ($message instanceof ToolResultMessage) {
-                $out[] = self::results($message, $step, $answers[$at] ?? null, $used);
+                $out[] = self::results($message, $step, $answers[$at] ?? null, $used, $stored, $requested);
 
                 continue;
             }
@@ -106,15 +122,17 @@ final class WireIds
      * tool-result messages, then given back to those messages in the places
      * they held, each message keeping its number of results; and each with
      * the call it answers, paired strictly in order. Refused when the
-     * pairing is ambiguous or contradicted.
+     * pairing is ambiguous, or a result contradicts a call whose id the
+     * request holds more than once.
      *
      * @param  list<Message>  $messages
      * @param  list<ToolCall>  $calls
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $requested  {@see self::counts()}
      * @return array<int, list<array{0: ToolResult, 1: int|null}>>
      *
      * @throws DuplicateToolCallId
      */
-    private static function step(array $messages, int $at, array $calls): array
+    private static function step(array $messages, int $at, array $calls, array $requested): array
     {
         $holders = [];
         $results = [];
@@ -143,7 +161,7 @@ final class WireIds
                 $naming[$result->toolCallId] = ($naming[$result->toolCallId] ?? 0) + 1;
             }
             $taker = $takers[$k];
-            if ($taker !== null && $called[$calls[$taker]->id] > 1 && self::contradicts($calls[$taker], $result)) {
+            if ($taker !== null && self::repeats($requested, $calls[$taker]) && self::contradicts($calls[$taker], $result)) {
                 throw DuplicateToolCallId::ambiguous();
             }
         }
@@ -159,6 +177,106 @@ final class WireIds
         }
 
         return $out;
+    }
+
+    /**
+     * How often the whole request holds each id: every step's calls by their
+     * id, and by their call id where they carry one; and every replayed
+     * stored tool_use block or function_call item no call of its message
+     * holds ({@see self::withoutCall()}), by its id, and an item by its
+     * call_id. An empty id is no id.
+     *
+     * @internal
+     *
+     * @param  array<int, Message>  $messages
+     * @return array{ids: array<string, int>, callIds: array<string, int>}
+     */
+    public static function counts(array $messages): array
+    {
+        $ids = [];
+        $callIds = [];
+        foreach ($messages as $message) {
+            if (! $message instanceof AssistantMessage) {
+                continue;
+            }
+            $keys = [];
+            foreach ($message->toolCalls as $call) {
+                $keys[] = [$call->id, $call->resultId];
+            }
+            foreach (self::withoutCall($message, array_values($message->toolCalls)) as $item) {
+                $keys[] = [$item['id'], $item['callId']];
+            }
+            foreach ($keys as [$id, $callId]) {
+                if ($id !== null && $id !== '') {
+                    $ids[$id] = ($ids[$id] ?? 0) + 1;
+                }
+                if ($callId !== null && $callId !== '') {
+                    $callIds[$callId] = ($callIds[$callId] ?? 0) + 1;
+                }
+            }
+        }
+
+        return ['ids' => $ids, 'callIds' => $callIds];
+    }
+
+    /**
+     * Whether another call or stored item of the request shares the call's
+     * id, or its call id.
+     *
+     * @internal
+     *
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $counts  {@see self::counts()}
+     */
+    public static function repeats(array $counts, ToolCall $call): bool
+    {
+        return ($counts['ids'][$call->id] ?? 0) > 1
+            || ($call->resultId !== null && ($counts['callIds'][$call->resultId] ?? 0) > 1);
+    }
+
+    /**
+     * The message's replayed stored tool_use blocks and function_call items
+     * that none of `$calls` holds. A call holds the first item not yet held
+     * with its id (an item: or its call id) and its arguments (any, where the
+     * call's or the item's are not usable).
+     *
+     * @param  list<ToolCall>  $calls
+     * @return list<array{id: ?string, callId: ?string, name: string, args: ?array<array-key, mixed>}>
+     */
+    private static function withoutCall(AssistantMessage $message, array $calls): array
+    {
+        $items = [];
+        foreach (['content_blocks' => 'tool_use', 'output_items' => 'function_call'] as $key => $type) {
+            $list = $message->additionalContent[$key] ?? null;
+            foreach (is_array($list) ? $list : [] as $item) {
+                if (! is_array($item) || ($item['type'] ?? null) !== $type) {
+                    continue;
+                }
+                $args = $type === 'tool_use' ? ($item['input'] ?? null) : ($item['arguments'] ?? null);
+                if (is_string($args)) {
+                    $args = json_decode($args, true);
+                }
+                $items[] = [
+                    'id' => is_string($item['id'] ?? null) ? $item['id'] : null,
+                    'callId' => $type === 'function_call' && is_string($item['call_id'] ?? null) ? $item['call_id'] : null,
+                    'name' => is_string($item['name'] ?? null) ? $item['name'] : '',
+                    'args' => is_array($args) ? $args : null,
+                ];
+            }
+        }
+        foreach ($calls as $call) {
+            foreach ($items as $k => $item) {
+                $named = ($item['id'] !== null && $item['id'] === $call->id)
+                    || ($item['callId'] !== null && $item['callId'] === $call->resultId);
+                if ($named && ($item['args'] === null || $call->hasMalformedArguments()
+                    || CanonicalJson::digest($item['args']) === CanonicalJson::digest($call->arguments()))) {
+                    unset($items[$k]);
+
+                    break;
+                }
+            }
+        }
+
+        return array_values($items);
     }
 
     /**
@@ -244,6 +362,36 @@ final class WireIds
         }
 
         return CanonicalJson::digest($result->args) !== CanonicalJson::digest($call->arguments());
+    }
+
+    /**
+     * The first stored item holding no call that `$result` names, by id or by
+     * call id, is taken by it; where that item's id or call id repeats in the
+     * request, a result naming another tool or stating other arguments is
+     * refused. Absent or empty arguments make no claim.
+     *
+     * @param  list<array{id: ?string, callId: ?string, name: string, args: ?array<array-key, mixed>}>  $stored
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $requested
+     *
+     * @throws DuplicateToolCallId
+     */
+    private static function checkStored(ToolResult $result, array &$stored, array $requested): void
+    {
+        foreach ($stored as $k => $item) {
+            if (! (($item['id'] !== null && $item['id'] === $result->toolCallId)
+                || ($item['callId'] !== null && $item['callId'] === $result->toolCallResultId))) {
+                continue;
+            }
+            array_splice($stored, $k, 1);
+            $repeats = ($item['id'] !== null && ($requested['ids'][$item['id']] ?? 0) > 1)
+                || ($item['callId'] !== null && ($requested['callIds'][$item['callId']] ?? 0) > 1);
+            if ($repeats && (($result->toolName !== '' && $result->toolName !== $item['name'])
+                || ($result->args !== [] && $item['args'] !== null && CanonicalJson::digest($result->args) !== CanonicalJson::digest($item['args'])))) {
+                throw DuplicateToolCallId::ambiguous();
+            }
+
+            return;
+        }
     }
 
     /**
@@ -413,10 +561,12 @@ final class WireIds
      * @param  array{calls: list<ToolCall>, wire: list<array{0: string, 1: ?string}>}|null  $step
      * @param  list<array{0: ToolResult, 1: int|null}>|null  $answers  this message's results as its step placed them ({@see self::step()})
      * @param  array<string, true>  $used
+     * @param  list<array{id: ?string, callId: ?string, name: string, args: ?array<array-key, mixed>}>  $stored  stored content holding no call, each until a result names it
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $requested  {@see self::counts()}
      *
      * @throws DuplicateToolCallId
      */
-    private static function results(ToolResultMessage $message, ?array $step, ?array $answers, array &$used): ToolResultMessage
+    private static function results(ToolResultMessage $message, ?array $step, ?array $answers, array &$used, array &$stored, array $requested): ToolResultMessage
     {
         $given = array_values($message->toolResults);
         $calls = $step['calls'] ?? [];
@@ -430,8 +580,11 @@ final class WireIds
         foreach ($results as $r => $result) {
             $at = $takers[$r];
             if ($at === null) {
-                // Names no call of its step: sent under its own ids, unless
-                // the request already sent them.
+                // Names no call of its step. Where it names stored content
+                // holding no call whose id repeats in the request, it is
+                // compared with that content's name and arguments.
+                self::checkStored($result, $stored, $requested);
+                // Sent under its own ids, unless the request already sent them.
                 $own = array_unique(array_filter([$result->toolCallId, $result->toolCallResultId], static fn (?string $id): bool => $id !== null));
                 foreach ($own as $id) {
                     if (isset($used[$id])) {
