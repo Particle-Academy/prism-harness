@@ -643,6 +643,40 @@ it('sends each step its own result where a later step reuses an id and every res
     'no arguments' => [[]],
 ]);
 
+it('refuses a run\'s request once the model calls an id a history result answered under another tool\'s name, sending nothing more', function (string $route, array $result): void {
+    wireAnyTurn($route, 'Hi.');
+    // History: the id is answered once, by a result naming another tool.
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', $result[0], $result[1], 'stated', 'c1')]),
+    ]);
+    $before = count(Http::recorded());
+    // The run's model then calls the same id: only then does it repeat.
+    G360::raw([['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"b"}', 'call_id' => 'c1', 'name' => 'echo']]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
+        // The run's first request (the id once) is sent; the next, carrying both calls, is not.
+        ->and(Http::recorded())->toHaveCount($before + 1);
+})->with(['send', 'stream'])->with([
+    'another tool' => [['weather', []]],
+    'other arguments' => [['echo', ['text' => 'z']]],
+]);
+
+it('sends a run\'s request where the model calls an id a history result answered as its own call', function (string $route): void {
+    wireAnyTurn($route, 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'stated', 'c1')]),
+    ]);
+    G360::raw([['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"b"}', 'call_id' => 'c1', 'name' => 'echo']]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBeNull();
+    $last = wireRequests()[array_key_last(wireRequests())];
+    expect(wireDuplicates($last))->toBe([])
+        ->and(collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+        ->toBe([['a', ['stated']], ['b', ['echoed b']]]);
+})->with(['send', 'stream']);
+
 /**
  * Messages replaying a stored function_call item that holds no call, and the
  * result recorded for it; then a later step whose one call shares the
