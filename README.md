@@ -273,8 +273,9 @@ container types kept. The harness's own fields in a row read back as plain array
   text they were stored as, so `$toolCall->arguments` is that string. Core decodes that text
   for the wire with its container types, so an empty object nested in the arguments is sent
   as `{}`. An object keyed `0`, `1`, ... in order nested in them is still sent as a list:
-  core folds such an object when it decodes arguments for a provider. Every other call holds
-  its arguments as an array, as before.
+  core folds such an object when it decodes arguments, for a provider and for storage, so a
+  call whose arguments arrived as JSON text is stored with it as a list already. Every other
+  call holds its arguments as an array, as before.
 - **Value objects.** A value object stored under the reserved keys `__prism_class` and
   `__prism_props` is rebuilt at two positions only, both in an assistant row's
   `additionalContent`: each element of `citations`, as a citation part with its citations or
