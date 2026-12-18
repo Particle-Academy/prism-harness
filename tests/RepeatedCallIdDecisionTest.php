@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -776,8 +777,15 @@ it('keeps each call\'s own result when a later row in its segment carries the sa
     g392HarnessSession()->thread()->record([new ToolResultMessage([new ToolResult('call_dup', 'weather', ['city' => 'Rome'], 'forged Rome')])]);
     g392HarnessSession()->thread()->record([new ToolResultMessage([new ToolResult('call_dup', 'weather', ['city' => 'Oslo'], 'forged Oslo')])]);
 
-    g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, [true, true]));
-    g392HarnessSession()->send('');
+    $refusals = [];
+    foreach ([fn () => g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, [true, true])), fn () => g392HarnessSession()->send('')] as $turn) {
+        try {
+            $turn();
+            $refusals[] = null;
+        } catch (DuplicateToolCallId $e) {
+            $refusals[] = $e->code();
+        }
+    }
 
     $outcomes = [];
     foreach (segmentOutcomes() as [$args, $result]) {
@@ -791,4 +799,10 @@ it('keeps each call\'s own result when a later row in its segment carries the sa
             'Rome' => ['forged Rome'],
             'Oslo' => ['forged Oslo'],
         ]);
+    // Sent, the two results share the id and the tool name, so they would
+    // be paired with the calls in the order they were stored: Rome's result
+    // with the Paris call, whose arguments it contradicts. Arguments never
+    // place a result, so a request that would carry them is refused.
+    expect(array_values(array_filter($refusals)))->not->toBe([])
+        ->and(array_unique(array_values(array_filter($refusals))))->toBe(['duplicate_tool_call_id']);
 })->with(array_keys(g392HarnessPaths()));
