@@ -12,6 +12,7 @@ use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\RunLeases;
 use Throwable;
 
@@ -44,7 +45,10 @@ use Throwable;
  * `cancelled` (failure `cancelled`, ended_as `reaped`, with
  * {@see RunCancelled}); any other ends `failed` with failure `reaped` and
  * {@see RunReaped}. Approvals are never touched: a parked run is not reaped,
- * and an approval in a reaped run keeps exactly the status it had. Spend is
+ * and an approval in a reaped run keeps exactly the status it had. A run
+ * ended `failed` is also marked so in the session's durable run record, as a
+ * run's own failure is ({@see Session::recordRunEndedFailed()}), so a call
+ * approved into it and not yet started never runs on a later turn. Spend is
  * never settled here: a run tree hold the dead run held stays, and is charged
  * in full when it expires, so a reaped call that may still be billed is
  * counted at its worst case, never as zero.
@@ -245,6 +249,13 @@ final class RunReaper
                         ? ($cancelled ? 'cancelled' : 'failed') : 'held';
                     if ($ended !== 'held') {
                         $run = $state['run'];
+                    }
+                    if ($ended === 'failed') {
+                        // Only once the write ending it took, still under the
+                        // session's lock: the run's approvals end with it in
+                        // its durable record, as a run's own failRun() does,
+                        // so they never run once a later run takes the slot.
+                        Session::recordRunEndedFailed($this->durable, $sessionKey, $runId);
                     }
                 }
             } finally {

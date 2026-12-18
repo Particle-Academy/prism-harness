@@ -2219,18 +2219,40 @@ class Session
 
     private function rememberRunFailed(string $id): void
     {
-        $this->updateRunRecord($id, ['ended' => 'failed']);
+        self::recordRunEndedFailed($this->durable, $this->key(), $id);
+    }
+
+    /**
+     * Mark run `$runId` of session `$sessionKey` ended failed in the durable
+     * run record, as {@see self::failRun()} does: the mark merged into that
+     * run's entry alone, every other entry kept exactly as stored. An
+     * approval decided into the run then never runs on a later resume
+     * ({@see self::approvalsEndedFailed()}), however the run slot moves on.
+     *
+     * The caller must hold the session's lock and have ended the run failed.
+     *
+     * @internal Written by the run reaper once its write ending the run took.
+     */
+    public static function recordRunEndedFailed(SessionStore $durable, string $sessionKey, string $runId): void
+    {
+        self::mergeRunRecord($durable, $sessionKey.':run-trees', $runId, ['ended' => 'failed']);
     }
 
     /** @param array<string, string> $fields */
     private function updateRunRecord(string $id, array $fields): void
     {
-        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+        self::mergeRunRecord($this->durable, $this->runTreesKey(), $id, $fields);
+    }
+
+    /** @param array<string, string> $fields */
+    private static function mergeRunRecord(SessionStore $durable, string $key, string $id, array $fields): void
+    {
+        $stored = $durable->get($key) ?? [];
         $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
         $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] : 0;
         $entry = is_array($runs[$id] ?? null) ? $runs[$id] : ['tree' => 'none', 'depth' => 0, 'seq' => $seq];
         $runs[$id] = [...$entry, ...$fields];
-        $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $runs]);
+        $durable->put($key, ['seq' => $seq, 'runs' => $runs]);
     }
 
     /**
