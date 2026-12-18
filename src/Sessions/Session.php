@@ -291,6 +291,32 @@ class Session
     }
 
     /**
+     * The provider tools the run that started this child sent, as plain
+     * declarations, or null for a session that is not a subagent child (one
+     * a host runs itself): every turn on a child sends only what its mode
+     * declares that is the SAME tool as one of these
+     * ({@see ProviderTools::within()}). Fails closed: a linked child whose
+     * record is missing, unconfirmed, saved without a bound or holding one
+     * that does not read, is bounded to none.
+     *
+     * @internal Read by the runtime and the subagent runner.
+     *
+     * @return ?list<array{type: string, name: ?string, options: array<string, mixed>}>
+     */
+    public function childProviderTools(): ?array
+    {
+        [$saved, $confirmed] = $this->storedChild();
+        if ($saved === null) {
+            return $this->isLinkedChild() ? [] : null;
+        }
+        if (! $confirmed || ! array_key_exists('provider_tools', $saved)) {
+            return [];
+        }
+
+        return ProviderTools::storedBound($saved['provider_tools']);
+    }
+
+    /**
      * The nesting depth the subagent runner gave this session's child runs,
      * or 0 for a session that has never been a child.
      *
@@ -401,8 +427,9 @@ class Session
      * @param  array{session: string, plan: string}|null  $planLedger
      * @param  array{session: string, run: string}|null  $tree
      * @param  array{tree: array{session: string, run: string}|null, plan_ledger: array{session: string, plan: string}|null}|null  $confirmedRefs  the refs a provisional record reads as until it is confirmed
+     * @param  list<array{type: string, name: ?string, options: array<string, mixed>}>  $providerTools  the provider tools the starting run sent
      */
-    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null): self
+    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null, array $providerTools = []): self
     {
         $this->assertWritableResolution();
         $child = [
@@ -411,6 +438,9 @@ class Session
             'parent_mode_provider' => $binding->parentModeProvider,
             'parent_mode_model' => $binding->parentModeModel,
             'depth' => $depth,
+            // The provider tools the starting run sent: every turn on the
+            // child sends only the same tools ({@see self::childProviderTools()}).
+            'provider_tools' => $providerTools,
         ];
         if ($planLedger !== null) {
             $child['plan_ledger'] = $planLedger;

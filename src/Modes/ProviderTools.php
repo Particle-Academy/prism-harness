@@ -6,6 +6,7 @@ namespace Prism\Harness\Modes;
 
 use InvalidArgumentException;
 use Prism\Harness\Exceptions\ProviderToolUndeclared;
+use Prism\Harness\Sessions\Session;
 use Prism\Prism\ValueObjects\ProviderTool;
 
 /**
@@ -25,6 +26,9 @@ use Prism\Prism\ValueObjects\ProviderTool;
  *    a different tool, and refused.
  *  - A run names the tools it keeps, nothing more. It cannot pass a
  *    declaration, so it cannot add a tool, change a type or widen an option.
+ *  - A subagent's run sends only a tool its parent run sent: the same type,
+ *    name and options. The bound is saved with the child and fails closed:
+ *    a runner child with none saved, or one that does not read, sends none.
  *
  * @phpstan-type Declaration array{type: string, name: ?string, options: array<string, mixed>}
  */
@@ -117,6 +121,20 @@ final class ProviderTools
      */
     public static function forRun(AgentMode $mode, ?array $requested): array
     {
+        return self::objects(self::declaredForRun($mode, $requested));
+    }
+
+    /**
+     * The declarations a run in this mode sends: the mode's, narrowed by the
+     * run's names (see {@see self::forRun()}), as plain data.
+     *
+     * @param  ?list<string>  $requested
+     * @return list<Declaration>
+     *
+     * @throws ProviderToolUndeclared
+     */
+    public static function declaredForRun(AgentMode $mode, ?array $requested): array
+    {
         $declared = $mode->providerTools;
         if ($requested !== null) {
             $identities = array_map(self::identity(...), $declared);
@@ -128,13 +146,118 @@ final class ProviderTools
             $declared = array_values(array_filter($declared, static fn (array $tool): bool => in_array(self::identity($tool), $requested, true)));
         }
 
+        return $declared;
+    }
+
+    /**
+     * The declarations a run on `$session` in `$mode` sends: the mode's,
+     * narrowed by the session's names, then kept within the bound the run
+     * that started the session saved on it, when the session is a subagent
+     * child ({@see Session::childProviderTools()}).
+     *
+     * @return list<Declaration>
+     *
+     * @throws ProviderToolUndeclared
+     */
+    public static function sentBy(Session $session, AgentMode $mode): array
+    {
+        return self::within(self::declaredForRun($mode, $session->providerTools()), $session->childProviderTools());
+    }
+
+    /**
+     * `$tools`, kept only where `$kept` holds the SAME tool: the same type,
+     * the same name (or both unnamed) and options equal as data, map key
+     * order aside. Sharing a name is not enough: a tool of another type, or
+     * with other options (wider or narrower), under a name the bound keeps
+     * is a different tool, and left out. Null bounds nothing; it is read
+     * only for a session no runner started. Never refused: what the bound
+     * does not hold is simply not sent.
+     *
+     * @param  list<Declaration>  $tools
+     * @param  ?list<Declaration>  $kept
+     * @return list<Declaration>
+     */
+    public static function within(array $tools, ?array $kept): array
+    {
+        if ($kept === null) {
+            return $tools;
+        }
+
+        return array_values(array_filter($tools, static function (array $tool) use ($kept): bool {
+            foreach ($kept as $parent) {
+                if (self::same($parent, $tool)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }));
+    }
+
+    /**
+     * Whether two declarations are the same tool: type, name and options all equal.
+     *
+     * @param  Declaration  $a
+     * @param  Declaration  $b
+     */
+    public static function same(array $a, array $b): bool
+    {
+        return $a['type'] === $b['type'] && $a['name'] === $b['name'] && self::sameData($a['options'], $b['options']);
+    }
+
+    /**
+     * Fresh core objects for these declarations, in their order.
+     *
+     * @param  list<Declaration>  $declared
+     * @return list<ProviderTool>
+     */
+    public static function objects(array $declared): array
+    {
         return array_map(static fn (array $tool): ProviderTool => new ProviderTool($tool['type'], $tool['name'], $tool['options']), $declared);
+    }
+
+    /**
+     * A stored bound, read: the declarations it holds, or none at all when
+     * it does not read as a list of well-formed declarations.
+     *
+     * @return list<Declaration>
+     */
+    public static function storedBound(mixed $stored): array
+    {
+        if (! is_array($stored) || ! array_is_list($stored)) {
+            return [];
+        }
+        try {
+            return self::normalise('stored', $stored);
+        } catch (InvalidArgumentException) {
+            return [];
+        }
     }
 
     /** @param  Declaration  $tool */
     public static function identity(array $tool): string
     {
         return $tool['name'] ?? $tool['type'];
+    }
+
+    /** Plain data equal as data: a map's key order aside, a list's order kept, scalars strictly. */
+    private static function sameData(mixed $a, mixed $b): bool
+    {
+        if (! is_array($a) || ! is_array($b)) {
+            return $a === $b;
+        }
+        if (count($a) !== count($b) || array_is_list($a) !== array_is_list($b)) {
+            return false;
+        }
+        foreach ($a as $key => $value) {
+            if (! array_key_exists($key, $b) || ! self::sameData($value, $b[$key])) {
+                return false;
+            }
+        }
+
+        // Both lists of one length, compared index by index; or both maps
+        // of the same keys, compared key by key.
+        return true;
     }
 
     /**

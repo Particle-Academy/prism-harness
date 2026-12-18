@@ -281,7 +281,7 @@ final readonly class AgentRuntime
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
-     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}|null  $start  a runner start the start gate let through (G-387)
+     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int, provider_tools?: list<array{type: string, name: ?string, options: array<string, mixed>}>}|null  $start  a runner start the start gate let through (G-387)
      */
     private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?Closure $beforeRun = null, ?array $start = null): AgentResponse
     {
@@ -1923,8 +1923,11 @@ final readonly class AgentRuntime
     {
         // The mode's provider tools, narrowed by the run, set BEFORE the host
         // marks are read: a `cache_control` in a provider tool's options is a
-        // mark core sends, and counts against the four like any other.
-        $providerTools = ProviderTools::forRun($mode, $session->providerTools());
+        // mark core sends, and counts against the four like any other. A
+        // subagent's run keeps only the same tools its parent run sent, as
+        // the start saved them on the child, so no turn on the child (the
+        // runner's, a new message, a resume) sends one its parent did not.
+        $providerTools = ProviderTools::objects(ProviderTools::sentBy($session, $mode));
         if ($providerTools !== []) {
             $generation->withProviderTools($providerTools);
         }
@@ -3646,7 +3649,7 @@ final readonly class AgentRuntime
      *                                       row exists. The undo is housekeeping: it may fail, and nothing depends
      *                                       on it. Returned with the delegation id, which the start's own run
      *                                       claims its steps from before its task row exists.
-     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}  $start
+     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int, provider_tools?: list<array{type: string, name: ?string, options: array<string, mixed>}>}  $start
      * @return array{0: Closure(): void, 1: string}
      */
     private function commitRunnerStart(Session $session, array $membership, array $facts, ChildBinding $child, array $start, string $runId): array
@@ -3674,7 +3677,7 @@ final readonly class AgentRuntime
             );
             $mode = $start['mode'];
             $undo = $trees->commitChild($session, $delegation, $ceiling,
-                static function () use ($session, $child, $membership, $refs, $ceiling, $delegation, $mode, $runId): Closure {
+                static function () use ($session, $child, $membership, $refs, $ceiling, $delegation, $mode, $runId, $start): Closure {
                     // What (b) replaces, read inside its lock.
                     $priorChild = $session->childRecord();
                     $priorMode = $session->modeSlot();
@@ -3689,7 +3692,7 @@ final readonly class AgentRuntime
                     };
                     try {
                         $session->rememberChildBinding($child, $membership['depth'], $refs['plan_ledger'], $refs['tree'], $ceiling, $delegation,
-                            provisional: $runId, confirmedRefs: $confirmed);
+                            provisional: $runId, confirmedRefs: $confirmed, providerTools: $start['provider_tools'] ?? []);
                         // Provisional too (G-387): the mode before it until the task row exists.
                         $session->usingProvisionalMode($mode, $runId);
                     } catch (Throwable $failure) {
@@ -3735,7 +3738,7 @@ final readonly class AgentRuntime
      * Returns the start's undo, extended to put the link back as it was
      * (only while it is still the link written here).
      *
-     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}  $start
+     * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int, provider_tools?: list<array{type: string, name: ?string, options: array<string, mixed>}>}  $start
      * @param  Closure(): void  $undo
      * @return Closure(): void
      */
@@ -3934,15 +3937,16 @@ final readonly class AgentRuntime
      * @internal Called by the subagent runner after the start gate.
      *
      * @param  array{base: int, context_left: int}  $read  the ledger count and the context's remainder the gate read
+     * @param  list<array{type: string, name: ?string, options: array<string, mixed>}>  $providerTools  the provider tools the starting run sent: the child sends only the same tools
      */
-    public function startChild(Session $child, string $task, RunContext $childContext, string $mode, Session $parent, string $rootRunId, ?int $treeLeft, array $read): AgentResponse
+    public function startChild(Session $child, string $task, RunContext $childContext, string $mode, Session $parent, string $rootRunId, ?int $treeLeft, array $read, array $providerTools = []): AgentResponse
     {
         $runId = null;
 
         try {
             return $this->sendLocked($child, $task, null, $childContext, [], $runId, null,
                 ['mode' => $mode, 'parent' => $parent, 'root' => $rootRunId, 'tree_left' => $treeLeft,
-                    'base' => $read['base'], 'context_left' => $read['context_left']]);
+                    'base' => $read['base'], 'context_left' => $read['context_left'], 'provider_tools' => $providerTools]);
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);

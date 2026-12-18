@@ -654,6 +654,17 @@ Each entry is a `type`, an optional `name` and `options`, or a Prism `ProviderTo
   recorded: "The provider tool [code_execution] is not declared by this mode. A run may narrow
   its mode's provider tools, never add one." Names are matched exactly, so `"web_fetch "` or
   `"Web_Fetch"` is refused, not matched.
+- **A subagent is offered only provider tools its parent run sent.** A child run sends a tool
+  its own mode declares only when the run that started it sent the same tool: the same
+  `type`, the same `name` (or both without one) and the same `options`, compared as data with
+  map key order ignored. Sharing a name is not enough: a child's `web_fetch` with other
+  `allowed_domains` or `max_uses` than the parent's is left out of the child's request, not
+  refused. To pass a tool down, declare it identically in both modes. A grandchild is bounded
+  by what the child sent, and so on down the tree; a parent that sent none leaves its children
+  none. The bound is saved with the child, so every later turn on it (a new message, a resume
+  after an approval) keeps it, and it fails closed: a child whose saved record holds no bound
+  it can read sends none. Only a session the runner never started is bounded by its own mode
+  alone.
 - A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
   one twice, a malformed entry, or options that are not plain data are refused when the mode
   is resolved. So are `type` or `name` inside `options`.
