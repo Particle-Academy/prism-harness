@@ -1272,8 +1272,11 @@ it('announces no RunFailed when a run that threw lost its lease before its end',
 // second time on a later completion, expiry or re-cancel. Its own cancel
 // (direct) already announces at cancel time; it must not announce again.
 
-/** A root waiting on a tool that outlasts its turn, with a subagent child parked on an approval: one run tree. */
-function g501AwaitingRoot(ArrayObject $capabilities, int $deadline = 900): array
+/**
+ * A root waiting on a tool that outlasts its turn, with a subagent child parked on an approval: one run tree.
+ * Given a turn id, the root is started under it, so the stored run carries that turn.
+ */
+function g501AwaitingRoot(ArrayObject $capabilities, int $deadline = 900, ?string $turn = null): array
 {
     config()->set('prism-harness.agent.modes.op_runner', [
         'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
@@ -1290,11 +1293,16 @@ function g501AwaitingRoot(ArrayObject $capabilities, int $deadline = 900): array
     G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
     G360::calls([['weather', ['city' => 'Detroit']]]);
     G360::calls([['write_report', ['topic' => 'billing']]]);
-    g285Worker()->send('go');
+    if ($turn === null) {
+        g285Worker()->send('go');
+    } else {
+        iterator_to_array(g285Worker()->streamSteps('go', context: RunContext::metadata($turn)), false);
+    }
 
     $root = g285RunId();
     $child = g285ChildWeb()->run()['id'] ?? null;
     expect(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and(g285Web()->state()['run']['turn_id'] ?? null)->toBe($turn)
         ->and($child)->toBeString()
         ->and($child)->not->toBe($root)
         ->and(g285ChildWeb()->thread()->pendingApprovalIds())->toHaveCount(1)
@@ -1422,11 +1430,11 @@ it('announces RunCancelled once for a waiting root cancelled directly while its 
 // second Session instance, another process) makes it wait, and while it is
 // held past the wait it is refused, ending nothing and announcing nothing.
 
-/** Hold Ada's chat cancel lock from a store instance of its own, as another process would. */
-function g501HoldCancelLock(int $ttl): Closure
+/** Hold a session's cancel lock (Ada's chat by default) from a store instance of its own, as another process would. */
+function g501HoldCancelLock(int $ttl, ?Session $session = null): Closure
 {
     $store = new DatabaseSessionStore(DB::connection());
-    $key = g285Web()->key().':cancel-lock';
+    $key = ($session ?? g285Web())->key().':cancel-lock';
     $token = $store->acquireFencedLock($key, $ttl, 0);
 
     return fn () => $store->releaseFencedLock($key, $token);
@@ -1644,3 +1652,116 @@ it('announces a run-tree-cancelled waiting root\'s settled calls before its RunC
         ->and($order)->toBe(['PendingToolSettled', 'RunCancelled'])
         ->and(g285Web()->runStatus($root))->toBe('cancelled');
 });
+
+// A cancelled waiting run announces one RunCancelled carrying the tags its run
+// was stored with (its turn, its parent and its root), whether the settle that
+// ends it is the first one or follows a first settle whose end was refused.
+
+/** A child waiting on a tool that outlasts its turn, under a root parked on an approval: one run tree. */
+function cancelTagsAwaitingChild(ArrayObject $capabilities): array
+{
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['write_report'], 'requires_approval' => [], 'skills' => [], 'max_steps' => 3,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    app(ToolRegistry::class)->register((new Tool)->as('write_report')->for('Write a long report.')
+        ->withStringParameter('topic', 'Topic')
+        ->using(fn (string $topic): PendingTool => PendingTool::start(function (string $capability) use ($capabilities): void {
+            $capabilities[] = $capability;
+        }, 900)));
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['write_report', ['topic' => 'billing']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    g285Worker()->send('go');
+
+    $root = g285RunId();
+    $child = g285ChildWeb()->run()['id'] ?? null;
+    expect(g285Web()->thread()->pendingApprovalIds())->toHaveCount(1)
+        ->and($child)->toBeString()
+        ->and($child)->not->toBe($root)
+        ->and(g285ChildWeb()->runStatus($child))->toBe('awaiting_tool')
+        ->and(g285ChildWeb()->state()['run']['parent_run_id'] ?? null)->toBe($root)
+        ->and(g285ChildWeb()->state()['run']['root_run_id'] ?? null)->toBe($root)
+        ->and($capabilities->getArrayCopy())->toHaveCount(1);
+
+    return [$root, $child];
+}
+
+/**
+ * Settle a cancelled waiting run's session by a completion, an expiry or a new
+ * request. With $refusedFirst, a first settle is refused before it while
+ * another instance holds the session's cancel lock: it ends and announces nothing.
+ */
+function cancelTagsSettle(array &$events, Session $session, string $runId, string $capability, string $settle, bool $refusedFirst): void
+{
+    if ($refusedFirst) {
+        $release = g501HoldCancelLock(60, $session);
+        $refused = null;
+        try {
+            $session->completeTool($capability, 'The report.');
+        } catch (SessionLocked $locked) {
+            $refused = $locked;
+        } finally {
+            $release();
+        }
+        expect($refused)->toBeInstanceOf(SessionLocked::class)
+            ->and($session->runStatus($runId))->toBe('awaiting_tool')
+            ->and(g501Cancelled($events, $runId))->toBe(0);
+    }
+
+    Carbon::setTestNow(now()->addSeconds(3600));
+    match ($settle) {
+        'complete' => $session->completeTool($capability, 'The report.'),
+        'expire' => $session->expirePendingTools(),
+        'request' => (function () use ($session): void {
+            G360::text('A new request.');
+            try {
+                $session->send('Something else');
+            } catch (Throwable) {
+            }
+        })(),
+    };
+}
+
+/** The one RunCancelled naming this run. */
+function cancelTagsOne(array $events, string $runId): RunCancelled
+{
+    $announced = array_values(array_filter($events, fn (object $event): bool => $event instanceof RunCancelled && $event->runId === $runId));
+    expect($announced)->toHaveCount(1);
+
+    return $announced[0];
+}
+
+dataset('cancel tags settles', ['completion' => 'complete', 'expiry' => 'expire', 'new request' => 'request']);
+dataset('cancel tags first settle', ['first settle' => false, 'settle after a refused end' => true]);
+
+it('announces a run-tree-cancelled waiting root with its own turn, once, whichever settle ends it', function (string $settle, bool $refusedFirst): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = g501AwaitingRoot($capabilities, turn: 'turn-9');
+    $this->events = [];
+    expect(g285Cancel(g285ChildWeb(), $child))->toBe(CancelOutcome::Ok);
+
+    cancelTagsSettle($this->events, g285Worker(), $root, $capabilities[0], $settle, $refusedFirst);
+
+    $announced = cancelTagsOne($this->events, $root);
+    expect($announced->turnId)->toBe('turn-9')
+        ->and($announced->rootRunId)->toBe($root)
+        ->and($announced->parentRunId)->toBeNull();
+})->with('cancel tags settles')->with('cancel tags first settle');
+
+it('announces a run-tree-cancelled waiting child with its parent and root, once, whichever settle ends it', function (string $settle, bool $refusedFirst): void {
+    $capabilities = new ArrayObject;
+    [$root, $child] = cancelTagsAwaitingChild($capabilities);
+    $this->events = [];
+    expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::Ok)
+        ->and(g501Cancelled($this->events, $child))->toBe(0);
+
+    cancelTagsSettle($this->events, g285ChildWeb(), $child, $capabilities[0], $settle, $refusedFirst);
+
+    $announced = cancelTagsOne($this->events, $child);
+    expect($announced->parentRunId)->toBe($root)
+        ->and($announced->rootRunId)->toBe($root);
+})->with('cancel tags settles')->with('cancel tags first settle');
