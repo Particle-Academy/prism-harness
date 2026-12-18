@@ -356,3 +356,21 @@ it('never offers or runs a tool the executing runtime holds, when a runtime with
         expect(G360::offered($request))->not->toContain('booking');
     }
 });
+
+it('answers a held tool the model calls before its skill is read in the run, and never parks on it', function (): void {
+    G360::calls([['booking', ['query' => 'Paris']]]);
+    G360::text('Ok.');
+
+    $response = heldToolSession()->send('go');
+
+    $results = heldToolResults();
+    expect($response->awaitingApproval())->toBeFalse()
+        ->and($response->pendingApprovals())->toBe([])
+        ->and(heldToolSession()->thread()->pendingApprovalIds())->toBe([])
+        ->and($this->ran['booking'])->toBe(0)
+        ->and(G360::offered(0))->not->toContain('booking')
+        // Answered in the same run: the model is sent the answer, once.
+        ->and(Http::recorded())->toHaveCount(2)
+        ->and($results)->toBe(['Tool (booking) not found'])
+        ->and(array_values(G360::outputs()))->toBe($results);
+});
