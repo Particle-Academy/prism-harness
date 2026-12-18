@@ -1580,6 +1580,13 @@ it('announces RunCancelled once when the settle that finishes a refused end fail
     expect($failed)->toBe('The plan reconcile failed.')
         ->and(g285Web()->runStatus($root))->toBe('cancelled')
         ->and(g501Cancelled($this->events, $root))->toBe(1);
+    // Announced with the stored run's own tags.
+    $stored = g285Web()->state()['run'];
+    $announced = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelled && $event->runId === $root))[0];
+    expect($stored['root_run_id'] ?? null)->toBe($root)
+        ->and($announced->rootRunId)->toBe($root)
+        ->and($announced->turnId)->toBe($stored['turn_id'] ?? null)
+        ->and($announced->parentRunId)->toBe($stored['parent_run_id'] ?? null);
 
     G360::text('A new request.');
     try {
