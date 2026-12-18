@@ -251,6 +251,20 @@ sent. Everything else is yours.
 exactly as supplied. Do not put raw provider responses there; they can carry the
 unvalidated text of refused tool calls.
 
+### How stored rows read back
+
+`Thread::messages()` reads the parts of a row that are replayed as stored with their JSON
+container types kept. In an assistant row's `additionalContent` and in a tool result's
+`result`, an empty JSON object comes back as an empty `stdClass` and an empty list as `[]`;
+populated objects come back as associative arrays. In a tool result's artifact metadata,
+every JSON object comes back as a `stdClass` and every list as a list; the metadata itself
+is still an array, so its own top-level keys are array keys. Code that reads those values
+and expects associative arrays throughout should convert them: `(array)` for one level, or
+`json_decode(json_encode($value), true)` for every level. The harness's own fields in a row
+read back as plain arrays. A row whose JSON is nested deeper than it can be read back is
+never written: a host's `record()` of such a message throws `UnmappableContent` with the
+code `unserialisable_value`, and nothing of the write is stored.
+
 ## Context window
 
 A long conversation eventually costs more to replay than it is worth. The harness replays the
