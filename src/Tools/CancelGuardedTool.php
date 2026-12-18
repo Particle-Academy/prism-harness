@@ -6,6 +6,7 @@ namespace Prism\Harness\Tools;
 
 use Closure;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\UnserialisableResult;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
 use Prism\Prism\ValueObjects\ToolError;
@@ -88,7 +89,10 @@ final class CancelGuardedTool extends Tool
         // its result is durable, the thread says it ran, or may have.
         RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
 
-        return $this->inner->handle(...$args);
+        // While it runs, a successful skill_read inside it is this run's
+        // (G-391.4). A result that cannot be serialised is the tool failing,
+        // with a fixed message: the model is sent what the thread stores.
+        return UnserialisableResult::output(RunHooks::inTool($this->runId, fn (): string|ToolOutput|ToolError => $this->inner->handle(...$args)));
     }
 
     private static function guardable(Tool $tool): bool

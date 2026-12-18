@@ -34,6 +34,12 @@ final readonly class AgentMode
         /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
         public bool $plans = false,
         /**
+         * The longest one model step in this mode may take, in seconds (G-430);
+         * null leaves it to the agent or app `step_deadline`. Never longer than
+         * the run's remaining `max_seconds`.
+         */
+        public ?float $stepDeadline = null,
+        /**
          * How many times a run in this mode asks again after a blank end_turn
          * (G-391.3): 0 (off) to BlankTurns::MAX. A run may lower it, never raise it.
          */

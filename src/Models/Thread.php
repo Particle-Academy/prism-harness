@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Models;
 
+use Closure;
 use Generator;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
@@ -26,20 +27,28 @@ use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\HostValues;
+use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
+use Prism\Harness\Support\ProviderItems;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\ToolResultRuns;
+use Prism\Harness\Support\UnsuppliedAtPark;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use SplObjectStorage;
 use Throwable;
 
 /**
@@ -88,6 +97,29 @@ class Thread extends Model implements ThreadContract
         'title',
         'metadata',
     ];
+
+    /**
+     * Whether a tool is in this thread's session's offer now (G-493): set by
+     * the session that hands the thread out, so a step's park write can
+     * record which of its calls no source supplied. A thread reached any
+     * other way has none, and every call of a step it parks counts as not
+     * supplied (fail closed).
+     *
+     * @var (Closure(string): bool)|null
+     */
+    private ?Closure $offerProbe = null;
+
+    /**
+     * @internal Set by the session that hands this thread out.
+     *
+     * @param  Closure(string): bool  $offered
+     */
+    public function withOfferProbe(Closure $offered): self
+    {
+        $this->offerProbe = $offered;
+
+        return $this;
+    }
 
     protected static function booted(): void
     {
@@ -532,6 +564,18 @@ class Thread extends Model implements ThreadContract
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // Each call, request, result and decision as the plain value it is
+        // stored as, before anything reads it: what is checked is what is
+        // stored. The runtime's ended rows keep pointing at their messages.
+        $given = $messages;
+        $plain = HostValues::messages($messages);
+        foreach ($endedByStart as $k => $ended) {
+            $at = array_search($ended['message'], $messages, true);
+            if ($at !== false) {
+                $endedByStart[$k]['message'] = $plain[$at];
+            }
+        }
+        $messages = $plain;
         // The runtime's OWN record call, and only that one (G-406): claimed
         // on entry, so a record() a host makes while this write runs (from a
         // model event, say) is outside, whatever run id it names.
@@ -540,14 +584,61 @@ class Thread extends Model implements ThreadContract
         if ($inRun === null && ($parked !== null || $endedByStart !== [])) {
             throw new InvalidArgumentException('Only the harness runtime records a parked count or the rows a runner start ended calls with.');
         }
+        if ($inRun === null) {
+            HostValues::assertSerialisable($messages);
+        }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
         // The harness's own marks (G-391.3: a blank turn, a continuation it
         // wrote): only the runtime's record call carries them, so no host
         // write can make a row read as harness-authored.
         $marks = ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null;
+        // The marks name the messages the runtime built; the write stores
+        // their plain copies, so each mark follows its message, as the ended
+        // rows do above.
+        $marked = null;
+        if ($marks !== null) {
+            /** @var \WeakMap<Message, array<string, mixed>> $marked */
+            $marked = new \WeakMap;
+            foreach ($given as $at => $message) {
+                $row = $marks->rowFor($message);
+                if ($row !== null) {
+                    $marked[$plain[$at]] = $row;
+                }
+            }
+        }
+        // A person's injected messages in this write (G-391.4): handed by the
+        // runtime's own call only, never by a public one.
+        $person = [];
+        foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
+            if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
+                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
+            }
+        }
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, $marks);
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person, $marked);
+    }
+
+    /**
+     * Record `$messages` as {@see self::record()} records a host's rows, but
+     * only while `$lease` still holds its session's run lease, checked inside
+     * the write's own transaction (G-472): a person's decisions, written by a
+     * resumer under the session's fenced lock. A resumer whose lease lapsed
+     * after its pending check writes nothing (SessionLockLost), so another
+     * worker's decision for the same approval is the only one stored.
+     * Passing a lease only adds a refusal; the rows are a host's rows.
+     *
+     * @internal Called by the session when it records decisions.
+     *
+     * @param  list<Message>  $messages
+     * @param  array{key: string, token: string}  $lease
+     */
+    public function recordUnderLease(array $messages, ?string $runId, array $lease): self
+    {
+        $messages = HostValues::messages($messages);
+        HostValues::assertSerialisable($messages);
+
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
     }
 
     /**
@@ -557,10 +648,17 @@ class Thread extends Model implements ThreadContract
      * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
      * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
-     * @param  BlankTurns|null  $marks  the run's blank-turn marks (G-391.3), runtime-only
+     * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
+     * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
+     * @param  \WeakMap<Message, array<string, mixed>>|null  $marks  the run's blank-turn marks (G-391.3), by stored message, runtime-only
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?BlankTurns $marks = null): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null): self
     {
+        // Which calls of each step this write parks no source supplies now
+        // (G-493), decided before the write and stored with it, so the flag
+        // lands only with the park row, under the same lease check.
+        $unsupplied = $this->unsuppliedAtPark($messages, $inRun !== null);
+
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
         // Reading the high-water mark and then inserting is a read-modify-write:
@@ -578,7 +676,8 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $marks): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks): self {
+            self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
             // cannot exercise this and why the guarantee lives in the database.
@@ -637,11 +736,14 @@ class Thread extends Model implements ThreadContract
                 if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
                     // Each request bound to the exact call it asks about (round 15).
                     $payload = StepRows::withBoundRequests($payload);
+                    // The harness's own reading of the offer at the park,
+                    // never anything the writer passed (G-493).
+                    $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
                 }
                 // G-391.3: a blank turn kept for audit (`harness_blank`), or
                 // a continuation the harness wrote (`harness_origin`,
                 // `harness_reason`), beside the message, never inside it.
-                $mark = $inRun === null ? null : $marks?->rowFor($message);
+                $mark = $inRun === null ? null : ($marks[$message] ?? null);
                 if ($mark !== null) {
                     $payload = [...$payload, ...$mark];
                 }
@@ -650,16 +752,197 @@ class Thread extends Model implements ThreadContract
                     // answer, wherever the row lands (round 15).
                     $payload[StepRows::ANSWERS_STEP] = ['position' => $target];
                 }
+                // A person's injected message (G-391.4) is the PERSON'S row,
+                // even inside the run's own write: never harness-written, so
+                // no trust the harness gives its own rows reaches it.
+                $injected = null;
+                foreach ($person as $entry) {
+                    if ($entry['message'] === $message) {
+                        $injected = $entry['meta'];
+                    }
+                }
+                if ($injected !== null) {
+                    $payload[InjectedInput::ROW_KEY] = $injected;
+                }
                 // The harness's own row: the runtime's write, or a denial the
                 // harness itself gave a superseded step (round 16).
-                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $inRun !== null || $denials);
+                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $injected === null && ($inRun !== null || $denials));
                 if ($inRun !== null && $message instanceof AssistantMessage && $message->toolCalls !== []) {
                     $target = $position;
                 }
             }
+            // Again just before the write commits (G-472).
+            self::assertLease($lease);
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * The user rows that name one of these injection ids (G-391.4), as
+     * {@see InjectedInput::alreadyRecorded()} reads them.
+     *
+     * @internal
+     *
+     * @param  list<string>  $ids
+     * @return list<array{type: mixed, run_id: mixed, payload: mixed}>
+     */
+    public function injectedRows(array $ids): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+
+        $rows = [];
+        $query = (new ThreadMessage)->setConnection($this->getConnectionName())->newQuery()->where('thread_id', $this->getKey())->where('type', 'user')
+            ->whereNotNull('run_id')->whereIn('payload->'.InjectedInput::ROW_KEY.'->id', $ids);
+        foreach ($query->get() as $row) {
+            $rows[] = ['type' => $row->type, 'run_id' => $row->run_id, 'payload' => $row->payload];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * For each step in `$messages` that parks (asks for approval), its calls
+     * whose tool no source supplies now (G-493), by this thread's session's
+     * offer, each named by its IDENTITY (never its position: a reader drops
+     * a copied call from a step, which moves every later call). With no
+     * offer to ask, every call.
+     *
+     * Only the calls of the step AS IT WILL BE READ are named: a copy of an
+     * earlier call is dropped by every reader ({@see ProviderItems::withoutCopiedCalls()}),
+     * so naming it would name no call of the step, and the reader would
+     * fail closed for the step's other calls too.
+     *
+     * @param  list<Message>  $messages
+     * @param  bool  $harness  whether the rows are the harness's own (a runtime write)
+     * @return SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>>
+     */
+    private function unsuppliedAtPark(array $messages, bool $harness): SplObjectStorage
+    {
+        /** @var SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>> $unsupplied */
+        $unsupplied = new SplObjectStorage;
+        $offered = [];
+        $read = null;
+        foreach ($messages as $message) {
+            if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
+                continue;
+            }
+            $read ??= $this->callsAsRead($messages, $harness);
+            $calls = [];
+            foreach ($read->contains($message) ? $read[$message] : [] as $call) {
+                $offered[$call->name] ??= $this->offerProbe !== null && ($this->offerProbe)($call->name);
+                if (! $offered[$call->name]) {
+                    $calls[] = $call;
+                }
+            }
+            $unsupplied[$message] = self::unsuppliedEntries($message, $calls);
+        }
+
+        return $unsupplied;
+    }
+
+    /**
+     * Each assistant message's calls that a reader keeps once `$messages`
+     * are stored after this thread's rows: its copied calls dropped, and
+     * none at all for a row read as no row.
+     *
+     * @param  list<Message>  $messages
+     * @return SplObjectStorage<AssistantMessage, list<ToolCall>>
+     */
+    private function callsAsRead(array $messages, bool $harness): SplObjectStorage
+    {
+        $rows = $this->view()->rows;
+        $position = $rows === [] ? 0 : (int) $rows[array_key_last($rows)]['position'];
+        $at = [];
+        foreach ($messages as $message) {
+            $at[++$position] = $message;
+            // As it would be stored and read back: plain arrays, never the
+            // JSON-object wrappers the mapper writes with.
+            $rows[] = ['position' => $position, 'type' => MessageMapper::typeOf($message), 'run_id' => null, 'harness' => $harness,
+                'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
+        }
+        $stored = [];
+        foreach ($rows as $row) {
+            $stored[$row['position']] = $row['payload'];
+        }
+        /** @var SplObjectStorage<AssistantMessage, list<ToolCall>> $read */
+        $read = new SplObjectStorage;
+        foreach (ProviderItems::withoutCopiedCalls($rows) as $row) {
+            $message = $at[$row['position']] ?? null;
+            if (! $message instanceof AssistantMessage) {
+                continue;
+            }
+            // The kept calls are the stored calls in order, less the copies:
+            // matched in order, each kept call is the stored call at its index.
+            $all = array_values(is_array($stored[$row['position']]['tool_calls'] ?? null) ? $stored[$row['position']]['tool_calls'] : []);
+            $kept = array_values(is_array($row['payload']['tool_calls'] ?? null) ? $row['payload']['tool_calls'] : []);
+            $calls = array_values($message->toolCalls);
+            $keep = [];
+            $j = 0;
+            foreach ($all as $i => $call) {
+                if ($j < count($kept) && $kept[$j] === $call) {
+                    $keep[] = $calls[$i];
+                    $j++;
+                }
+            }
+            $read[$message] = $keep;
+        }
+
+        return $read;
+    }
+
+    /**
+     * `$calls` of `$message` as {@see self::UNSUPPLIED_AT_PARK} names them:
+     * the call's id, and the approval asked for it where there is one.
+     *
+     * @param  list<ToolCall>  $calls
+     * @return list<array{tool_call_id: string, approval_id: string|null}>
+     */
+    private static function unsuppliedEntries(AssistantMessage $message, array $calls): array
+    {
+        $entries = [];
+        foreach ($calls as $call) {
+            $approval = null;
+            foreach ($message->toolApprovalRequests as $request) {
+                if ($request->toolCallId === $call->id) {
+                    $approval = $request->approvalId;
+
+                    break;
+                }
+            }
+            $entries[] = ['tool_call_id' => $call->id, 'approval_id' => $approval];
+        }
+
+        return $entries;
+    }
+
+    /**
+     * The run lease the runtime handed its record call, if any (G-472).
+     *
+     * @param  array<string, mixed>|null  $context
+     * @return array{key: string, token: string}|null
+     */
+    private static function leaseOf(?array $context): ?array
+    {
+        $lease = $context['lease'] ?? null;
+
+        return is_array($lease) && is_string($lease['key'] ?? null) && is_string($lease['token'] ?? null)
+            ? ['key' => $lease['key'], 'token' => $lease['token']] : null;
+    }
+
+    /**
+     * Inside a write's transaction: refuse the write unless the runtime's run
+     * lease still holds (G-472, W2b). No lease: not a fenced write.
+     *
+     * @param  array{key: string, token: string}|null  $lease
+     */
+    private static function assertLease(?array $lease): void
+    {
+        if ($lease !== null) {
+            RunLeases::assertHeld($lease);
+        }
     }
 
     /**
@@ -827,13 +1110,16 @@ class Thread extends Model implements ThreadContract
      */
     public function recordStarted(string $runId, int $position, string $callId, string $toolName, mixed $arguments): bool
     {
-        if (InRunRecording::take($runId) === null) {
+        $context = InRunRecording::take($runId);
+        if ($context === null) {
             throw new LogicException('Only the harness runtime records a started row.');
         }
+        $lease = self::leaseOf($context);
 
         $this->startRefusal = null;
 
-        return DB::transaction(function () use ($runId, $position, $callId, $toolName, $arguments): bool {
+        return DB::transaction(function () use ($runId, $position, $callId, $toolName, $arguments, $lease): bool {
+            self::assertLease($lease);
             static::query()->whereKey($this->getKey())->lockForUpdate()->first();
             // The start gate decides on the STORE (round 17, PHP run19 Info
             // 5b): what this operation kept of the step's rows is checked
@@ -884,6 +1170,9 @@ class Thread extends Model implements ThreadContract
             }
             $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
                 self::startedPayload($callId, $toolName, $approval, $position), true);
+            // Again just before the write commits (G-472): a started row
+            // that lands is the call's licence to run.
+            self::assertLease($lease);
             $this->afterRecording();
 
             return true;
@@ -920,14 +1209,18 @@ class Thread extends Model implements ThreadContract
      */
     public function recordJournal(string $runId, string $toolName, array $arguments): int
     {
-        if (InRunRecording::take($runId) === null) {
+        $context = InRunRecording::take($runId);
+        if ($context === null) {
             throw new LogicException('Only the harness runtime records a journal row.');
         }
+        $lease = self::leaseOf($context);
 
-        return DB::transaction(function () use ($runId, $toolName, $arguments): int {
+        return DB::transaction(function () use ($runId, $toolName, $arguments, $lease): int {
+            self::assertLease($lease);
             static::query()->whereKey($this->getKey())->lockForUpdate()->first();
             $row = $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
                 self::journalPayload($toolName, $arguments), true);
+            self::assertLease($lease);
             $this->afterRecording();
 
             return (int) $row->getKey();
@@ -1010,6 +1303,19 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
+     * The run that wrote the paused step, when the runtime wrote it (null for
+     * a host step, or when nothing is paused). A turn lists its requests as
+     * still pending only while this is its own run (round 18, A6): an
+     * approval id alone never ties a later step to the turn.
+     *
+     * @internal Read by the runtime after a parked turn's end events.
+     */
+    public function pausedStepRunId(): ?string
+    {
+        return self::pausedOf($this->view())['run_id'] ?? null;
+    }
+
+    /**
      * The highest stored position (0 for an empty thread).
      *
      * @internal Read by the runtime when a run reads its history (round 16).
@@ -1025,8 +1331,9 @@ class Thread extends Model implements ThreadContract
      * Whether a step NEWER than `$position` that the run `$runId` did not
      * write is now the paused step and waits on approval: another run (a
      * tool's own nested send) or the host parked this session after the run
-     * read it (G-387 round 16). The run then takes no further model step: its
-     * answer would replace the step a caller was just told is waiting.
+     * read it (G-387 round 16) and anything of it is unresolved. The run then
+     * takes no further model step: its answer would replace the step a
+     * caller was just told is waiting, or one a person already decided.
      *
      * @internal Read by the runtime before each model step.
      */
@@ -1041,6 +1348,20 @@ class Thread extends Model implements ThreadContract
             return false;
         }
 
+        // Any approval of it still unresolved stops the run (round 18, A16 /
+        // A18): pending, or DECIDED but not yet acted on (an approved call
+        // awaiting its run, a denial awaiting its record: a request whose
+        // call has no outcome). Its next model step would otherwise replace
+        // the newer step and void a person's decision on it. An open call no
+        // person was asked about does not stop it: the run's next step
+        // replaces it, as for any superseded step (round 15).
+        $step = self::pairedStep($view->step($view->paused), $view->ownedPayloads($view->paused));
+        foreach ($step['requests'] as ['call' => $at]) {
+            if ($at !== null && ! $step['answered'][$at]) {
+                return true;
+            }
+        }
+
         return $this->pendingApprovalIds() !== [];
     }
 
@@ -1053,6 +1374,23 @@ class Thread extends Model implements ThreadContract
      */
     public function approvalToolNames(): ?array
     {
+        return $this->approvalToolScope()['names'] ?? null;
+    }
+
+    /**
+     * The tool scope of the approval a resume would act on, and whether it
+     * is TRUSTED (the offer the runtime stored with its own step) or the
+     * requested-tools fallback of a step with no trusted offer (a host step,
+     * an older worker's). Round 18 (A2): every tool of an untrusted scope
+     * needs a person for the whole resumed run.
+     *
+     * @internal
+     *
+     * @param  bool  $quiet  read it without the diagnostic (a second read in one resume)
+     * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
+     */
+    public function approvalToolScope(bool $quiet = false): ?array
+    {
         $paused = $this->pausedStep();
         if ($paused === null) {
             return null;
@@ -1062,10 +1400,21 @@ class Thread extends Model implements ThreadContract
         if (! is_array($requests) || $requests === []) {
             return null;
         }
+        // The tools this step asked a person about: each request's own call.
+        $requested = [];
+        $step = self::pairedStep($payload, $paused['results']);
+        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
+            $call = $at === null ? null : ($step['calls'][$at] ?? null);
+            if (is_string($request['approval_id'] ?? null)
+                && is_array($call) && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
+                $requested[] = $call['name'];
+            }
+        }
+        $requested = array_values(array_unique($requested));
         $scope = $payload['harness_tool_names'] ?? null;
         if (is_array($scope) && array_is_list($scope) && array_filter($scope, static fn (mixed $name): bool => ! is_string($name) || $name === '' || $name === '*') === []) {
             /** @var list<string> $scope */
-            return array_values(array_unique($scope));
+            return ['names' => array_values(array_unique($scope)), 'trusted' => true, 'requested' => $requested];
         }
 
         // No offer the runtime stored: an older worker did not persist it,
@@ -1074,21 +1423,15 @@ class Thread extends Model implements ThreadContract
         // reconstruct the whole mode: only the calls this step asked a
         // person about are knowable. Every one of them, approved or not, so
         // the resolution can answer each (a denial, or no response) as it
-        // answers a step the runtime wrote; a call runs only on its own
-        // approval, so offering a denied one runs nothing.
+        // answers a step the runtime wrote; each needs a person for the
+        // whole resumed run (round 18, A2).
         // Constant diagnostic: no arguments, tool names or participant ids.
-        Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        $names = [];
-        $step = self::pairedStep($payload, $paused['results']);
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (is_string($request['approval_id'] ?? null)
-                && is_array($call) && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
-                $names[] = $call['name'];
-            }
+        if (! $quiet) {
+            Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
         }
+        $names = $requested;
 
-        return array_values(array_unique($names));
+        return ['names' => $names, 'trusted' => false, 'requested' => $requested];
     }
 
     /**
@@ -1481,6 +1824,20 @@ class Thread extends Model implements ThreadContract
     /** The payload key marking a result row a runner start ended calls with (G-387). */
     public const ENDED_BY_START = 'harness_ended_by_start';
 
+    /**
+     * The payload key on a step's row naming the calls whose tool no source
+     * supplied when the step parked (G-493): a list of
+     * `{tool_call_id, approval_id}`, each call by its identity, never by its
+     * position. Written only by the harness, with the park row; a call it
+     * names never runs, whatever is decided or registered later, and a record
+     * the reader cannot resolve fails closed. A step stored without it (an
+     * earlier build) is read as E2 reads it: by the offer at the resume.
+     */
+    public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
+
+    /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
+    public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
+
     /** The payload key marking the row that denied a superseded step's calls (DECISION B, G-387 round 13). */
     public const SUPERSEDED = 'harness_superseded';
 
@@ -1489,6 +1846,14 @@ class Thread extends Model implements ThreadContract
 
     /** The result each gated call of a superseded step is given, the same in every language (DECISION B). */
     public const SUPERSEDED_RESULT = 'Tool call was not run because a later step replaced it';
+
+    /**
+     * What a gated call no person was asked about is answered when its step
+     * is resumed: it needs an approval and none was requested, so it never
+     * ran. Core's own answer for a gated call with no approval response, so
+     * the model reads one sentence for one case, whoever answers it.
+     */
+    public const NO_APPROVAL_RESULT = 'No approval response provided';
 
     /**
      * The result of an approved call whose start the decision that stands
@@ -1564,6 +1929,11 @@ class Thread extends Model implements ThreadContract
         $outside = $inRun === null || ! in_array($inRun, $owners, true);
         $at = null;
         foreach ($messages as $index => $message) {
+            // A host's exact copy of a step is no row (G-418, round 18): it
+            // supersedes nothing, as every reader reads it.
+            if ($inRun === null && $message instanceof AssistantMessage && $this->isOnlyACopy($message)) {
+                continue;
+            }
             if (($message instanceof AssistantMessage && $message->toolCalls !== [])
                 || ($outside && ($message instanceof UserMessage || $message instanceof AssistantMessage))) {
                 $at = $index;
@@ -1577,6 +1947,26 @@ class Thread extends Model implements ThreadContract
         $denials = $this->supersededDenials(array_values(array_filter(array_slice($messages, 0, $at), static fn (Message $m): bool => $m instanceof ToolResultMessage)));
 
         return $denials === null ? null : ['at' => $at, 'denials' => $denials];
+    }
+
+    /**
+     * Whether `$message`, stored now as a host row, would be read as no row
+     * at all ({@see ProviderItems::withoutCopiedCalls()}).
+     */
+    private function isOnlyACopy(AssistantMessage $message): bool
+    {
+        if ($message->toolCalls === []) {
+            return false;
+        }
+        $rows = $this->view()->rows;
+        $position = $rows === [] ? 1 : (int) $rows[array_key_last($rows)]['position'] + 1;
+        $candidate = ['position' => $position, 'type' => MessageMapper::TYPE_ASSISTANT, 'run_id' => null, 'harness' => false,
+            // As it would be stored and read back: plain arrays, never the
+            // JSON-object wrappers the mapper writes with.
+            'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
+        $read = ProviderItems::withoutCopiedCalls([...$rows, $candidate]);
+
+        return ($read[array_key_last($read)]['position'] ?? null) !== $position;
     }
 
     /** @var \WeakMap<ToolResultMessage, list<string>>|null */
@@ -1766,6 +2156,54 @@ class Thread extends Model implements ThreadContract
         return count($callIds) !== count(array_unique($callIds, SORT_STRING))
             || count($requestCallIds) !== count(array_unique($requestCallIds, SORT_STRING))
             || count($approvalIds) !== count(array_unique($approvalIds, SORT_STRING));
+    }
+
+    /**
+     * The calls of the paused step that have no outcome, each with whether
+     * a request was issued for it (round 18, A21 and E2): what a resume's
+     * resolution may leave unanswered, so the runtime answers it before the
+     * model is asked.
+     *
+     * @internal
+     *
+     * Each also says whether its tool was not supplied when the step parked
+     * (G-493): named by the step's row, or its record is unresolvable; and
+     * whether the step as read repeats a call id, a request's call id or an
+     * approval id (core then denies every gated call of the step).
+     *
+     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool, repeated: bool}>
+     */
+    public function pausedOpenCalls(): array
+    {
+        $paused = $this->pausedStep();
+        if ($paused === null) {
+            return [];
+        }
+        $step = self::pairedStep($paused['assistant'], $paused['results']);
+        $asked = [];
+        foreach ($step['requests'] as ['call' => $at]) {
+            if ($at !== null) {
+                $asked[$at] = true;
+            }
+        }
+        $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
+        $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
+        $unsupplied = app(UnsuppliedAtPark::class)->named($paused['assistant'], $calls, $paused['position']);
+        // As core decides it for the whole step: its call ids, its requests'
+        // call ids or its requests' approval ids repeat.
+        $requests = $message instanceof AssistantMessage ? $message->toolApprovalRequests : [];
+        $repeats = static fn (array $ids): bool => count($ids) !== count(array_unique($ids, SORT_STRING));
+        $repeated = $repeats(array_map(static fn (ToolCall $call): string => $call->id, $calls))
+            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $requests))
+            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $requests));
+        $open = [];
+        foreach ($calls as $at => $call) {
+            if (! ($step['answered'][$at] ?? true)) {
+                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true, 'repeated' => $repeated];
+            }
+        }
+
+        return $open;
     }
 
     /**

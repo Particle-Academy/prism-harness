@@ -84,6 +84,17 @@ final class G360
         self::$queue[] = self::response($output);
     }
 
+    /**
+     * One response with these output items as given (a reasoning item beside
+     * a call, say), so a test controls every provider item id.
+     *
+     * @param  list<array<string, mixed>>  $output
+     */
+    public static function raw(array $output): void
+    {
+        self::$queue[] = self::response($output);
+    }
+
     public static function text(string $text = 'Done.'): void
     {
         self::$queue[] = self::response([[

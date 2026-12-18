@@ -21,6 +21,14 @@ use Prism\Prism\ValueObjects\ToolResult;
  * the row, {@see StepRows::isHarnessRow()}), so the cross-language corpora
  * drive it exactly as a stored thread is read.
  *
+ * The readers MUST stay synchronous (G-387 round 18, A12): a view, and the
+ * view {@see ThreadReads} keeps for a thread, is built and read in one go,
+ * with no I/O, callback into host code or suspension (a Fiber, a coroutine)
+ * between building its indexes and reading them. A reader that could yield
+ * part-way would read indexes built from rows another writer has since
+ * changed, and answer for a call from a different thread state than the one
+ * it read the call from.
+ *
  * @internal
  */
 final class ThreadView
@@ -99,7 +107,9 @@ final class ThreadView
      */
     public static function of(array $rows): self
     {
-        return new self($rows);
+        // A host step's copied calls are no calls of it, for every reader
+        // and the replay alike (G-418, round 18).
+        return new self(ProviderItems::withoutCopiedCalls($rows));
     }
 
     /**
@@ -376,17 +386,20 @@ final class ThreadView
                 // it was sent as live (G-391.3): read from the HONOURED payload,
                 // so a host row's flag is never obeyed.
                 $out[] = BlankTurns::isFlaggedBlank($row['type'], $payload)
-                    ? ['type' => $row['type'], 'payload' => self::asStored(BlankTurns::placeholder())]
-                    : ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy)];
+                    ? ['type' => $row['type'], 'payload' => self::asStored(BlankTurns::placeholder()), 'harness' => StepRows::isHarnessRow($row)]
+                    : ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
             }
             foreach ($extras[$index] ?? [] as $extra) {
                 foreach ($extra as $placed) {
-                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy)];
+                    // Only the journal's synthesised call is an assistant row
+                    // here: the harness's own (round 17, item 4).
+                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy), 'harness' => true];
                 }
             }
         }
 
-        return $out;
+        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => ProviderItems::withDecodedArguments($row['payload'])],
+            ProviderItems::ofHostRows($out));
     }
 
     /**

@@ -253,6 +253,24 @@ return [
     'cost_observer' => null,
 
     /*
+     * A person's message injected into a running run (G-391.4), with
+     * Session::inject(). Delivered at the run's next step boundary, after the
+     * step's tool results; content only, never control.
+     *
+     * `max_pending`: undelivered messages a session's inbox holds (hard
+     * maximum 20). `max_bytes`: one message's size in UTF-8 bytes (hard
+     * maximum 65536). `on_turn_end`: what happens to a message the turn ends
+     * before delivering: `next_turn` (the next turn opens with it) or
+     * `continue` (the run takes one more step for it, through every budget
+     * gate, once per run).
+     */
+    'injection' => [
+        'max_pending' => 5,
+        'max_bytes' => 16384,
+        'on_turn_end' => 'next_turn',
+    ],
+
+    /*
      * One budget for a whole fancy-flow workflow run (G-348). ON BY DEFAULT.
      *
      * Counted across every node, `for_each` item, subflow level, retry,
@@ -311,6 +329,20 @@ return [
          */
         'max_steps_ceiling' => (int) env('HARNESS_MAX_STEPS_CEILING', 40),
 
+        /*
+         * The longest one model step may take, in seconds (G-430): one
+         * provider request, from sending it to the last byte of its body.
+         * A mode's `step_deadline` outranks it, and $session->withStepDeadline()
+         * outranks both. A number (or the env) works on its own; neither needs
+         * the other. From 0.001 to 86400; zero and anything malformed are refused.
+         *
+         * Never longer than the run's remaining `max_seconds`: a step cut to it
+         * that runs out ends the run on its time budget, as between steps.
+         * Null, with no `max_seconds`, leaves core's PRISM_STREAM_DEADLINE
+         * (300 s) and PRISM_REQUEST_TIMEOUT in charge, as before.
+         */
+        'step_deadline' => env('HARNESS_STEP_DEADLINE'),
+
         'default' => 'chat',
         'modes' => [
             'chat' => [
@@ -361,6 +393,33 @@ return [
     | when it has not run recently.
     |
     */
+
+    /*
+    |--------------------------------------------------------------------------
+    | Run reaper (G-391.5)
+    |--------------------------------------------------------------------------
+    |
+    | A worker killed mid-run (a SIGKILL, an OOM, a lost host) leaves its run
+    | `running`. `harness:runs:reap` ends such runs, but only ones this
+    | installation started, whose lease has expired by more than
+    | `skew_margin` seconds, AND whose worker is provably dead: on the same
+    | host, the {pid, process start} pair the run recorded is gone; on another
+    | host, that host's heartbeat (`harness:workers:beat`) lapsed more than
+    | `host_beat_ttl` seconds ago. Anything else is reported `suspect`, never
+    | ended. It settles records only and never signals a process.
+    |
+    | Off until `installation_id` is set: a stable id for THIS deployment,
+    | different from any other deployment sharing the store. A run started
+    | with no installation id is never reaped by anyone.
+    |
+    */
+
+    'runs' => [
+        'installation_id' => env('HARNESS_INSTALLATION_ID'),
+        'worker_id' => env('HARNESS_WORKER_ID'),
+        'skew_margin' => (int) env('HARNESS_REAPER_SKEW_MARGIN', 30),
+        'host_beat_ttl' => (int) env('HARNESS_HOST_BEAT_TTL', 90),
+    ],
 
     'plans' => [
         'enabled' => (bool) env('HARNESS_PLANS', false),
