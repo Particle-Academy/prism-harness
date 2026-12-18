@@ -2069,16 +2069,22 @@ class Session
     /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
     public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
-        $this->finishRun($id, 'failed', [
+        // Kept DURABLY by run id beside its run tree (G-500): an approval
+        // decided into this run never runs on a later resume, whatever the
+        // thread kept of the failed run's own answers. Written BEFORE the
+        // slot says the run ended, and only while the slot holds this run
+        // (finishRun() refuses any other): a mark that cannot be written
+        // ends nothing, and the slot never says failed while the record
+        // lacks the mark. A slot write then refused for a lost lease leaves
+        // the mark on a run that did fail, so its approvals stay ended.
+        if (($this->storedRun()['id'] ?? null) === $id) {
+            $this->rememberRunFailed($id);
+        }
+
+        return $this->finishRun($id, 'failed', [
             'failure' => $failure,
             ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
-        // Kept DURABLY by run id beside its run tree (G-500): an approval
-        // decided into this run never runs on a later resume, whatever the
-        // thread kept of the failed run's own answers.
-        $this->rememberRunFailed($id);
-
-        return $this;
     }
 
     /**
@@ -2229,9 +2235,10 @@ class Session
      * approval decided into the run then never runs on a later resume
      * ({@see self::approvalsEndedFailed()}), however the run slot moves on.
      *
-     * The caller must hold the session's lock and have ended the run failed.
+     * The caller must hold the session's lock and be ending the run failed:
+     * the mark is written BEFORE the slot says so, never after.
      *
-     * @internal Written by the run reaper once its write ending the run took.
+     * @internal Written by the run reaper before its write ending the run.
      */
     public static function recordRunEndedFailed(SessionStore $durable, string $sessionKey, string $runId): void
     {
