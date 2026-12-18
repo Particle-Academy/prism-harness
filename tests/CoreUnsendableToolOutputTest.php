@@ -27,7 +27,8 @@ use Tests\Fixtures\Participant;
  *
  * Needs core 0.157: on 0.156 core does not classify such a result, and the run
  * ends with the coded refusal instead. Skipped BY NAME on an older core, never
- * silently; the harness floor is ^0.157 for this release.
+ * silently; composer.json allows core ^0.156, so a run resolved to 0.156
+ * reports these tests as skipped.
  */
 
 const CORE_UNSENDABLE_SKIP = 'Needs particle-academy/prism 0.157: core 0.156 does not turn a tool result with no JSON form into the fixed failure text.';

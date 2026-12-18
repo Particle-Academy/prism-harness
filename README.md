@@ -254,16 +254,41 @@ unvalidated text of refused tool calls.
 ### How stored rows read back
 
 `Thread::messages()` reads the parts of a row that are replayed as stored with their JSON
-container types kept. In an assistant row's `additionalContent` and in a tool result's
-`result`, an empty JSON object comes back as an empty `stdClass` and an empty list as `[]`;
-populated objects come back as associative arrays. In a tool result's artifact metadata,
-every JSON object comes back as a `stdClass` and every list as a list; the metadata itself
-is still an array, so its own top-level keys are array keys. Code that reads those values
-and expects associative arrays throughout should convert them: `(array)` for one level, or
-`json_decode(json_encode($value), true)` for every level. The harness's own fields in a row
-read back as plain arrays. A row whose JSON is nested deeper than it can be read back is
-never written: a host's `record()` of such a message throws `UnmappableContent` with the
-code `unserialisable_value`, and nothing of the write is stored.
+container types kept. The harness's own fields in a row read back as plain arrays.
+
+- **An assistant row's `additionalContent`, and a tool result's `result`.** Every list stays
+  a list. A JSON object comes back as an associative array, except an object an array cannot
+  hold as an object, which comes back as a `stdClass`: an empty object `{}`, and an object
+  whose keys are `0`, `1`, ... in order. That holds at every level, including the value
+  directly under an `additionalContent` key. A tool result's `result` is itself an array, as
+  core's `ToolResult` holds one, so a stored `result` that is itself `{}` comes back as `[]`,
+  and one keyed `0`, `1`, ... in order comes back as a list.
+- **A tool result's artifact metadata.** Every JSON object in it comes back as a `stdClass`
+  and every list as a list. The metadata itself is an array, so its own top-level keys are
+  array keys, and top-level keys `0`, `1`, ... in order make it a list.
+- **A tool call's arguments.** `ToolCall::arguments()` returns associative arrays, as before,
+  so an empty object in them is `[]`; approval checks and bindings read that form. When
+  reading the stored arguments as arrays would lose a container type (an empty object or an
+  object keyed `0`, `1`, ... in order, nested in them), the `ToolCall` holds them as the JSON
+  text they were stored as, so `$toolCall->arguments` is that string. Core decodes that text
+  for the wire with its container types, so an empty object nested in the arguments is sent
+  as `{}`. An object keyed `0`, `1`, ... in order nested in them is still sent as a list:
+  core folds such an object when it decodes arguments for a provider. Every other call holds
+  its arguments as an array, as before.
+- **Value objects.** A value object stored under the reserved keys `__prism_class` and
+  `__prism_props` is rebuilt at two positions only, both in an assistant row's
+  `additionalContent`: each element of `citations`, as a citation part with its citations or
+  search groundings and their enums, and each element of `provider_tool_calls`, as a
+  `ProviderToolCall`. A map anywhere else that holds those keys, in provider content, a tool
+  call's arguments, a tool result's `result` or artifact metadata, comes back as that map, as
+  data. A user row's content parts are rebuilt as `Text` or `Media` from their own fields, and
+  each row's calls, results, artifacts and approvals as core's own classes, as before.
+
+Code that reads those values and expects associative arrays throughout should convert them:
+`(array)` for one level, or `json_decode(json_encode($value), true)` for every level; for a
+tool call, read `arguments()` rather than the `arguments` property. A row whose JSON is nested
+deeper than it can be read back is never written: a host's `record()` of such a message throws
+`UnmappableContent` with the code `unserialisable_value`, and nothing of the write is stored.
 
 ## Context window
 
