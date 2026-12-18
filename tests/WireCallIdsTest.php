@@ -12,18 +12,29 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Subagents\RunBudget;
+use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
+use Prism\Harness\Support\WireRequest;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Contracts\Thread as ThreadContract;
+use Prism\Prism\Facades\Prism;
+use Prism\Prism\Schema\BooleanSchema;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -381,3 +392,213 @@ it('answers each of two same-id host calls once, under ids of their own, when th
         ->and(wireOwnResults($last)[0][1])->toBe(['host a'])
         ->and($this->ran)->toBe([]);
 });
+
+/** The code a refused turn carries, or null when the turn was not refused. */
+function wireRefusal(Closure $turn): ?string
+{
+    try {
+        $turn();
+    } catch (Throwable $e) {
+        if ($e instanceof HasErrorCode) {
+            return $e->code();
+        }
+
+        throw $e;
+    }
+
+    return null;
+}
+
+/** One turn by any route a session sends by, a structured one included; its model answers with `$text`. */
+function wireAnyTurn(string $route, string $prompt, string $text = 'Done.'): void
+{
+    if ($route === 'structured') {
+        G360::text('{"ok":true}');
+        wireSession()->sendStructured($prompt, new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+
+        return;
+    }
+    G360::text($text);
+    wireTurn($route, $prompt);
+}
+
+it('never sends one tool\'s result to a call of another tool that shares its id, on any route', function (string $route, array $args): void {
+    wireAnyTurn($route, 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('x', 'echo', ['text' => 'a'], 'x'), new ToolCall('x', 'weather', ['city' => 'Paris'], 'x')]),
+        new ToolResultMessage([new ToolResult('x', 'echo', $args, 'echo one', 'x'), new ToolResult('x', 'echo', $args, 'echo two', 'x')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn($route, 'And?')))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and($this->ran)->toBe([]);
+})->with(['send', 'streamSteps', 'stream', 'structured'])->with([
+    'the first call\'s arguments' => [['text' => 'a']],
+    'no arguments' => [[]],
+]);
+
+it('sends each result of a step whose calls share an id to its own call, placed by the tool name it was stored with', function (string $route): void {
+    // One id for three calls; the middle one is gated, and denied.
+    G360::raw([
+        ['id' => 'fc_b', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"1"}', 'call_id' => 'b', 'name' => 'echo'],
+        ['id' => 'fc_b', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Oslo"}', 'call_id' => 'b', 'name' => 'weather'],
+        ['id' => 'fc_b', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"2"}', 'call_id' => 'b', 'name' => 'echo'],
+    ]);
+    $approvals = wireSession()->send('Go.')->pendingApprovals();
+    G360::text('Done.');
+    wireSession()->decide([new ToolApprovalResponse($approvals[0]->approvalId, false)]);
+    wireAnyTurn($route, 'And?');
+    $last = wireRequests()[array_key_last(wireRequests())];
+    $told = collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true), $pair[1]])->all();
+
+    expect($approvals)->toHaveCount(1)
+        ->and(wireDuplicates($last))->toBe([])
+        ->and($told[0])->toBe([['text' => '1'], ['echoed 1']])
+        ->and($told[1][0])->toBe(['city' => 'Oslo'])
+        ->and($told[1][1])->toHaveCount(1)
+        ->and($told[1][1][0])->not->toStartWith('echoed')
+        ->and($told[2])->toBe([['text' => '2'], ['echoed 2']])
+        ->and($this->ran)->toBe(['echo:1', 'echo:2']);
+})->with(['send', 'streamSteps', 'stream', 'structured']);
+
+it('sends each call under an id of its own, with its own result, on the structured route', function (bool $capped): void {
+    if ($capped) {
+        config()->set('prism-harness.agent.max_cost_usd', 5.0);
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing.openai.gpt-4o', ['inputPerMTok' => 2.5, 'outputPerMTok' => 10.0, 'toolOverheadTokens' => 300]);
+    }
+    G360::raw([
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"two"}', 'call_id' => 'c1', 'name' => 'echo'],
+    ]);
+    wireAnyTurn('structured', 'Echo both.');
+    wireAnyTurn('structured', 'And?');
+    $requests = wireRequests();
+
+    expect($requests)->toHaveCount(3);
+    foreach (array_slice($requests, 1) as $request) {
+        expect(wireDuplicates($request))->toBe([])
+            ->and(collect(wireOwnResults($request))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+            ->toBe([['one', ['echoed one']], ['two', ['echoed two']]]);
+    }
+    expect($this->ran)->toBe(['echo:one', 'echo:two'])
+        ->and(wireStoredCallIds())->toBe(['fc_1', 'fc_1']);
+})->with(['uncapped' => false, 'capped' => true]);
+
+it('refuses, on the structured route, a step whose same-id results contradict their calls, sending nothing', function (bool $capped): void {
+    if ($capped) {
+        config()->set('prism-harness.agent.max_cost_usd', 5.0);
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing.openai.gpt-4o', ['inputPerMTok' => 2.5, 'outputPerMTok' => 10.0, 'toolOverheadTokens' => 300]);
+    }
+    wireAnyTurn('structured', 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('x', 'echo', ['text' => 'one'], 'x'), new ToolCall('x', 'echo', ['text' => 'two'], 'x')]),
+        new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'two'], 'r2', 'x'), new ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')]),
+    ]);
+
+    expect(wireRefusal(fn () => wireAnyTurn('structured', 'And?')))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(1);
+})->with(['uncapped' => false, 'capped' => true]);
+
+it('records the rows of a turn sent under wire ids with the ids they hold, once each, on every route', function (string $route): void {
+    G360::raw([
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"one"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"two"}', 'call_id' => 'c1', 'name' => 'echo'],
+    ]);
+    wireAnyTurn($route, 'Echo both.');
+    // The next turn's history is renamed on the wire, and its own step too.
+    G360::raw([['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"three"}', 'call_id' => 'c1', 'name' => 'echo']]);
+    wireAnyTurn($route, 'Once more.');
+    $rows = DB::table('harness_thread_messages')->orderBy('position')->get();
+    $requests = wireRequests();
+
+    expect(wireStoredCallIds())->toBe(['fc_1', 'fc_1', 'fc_1'])
+        ->and($rows->where('type', 'tool_result')->map(fn ($row): array => array_column(json_decode((string) $row->payload, true)['tool_results'], 'tool_call_id'))->values()->all())
+        ->toBe([['fc_1', 'fc_1'], ['fc_1']])
+        ->and($rows->where('type', 'user')->count())->toBe(2)
+        ->and($rows->where('type', 'assistant')->count())->toBe(4)
+        ->and(wireDuplicates($requests[array_key_last($requests)]))->toBe([])
+        ->and(collect(wireOwnResults($requests[array_key_last($requests)]))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+        ->toBe([['one', ['echoed one']], ['two', ['echoed two']], ['three', ['echoed three']]]);
+})->with(['send', 'streamSteps', 'stream', 'structured']);
+
+it('leaves the generation holding the messages it was given, after a send and after a failed one', function (string $kind, bool $fails): void {
+    $messages = [
+        new UserMessage('Go.'),
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'one'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'two'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'one'], 'r1', 'c1'), new ToolResult('c1', 'echo', ['text' => 'two'], 'r2', 'c1')]),
+    ];
+    $generation = $kind === 'text' ? Prism::text()->using('openai', 'gpt-4o')->withMessages($messages)
+        : Prism::structured()->using('openai', 'gpt-4o')->withMessages($messages)->withSchema(new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $seen = null;
+    $send = function () use ($generation, $fails, &$seen) {
+        $seen = array_map(fn ($message) => $message instanceof AssistantMessage ? array_map(fn (ToolCall $call): string => $call->id, $message->toolCalls) : null,
+            $generation->toRequest()->messages());
+        if ($fails) {
+            throw new RuntimeException('provider down');
+        }
+
+        return $generation instanceof StructuredPending ? $generation->asStructured() : $generation->asText();
+    };
+    if (! $fails) {
+        G360::text('{"ok":true}');
+    }
+
+    try {
+        $kind === 'text' ? WireRequest::text($generation, $send) : WireRequest::structured($generation, $send);
+    } catch (RuntimeException $e) {
+        expect($e->getMessage())->toBe('provider down');
+    }
+
+    expect($seen[1])->toBe(['c1', 'c1_1'])
+        ->and($generation->toRequest()->messages())->toBe($messages);
+})->with(['text', 'structured'])->with(['sent' => false, 'failed' => true]);
+
+it('never tells a call the result of an earlier message\'s call that shares its id', function (string $shape): void {
+    wireAnyTurn('send', 'Hi.');
+    $late = $shape === 'same tool'
+        ? [new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]), new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'first', 'c1')]),
+            new AssistantMessage('', [new ToolCall('c2', 'echo', ['text' => 'b'], 'c2')]), new ToolResultMessage([new ToolResult('c2', 'echo', ['text' => 'b'], 'second', 'c2'), new ToolResult('c1', 'echo', ['text' => 'a'], 'late', 'c1')])]
+        : [new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1')]), new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'first', 'c1')]),
+            new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]), new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'b'], 'second', 'c1'), new ToolResult('c1', 'echo', ['text' => 'a'], 'late', 'c1')])];
+    wireSession()->thread()->record($late);
+    $code = wireRefusal(fn () => wireAnyTurn('send', 'And?'));
+    $last = wireRequests()[array_key_last(wireRequests())];
+
+    expect($code === 'duplicate_tool_call_id' || count(wireRequests()) === 2)->toBeTrue();
+    if ($code === null) {
+        expect(wireDuplicates($last))->toBe([])
+            ->and(collect(wireOwnResults($last))->map(fn (array $pair): array => [json_decode($pair[0], true)['text'] ?? null, $pair[1]])->all())
+            ->toBe([['a', ['first']], ['b', ['second']]]);
+    }
+})->with(['same tool', 'same id']);
+
+it('refuses a request that carries a prompt or a thread beside its messages when it would send an id twice, sending nothing', function (string $route, string $carries): void {
+    $history = [
+        new UserMessage('Go.'),
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'one'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'two'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'one'], 'r1', 'c1'), new ToolResult('c1', 'echo', ['text' => 'two'], 'r2', 'c1')]),
+    ];
+    $thread = new class($history) implements ThreadContract
+    {
+        public function __construct(private readonly array $history) {}
+
+        public function messages(): array
+        {
+            return $this->history;
+        }
+    };
+    $generation = Prism::text()->using('openai', 'gpt-4o')->withThread($thread);
+    if ($carries === 'a prompt') {
+        $generation->withPrompt('And?');
+    }
+    G360::text('Done.');
+    $run = RunContext::root('wire-'.$route, new RunBudget(3));
+    $calls = new StepCalls;
+
+    expect(wireRefusal(fn () => $route === 'text'
+        ? $calls->text($generation, $run, function (): void {}, function (): void {})
+        : iterator_to_array($calls->stream($generation, $run, function (): void {}, function (): void {}), false)))->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(0);
+})->with(['text', 'stream'])->with(['a prompt', 'only a thread']);

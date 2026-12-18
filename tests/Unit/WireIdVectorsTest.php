@@ -17,7 +17,7 @@ use Prism\Prism\ValueObjects\ToolResult;
  * The `responses` and `mistral` sections are core's (its own maps), not the
  * harness's request view.
  */
-const WIRE_ID_VECTORS_SHA256 = '4ecc5fcf3601390ee861aa8867a52908121af8c93a48ae0256ca4645ce38699c';
+const WIRE_ID_VECTORS_SHA256 = '9af4fdc3da63db146f19b6565053ac25bc1d6dd02d88603fca3b6bdb4f9631ca';
 
 function wireIdVectors(): array
 {
@@ -26,7 +26,9 @@ function wireIdVectors(): array
 
 /**
  * A vector's abstract messages as Prism messages. A Responses call's result
- * names it by its call id; a harness result carries both.
+ * names it by its call id; a harness result carries both. A result's tool
+ * name and arguments are carried when the vector gives them: no name is the
+ * empty name, no arguments are none.
  *
  * @return list<Message>
  */
@@ -44,11 +46,11 @@ function wireIdMessages(array $messages): array
         $out[] = new ToolResultMessage(array_map(static function (array $result) use ($calls): ToolResult {
             foreach ($calls as $call) {
                 if ($call->resultId !== null && $call->resultId !== $call->id && $call->resultId === $result['id']) {
-                    return new ToolResult($call->id, '', [], $result['content'], $call->resultId);
+                    return new ToolResult($call->id, $result['name'] ?? '', $result['arguments'] ?? [], $result['content'], $call->resultId);
                 }
             }
 
-            return new ToolResult($result['id'], '', [], $result['content']);
+            return new ToolResult($result['id'], $result['name'] ?? '', $result['arguments'] ?? [], $result['content']);
         }, $message['results']));
     }
 
@@ -85,7 +87,7 @@ it('reads the vectors pinned to the parity commit, byte for byte', function (): 
 });
 
 it('is every vector, not a subset someone trimmed to green', function (): void {
-    expect(wireIdVectors()['vectors'])->toHaveCount(14);
+    expect(wireIdVectors()['vectors'])->toHaveCount(21);
 });
 
 it('sends or refuses each request as the vector records', function (array $vector): void {
