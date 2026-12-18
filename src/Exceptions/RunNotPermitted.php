@@ -202,6 +202,23 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $failure;
     }
 
+    /** The fixed text of {@see self::priorRunUnconfirmed()}, the same in every port. */
+    public const PRIOR_RUN_UNCONFIRMED = 'This run may not start (prior_run_unconfirmed): the end of the run it would replace could not be confirmed, so none of that run\'s calls may run.';
+
+    /**
+     * A run may not replace the run the session's slot holds while that
+     * run's end cannot be confirmed in its durable record. Its own code,
+     * `prior_run_unconfirmed`. Nothing is begun or recorded.
+     */
+    public static function priorRunUnconfirmed(?Throwable $previous = null): self
+    {
+        $failure = new self(self::PRIOR_RUN_UNCONFIRMED, 0, $previous);
+        $failure->errorCode = 'prior_run_unconfirmed';
+        $failure->reason = 'prior_run_unconfirmed';
+
+        return $failure;
+    }
+
     /** The fixed text of {@see self::offerProbeRequired()}, the same in every port. */
     public const OFFER_PROBE_REQUIRED = 'This run may not resume (offer_probe_required): the step it resumes has no offer record the harness can verify, so none of its calls may run.';
 
