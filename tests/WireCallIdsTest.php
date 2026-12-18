@@ -898,3 +898,20 @@ it('refuses a request that carries a prompt or a thread beside its messages when
         : iterator_to_array($calls->stream($generation, $run, function (): void {}, function (): void {}), false)))->toBe('duplicate_tool_call_id')
         ->and(Http::recorded())->toHaveCount(0);
 })->with(['text', 'stream'])->with(['a prompt', 'only a thread']);
+
+it('sends a replayed item\'s call id under its call\'s wire id where the call carries no result id', function (): void {
+    wireAnyTurn('send', 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a']), new ToolCall('c1', 'echo', ['text' => 'b'])], ['output_items' => [
+            ['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"a"}', 'call_id' => 'c1', 'name' => 'echo'],
+            ['id' => 'c1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"text":"b"}', 'call_id' => 'c1', 'name' => 'echo'],
+        ]]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'a'], 'A-OUT'), new ToolResult('c1', 'echo', ['text' => 'b'], 'B-OUT')]),
+    ]);
+    wireAnyTurn('send', 'And?');
+    $last = wireRequests()[array_key_last(wireRequests())];
+
+    expect(wireDuplicates($last))->toBe([])
+        ->and(array_map(fn (array $call): array => [$call['id'], $call['call_id'], $call['arguments']], $last['calls']))
+        ->toBe([['c1', 'c1', '{"text":"a"}'], ['c1_1', 'c1_1', '{"text":"b"}']]);
+});

@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Support\WireIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\CacheStability;
@@ -17,13 +18,13 @@ use Prism\Prism\ValueObjects\ToolResult;
 /**
  * The shared wire-id vectors from `prism-parity` (harness-wire-ids-v1), byte
  * for byte, pinned by hash: what each request sends, and which it refuses.
- * Vendored from prism-parity 4f700c9,
+ * Vendored from prism-parity eb4be9d,
  * tools/harness-wire-ids/wire-id-vectors.json. The `responses`, `mistral`
  * and `core` sections are core's (its own maps), not the harness's request
  * view; the `core` vectors of the whole-request contradiction check are also
  * run through the harness's view, which refuses them before core sees them.
  */
-const WIRE_ID_VECTORS_SHA256 = '75d28fe84922fe2e9b8397c900ff05ca9159e799f97141ceae9c0236f581238b';
+const WIRE_ID_VECTORS_SHA256 = '8a2525c69c880a86c251703efaad92c93ba46935f7a41ebdef78db8b381a47f4';
 
 /**
  * The `core` vectors of the whole-request contradiction check: a call id
@@ -156,21 +157,34 @@ it('refuses, in the request view, a core vector whose result contradicts a call 
 
 /**
  * The `core` vectors whose request the harness's view decides on the
- * vendored core: each is sent through the view and then core's own map, and
- * the body must be the vector's. (The other `core` vectors pin behaviour of
- * a later core than the one vendored here.)
+ * vendored core: each is sent through the view as a provider is sent it and
+ * then core's own map, and the body, or the refusal, must be the vector's.
+ * (The other `core` vectors pin behaviour of a later core than the one
+ * vendored here.)
  */
 const WIRE_ID_THROUGH_CORE = [
     'core-anthropic-stored-blocks-follow-their-calls',
     'core-stored-item-without-call-repeated',
     'core-anthropic-stored-block-without-call-repeated',
+    'core-anthropic-stored-block-other-name',
+    'core-responses-stored-item-other-name',
+    'core-anthropic-stored-block-other-arguments',
+    'core-responses-stored-item-other-arguments',
+    'core-anthropic-stored-block-other-name-and-arguments',
+    'core-responses-stored-item-other-name-and-arguments',
+    'core-responses-call-id-falls-back-to-id-contradiction',
+    'core-responses-call-id-falls-back-to-id-contradiction-reversed',
 ];
 
 it('sends a core vector through the harness view and core\'s map as the vector records', function (array $vector): void {
-    $wire = WireIds::messages(wireIdMessages($vector['messages']));
-    $body = $vector['provider'] === 'anthropic'
-        ? ['messages' => AnthropicMessageMap::map($wire)]
-        : ['items' => (new OpenAIMessageMap($wire, []))()];
+    try {
+        $wire = WireIds::sent(wireIdMessages($vector['messages']));
+        $body = $vector['provider'] === 'anthropic'
+            ? ['messages' => AnthropicMessageMap::map($wire)]
+            : ['items' => (new OpenAIMessageMap($wire, []))()];
+    } catch (DuplicateToolCallId|UnreplayableStoredContent $refused) {
+        $body = ['refused' => $refused->code()];
+    }
 
     expect(json_encode($body))->toBe(json_encode($vector['expected']));
 })->with(function (): array {
@@ -196,17 +210,43 @@ it('sends each replayed block with its own call\'s wire id and result where two 
     expect($told)->toBe([['delete', ['p' => 'b'], 'DELETE-OUTPUT'], ['read', ['p' => 'a'], 'READ-OUTPUT']]);
 });
 
-it('holds a stored block for a call only by its id, its stored name and its arguments', function (): void {
-    $sent = WireIds::messages([
-        new UserMessage('go'),
-        new AssistantMessage('', [new ToolCall('toolu_1', 'probe', ['q' => 'a'])], ['content_blocks' => [
-            ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'lookup', 'input' => ['q' => 'a']],
-        ]]),
-    ]);
+it('refuses a stored block reusing its call\'s id under another tool name, or none, whatever its arguments', function (?string $name, array $input): void {
+    $block = ['type' => 'tool_use', 'id' => 'toolu_1', 'input' => $input];
+    if ($name !== null) {
+        $block['name'] = $name;
+    }
+    $refused = null;
+    try {
+        WireIds::messages([
+            new UserMessage('go'),
+            new AssistantMessage('', [new ToolCall('toolu_1', 'probe', ['q' => 'a'])], ['content_blocks' => [$block]]),
+        ]);
+    } catch (UnreplayableStoredContent $e) {
+        $refused = $e->code();
+    }
 
-    // The block names another tool: it holds no call, and is renamed as a call is.
-    expect($sent[1]->toolCalls[0]->id)->toBe('toolu_1')
-        ->and($sent[1]->additionalContent['content_blocks'][0]['id'])->toBe('toolu_1_1');
+    // The block holds no call: a name never ties, so it is neither sent nor dropped.
+    expect($refused)->toBe('unreplayable_stored_content');
+})->with([
+    'another name, the same arguments' => ['lookup', ['q' => 'a']],
+    'another name, other arguments' => ['lookup', ['q' => 'b']],
+    'no name' => [null, ['q' => 'a']],
+]);
+
+it('refuses a stored block reusing its call\'s id and name with other arguments as a second call under one id', function (): void {
+    $refused = null;
+    try {
+        WireIds::messages([
+            new UserMessage('go'),
+            new AssistantMessage('', [new ToolCall('toolu_1', 'probe', ['q' => 'a'])], ['content_blocks' => [
+                ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'probe', 'input' => ['q' => 'b']],
+            ]]),
+        ]);
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e->code();
+    }
+
+    expect($refused)->toBe('duplicate_tool_call_id');
 });
 
 it('claims a stored item holding no call, so a later call reusing its ids is sent under ids of its own', function (): void {
