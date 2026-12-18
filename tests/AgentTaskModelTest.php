@@ -55,6 +55,14 @@ it('reads every one of the four states and nothing else', function (): void {
     $read = 0;
 
     foreach (TaskState::cases() as $state) {
+        if ($state === TaskState::Held) {
+            // The harness's own list only (G-391.6 A): a host model cannot
+            // store what a hold waits on, so it never reads as one.
+            $held = Chore::create(['instruction' => 'x', 'state' => 'held']);
+            expect(fn (): TaskState => $held->state())->toThrow(UnmappableTask::class, 'held');
+
+            continue;
+        }
         $chore = Chore::create(['instruction' => 'x', 'state' => $state->value]);
 
         expect($chore->state())->toBe($state);

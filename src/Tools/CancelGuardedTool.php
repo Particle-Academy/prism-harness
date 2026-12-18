@@ -90,9 +90,16 @@ final class CancelGuardedTool extends Tool
         RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
 
         // While it runs, a successful skill_read inside it is this run's
-        // (G-391.4). A result that cannot be serialised is the tool failing,
-        // with a fixed message: the model is sent what the thread stores.
-        return UnserialisableResult::output(RunHooks::inTool($this->runId, fn (): string|ToolOutput|ToolError => $this->inner->handle(...$args)));
+        // (G-391.4).
+        $output = RunHooks::inTool($this->runId, fn (): mixed => $this->inner->handle(...$args));
+
+        // A tool whose work outlasts the turn (G-391.6 A): recorded, started
+        // and marked here, or refused with a fixed text if it may not. Any
+        // other result that cannot be serialised is the tool failing, with a
+        // fixed message: the model is sent what the thread stores.
+        return $output instanceof PendingTool
+            ? app(PendingTools::class)->open($this->runId, $this->name(), $output)
+            : UnserialisableResult::output($output);
     }
 
     private static function guardable(Tool $tool): bool

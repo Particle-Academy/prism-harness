@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Closure;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -855,6 +856,7 @@ it('refuses every end of a run whose lease lapsed while its session lock is stil
             'failed' => $worker->failRun($runId, 'boom'),
             'completed' => $worker->completeRun($runId, 'stop'),
             'cancelled' => $worker->cancelRun($runId),
+            'awaiting_tool' => $worker->awaitTool($runId, ['search']),
         };
     } catch (SessionLockLost $lost) {
         $refused = $lost->isWriteRejected();
@@ -865,7 +867,63 @@ it('refuses every end of a run whose lease lapsed while its session lock is stil
         ->and(g391Web()->run()['status'])->toBe('running')
         ->and($indexed[$key]['run'] ?? null)->toBe($runId)
         ->and(g391RunRecord($key)[$runId]['ended'] ?? null)->toBe($end === 'cancelled' ? null : 'failed');
-})->with(['failed', 'completed', 'cancelled']);
+})->with(['failed', 'completed', 'cancelled', 'awaiting_tool']);
+
+// A waiting run a cancel reached is closed by whoever settles its tools, in
+// one section under the cancel lock that writes its end directly: that end
+// is refused whole for a lapsed lease too, its one RunCancelled unclaimed.
+it('refuses the close of a cancelled waiting run whose lease lapsed: nothing written, nothing claimed', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $worker->awaitTool($runId, ['search']);
+    $key = $worker->key();
+    $durable = app(SessionStoreManager::class)->durable();
+    $durable->put($key.':cancel', ['runs' => [$runId => now()->toIso8601String()]]);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+    expect(fn () => $worker->closeCancelledAwaiting($runId))->toThrow(SessionLockLost::class);
+    expect(g391Web()->runStatus($runId))->toBe('awaiting_tool')
+        ->and($durable->get($key.':cancel-announced'))->toBeNull()
+        ->and(g391RunRecord($key)[$runId]['ended'] ?? null)->toBeNull();
+});
+
+// A run waiting on a tool that outlasts its turn is not a dead run: the next
+// run to take the slot never marks it failed, and its record keeps no mark
+// that would refuse what its completion resumes.
+it('never marks a run waiting on its tool failed when the next run takes the slot', function (): void {
+    $worker = g391Worker();
+    $release = $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $worker->awaitTool($runId, ['search']);
+    $release();
+    $key = $worker->key();
+
+    $next = g391Worker();
+    $next->holdFencedLock(300, 0);
+    $next->beginRun('run_'.bin2hex(random_bytes(12)), 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+
+    expect(g391RunRecord($key)[$runId]['ended'] ?? null)->toBeNull()
+        ->and(g391Web()->approvalsEndedFailed($runId))->toBeFalse();
+});
+
+// Every write of a run's record made on its behalf is fenced by its run
+// lease, as its run tree is: a worker whose lease another owner took writes
+// no `resolves` mark, and no park mark, into the record.
+it('fences a run record write made on a run’s behalf by its run lease', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    RunLeases::take($key, 'another-owner', RunLeases::nowMs() + 300_000);
+
+    expect(fn () => $worker->rememberResolving($runId, 'run_asked'))->toThrow(SessionLockLost::class);
+    expect(g391RunRecord($key)[$runId])->not->toHaveKey('resolves')
+        ->and(g391RunRecord($key))->not->toHaveKey('run_asked');
+});
 
 it('keeps the failure a run ended with as the cause of the lease loss that refused its end', function (string $path): void {
     // The run lease lapses while the provider request is in flight, and the request fails.
@@ -1620,3 +1678,30 @@ it('decides the shared corpus rows exactly', function (array $row, array $expect
     'R14' => [['status' => 'completed', 'registry' => 'expired'], ['gone', null]],
     'R15' => [['indexed' => 'run_'.str_repeat('1', 24), 'registry' => 'expired'], ['gone', null]],
 ]);
+
+it('keeps a run that renews its lease live to the reaper, past the lease it began with', function (): void {
+    config()->set('prism-harness.agent.lock_ttl', 60);
+    Carbon::setTestNow(Carbon::createFromTimestamp(G391_T0));
+    $worker = $this->workerClock;
+    $verdicts = [];
+    // Each search takes 50 seconds: under lock_ttl alone, 100 in all, past
+    // the first lease (60) and its skew margin (30).
+    $this->during['search'] = function () use ($worker, &$verdicts): void {
+        $worker->at += 50;
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        $verdicts[] = g391Verdicts(g391Reaper($worker->at, g391Registry('expired'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'one']]]);
+    G360::calls([['search', ['query' => 'two']]]);
+    G360::text('Done.');
+
+    try {
+        g391Worker()->send('Go');
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($verdicts)->toBe([['live'], ['live']])
+        ->and($this->ran['search'])->toBe(2)
+        ->and(g391Web()->run()['status'])->toBe('completed');
+});
