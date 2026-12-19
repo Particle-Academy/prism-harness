@@ -307,7 +307,9 @@ function recordApprovalPairingRow(array $row): array
         )]);
     }
 
-    $refusals = [];
+    // A decision refused at record time comes first: every record is made
+    // before the first round.
+    $refusals = PairingCorpusRan::$decisionRefusals;
     // The later step's rounds first, while its approvals are pending, then
     // the row's rounds on the first step's approvals.
     $rounds = [
@@ -366,9 +368,10 @@ function recordApprovalPairingRow(array $row): array
     if ($turn !== null) {
         $outcome['turn'] = $turn;
     }
-    if (PairingCorpusRan::$decisionRefusals !== []) {
-        // 0.10.0: the code of each batch of decisions the harness refused to record, in order.
-        $outcome['decision_refusals'] = PairingCorpusRan::$decisionRefusals;
+    if (PairingCorpusRan::$decisionRefusals !== [] && ! array_key_exists('refusals', $outcome)) {
+        // 0.10.0: a batch of decisions the harness refused to record is a
+        // refused decision, read where every refused decision is.
+        $outcome['refusals'] = $refusals;
     }
     if (PairingCorpusRan::$resumeRefusals !== []) {
         // 0.10.0: the code of each resume the harness refused to start, in order.
