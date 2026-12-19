@@ -17,7 +17,6 @@ use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
-use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Facades\Tool;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
@@ -591,6 +590,10 @@ it('places the notice where each provider puts its system prompts', function (st
         expect($bodies)->not->toBeEmpty();
         expect(data_get($bodies[0], implode('.', $path)))->toBe(CUT_NOTICE_RUN_PROMPT."\n\n".CUT_NOTICE_PLAIN);
     };
+    $parts = function (array $bodies, ?Throwable $caught): void {
+        expect($bodies)->not->toBeEmpty()
+            ->and(array_column($bodies[0]['system_instruction']['parts'] ?? [], 'text'))->toBe([CUT_NOTICE_RUN_PROMPT, CUT_NOTICE_PLAIN]);
+    };
     $key = ['api_key' => 'sk-test'];
 
     return [
@@ -609,31 +612,12 @@ it('places the notice where each provider puts its system prompts', function (st
         'xai' => ['xai', $key, $chat],
         'z' => ['z', $key, $chat],
         'perplexity (joined into instructions)' => ['perplexity', [...$key, 'model' => 'openai/gpt-5'], $joined(['instructions'])],
-        // Text joins the system prompts into input.system_prompt. Core's
-        // structured and stream handlers for Replicate send no system prompt
-        // at all before 0.157.0, the run's own included: pinned here until
-        // that release.
-        'replicate (joined into system_prompt)' => ['replicate', $key, function (array $bodies, ?Throwable $caught, string $mode) use ($joined): void {
-            if ($mode === 'text') {
-                $joined(['input', 'system_prompt'])($bodies, $caught, $mode);
-
-                return;
-            }
-            expect($bodies)->not->toBeEmpty()
-                ->and(cutNoticeAnywhere(new ArrayObject($bodies), CUT_NOTICE_RUN_PROMPT))->toBeFalse()
-                ->and(cutNoticeAnywhere(new ArrayObject($bodies), 'out of view'))->toBeFalse();
-        }],
-        // Core refuses a second system prompt on Gemini and Vertex (a core
-        // defect, fixed in core 0.157.0): pinned here until that release.
-        'gemini (core refuses a second system prompt)' => ['gemini', $key, function (array $bodies, ?Throwable $caught): void {
-            expect($caught)->toBeInstanceOf(PrismException::class)
-                ->and($caught?->getMessage())->toContain('only supports one system instruction')
-                ->and($bodies)->toBeEmpty();
-        }],
-        'vertex (core refuses a second system prompt)' => ['vertex', ['project_id' => 'p', 'access_token' => 't'], function (array $bodies, ?Throwable $caught): void {
-            expect($caught)->toBeInstanceOf(PrismException::class)
-                ->and($caught?->getMessage())->toContain('only supports one system instruction')
-                ->and($bodies)->toBeEmpty();
-        }],
+        // Replicate joins the system prompts into input.system_prompt, on
+        // every surface.
+        'replicate (joined into system_prompt)' => ['replicate', $key, $joined(['input', 'system_prompt'])],
+        // Gemini and Vertex send each system prompt as its own part of the
+        // one system instruction, the run's own first.
+        'gemini (one part each in the system instruction)' => ['gemini', $key, $parts],
+        'vertex (one part each in the system instruction)' => ['vertex', ['project_id' => 'p', 'access_token' => 't'], $parts],
     ];
 })->with(['text', 'structured', 'stream']);
