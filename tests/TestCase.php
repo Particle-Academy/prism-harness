@@ -50,7 +50,20 @@ abstract class TestCase extends Orchestra
         try {
             parent::tearDown();
         } finally {
-            self::assertSame([], self::sweepTempDir(), 'A temp file survived the test that made it.');
+            self::assertNoTempFileLeft();
+        }
+    }
+
+    /**
+     * Fail when this test left a temp file, naming it; delete the directory
+     * either way. Counts no assertion when nothing was left, so a test that
+     * asserts nothing is still reported as risky.
+     */
+    public static function assertNoTempFileLeft(): void
+    {
+        $left = self::sweepTempDir();
+        if ($left !== []) {
+            self::fail('A temp file survived the test that made it: '.implode(', ', $left).'.');
         }
     }
 
