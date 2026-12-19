@@ -259,7 +259,7 @@ it('leaves a top-level run with a framed refusal: the parent model decides', fun
     setUpChildRun(['lookup', 'other'], []);
     config()->set('prism-harness.agent.modes.chat.tools', ['lookup', 'other']);
     $GLOBALS['policyChildRun']['granted'] = false;
-    policyParent()->beginRun('run_stale', 'chat', 'openai', 'gpt-4o', 'run_forged_parent', 'run_forged_parent');
+    policyParent()->beginRun('run_stale', 'chat', 'openai', 'gpt-4o', 'run_other_parent', 'run_other_parent');
 
     policyParent()->send('go');
 
@@ -750,17 +750,17 @@ it('keeps the pinned runs bounded however many failed resumes follow', function 
         ->and($runs)->toHaveKey($asked);
 });
 
-it('keeps ONE pinned failed resolver per parked run under a forged flood', function (): void {
+it('keeps ONE pinned failed resolver per parked run, however many failed resolvers are recorded', function (): void {
     ['asked' => $asked] = failedResolution();
     for ($i = 0; $i < 100; $i++) {
-        policyChild()->beginRun('forge_'.$i, 'policy_child', 'openai', 'gpt-4o');
-        policyChild()->failRun('forge_'.$i, 'x');
-        policyChild()->rememberResolving('forge_'.$i, $asked);
+        policyChild()->beginRun('recorded_'.$i, 'policy_child', 'openai', 'gpt-4o');
+        policyChild()->failRun('recorded_'.$i, 'x');
+        policyChild()->rememberResolving('recorded_'.$i, $asked);
     }
-    policyChild()->beginRun('run_after_forge', 'policy_child', 'openai', 'gpt-4o');
+    policyChild()->beginRun('run_after_recorded', 'policy_child', 'openai', 'gpt-4o');
     $runs = childRunRecord();
     $failedResolvers = array_filter($runs, fn (mixed $e): bool => is_array($e) && ($e['ended'] ?? null) === 'failed' && isset($e['resolves']));
-    $old = array_filter($runs, fn (mixed $e, string $id): bool => ! str_starts_with($id, 'forge_') && $id !== 'run_after_forge', ARRAY_FILTER_USE_BOTH);
+    $old = array_filter($runs, fn (mixed $e, string $id): bool => ! str_starts_with($id, 'recorded_') && $id !== 'run_after_recorded', ARRAY_FILTER_USE_BOTH);
 
     // The newest twenty, the parked asking run, and one pinned resolver.
     expect(count($runs))->toBeLessThanOrEqual(22)

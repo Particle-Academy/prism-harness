@@ -244,10 +244,9 @@ The session store is trusted storage in exactly the same way. It holds each sess
 records, leases, and approval and decision state, and the harness relies on what it reads
 there when it decides whether an approved tool call may still run. The harness defends
 against hosts and models; it does not defend against someone who can rewrite the session
-store. Anyone who can write the session store directly can forge the offers and approvals it
-records, and the harness does not defend against that. Records that are lost or partly
-edited are treated as unknown and refused, but a consistent rewrite of stored run or approval
-records is not detected. Keep the session store as closed as the thread table: only the
+store. The offers and approvals it records are trusted to be written only by the harness.
+Records that are lost or partly edited are treated as unknown and refused, but a consistent
+rewrite of stored run or approval records is not detected. Keep the session store as closed as the thread table: only the
 harness writes to it.
 
 ### What an assistant row's additional content stores
