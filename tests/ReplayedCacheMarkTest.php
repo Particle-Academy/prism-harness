@@ -86,9 +86,9 @@ it('drops a mark a stored turn already holds when it reads the turn back, so row
             'additional_content' => [
                 'thinking_blocks' => [['type' => 'thinking', 'thinking' => 'private', 'signature' => 'sig', 'cache_control' => $marked]],
                 'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_1', 'name' => 'web_search', 'input' => '{"q":"x"}']],
-                // A block of a type core does not read as tool output loses its
-                // own mark, as every replayed block does.
-                'provider_tool_results' => [['type' => 'mystery_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r']], 'cache_control' => $marked]],
+                // A server tool result of a type core has no named mapping for
+                // loses its own mark, as every replayed block does.
+                'provider_tool_results' => [['type' => 'mystery_tool_result', 'tool_use_id' => 'srv_1', 'content' => [['type' => 'text', 'text' => 'r']], 'cache_control' => $marked]],
             ]]],
     ];
     foreach ($rows as $index => $row) {
@@ -186,7 +186,7 @@ it('removes every mark in a provider tool result, at any depth, whatever its typ
     $marked = ['type' => 'ephemeral'];
     $content = [
         'provider_tool_calls' => [['type' => 'server_tool_use', 'id' => 'srv_2', 'name' => 'x', 'input' => '{}']],
-        'provider_tool_results' => [['type' => 'odd_result', 'tool_use_id' => 'srv_2', 'cache_control' => $marked,
+        'provider_tool_results' => [['type' => 'odd_tool_result', 'tool_use_id' => 'srv_2', 'cache_control' => $marked,
             'content' => [['type' => 'text', 'text' => 'r', 'cache_control' => $marked, 'meta' => ['cache_control' => 'data', 'k' => 1]]]]],
     ];
     $kept = $content;
