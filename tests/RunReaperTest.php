@@ -2147,3 +2147,43 @@ it('reports a failed end as written only once the slot is read back holding it',
     expect(g391Web()->run()['id'])->toBe('run_next')
         ->and(runRecordOf(g391Web()->key())['run_ends']['ended'] ?? null)->toBe('failed');
 });
+
+it('records no decision on a streamed decision when the run start finds the slot it read replaced, or the slot it wrote', function (bool $afterWrite): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+
+    G360::text('Never asked for.');
+    // A writer holding no session lock begins and fails a run meanwhile.
+    $session = sessionWithSlotBarrier(function (): void {
+        $beside = runEndSession(slotOnlyStore());
+        $beside->beginRun('run_beside', 'chat', 'openai', 'gpt-4o');
+        $beside->failRun('run_beside', 'stopped');
+    }, afterWrite: $afterWrite);
+    $steps = [];
+    $refused = null;
+    try {
+        foreach ($session->streamDecision([new ToolApprovalResponse($approvalId, true)]) as $step) {
+            $steps[] = $step->type;
+        }
+    } catch (RunNotPermitted $caught) {
+        $refused = $caught;
+    }
+    app()->forgetInstance(DurableFence::class);
+
+    // Refused, and the stream announced no decision it did not record.
+    expect($refused?->code())->toBe('prior_run_unconfirmed')
+        ->and($steps)->not->toContain('decision_recorded')
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run()['id'])->toBe('run_beside')
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
+        ->and(toolResultsInThread())->toBe([]);
+
+    // Nothing was decided, so the next turn has no approval to run.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(decidedApprovals())->toBe([]);
+})->with(['slot replaced before the start writes it' => [false], 'slot replaced after the start writes it' => [true]]);
