@@ -296,6 +296,27 @@ it('ends a sent or structured turn with a code, stores nothing, and the next sen
         ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
 })->with(['send', 'sendStructured']);
 
+dataset('repeated pairing keys', [
+    // A call is paired with its result by its call id when it has one, and
+    // by its own id otherwise: here both calls are paired by fc_2.
+    'a call id that is another call\'s id, both gated' => [[['fc_1', 'fc_2', 'translate', ['text' => 'Hello']], ['fc_2', null, 'translate', ['text' => 'Bye']]]],
+    'a call id that is another call\'s id, the later one gated' => [[['fc_2', null, 'weather', ['city' => 'Paris']], ['fc_1', 'fc_2', 'translate', ['text' => 'Hello']]]],
+]);
+
+it('refuses a sent step in which a call is paired by another call\'s id, with a code, stores nothing, runs no gated call, and the next send works', function (string $entry, array $calls): void {
+    $this->replies = [receiptStep($calls)];
+
+    expect(receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
+        ->and(receiptRows())->toBe([]);
+
+    $before = count($this->requests);
+    $answer = $entry === 'sendStructured' ? '{"text":"Done."}' : 'Done.';
+    expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]])
+        ->and(receiptWireItems($this->requests, $before))->toBe(['message:system:', 'message:user:']);
+})->with('sent entries')->with('repeated pairing keys');
+
 it('keeps a step whose calls have distinct ids', function (): void {
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_2', 'weather', ['city' => 'Rome']]])];
 
