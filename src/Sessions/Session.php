@@ -1665,6 +1665,9 @@ class Session
             throw RunNotPermitted::priorRunUnconfirmed();
         }
         $priorHistory = $this->state()['run_history'] ?? null;
+        // Whether this run id was already in the record: a start put back
+        // below removes only an entry it added.
+        $recordedBefore = $decided !== null && $this->runTreeRecords($id);
         $this->rememberRunTree($id, $membership, $continues);
         // Who owns the run, and until when (G-391.5): read by the run reaper,
         // written only here, under the session's fenced lock.
@@ -1709,6 +1712,9 @@ class Session
                 ($decided['write'])($values['run']);
             } catch (\Throwable $failure) {
                 $this->restoreReplacedSlot($values['run'], $read, $priorHistory);
+                if (! $recordedBefore) {
+                    $this->forgetRunTree($id);
+                }
 
                 throw $failure;
             }
@@ -2427,6 +2433,36 @@ class Session
         $this->durable->withLock($this->runTreesKey(), function () use ($id, $membership, $continues, $parked): void {
             $this->writeRunTree($id, $membership, $continues, $parked);
         });
+    }
+
+    /** Whether the durable run record holds an entry for run `$id`. */
+    private function runTreeRecords(string $id): bool
+    {
+        $stored = $this->durable->get($this->runTreesKey()) ?? [];
+
+        return is_array($stored['runs'] ?? null) && array_key_exists($id, $stored['runs']);
+    }
+
+    /**
+     * Remove the entry a run start that was put back added for run `$id`,
+     * under the record's own lock: a run that never started is in no
+     * record. A failure to remove it is reported, never thrown over the
+     * failure that put the start back.
+     */
+    private function forgetRunTree(string $id): void
+    {
+        try {
+            $this->durable->withLock($this->runTreesKey(), function () use ($id): void {
+                $stored = $this->durable->get($this->runTreesKey()) ?? [];
+                if (! is_array($stored['runs'] ?? null) || ! array_key_exists($id, $stored['runs'])) {
+                    return;
+                }
+                unset($stored['runs'][$id]);
+                $this->durable->put($this->runTreesKey(), $stored);
+            });
+        } catch (\Throwable $failure) {
+            report(new \RuntimeException('A run start that was put back could not remove its run record entry: '.ClassLabel::of($failure).'.'));
+        }
     }
 
     /**
