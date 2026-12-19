@@ -2187,3 +2187,23 @@ it('records no decision on a streamed decision when the run start finds the slot
     expect($this->ran['weather'])->toBe(0)
         ->and(decidedApprovals())->toBe([]);
 })->with(['slot replaced before the start writes it' => [false], 'slot replaced after the start writes it' => [true]]);
+
+it('keeps the failure a run ended with as the cause when its failed end cannot be read back', function (): void {
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather', 'boom']);
+    app(ToolRegistry::class)->register((new Tool)->as('boom')->for('Boom.')->withStringParameter('q', 'Q')
+        ->using(fn (string $q): string => throw new DomainException('the tool broke'))->withoutErrorHandling());
+    G360::calls([['boom', ['q' => 'x']]]);
+    $store = new RunEndStore(DB::connection());
+    $store->mode = 'unkept';
+
+    $caught = null;
+    try {
+        runEndSession($store)->send('go');
+    } catch (Throwable $thrown) {
+        $caught = $thrown;
+    }
+
+    expect($caught)->toBeInstanceOf(LogicException::class)
+        ->and($caught?->getPrevious())->toBeInstanceOf(DomainException::class)
+        ->and($caught?->getPrevious()?->getMessage())->toBe('the tool broke');
+});
