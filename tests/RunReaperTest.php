@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -741,3 +742,30 @@ it('decides the shared corpus rows exactly', function (array $row, array $expect
     'R14' => [['status' => 'completed', 'registry' => 'expired'], ['gone', null]],
     'R15' => [['indexed' => 'run_'.str_repeat('1', 24), 'registry' => 'expired'], ['gone', null]],
 ]);
+
+it('keeps a run that renews its lease live to the reaper, past the lease it began with', function (): void {
+    config()->set('prism-harness.agent.lock_ttl', 60);
+    Carbon::setTestNow(Carbon::createFromTimestamp(G391_T0));
+    $worker = $this->workerClock;
+    $verdicts = [];
+    // Each search takes 50 seconds: under lock_ttl alone, 100 in all, past
+    // the first lease (60) and its skew margin (30).
+    $this->during['search'] = function () use ($worker, &$verdicts): void {
+        $worker->at += 50;
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        $verdicts[] = g391Verdicts(g391Reaper($worker->at, g391Registry('expired'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'one']]]);
+    G360::calls([['search', ['query' => 'two']]]);
+    G360::text('Done.');
+
+    try {
+        g391Worker()->send('Go');
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($verdicts)->toBe([['live'], ['live']])
+        ->and($this->ran['search'])->toBe(2)
+        ->and(g391Web()->run()['status'])->toBe('completed');
+});

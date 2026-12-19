@@ -9,6 +9,7 @@ use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Support\Str;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Enums\Durability;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -23,7 +24,7 @@ use Prism\Harness\Exceptions\SessionLockLost;
  * is a dropped tool approval, so the safe answer is the default and the
  * operator opts out of it.
  */
-class RedisSessionStore implements HeldSessionLocks, MergesOwnedState
+class RedisSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
 {
     public function __construct(
         protected readonly RedisFactory $redis,
@@ -133,6 +134,22 @@ class RedisSessionStore implements HeldSessionLocks, MergesOwnedState
     public function releaseFencedLock(string $key, string $token): void
     {
         $this->release($this->prefix.'lock:'.$key, $token);
+    }
+
+    #[\Override]
+    public function renewFencedLock(string $key, string $token, int $ttlSeconds): bool
+    {
+        $this->assertPositiveLease($ttlSeconds);
+
+        // Compare-and-expire in one script, under Redis's own clock: an
+        // expired key is already gone, so a lapsed lock is never brought back.
+        return (int) $this->connection()->eval(
+            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) else return 0 end',
+            1,
+            $this->prefix.'lock:'.$key,
+            $token,
+            (string) $ttlSeconds,
+        ) === 1;
     }
 
     private function assertOwned(string $key, string $token): void

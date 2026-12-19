@@ -27,6 +27,7 @@ use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
@@ -606,6 +607,7 @@ class Thread extends Model implements ThreadContract
         // Each call, request, result and decision as the plain value it is
         // stored as, before anything reads it: what is checked is what is
         // stored. The runtime's ended rows keep pointing at their messages.
+        $given = $messages;
         $plain = HostValues::messages($messages);
         foreach ($endedByStart as $k => $ended) {
             $at = array_search($ended['message'], $messages, true);
@@ -628,6 +630,24 @@ class Thread extends Model implements ThreadContract
         }
         $answers = $context['answers'] ?? null;
         $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
+        // The harness's own marks (G-391.3: a blank turn, a continuation it
+        // wrote): only the runtime's record call carries them, so no host
+        // write can make a row read as harness-authored.
+        $marks = ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null;
+        // The marks name the messages the runtime built; the write stores
+        // their plain copies, so each mark follows its message, as the ended
+        // rows do above.
+        $marked = null;
+        if ($marks !== null) {
+            /** @var \WeakMap<Message, array<string, mixed>> $marked */
+            $marked = new \WeakMap;
+            foreach ($given as $at => $message) {
+                $row = $marks->rowFor($message);
+                if ($row !== null) {
+                    $marked[$plain[$at]] = $row;
+                }
+            }
+        }
         // A person's injected messages in this write (G-391.4): handed by the
         // runtime's own call only, never by a public one.
         // Each is bound to the message this write stores at its place in the
@@ -643,7 +663,7 @@ class Thread extends Model implements ThreadContract
             }
         }
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person);
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person, $marked);
     }
 
     /**
@@ -677,8 +697,9 @@ class Thread extends Model implements ThreadContract
      * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
      * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
      * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
+     * @param  \WeakMap<Message, array<string, mixed>>|null  $marks  the run's blank-turn marks (G-391.3), by stored message, runtime-only
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = []): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -702,7 +723,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks): self {
             self::assertLease($lease);
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
@@ -765,6 +786,13 @@ class Thread extends Model implements ThreadContract
                     // The harness's own reading of the offer at the park,
                     // never anything the writer passed (G-493).
                     $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
+                }
+                // G-391.3: a blank turn kept for audit (`harness_blank`), or
+                // a continuation the harness wrote (`harness_origin`,
+                // `harness_reason`), beside the message, never inside it.
+                $mark = $inRun === null ? null : ($marks[$message] ?? null);
+                if ($mark !== null) {
+                    $payload = [...$payload, ...$mark];
                 }
                 if ($marked) {
                     // Harness metadata, beside the results: the step they
