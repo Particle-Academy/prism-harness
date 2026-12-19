@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Plans;
 
+use Closure;
 use Prism\Harness\Exceptions\PlanRefused;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Prism\Schema\ArraySchema;
@@ -73,7 +75,7 @@ final class PlanTools
 
                 return true;
             })
-            ->using(function (...$arguments): string {
+            ->using($this->guarded(function (...$arguments): string {
                 $digest = Plans::digest($arguments);
                 try {
                     if ($this->approved(PlanMachine::DRAFT, $digest)) {
@@ -99,7 +101,7 @@ final class PlanTools
                 } catch (PlanRefused $refused) {
                     return PlanRefusal::forModel($refused->code());
                 }
-            });
+            }));
     }
 
     /**
@@ -123,7 +125,7 @@ final class PlanTools
             ->as(PlanMachine::COMPLETE)
             ->for('Report that the CURRENT plan step is finished. It does not start the next step; stop work after calling it.')
             ->withStringParameter('summary', 'What you did, at most 200 characters, one line.')
-            ->using(function (...$arguments): string {
+            ->using($this->guarded(function (...$arguments): string {
                 if (array_keys($arguments) !== ['summary']) {
                     return PlanRefusal::forModel('plan.shape');
                 }
@@ -137,7 +139,7 @@ final class PlanTools
                 }
 
                 return 'Noted. The step will be settled after this turn. Stop work on it now.';
-            });
+            }));
     }
 
     private function pause(): Tool
@@ -164,7 +166,7 @@ final class PlanTools
 
                 return true;
             })
-            ->using(function (...$arguments): string {
+            ->using($this->guarded(function (...$arguments): string {
                 $digest = Plans::digest($arguments);
                 if (($arguments['kind'] ?? null) === 'approve') {
                     if ($this->approved(PlanMachine::PAUSE, $digest)) {
@@ -178,7 +180,7 @@ final class PlanTools
                 return $code !== null
                     ? PlanRefusal::forModel($code)
                     : 'The question is with the person. End your turn now; the plan continues after they answer.';
-            });
+            }));
     }
 
     /** @param array<array-key, mixed> $arguments */
@@ -226,7 +228,7 @@ final class PlanTools
 
                 return true;
             })
-            ->using(function (...$arguments): string {
+            ->using($this->guarded(function (...$arguments): string {
                 $digest = Plans::digest($arguments);
                 if (! $this->approved(PlanMachine::CHANGE, $digest)) {
                     return PlanRefusal::forModel($this->refusals[PlanMachine::CHANGE.$digest] ?? 'plan.not_waiting');
@@ -238,7 +240,26 @@ final class PlanTools
                 }
 
                 return 'The person approved the change. The plan now follows the new steps.';
-            });
+            }));
+    }
+
+    /**
+     * A plan tool's handler, whose refusal for a run that lost its session is
+     * the lock's own: the write it would make is refused by the run lease,
+     * and nothing is saved.
+     *
+     * @param  Closure(mixed ...): string  $handler
+     * @return Closure(mixed ...): string
+     */
+    private function guarded(Closure $handler): Closure
+    {
+        return static function (mixed ...$arguments) use ($handler): string {
+            try {
+                return $handler(...$arguments);
+            } catch (SessionLockLost $lost) {
+                return $lost->getMessage();
+            }
+        };
     }
 
     /**

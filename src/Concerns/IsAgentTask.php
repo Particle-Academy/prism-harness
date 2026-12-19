@@ -88,7 +88,10 @@ trait IsAgentTask
 
         $state = TaskState::tryFrom($value);
 
-        if (! $state instanceof TaskState) {
+        // `held` (G-391.6 A) belongs to the harness's own task list, which
+        // stores the run and call a hold waits on. A host's model has no such
+        // columns, so a `held` it stores is not one this package can honour.
+        if (! $state instanceof TaskState || $state === TaskState::Held) {
             throw UnmappableTask::unknownState(static::class, $this->taskStateColumn(), $value);
         }
 

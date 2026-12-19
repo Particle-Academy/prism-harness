@@ -8,6 +8,8 @@ use Closure;
 use Illuminate\Contracts\Redis\Factory as RedisFactory;
 use Illuminate\Support\Str;
 use Prism\Harness\Contracts\HeldSessionLocks;
+use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Enums\Durability;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -22,7 +24,7 @@ use Prism\Harness\Exceptions\SessionLockLost;
  * is a dropped tool approval, so the safe answer is the default and the
  * operator opts out of it.
  */
-class RedisSessionStore implements HeldSessionLocks
+class RedisSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
 {
     public function __construct(
         protected readonly RedisFactory $redis,
@@ -134,6 +136,22 @@ class RedisSessionStore implements HeldSessionLocks
         $this->release($this->prefix.'lock:'.$key, $token);
     }
 
+    #[\Override]
+    public function renewFencedLock(string $key, string $token, int $ttlSeconds): bool
+    {
+        $this->assertPositiveLease($ttlSeconds);
+
+        // Compare-and-expire in one script, under Redis's own clock: an
+        // expired key is already gone, so a lapsed lock is never brought back.
+        return (int) $this->connection()->eval(
+            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("expire", KEYS[1], ARGV[2]) else return 0 end',
+            1,
+            $this->prefix.'lock:'.$key,
+            $token,
+            (string) $ttlSeconds,
+        ) === 1;
+    }
+
     private function assertOwned(string $key, string $token): void
     {
         // GET uses Redis's own expiration clock, as does the write script.
@@ -160,6 +178,52 @@ class RedisSessionStore implements HeldSessionLocks
             $encoded,
             $ttlSeconds === null ? '' : (string) $ttlSeconds,
         ) === 1;
+    }
+
+    /** The compare-and-set {@see self::mergeIfOwned()} runs: owner, then the state as read, then the write. */
+    private const MERGE_SCRIPT = 'if redis.call("get", KEYS[1]) ~= ARGV[1] then return 0 end '
+        .'local current = redis.call("get", KEYS[2]) '
+        .'if ARGV[2] == "1" then if current ~= ARGV[3] then return -1 end elseif current then return -1 end '
+        .'if ARGV[5] == "" then redis.call("set", KEYS[2], ARGV[4]) '
+        .'else redis.call("setex", KEYS[2], ARGV[5], ARGV[4]) end return 1';
+
+    /** Compare-and-set attempts before a write that keeps losing is given up. */
+    private const MERGE_ATTEMPTS = 16;
+
+    /**
+     * The change applied to the state as stored (G-472, W2a), by one script
+     * that checks the owner and that the state is still the one read, and
+     * writes only then; a state another worker changed in between is read
+     * again and the change applied to it. Redis's own clock decides expiry.
+     */
+    #[\Override]
+    public function mergeIfOwned(string $sessionKey, string $token, Closure $change, ?int $ttlSeconds = null): ?array
+    {
+        $stateKey = $this->prefix.$sessionKey.':ephemeral';
+        for ($attempt = 0; $attempt < self::MERGE_ATTEMPTS; $attempt++) {
+            $raw = $this->connection()->get($stateKey);
+            $current = is_string($raw) ? json_decode($raw, true) : null;
+            $state = $change(is_array($current) ? $current : null);
+            $result = (int) $this->connection()->eval(
+                self::MERGE_SCRIPT,
+                2,
+                $this->prefix.'lock:'.$sessionKey,
+                $stateKey,
+                $token,
+                is_string($raw) ? '1' : '0',
+                is_string($raw) ? $raw : '',
+                json_encode($state, JSON_THROW_ON_ERROR),
+                $ttlSeconds === null ? '' : (string) $ttlSeconds,
+            );
+            if ($result === 1) {
+                return $state;
+            }
+            if ($result === 0) {
+                return null;
+            }
+        }
+
+        throw new \RuntimeException('The session state kept changing under a fenced write; it was not written.');
     }
 
     private function assertPositiveLease(int $ttlSeconds): void

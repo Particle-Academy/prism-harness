@@ -48,6 +48,46 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
         return $this->reason;
     }
 
+    /**
+     * The text a streamed model step had already delivered when its run ran
+     * out of time or was cancelled mid-step (G-430); null when there was none.
+     *
+     * It is NOT in the thread: the step never finished, so nothing of it is
+     * recorded or replayed as an answer. It is here so a caller can use it,
+     * for example in a closing no-tools call made with time it held back.
+     * It is model output: treat it as untrusted data.
+     */
+    private ?string $partialText = null;
+
+    public function partialText(): ?string
+    {
+        return $this->partialText;
+    }
+
+    /** The class label of the transport failure a step deadline replaced (G-430), never its message. */
+    private ?string $deadlineFailure = null;
+
+    public function deadlineFailure(): ?string
+    {
+        return $this->deadlineFailure;
+    }
+
+    /** @internal Set by StepDeadline::failure(). */
+    public function withDeadlineFailure(?string $label): self
+    {
+        $this->deadlineFailure = $label;
+
+        return $this;
+    }
+
+    /** @internal Set by the step loop on the refusal it throws mid-stream. */
+    public function withPartialText(?string $text): self
+    {
+        $this->partialText = $text === '' ? null : $text;
+
+        return $this;
+    }
+
     public static function exhausted(string $reason): self
     {
         $failure = new self("This run may not proceed: {$reason}.");
@@ -124,9 +164,34 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
      * closed, never a fallback to the run id. Its own code,
      * `schema_not_migrated`.
      */
+    /**
+     * The session's turn is waiting on a tool that outlasts it (G-391.6 A):
+     * no new message, decision or turn until each pending call completes or
+     * reaches its deadline. Its own code, `awaiting_tool`. Refused before any
+     * run exists.
+     */
+    public static function awaitingTool(): self
+    {
+        $failure = new self('This session may not start a turn (awaiting_tool): its last turn is waiting on a tool that has not completed.');
+        $failure->errorCode = 'awaiting_tool';
+        $failure->reason = 'awaiting_tool';
+
+        return $failure;
+    }
+
     public static function notMigrated(): self
     {
         $failure = new self('This run may not start (schema_not_migrated): the harness_thread_messages.harness_written column is missing. Run the prism-harness migrations.');
+        $failure->errorCode = 'schema_not_migrated';
+        $failure->reason = 'schema_not_migrated';
+
+        return $failure;
+    }
+
+    /** No run starts while the run-lease table is missing (G-472): its writes could not be fenced. */
+    public static function leasesNotMigrated(): self
+    {
+        $failure = new self('This run may not start (schema_not_migrated): the harness_run_leases table is missing. Run the prism-harness migrations.');
         $failure->errorCode = 'schema_not_migrated';
         $failure->reason = 'schema_not_migrated';
 
@@ -139,6 +204,8 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
             'budget_unpriced' => 'The capped provider/model needs finite, non-negative input and output prices.',
             'budget_unbounded_output' => 'The capped call needs a positive maxOutputTokensPerCall.',
             'budget_input_unbounded' => 'The capped call contains input without a configured token bound.',
+            'media_unsupported' => 'The capped call contains media this provider does not accept.',
+            'budget_overrun' => 'An earlier call in this run spent more than it reserved; no further call is admitted.',
             'budget_compaction_unmetered' => 'Model-based compaction is not metered; disable it before using a hard cost cap.',
             'budget_observer_uncapped' => 'A call cost observer requires a hard cost cap.',
             'agent_spend_ceiling_exceeded' => "The next model call would exceed this agent's spend ceiling.",

@@ -18,6 +18,8 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use Prism\Harness\Contracts\HeldSessionLocks;
+use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Enums\Durability;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -30,7 +32,7 @@ use Prism\Harness\Exceptions\SessionLockLost;
  * trade for the state where losing it is a correctness failure rather than a
  * cache miss.
  */
-class DatabaseSessionStore implements HeldSessionLocks
+class DatabaseSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
 {
     public function __construct(
         protected readonly ConnectionInterface $connection,
@@ -170,6 +172,20 @@ class DatabaseSessionStore implements HeldSessionLocks
         $this->query()->where('key', 'lock:'.$key)->where('payload->owner', $token)->delete();
     }
 
+    #[\Override]
+    public function renewFencedLock(string $key, string $token, int $ttlSeconds): bool
+    {
+        $this->assertPositiveLease($ttlSeconds);
+        $owned = fn () => $this->query()->where('key', 'lock:'.$key)->where('payload->owner', $token)
+            ->where($this->leaseExpiry(), '>', $this->storeNow());
+        // Only a live lock this token holds moves: a lapsed one stays lapsed.
+        // Read back rather than counted, since MySQL reports changed rows and
+        // a renewal within the same second changes none.
+        $owned()->update(['expires_at' => $this->storeDeadline($ttlSeconds), 'updated_at' => $this->storeNow()]);
+
+        return $owned()->exists();
+    }
+
     private function assertOwned(string $key, string $token): void
     {
         $row = $this->query()->where('key', 'lock:'.$key)->where('payload->owner', $token)
@@ -231,6 +247,27 @@ class DatabaseSessionStore implements HeldSessionLocks
             $current->whereRaw($grammar->wrap($this->table.'.payload').' = '.$grammar->compileJsonValueCast('?'), [$encoded]);
 
             return $current->exists();
+        });
+    }
+
+    /**
+     * The change applied to the state as stored, inside ONE transaction that
+     * holds the lease row and the state row (G-472, W2a): a writer that
+     * changes the state meanwhile waits for it, and nothing it wrote before
+     * the read is lost.
+     */
+    #[\Override]
+    public function mergeIfOwned(string $sessionKey, string $token, Closure $change, ?int $ttlSeconds = null): ?array
+    {
+        return $this->connection->transaction(function () use ($sessionKey, $token, $change, $ttlSeconds): ?array {
+            $lease = $this->ownedLeaseQuery($sessionKey, $token)->lockForUpdate()->first();
+            if ($lease === null || ! $this->leaseExpiryIsValid($lease->expires_at)) {
+                return null;
+            }
+            $this->query()->where('key', $sessionKey.':ephemeral')->lockForUpdate()->first();
+            $state = $change($this->get($sessionKey.':ephemeral'));
+
+            return $this->putIfOwned($sessionKey, $token, $state, $ttlSeconds) ? $state : null;
         });
     }
 

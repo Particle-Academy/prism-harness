@@ -869,15 +869,23 @@ it('refuses to read a stored state it does not recognise', function (): void {
     $read = 0;
 
     foreach (TaskState::cases() as $state) {
+        $hold = $state === TaskState::Held
+            ? ['claimed_by' => 'w', 'claimed_until' => 1, 'held_run' => 'run_1', 'held_call' => 'call_1', 'held_until' => 2]
+            : ['claimed_by' => null, 'claimed_until' => null];
         expect(TaskRecord::fromArray([
-            'id' => 't-1', 'instruction' => 'x', 'state' => $state->value,
-            'claimed_by' => null, 'claimed_until' => null,
+            'id' => 't-1', 'instruction' => 'x', 'state' => $state->value, ...$hold,
         ], 'work')->state)->toBe($state);
 
         $read++;
     }
 
-    expect($read)->toBe(4);
+    // Five since G-391.6 A added `held`.
+    expect($read)->toBe(5);
+
+    // A hold without what it waits on is refused, never read as a claim.
+    expect(fn (): TaskRecord => TaskRecord::fromArray([
+        'id' => 't-1', 'instruction' => 'x', 'state' => 'held', 'claimed_by' => 'w', 'claimed_until' => 1,
+    ], 'work'))->toThrow(UnmappableTask::class, 'held without');
 });
 
 it('treats a claim with no expiry as expired rather than honouring it forever', function (): void {

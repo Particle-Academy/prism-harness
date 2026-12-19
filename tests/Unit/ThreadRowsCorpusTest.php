@@ -119,6 +119,19 @@ function corpusRows(array $case): array
     }
 
     $input = $case['input'];
+    if ($input['write'] === 'model_call') {
+        // A model's call with its raw arguments, as the provider sent them
+        // (0.9.0, G-472): the row it is stored as, then core's own decision,
+        // whether it runs and the object its handler gets.
+        $call = new ToolCall($input['id'], $input['tool'], $input['arguments'], $input['result_id']);
+        $step = new AssistantMessage('', [$call], ['output_items' => [[
+            'id' => $input['id'], 'type' => 'function_call', 'status' => 'completed',
+            'arguments' => $input['arguments'], 'call_id' => $input['result_id'], 'name' => $input['tool'],
+        ]]]);
+        $runs = ! $call->hasMalformedArguments();
+
+        return [corpusRow($step), ['runs' => $runs, 'runs_with' => $runs ? $call->argumentsAsObject() : null]];
+    }
     if ($input['write'] === 'ended_by_start') {
         // The row a runner start records when it ends the calls a child was
         // parked on (G-387): which calls, with what result, and the mark
@@ -174,7 +187,7 @@ function corpusRows(array $case): array
 }
 
 it('is the whole suite, not a subset someone trimmed to green', function (): void {
-    expect(threadRowsCorpus()['cases'])->toHaveCount(41);
+    expect(threadRowsCorpus()['cases'])->toHaveCount(69);
 });
 
 it('stores and replays every row as the corpus records for the reference', function (array $case): void {
