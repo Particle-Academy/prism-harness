@@ -155,8 +155,10 @@ final class CallerMessages
 
     private static function samePlace(Message $read, Message $held): bool
     {
-        // The same message, or one of the same class holding the same values.
-        if ($read === $held || $read == $held) {
+        // The same message, or one of the same class holding the same values,
+        // compared strictly: a value that only compares loosely equal is a
+        // different value.
+        if ($read === $held || ($read::class === $held::class && self::exported($read) === self::exported($held))) {
             return true;
         }
         if ($read instanceof AssistantMessage && $held instanceof AssistantMessage) {
@@ -167,6 +169,37 @@ final class CallerMessages
         }
 
         return false;
+    }
+
+    /**
+     * Every value `$value` holds, at any depth, with each object's class:
+     * what two messages are compared by. Deeper than a message can hold,
+     * the request is refused.
+     */
+    private static function exported(mixed $value, int $depth = 0): mixed
+    {
+        if ($depth > 64) {
+            throw UnmappableContent::unalignedRequest();
+        }
+        if ($value instanceof \Closure) {
+            return [\Closure::class, spl_object_id($value)];
+        }
+        if ($value instanceof \UnitEnum) {
+            return [$value::class, $value->name];
+        }
+        if (is_object($value)) {
+            $out = ["\0class" => $value::class];
+            foreach ((array) $value as $key => $inner) {
+                $out[$key] = self::exported($inner, $depth + 1);
+            }
+
+            return $out;
+        }
+        if (is_array($value)) {
+            return array_map(static fn (mixed $inner): mixed => self::exported($inner, $depth + 1), $value);
+        }
+
+        return $value;
     }
 
     /**
