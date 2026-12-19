@@ -6,6 +6,7 @@ namespace Prism\Harness;
 
 use Illuminate\Database\Eloquent\Model;
 use Prism\Harness\Contracts\AgentTaskSource;
+use Prism\Harness\Events\StepMarkedUnreplayable;
 use Prism\Harness\Exceptions\InvalidTaskLease;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Participants\ParticipantAdapters;
@@ -117,6 +118,67 @@ class PrismHarness
             leaseSeconds: $this->taskLease(),
             lockWaitSeconds: $this->taskLockWait(),
         );
+    }
+
+    /**
+     * Recover threads whose stored steps cannot be replayed, so their
+     * conversations can go on.
+     *
+     * A result names its call only by id, so a step whose calls share one (a
+     * call id, or a Responses item id under different call ids, or a request's
+     * call id or approval id) cannot say which result belongs to which call,
+     * and a provider can refuse every later request that replays it. Such
+     * steps were stored by releases that did not check the ids when they
+     * received a step (reason `repeated_call_id`). A step whose stored
+     * provider content core refuses to send back, because it does not match
+     * the step's calls, is recovered the same way (reason
+     * `stored_content_mismatch`); until it is, every request on the session
+     * is refused with the code `unreplayable_stored_content`.
+     *
+     * No stored row is rewritten. One tool result row is appended per step,
+     * written by the harness and naming the step:
+     * `unreplayable: {reason, recovered_at, position}`, `harness: true`,
+     * `recovery_denial: {code: "recovered_unreplayable"}`. The step, the rows
+     * answering its calls and that row are left out of every later request;
+     * the row is a record, and nothing in it answers a call. None of the
+     * step's calls runs, now or later: each call without a result ends as not
+     * run and each pending approval of it closes as a denial, both coded
+     * `recovered_unreplayable`; a call a run started, or one no request asked
+     * approval for, may have run, so it ends coded `prior_run_unconfirmed`
+     * and its approval is not denied. A decision sent for any of them
+     * afterwards runs nothing. When the steps recovered were the only ones
+     * after an earlier step that asked for approval, that step's calls
+     * without a result end as replaced. One {@see StepMarkedUnreplayable} is
+     * dispatched per step.
+     *
+     * A row only recovery writes is honoured only at a step that cannot be
+     * replayed, and only the first for a step; any other is never replayed
+     * or read, and {@see Events\RecoveryRowIgnored} reports it.
+     *
+     * Never done automatically: the host decides when. Each thread is held as
+     * a turn holds its session, so this throws SessionLocked, having changed
+     * that thread not at all, while a run holds it. The rows are written in
+     * one transaction. A dry run returns the same list and writes and
+     * dispatches nothing. A step already recovered is not recovered again, so
+     * a second call returns an empty list and writes nothing.
+     *
+     * @param  Thread|iterable<Thread>  $threads
+     * @return list<array{thread_id: mixed, session_key: ?string, position: int, call_ids: list<string>}>
+     */
+    public function recoverRepeatedIdSteps(Thread|iterable $threads, bool $dryRun = false): array
+    {
+        $marked = [];
+        foreach ($threads instanceof Thread ? [$threads] : $threads as $thread) {
+            $key = $thread->sessionKey();
+            foreach ($thread->recoverRepeatedIdSteps($dryRun) as $step) {
+                $marked[] = ['thread_id' => $thread->getKey(), 'session_key' => $key, ...$step];
+                if (! $dryRun) {
+                    event(new StepMarkedUnreplayable($key, $step['position'], $step['call_ids']));
+                }
+            }
+        }
+
+        return $marked;
     }
 
     public function stores(): SessionStoreManager

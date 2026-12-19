@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Structured;
 
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Support\StepCallIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Structured\Response;
 use Prism\Prism\Structured\Step;
@@ -37,6 +39,18 @@ final class StructuredTranscript
      */
     public static function of(Response $response, ?UserMessage $prompt): array
     {
+        // A step whose calls repeat an id is refused before anything of the
+        // turn is stored, including a step whose calls are not written below
+        // (a step left waiting on approvals).
+        foreach ($response->steps as $step) {
+            if (StepCallIds::repeatCalls($step->toolCalls)) {
+                throw DuplicateToolCallId::inStep();
+            }
+        }
+        if (StepCallIds::repeatCalls($response->toolCalls)) {
+            throw DuplicateToolCallId::inStep();
+        }
+
         $messages = [];
 
         if ($prompt instanceof UserMessage) {
@@ -64,14 +78,40 @@ final class StructuredTranscript
             $messages[] = new ToolResultMessage($last->toolResults);
         }
 
+        // The answer holds no calls, so it keeps no provider content that
+        // holds one: the last step's tool blocks or items are its calls, and
+        // were written with that step above, or never ran.
+        $content = self::withoutCalls($response->additionalContent);
         $messages[] = new AssistantMessage(
             $response->text,
             [],
-            $response->structured === null
-                ? $response->additionalContent
-                : [...$response->additionalContent, 'structured' => $response->structured],
+            $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
         );
 
         return $messages;
+    }
+
+    /**
+     * Provider content without the Anthropic content blocks or OpenAI output
+     * items that hold a tool call or a tool result. A message is sent from
+     * its own text when its provider content is gone.
+     *
+     * @param  array<string, mixed>  $content
+     * @return array<string, mixed>
+     */
+    private static function withoutCalls(array $content): array
+    {
+        $blocks = $content['content_blocks'] ?? null;
+        if (is_array($blocks) && array_filter($blocks, static fn (mixed $block): bool => is_array($block)
+            && in_array($block['type'] ?? null, ['tool_use', 'tool_result'], true)) !== []) {
+            unset($content['content_blocks']);
+        }
+        $items = $content['output_items'] ?? null;
+        if (is_array($items) && array_filter($items, static fn (mixed $item): bool => is_array($item)
+            && in_array($item['type'] ?? null, ['function_call', 'function_call_output'], true)) !== []) {
+            unset($content['output_items']);
+        }
+
+        return $content;
     }
 }

@@ -72,7 +72,7 @@ function supersededSession(): Session
 function supersededRecordStep(array $calls): void
 {
     supersededSession()->thread()->record([new AssistantMessage('', array_map(
-        fn (array $call): ToolCall => new ToolCall($call[0], 'weather', ['city' => $call[1]]),
+        fn (array $call): ToolCall => new ToolCall($call[0], 'weather', ['city' => $call[1]], $call[0]),
         $calls,
     ), [], array_map(
         fn (array $call): ToolApprovalRequest => new ToolApprovalRequest($call[2], $call[0], ToolApprovalRequest::ARGUMENTS_AS_SENT),

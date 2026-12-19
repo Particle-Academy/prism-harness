@@ -278,7 +278,7 @@ final class ApprovalToolScopeTest extends TestCase
                     // all scope lookup and dispatch still use production code.
                     $this->thread()->record([
                         new UserMessage('A concurrent narrowed turn.'),
-                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [])],
+                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [], 'new-call')],
                             toolApprovalRequests: [new ToolApprovalRequest('new-approval', 'new-call')]),
                         new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('new-approval', true)]),
                     ], toolNames: ['scope_safe']);

@@ -16,6 +16,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
 // G-392/G-397: the repeated-id guard selects the paused step by core's rule.
 // Rows a host records between the park and the decision (an assistant note,
@@ -45,17 +46,40 @@ beforeEach(function (): void {
     ]);
 
     $usage = ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2];
-    $call = fn (string $city): array => [
-        'id' => 'w', 'type' => 'function_call', 'status' => 'completed',
-        'arguments' => json_encode(['city' => $city]), 'call_id' => 'w', 'name' => 'weather',
-    ];
-    Http::fakeSequence()
-        ->push(['id' => 'resp_g397', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
-            'output' => [$call('Paris'), $call('Rome')], 'usage' => $usage])
-        ->whenEmpty(Http::response(['id' => 'resp_g397_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
+    $call = function (string $city): array {
+        $sent = ReleasedSteps::sent('w');
+
+        return ['id' => $sent, 'type' => 'function_call', 'status' => 'completed',
+            'arguments' => json_encode(['city' => $city]), 'call_id' => $sent, 'name' => 'weather'];
+    };
+    // Each reply is built when it is requested, so a test can choose the ids
+    // it carries (see ReleasedSteps).
+    $n = 0;
+    Http::fake(function () use (&$n, $call, $usage) {
+        $n++;
+        if ($n === 1) {
+            return Http::response(['id' => 'resp_g397', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
+                'output' => [$call('Paris'), $call('Rome')], 'usage' => $usage]);
+        }
+
+        return Http::response(['id' => 'resp_g397_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
             'output' => [['id' => 'msg_g397', 'type' => 'message', 'status' => 'completed', 'role' => 'assistant',
-                'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]], 'usage' => $usage]));
+                'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]], 'usage' => $usage]);
+    });
 });
+
+/**
+ * The parked step as a release that kept repeated ids stored it.
+ *
+ * @return list<ToolApprovalRequest>
+ */
+function interleavedReleased(): array
+{
+    g397Session()->send('Weather in Paris and Rome?');
+    ReleasedSteps::stored();
+
+    return ReleasedSteps::pending(g397Session());
+}
 
 function g397Session(): Session
 {
@@ -88,8 +112,8 @@ function g397Rows(): array
 function g397Resumes(): array
 {
     return [
-        'decide' => fn (Session $session, ToolApprovalRequest $last): mixed => $session->decide([new ToolApprovalResponse($last->approvalId, true)]),
-        'approve' => fn (Session $session, ToolApprovalRequest $last): mixed => $session->approve($last),
+        'decide' => fn (Session $session, ToolApprovalRequest $last): mixed => ReleasedSteps::turn(fn (): mixed => $session->decide([new ToolApprovalResponse($last->approvalId, true)])),
+        'approve' => fn (Session $session, ToolApprovalRequest $last): mixed => ReleasedSteps::turn(fn (): mixed => $session->approve($last)),
         'streamDecision' => fn (Session $session, ToolApprovalRequest $last): mixed => iterator_to_array($session->streamDecision([new ToolApprovalResponse($last->approvalId, true)]), false),
     ];
 }
@@ -118,14 +142,14 @@ function g397Outcomes(): array
 }
 
 it('runs no call of a repeated-id step when rows were recorded between the park and the decision', function (string $row, string $resume): void {
-    $pending = g397Session()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = interleavedReleased();
     expect($pending)->toHaveCount(2);
 
     g397Session()->thread()->record([g397Rows()[$row]]);
 
-    g397Resumes()[$resume](g397Session(), $pending[1]);
+    ReleasedSteps::turn(fn (): mixed => g397Resumes()[$resume](g397Session(), $pending[1]));
     // Resuming again over the history changes nothing.
-    g397Session()->send('');
+    ReleasedSteps::turn(fn (): mixed => g397Session()->send(''));
 
     expect($this->ran)->toBe([])
         ->and(g397Outcomes())->toBe([
@@ -135,10 +159,10 @@ it('runs no call of a repeated-id step when rows were recorded between the park 
 })->with(array_keys(g397Rows()))->with(array_keys(g397Resumes()));
 
 it('records every decision for the step as a denial when a row was recorded between', function (string $row): void {
-    $pending = g397Session()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = interleavedReleased();
 
     g397Session()->thread()->record([g397Rows()[$row]]);
-    g397Session()->decide([new ToolApprovalResponse($pending[0]->approvalId, true), new ToolApprovalResponse($pending[1]->approvalId, true)]);
+    ReleasedSteps::turn(fn (): mixed => g397Session()->decide([new ToolApprovalResponse($pending[0]->approvalId, true), new ToolApprovalResponse($pending[1]->approvalId, true)]));
 
     $decisions = [];
     foreach (g397Session()->thread()->storedMessages()->get() as $stored) {
@@ -151,3 +175,17 @@ it('records every decision for the step as a denial when a row was recorded betw
         ->and(array_values(array_unique($decisions, SORT_REGULAR)))->toBe([[false, g397Reason($row)]])
         ->and($this->ran)->toBe([]);
 })->with(array_keys(g397Rows()));
+
+it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(function (): void {
+        // The fake is set in beforeEach; its ids are read when the reply is built.
+        g397Session()->send('Weather in Paris and Rome?');
+    }));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and(g397Session()->thread()->storedMessages()->count())->toBe(0)
+        ->and($this->ran)->toBe([]);
+
+    expect(g397Session()->send('Again?')->text())->toBe('Done.')
+        ->and(g397Session()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
+});

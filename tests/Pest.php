@@ -1,6 +1,10 @@
 <?php
 
 declare(strict_types=1);
+use Illuminate\Support\Facades\Schema;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Models\ThreadMessage;
+use Prism\Prism\Providers\OpenAI\Maps\MessageMap as OpenAIMessageMap;
 use Tests\TestCase;
 
 uses(TestCase::class)->in(__DIR__);
@@ -68,3 +72,102 @@ if (! interface_exists('FancyFlow\Contracts\NodeExecutor')) {
 if (! class_exists('FancyFlow\Runtime\ExecutionContext')) {
     eval('namespace FancyFlow\Runtime; class ExecutionContext {}');
 }
+
+/*
+|--------------------------------------------------------------------------
+| Every row the harness writes passes its own replay check
+|--------------------------------------------------------------------------
+|
+| Each stored row is attributed when it is created: to the harness when its
+| content is the harness's own (a row it built, or one recorded from a
+| provider response), and to the test otherwise (a row a test inserts, or
+| hands to record() as a host). After each test, a row the harness wrote,
+| still as it wrote it, must not be one the replay check refuses.
+|
+*/
+
+uses()->beforeEach(function (): void {
+    $GLOBALS['harnessWrittenRows'] = [];
+    ThreadMessage::created(static function (ThreadMessage $row): void {
+        $src = dirname(__DIR__).DIRECTORY_SEPARATOR.'src'.DIRECTORY_SEPARATOR;
+        $tests = __DIR__.DIRECTORY_SEPARATOR;
+        $harness = null;
+        $hostRecord = false;
+        foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 80) as $frame) {
+            $file = isset($frame['file']) ? str_replace('/', DIRECTORY_SEPARATOR, $frame['file']) : '';
+            if ($file === __FILE__) {
+                continue;
+            }
+            if (($frame['class'] ?? null) === Thread::class
+                && in_array($frame['function'], ['record', 'recordForRun'], true) && str_starts_with($file, $tests)) {
+                $hostRecord = true;
+            }
+            if ($harness === null && $file !== '' && ! str_contains($file, DIRECTORY_SEPARATOR.'vendor'.DIRECTORY_SEPARATOR)) {
+                $harness = str_starts_with($file, $src);
+            }
+        }
+        $payload = is_array($row->payload) ? $row->payload : [];
+        $built = array_key_exists(Thread::REPLACED_MARK, $payload);
+        if ($harness !== true || ($hostRecord && ! $built) || ($payload['additional_content'][Thread::HOST_ROW] ?? null) === true) {
+            return;
+        }
+        $GLOBALS['harnessWrittenRows'][$row->getKey()] = [(int) $row->thread_id, (int) $row->position, json_encode($payload)];
+    });
+})->afterEach(function (): void {
+    $written = $GLOBALS['harnessWrittenRows'] ?? [];
+    $GLOBALS['harnessWrittenRows'] = [];
+    if ($written === [] || ! Schema::hasTable('harness_thread_messages')) {
+        return;
+    }
+    $refusedBy = [];
+    $failures = [];
+    foreach ($written as $id => [$threadId, $position, $payload]) {
+        $row = ThreadMessage::query()->find($id);
+        if ($row === null || json_encode(is_array($row->payload) ? $row->payload : []) !== $payload) {
+            continue;
+        }
+        $thread = Thread::query()->find($threadId);
+        if ($thread === null) {
+            continue;
+        }
+        $refusedBy[$threadId] ??= $thread->replayRefusedRows();
+        if (isset($refusedBy[$threadId][$position])) {
+            $failures[] = "thread {$threadId} row {$position}: {$refusedBy[$threadId][$position]}";
+        }
+    }
+    expect($failures)->toBe([], 'The harness wrote a row its own replay check refuses');
+})->afterEach(function (): void {
+    // Independent of the harness's rule: what core writes for each thread
+    // the harness would send on OpenAI's Responses format. Every call is
+    // sent with a call id, and every result names a call sent before it.
+    if (! Schema::hasTable('harness_thread_messages') || config('prism-harness.agent.provider') !== 'openai'
+        || (config('prism.providers.openai.api_format') ?? 'responses') !== 'responses') {
+        return;
+    }
+    $failures = [];
+    foreach (Thread::query()->get() as $thread) {
+        try {
+            $input = (new OpenAIMessageMap(iterator_to_array($thread->messages(), false), []))();
+        } catch (Throwable) {
+            // Refused: nothing is sent.
+            continue;
+        }
+        $calls = [];
+        foreach ($input as $item) {
+            $type = is_array($item) ? ($item['type'] ?? null) : null;
+            if ($type === 'function_call') {
+                $id = $item['call_id'] ?? null;
+                if (! is_string($id) || $id === '') {
+                    $failures[] = "thread {$thread->getKey()}: a call sent with call id ".json_encode($id);
+                }
+                $calls[is_string($id) ? $id : ''] = true;
+            } elseif ($type === 'function_call_output') {
+                $id = $item['call_id'] ?? null;
+                if (! is_string($id) || ! isset($calls[$id])) {
+                    $failures[] = "thread {$thread->getKey()}: a result sent with call id ".json_encode($id);
+                }
+            }
+        }
+    }
+    expect($failures)->toBe([], 'The harness would send a call and its result that do not pair');
+})->in(__DIR__);

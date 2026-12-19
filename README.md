@@ -234,6 +234,14 @@ table is not your first problem. It matters because it sets where the boundary i
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
 
+### Steps that cannot be replayed
+
+A step whose tool calls repeat an id, or whose stored provider content does not match its
+calls, is refused when it is received: `duplicate_tool_call_id` or
+`unreplayable_stored_content`, with nothing of the turn stored. A thread an earlier release
+stored with such a step is recovered with `PrismHarness::recoverRepeatedIdSteps()`. See
+[Steps that cannot be replayed](docs/recovering-threads.md).
+
 ## Context window
 
 A long conversation eventually costs more to replay than it is worth. The harness replays the
@@ -725,6 +733,10 @@ a stability guarantee telemetry never will. `RunFinished` states `awaitingApprov
 rather than leaving a listener to infer it from a finish reason, and `RunFailed` carries only
 the exception **class**, because a provider message can contain a request URL with a key in it
 and an event may end up on a screen.
+
+Recovering a thread dispatches `StepMarkedUnreplayable` for each step it marks, and
+`RecoveryRowIgnored` reports a recovery-shaped row the harness does not honour (see
+[Steps that cannot be replayed](docs/recovering-threads.md)).
 
 Every event carries `run_id`, `parent_run_id` and `root_run_id` — the same identifiers on the
 stored rows — so an existing live stream can be joined to this record without adopting it.

@@ -6,6 +6,7 @@ namespace Prism\Harness\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Prism\Harness\Exceptions\ReservedRowKey;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Contracts\Message;
 
@@ -34,6 +35,58 @@ class ThreadMessage extends Model
         'run_id',
         'payload',
     ];
+
+    /**
+     * The payload keys only the harness writes: recovery's marks and the
+     * harness origin. A model save of a new row carrying one is refused
+     * outside recovery, and so is a model save of a row carrying one. A
+     * write past the model (the query builder, a database client) is not
+     * refused here: the readers honour such a row only where recovery itself
+     * would have written it, and there it can only deny. A row an earlier
+     * release stored with one is read as it was.
+     */
+    public const RESERVED_KEYS = ['unreplayable', 'recovery_denial', 'harness'];
+
+    /** Whether this row is one recovery itself is writing, the one writer of the reserved keys. */
+    private bool $recoveryRow = false;
+
+    /**
+     * Create one of recovery's own rows: the only rows a model save may
+     * give the reserved keys.
+     *
+     * @internal Called by Thread::recoverRepeatedIdSteps() only.
+     *
+     * @param  array<string, mixed>  $attributes
+     */
+    public static function createRecoveryRow(Thread $thread, array $attributes): self
+    {
+        $row = $thread->storedMessages()->make($attributes);
+        $row->recoveryRow = true;
+        $row->save();
+
+        return $row;
+    }
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $row): void {
+            if ($row->exists) {
+                $original = $row->getOriginal('payload');
+                foreach (self::RESERVED_KEYS as $key) {
+                    if (is_array($original) && array_key_exists($key, $original)) {
+                        throw ReservedRowKey::in($key);
+                    }
+                }
+            }
+            // Read as stored: a row may be saved with no payload at all.
+            $payload = $row->getAttribute('payload');
+            foreach (self::RESERVED_KEYS as $key) {
+                if (is_array($payload) && array_key_exists($key, $payload) && (! $row->recoveryRow || $row->exists)) {
+                    throw ReservedRowKey::in($key);
+                }
+            }
+        });
+    }
 
     /**
      * @return array<string, string>

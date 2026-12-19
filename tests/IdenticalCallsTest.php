@@ -11,6 +11,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
 // Two IDENTICAL gated calls in one step (same id, tool and arguments) are two
 // calls: the step's ids repeat, so neither runs, and each ends with exactly
@@ -38,13 +39,25 @@ beforeEach(function (): void {
     ]);
 
     $usage = ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2];
-    $call = ['id' => 'dup', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'dup', 'name' => 'weather'];
-    Http::fakeSequence()
-        ->push(['id' => 'resp_i', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
-            'output' => [$call, $call], 'usage' => $usage])
-        ->whenEmpty(Http::response(['id' => 'resp_i_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
+    $call = function (): array {
+        $sent = ReleasedSteps::sent('dup');
+
+        return ['id' => $sent, 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => $sent, 'name' => 'weather'];
+    };
+    // Each reply is built when it is requested, so a test can choose the ids
+    // it carries (see ReleasedSteps).
+    $n = 0;
+    Http::fake(function () use (&$n, $call, $usage) {
+        $n++;
+        if ($n === 1) {
+            return Http::response(['id' => 'resp_i', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
+                'output' => [$call(), $call()], 'usage' => $usage]);
+        }
+
+        return Http::response(['id' => 'resp_i_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
             'output' => [['id' => 'msg_i', 'type' => 'message', 'status' => 'completed', 'role' => 'assistant',
-                'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]], 'usage' => $usage]));
+                'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]], 'usage' => $usage]);
+    });
 });
 
 function identicalSession(): Session
@@ -74,14 +87,16 @@ function identicalCounts(): array
 }
 
 it('gives each of two identical gated calls exactly one outcome, and no resume adds one', function (): void {
-    $pending = identicalSession()->send('Weather in Paris, twice?')->pendingApprovals();
+    identicalSession()->send('Weather in Paris, twice?');
+    ReleasedSteps::stored();
+    $pending = ReleasedSteps::pending(identicalSession());
     expect($pending)->toHaveCount(2);
 
-    identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending));
+    ReleasedSteps::turn(fn (): mixed => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
     expect(identicalCounts())->toBe(['stored' => 2, 'replayed' => 2]);
 
     for ($i = 0; $i < 3; $i++) {
-        identicalSession()->send('');
+        ReleasedSteps::turn(fn (): mixed => identicalSession()->send(''));
     }
 
     expect($this->ran)->toBe([])
@@ -90,17 +105,19 @@ it('gives each of two identical gated calls exactly one outcome, and no resume a
 
 it('adds no result on any resume of a run with no step left', function (): void {
     config()->set('prism-harness.agent.modes.chat.max_steps', 1);
-    $pending = identicalSession()->send('Weather in Paris, twice?')->pendingApprovals();
+    identicalSession()->send('Weather in Paris, twice?');
+    ReleasedSteps::stored();
+    $pending = ReleasedSteps::pending(identicalSession());
 
     $counts = [];
     try {
-        identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending));
+        ReleasedSteps::turn(fn (): mixed => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
     } catch (RunNotPermitted) {
         // No step left: the resume is refused.
     }
     for ($i = 0; $i < 4; $i++) {
         try {
-            identicalSession()->send('');
+            ReleasedSteps::turn(fn (): mixed => identicalSession()->send(''));
         } catch (RunNotPermitted) {
         }
         $counts[] = identicalCounts()['stored'];
@@ -109,4 +126,18 @@ it('adds no result on any resume of a run with no step left', function (): void 
     expect($this->ran)->toBe([])
         ->and(array_values(array_unique($counts)))->toHaveCount(1)
         ->and($counts[0])->toBeLessThanOrEqual(2);
+});
+
+it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(function (): void {
+        // The fake is set in beforeEach; its ids are read when the reply is built.
+        identicalSession()->send('Weather in Paris, twice?');
+    }));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and(identicalSession()->thread()->storedMessages()->count())->toBe(0)
+        ->and($this->ran)->toBe([]);
+
+    expect(identicalSession()->send('Again?')->text())->toBe('Done.')
+        ->and(identicalSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
 });
