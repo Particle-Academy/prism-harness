@@ -632,13 +632,14 @@ class Thread extends Model implements ThreadContract
      *
      * @param  list<Message>  $messages
      * @param  array{key: string, token: string}  $lease
+     * @param  (Closure(): void)|null  $guard  run inside the write's transaction, after the lease check: it throws to refuse the write
      */
-    public function recordUnderLease(array $messages, ?string $runId, array $lease): self
+    public function recordUnderLease(array $messages, ?string $runId, array $lease, ?Closure $guard = null): self
     {
         $messages = HostValues::messages($messages);
         HostValues::assertSerialisable($messages);
 
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), guard: $guard);
     }
 
     /**
@@ -651,8 +652,9 @@ class Thread extends Model implements ThreadContract
      * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
      * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
      * @param  \WeakMap<Message, array<string, mixed>>|null  $marks  the run's blank-turn marks (G-391.3), by stored message, runtime-only
+     * @param  (Closure(): void)|null  $guard  run inside the transaction, after the lease check: it throws to refuse the write
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null, ?Closure $guard = null): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -676,8 +678,11 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks, $guard): self {
             self::assertLease($lease);
+            if ($guard !== null) {
+                $guard();
+            }
             // Locks the thread ROW so a concurrent recorder waits instead of
             // reading the same max. A no-op on SQLite, which is why the suite
             // cannot exercise this and why the guarantee lives in the database.

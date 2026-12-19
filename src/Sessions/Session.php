@@ -42,6 +42,7 @@ use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
@@ -103,6 +104,18 @@ class Session
 
     /** The TTL, in seconds, the held lease was taken with: what a renewal extends it by. */
     private int $leaseTtl = 0;
+
+    /** Set while decide() records: the decision is written by the run start that follows. */
+    private bool $decisionsWaitForStart = false;
+
+    /**
+     * A person's decision, checked and not yet written, waiting for the run
+     * start in the same held lock: the lease it was checked under, the slot
+     * as read when the run it replaces was accounted for, and its write.
+     *
+     * @var array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): void}|null
+     */
+    private ?array $decisionWrite = null;
 
     private bool $resolutionOnly = false;
 
@@ -1289,7 +1302,7 @@ class Session
         // would be a second instruction competing with the one the tool call
         // came from.
         return $this->runtime->resumeDecided($this, function () use ($decisions, $context): void {
-            $this->recordDecisions($decisions, $context);
+            $this->recordDecisionsAtStart($decisions, $context);
         }, $context);
     }
 
@@ -1350,6 +1363,25 @@ class Session
     }
 
     /**
+     * Check `$decisions` now and write them with the run start that follows,
+     * in the same held lock: the slot is read, and replaced, before the
+     * decision is written, and a start refused before its slot is replaced
+     * writes no decision at all.
+     *
+     * @param  list<ToolApprovalResponse>  $decisions
+     * @return list<ToolApprovalResponse> the decisions as they will be recorded
+     */
+    private function recordDecisionsAtStart(array $decisions, ?RunContext $context): array
+    {
+        $this->decisionsWaitForStart = true;
+        try {
+            return $this->recordDecisions($decisions, $context);
+        } finally {
+            $this->decisionsWaitForStart = false;
+        }
+    }
+
+    /**
      * Where decisions are made durable, for every path that takes them.
      *
      * @param  list<ToolApprovalResponse>  $decisions
@@ -1376,29 +1408,65 @@ class Session
         app(RunTrees::class)->assertDecisionsFunded($this, $context);
         // The run the resume replaces is accounted for first, as beginRun()
         // does: when it cannot be, the decision is refused with nothing recorded.
-        $this->confirmReplacedRunEnded(null);
+        $read = $this->confirmReplacedRunEnded(null);
 
         // Announced only once written (G-472): see AgentRuntime::recordToolDecisions().
         $announce = $this->runtime?->recordToolDecisions($this, $decisions);
-        // Under the run lease the resumer holds (G-472): checked inside the
-        // write's transaction, so a resumer whose lease lapsed after the
-        // pending check above writes no decision.
         $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
+        $runId = $this->run()['id'] ?? null;
         $lease = $this->runLease();
-        if ($lease === null) {
-            $this->thread()->record($row, $this->run()['id'] ?? null);
-        } else {
-            $this->thread()->recordUnderLease($row, $this->run()['id'] ?? null, $lease);
-        }
-        if ($announce !== null) {
-            $announce();
-        }
+        $write = function (?array $begun) use ($row, $runId, $lease, $announce): void {
+            // Under the run lease the resumer holds: checked inside
+            // the write's transaction, so a resumer whose lease lapsed after
+            // the pending check above writes no decision. Written by a run
+            // start, it is written only while the slot still holds the run
+            // that start wrote, checked in the same transaction.
+            if ($lease === null) {
+                $this->thread()->record($row, $runId);
+            } else {
+                $this->thread()->recordUnderLease($row, $runId, $lease, $begun === null ? null : function () use ($begun): void {
+                    $this->cachedState = null;
+                    if (self::slotVersion($this->storedRun()) !== self::slotVersion($begun)) {
+                        throw RunNotPermitted::priorRunUnconfirmed();
+                    }
+                });
+            }
+            if ($announce !== null) {
+                $announce();
+            }
 
-        // A plan held on one of these approvals reads the decision from the
-        // thread, before the run resumes (G-360).
-        app(Plans::class)->decided($this);
+            // A plan held on one of these approvals reads the decision from the
+            // thread, before the run resumes.
+            app(Plans::class)->decided($this);
+        };
+        if ($this->decisionsWaitForStart && $lease !== null) {
+            // Written by the run start that follows in this held lock, once
+            // it has replaced the slot it read: a start refused before that
+            // leaves nothing recorded.
+            $this->decisionWrite = ['token' => $lease['token'], 'read' => self::slotVersion($read), 'write' => $write];
+
+            return $decisions;
+        }
+        $write(null);
 
         return $decisions;
+    }
+
+    /**
+     * The decision waiting for this run start, cleared as it is taken: only
+     * one checked under the lease held now.
+     *
+     * @return array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): void}|null
+     */
+    private function takeDecisionWrite(): ?array
+    {
+        $waiting = $this->decisionWrite;
+        $this->decisionWrite = null;
+        if ($waiting === null || $this->lease === null || $waiting['token'] !== $this->lease['token']) {
+            return null;
+        }
+
+        return $waiting;
     }
 
     /**
@@ -1556,6 +1624,9 @@ class Session
      */
     public function beginRun(string $id, string $mode, string $provider, string $model, ?string $parentRunId = null, ?string $rootRunId = null, ?string $turnId = null, ?array $tree = null, bool $provisional = false, ?int $leaseSeconds = null): self
     {
+        // A decision this start writes is taken first: whatever refuses the
+        // start below leaves it unwritten.
+        $decided = $this->takeDecisionWrite();
         // No run starts on a schema without the trust column (G-387 round
         // 17): before it writes, reads or runs anything.
         if (! ThreadMessage::hasTrustColumn($this->thread()->getConnectionName())) {
@@ -1586,6 +1657,12 @@ class Session
         // no live lease, is marked failed in its durable record, and the
         // mark is read back. Otherwise this run does not start.
         $read = $this->confirmReplacedRunEnded($id);
+        // A decision is written only by a start that replaces the slot the
+        // decision was checked against.
+        if ($decided !== null && self::slotVersion($read) !== $decided['read']) {
+            throw RunNotPermitted::priorRunUnconfirmed();
+        }
+        $priorHistory = $this->state()['run_history'] ?? null;
         $this->rememberRunTree($id, $membership, $continues);
         // Who owns the run, and until when (G-391.5): read by the run reaper,
         // written only here, under the session's fenced lock.
@@ -1621,12 +1698,59 @@ class Session
 
             return $state;
         });
+        // The decision this start resumes, written only now that the slot
+        // holds this run, and only while it still does. When it cannot be
+        // written, the slot is put back as it was read and this run does
+        // not start.
+        if ($decided !== null) {
+            try {
+                ($decided['write'])($values['run']);
+            } catch (\Throwable $failure) {
+                $this->restoreReplacedSlot($values['run'], $read, $priorHistory);
+
+                throw $failure;
+            }
+        }
         // A candidate for the reaper, only on an installation that reaps.
         if ($owners->enabled()) {
             RunIndex::add($this->runIndexStore(), $this->key(), $id, $this->threadIdForIndex(), $this->agent());
         }
 
         return $this;
+    }
+
+    /**
+     * Put the slot back as it was read, while it still holds run `$begun` as
+     * written: a run start whose decision could not be written. A slot
+     * another writer has replaced since is left as it is.
+     *
+     * @param  array<string, mixed>  $begun
+     * @param  array<string, mixed>|null  $read
+     */
+    private function restoreReplacedSlot(array $begun, ?array $read, mixed $history): void
+    {
+        try {
+            $this->changeState(static function (array $state) use ($begun, $read, $history): array {
+                $stored = is_array($state['run'] ?? null) ? $state['run'] : null;
+                if (self::slotVersion($stored) !== self::slotVersion($begun)) {
+                    return $state;
+                }
+                if ($read === null) {
+                    unset($state['run']);
+                } else {
+                    $state['run'] = $read;
+                }
+                if ($history === null) {
+                    unset($state['run_history']);
+                } else {
+                    $state['run_history'] = $history;
+                }
+
+                return $state;
+            });
+        } catch (\Throwable $failure) {
+            report(new \RuntimeException('A run start whose decision was not written could not put the slot back: '.ClassLabel::of($failure).'.'));
+        }
     }
 
     /**
@@ -2974,6 +3098,7 @@ class Session
             $this->lease = $previousLease;
             $this->leaseTtl = $previousTtl;
             $this->cachedState = null;
+            $this->decisionWrite = null;
             try {
                 RunLeases::release($key, $token);
             } finally {
@@ -3026,6 +3151,7 @@ class Session
                 $this->lease = $previousLease;
                 $this->leaseTtl = $previousTtl;
                 $this->cachedState = null;
+                $this->decisionWrite = null;
                 RunLeases::release($key, $token);
             }
         }, $ttlSeconds, $waitSeconds);
