@@ -11,6 +11,7 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
+use Prism\Harness\Support\ProviderDropHooks;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
@@ -89,6 +90,8 @@ final readonly class StepCalls
                     }
                     $before = RunHooks::callsStarted($run);
                     // Core runs the step's ungated calls inside it (their journal, round 16).
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $generating = RunHooks::generating($run);
                     try {
                         try {
@@ -97,6 +100,7 @@ final readonly class StepCalls
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
                             $generating();
+                            $closeDrops();
                             $approved->announce();
                         }
                     } catch (Throwable $failure) {
@@ -195,6 +199,8 @@ final readonly class StepCalls
                     }
                     $before = RunHooks::callsStarted($run);
                     // Core runs the step's ungated calls inside it (their journal, round 16).
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $generating = RunHooks::generating($run);
                     try {
                         try {
@@ -203,6 +209,7 @@ final readonly class StepCalls
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
                             $generating();
+                            $closeDrops();
                             $approved->announce();
                         }
                     } catch (Throwable $failure) {
@@ -336,6 +343,8 @@ final readonly class StepCalls
                     // The resolution's reports go to THIS stream's generation, which starts on
                     // the first advance; they are sent before any event reaches the host.
                     $approved->arm();
+                    // This request's own cache-mark hook, inert once it settles.
+                    $closeDrops = ProviderDropHooks::open($generation);
                     $generating = RunHooks::generating($run);
                     // What this step has delivered so far, for a refusal mid-stream (G-430).
                     $partial = '';
@@ -376,6 +385,7 @@ final readonly class StepCalls
                             throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
                         } finally {
                             $generating();
+                            $closeDrops();
                         }
                     } catch (Throwable $failure) {
                         if ($fallback === null || $fallback->next($failure, $generation, $attempted,

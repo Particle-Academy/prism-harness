@@ -21,6 +21,7 @@ use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\HeldToolsCancelled;
 use Prism\Harness\Events\PendingToolSettled;
+use Prism\Harness\Events\ProviderCacheMarksDropped;
 use Prism\Harness\Events\RunAwaitingTool;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
@@ -84,6 +85,7 @@ use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PausedStep;
+use Prism\Harness\Support\ProviderDropHooks;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\RunOutcome;
@@ -111,6 +113,7 @@ use Prism\Prism\Structured\Step as StructuredStep;
 use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\DroppedCacheMark;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -2229,6 +2232,7 @@ final readonly class AgentRuntime
             $mode->sensitive,
         );
         $this->applyLayout($generation, $mode, $layout, $messages);
+        $this->reportProviderDrops($generation, $session, $provider, $model, $runId);
 
         // The marks the built request carries, the harness's own included,
         // counted against the four.
@@ -2249,6 +2253,91 @@ final readonly class AgentRuntime
         }
 
         return $layout;
+    }
+
+    /**
+     * Pass on to the host what core drops from each request of this call
+     * ({@see ProviderCacheMarksDropped}): only core's keys of each mark, once
+     * per report. Core calls this before the request is sent, and a hook that
+     * throws would stop the send, so nothing in it throws: a listener's
+     * failure, or anything else, is reported and the request goes on.
+     *
+     * Each request gets a hook of its own ({@see ProviderDropHooks}), live
+     * only while its call is open: one kept by anything still holding an
+     * earlier request tells the host nothing, and nor does one called after
+     * the run has settled, so no event names a request or a run that is over.
+     * A value that is not a list of marks is ignored. A mark that is not core's shape (a
+     * negative step) is left out, and the event's step is read from the marks
+     * that are kept: the lowest step among them.
+     */
+    private function reportProviderDrops(TextPending|StructuredPending $generation, Session $session, string $provider, string $model, string $runId): void
+    {
+        $sessionKey = $session->key();
+        $agent = $session->agent();
+        ProviderDropHooks::register($generation, static fn (Closure $open): Closure => static function (mixed $dropped) use ($open, $session, $sessionKey, $agent, $provider, $model, $runId): void {
+            try {
+                if (! is_array($dropped) || ! $open() || $session->runStatus($runId) !== 'running') {
+                    return;
+                }
+                $kept = self::coreShapedMarks($dropped);
+                if ($kept === []) {
+                    return;
+                }
+                event(new ProviderCacheMarksDropped($sessionKey, $runId, $provider, $model, min(array_map(static fn (DroppedCacheMark $mark): int => $mark->step, $kept)), array_map(self::droppedMarkKeys(...), $kept), $agent));
+            } catch (Throwable $failure) {
+                // Observation only: a listener, or a mark, must not stop or
+                // alter the request it is watching. Reported by its class
+                // alone: a listener's message may hold anything.
+                report(new RuntimeException('A cache-mark report could not be passed on: '.ClassLabel::of($failure).'.'));
+            }
+        });
+    }
+
+    /**
+     * One dropped mark as the host is told it: core's keys, in core's order,
+     * and nothing else. Read from the mark's own fields, never passed through
+     * from its toArray(), so a mark that says more (a provider's subclass
+     * carrying prompt text, say) cannot widen what a listener receives.
+     *
+     * @return array{origin: string, reason: string, type: string|null, id: string|null, step: int}|array{origin: string, location: string|null, reason: string, step: int}
+     */
+    private static function droppedMarkKeys(DroppedCacheMark $mark): array
+    {
+        return $mark->origin === DroppedCacheMark::ORIGIN_TOOL_OUTPUT
+            ? ['origin' => $mark->origin, 'reason' => $mark->reason, 'type' => self::dropCode($mark->type), 'id' => self::dropCode($mark->id), 'step' => $mark->step]
+            : ['origin' => $mark->origin, 'location' => self::dropCode($mark->location), 'reason' => $mark->reason, 'step' => $mark->step];
+    }
+
+    /**
+     * The marks of a report a host may be told of: core's DroppedCacheMark,
+     * with a step that is not negative and an origin and reason that are
+     * codes. Anything else (a provider's subclass may hold anything) is left
+     * out rather than allowed to stop the request.
+     *
+     * @param  array<array-key, mixed>  $dropped
+     * @return list<DroppedCacheMark>
+     */
+    private static function coreShapedMarks(array $dropped): array
+    {
+        $kept = [];
+        foreach ($dropped as $mark) {
+            if ($mark instanceof DroppedCacheMark && $mark->step >= 0
+                && self::dropCode($mark->origin) !== null && self::dropCode($mark->reason) !== null) {
+                $kept[] = $mark;
+            }
+        }
+
+        return $kept;
+    }
+
+    /**
+     * `$value` when it is a code (letters, digits, `_ . : -`, at most 128 of
+     * them, as a block type or a tool call id is), otherwise null: a value
+     * from a replayed row that is not one never reaches a listener.
+     */
+    private static function dropCode(?string $value): ?string
+    {
+        return $value !== null && preg_match('/^[A-Za-z0-9_.:-]{1,128}$/D', $value) === 1 ? $value : null;
     }
 
     /** @param list<Message> $messages */
