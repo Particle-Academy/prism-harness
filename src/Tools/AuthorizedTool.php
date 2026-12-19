@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Tools;
 
+use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\Sessions\Session;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolError;
@@ -42,15 +43,31 @@ final class AuthorizedTool
 
         $guarded = clone $tool;
 
-        return $guarded->using(function (...$args) use ($tool, $session, $authorizer): string|ToolOutput|ToolError {
+        return $guarded->using(function (...$args) use ($tool, $guarded, $session, $authorizer): string|ToolOutput|ToolError {
             /** @var array<string, mixed> $arguments */
             $arguments = $args;
 
             if (! $authorizer->allowsCall($session, $tool, $arguments)) {
-                // RETURNED, not thrown, and this is the one place in the
-                // package where that is right. A refusal is information the
-                // model should act on — pick a different path, or stop — and it
-                // is addressed to the model rather than to the developer. An
+                // A SUBAGENT fails closed instead. Its tools are a
+                // grant from the parent, and a refusal withdraws it: the child
+                // run fails at this call, no tool runs after it, and the child
+                // makes no further provider request, as in the TypeScript and
+                // Python ports. A child is known by its DURABLE link, not by
+                // the run slot: a host resuming a parked child with no
+                // RunContext, or a slot lost mid-run, is still a child.
+                // Error handling is switched off on THIS clone only, so core
+                // rethrows rather than turning the refusal into a tool result.
+                if ($session->isLinkedChild()) {
+                    $guarded->withoutErrorHandling();
+
+                    throw CallNotAuthorized::forTool($tool->name());
+                }
+
+                // In a top-level run: RETURNED, not thrown, and this is the
+                // one place in the package where that is right. A refusal is
+                // information the model should act on — pick a different
+                // path, or stop — and it is addressed to the model rather than
+                // to the developer. An
                 // exception here would abort a run over a decision the policy
                 // made deliberately.
                 //

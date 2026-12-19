@@ -33,6 +33,7 @@ use Prism\Harness\Events\ToolAutoAllowed;
 use Prism\Harness\Events\ToolDecision;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Events\ToolsActivated;
+use Prism\Harness\Exceptions\CallNotAuthorized;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -153,6 +154,15 @@ final readonly class AgentRuntime
     private \ArrayObject $answering;
 
     /**
+     * The asking run whose approvals each live run has recorded, durably,
+     * that it is resolving: written once per run, before its first
+     * approved call runs.
+     *
+     * @var \ArrayObject<string, string>
+     */
+    private \ArrayObject $resolving;
+
+    /**
      * What ends a runner start's own view and, when it failed before its
      * task row, puts its records back and returns its holds (G-387), by
      * run id. Called by whichever path ends the run, BEFORE that path
@@ -222,6 +232,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, int|null> $answering */
         $answering = new \ArrayObject;
         $this->answering = $answering;
+        /** @var \ArrayObject<string, string> $resolving */
+        $resolving = new \ArrayObject;
+        $this->resolving = $resolving;
         /** @var \ArrayObject<string, list<array{id: int, key: string}>> $journal */
         $journal = new \ArrayObject;
         $this->journal = $journal;
@@ -509,6 +522,12 @@ final readonly class AgentRuntime
     /** What a call the child was parked on reads when a runner start ends it (G-387). */
     private const ENDED_BY_START = 'Not run: the delegation this call was proposed under ended.';
 
+    /** What an approved call reads when the run it was approved in has since ended failed. */
+    public const FAILED_RUN_APPROVAL = 'Not run: the run this call was approved in ended failed.';
+
+    /** What an approved call reads when the run it was approved in cannot be accounted for. */
+    public const UNACCOUNTED_APPROVAL = 'Not run: the run this call was approved in cannot be accounted for.';
+
     /**
      * The calls of the last tool-calling step in `$history` that have no
      * result, each ENDED with a fixed result and never run (G-387): what a
@@ -622,6 +641,25 @@ final readonly class AgentRuntime
             $name = $call->name;
             $arguments = $call->argumentsForResult();
 
+            // An approval decided into a run that has since ended FAILED never
+            // runs: the run that asked it ended, and its approvals end
+            // with it. Read from the run's durable record, never from whether
+            // the failed run's own answers were written.
+            $asked = $thread->stepRunId($position);
+            if ($asked !== null && $session->approvalsEndedFailed($asked)) {
+                return self::FAILED_RUN_APPROVAL;
+            }
+            // And this run takes them up, durably, before it runs one.
+            if ($asked !== null && $asked !== $runId && ($this->resolving[$runId] ?? null) !== $asked) {
+                // Unless its record is lost, trimmed or edited, and this run
+                // does not provably continue the run that asked them.
+                if ($session->approvalsUnaccounted($asked, $runId, $thread->stepParkMark($position))) {
+                    return self::UNACCOUNTED_APPROVAL;
+                }
+                $session->rememberResolving($runId, $asked);
+                $this->resolving[$runId] = $asked;
+            }
+
             if ((bool) self::recordInRun($session, $runId, static fn (): bool => $thread->recordStarted($runId, $position, $id, $name, $arguments))) {
                 return true;
             }
@@ -656,8 +694,17 @@ final readonly class AgentRuntime
         $context['lease'] = $session->runLease();
         /** @var Closure(): T $during */
         $during = Closure::bind(static fn (): mixed => InRunRecording::during($runId, $record, $context), null, InRunRecording::class);
+        // Whatever an earlier write that did not commit left behind.
+        Thread::takeParkedIn($runId);
+        $result = $during();
+        // A park this write made carries a fresh mark: the run's durable
+        // record carries the same one, and the digest of the offer
+        // record it parked with, both as the write made them (never read
+        // back from the row), so a record recreated or rewritten without
+        // them, or a row whose offer record changed, never resumes.
+        $session->rememberParkMark($runId);
 
-        return $during();
+        return $result;
     }
 
     /**
@@ -726,6 +773,8 @@ final readonly class AgentRuntime
     {
         $this->settleStart($runId);
         if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
+            self::markLapsed($session, $runId);
+
             return;
         }
         try {
@@ -746,8 +795,9 @@ final readonly class AgentRuntime
             if ($unwritten instanceof SessionLockLost && $unwritten->isWriteRejected()) {
                 // The lease was lost meanwhile (G-414): the session is another
                 // worker's, so the end it refused is not announced either,
-                // cancelled or failed. The caller gets the lease loss.
-                throw $unwritten;
+                // cancelled or failed. The caller gets the lease loss, with
+                // the failure the run was ending with as its cause.
+                throw self::leaseLostEnding($session, $unwritten, $failure);
             }
             report(new RuntimeException('A failed run could not be closed: '.ClassLabel::of($unwritten).'.'));
             try {
@@ -846,7 +896,11 @@ final readonly class AgentRuntime
             ? new RunBudget($budget->maxSteps, maxSeconds: $budget->maxSeconds, maxToolCalls: $budget->maxToolCalls) : $budget);
         if ($stop !== null && ! $this->actsOnDecisionsFirst($session, $run, $budget, $prompt)) {
             $refusal = $run->ledger->refusal($stop);
-            $this->endRun($session, $runId, $run, $refusal->code() === 'run_cancelled' ? 'cancelled' : 'budget');
+            try {
+                $this->endRun($session, $runId, $run, $refusal->code() === 'run_cancelled' ? 'cancelled' : 'budget');
+            } catch (SessionLockLost $lost) {
+                throw self::leaseLostEnding($session, $lost, $refusal);
+            }
 
             throw $refusal;
         }
@@ -1570,13 +1624,14 @@ final readonly class AgentRuntime
         $context = $this->executionContext($context);
         $runId = $tagger->claimRunId();
         $tagger->bind($session->key(), $runId, $context?->parentRunId, $context?->rootRunId(), $session->agent());
-        foreach ($decisions as $decision) {
-            // From the APP's run context, never from the model or the request.
-            $tagger->decision($decision->approvalId, $decision->approved, $decision->reason, $actor);
-        }
-        foreach ($tagger->drain() as $step) {
-            yield $step;
-        }
+        // Emitted once the run start below has written the decisions, and
+        // before any tool runs: a start that is refused announces none.
+        $tagger->onStart(function () use ($tagger, $decisions, $actor): void {
+            foreach ($decisions as $decision) {
+                // From the APP's run context, never from the model or the request.
+                $tagger->decision($decision->approvalId, $decision->approved, $decision->reason, $actor);
+            }
+        });
 
         // The step path, always. It resolves approvals from the thread before
         // any provider call and records the merge first, and it takes an empty
@@ -1586,6 +1641,11 @@ final readonly class AgentRuntime
             ? $this->streamCapped($session, '', null, $context, [], $tagger)
             : $this->streamStepTree($session, '', null, $context, [], $tagger);
         foreach ($events as $event) {
+            if ($event instanceof RunStep) {
+                yield $event;
+
+                continue;
+            }
             foreach ($tagger->drain() as $step) {
                 yield $step;
             }
@@ -1637,7 +1697,7 @@ final readonly class AgentRuntime
     {
 
         if ($this->takesPricedPath($session, $context, $prompt)) {
-            yield from $this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
+            yield from self::eventsOnly($this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor));
 
             return;
         }
@@ -1649,13 +1709,28 @@ final readonly class AgentRuntime
         // The step path, always (G-285): it reads the run's cancel flag before
         // every model step and every tool call, which core's own multi-step
         // stream has no point to do.
-        yield from $this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
+        yield from self::eventsOnly($this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor));
+    }
+
+    /**
+     * The core events of a stream that holds no step waiting for its start.
+     *
+     * @param  iterable<array-key, StreamEvent|RunStep>  $events
+     * @return Generator<array-key, StreamEvent>
+     */
+    private static function eventsOnly(iterable $events): Generator
+    {
+        foreach ($events as $key => $event) {
+            if ($event instanceof StreamEvent) {
+                yield $key => $event;
+            }
+        }
     }
 
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
-     * @return Generator<StreamEvent>
+     * @return Generator<int, StreamEvent|RunStep>
      */
     private function streamStepTree(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
@@ -1705,6 +1780,10 @@ final readonly class AgentRuntime
 
             throw $refused;
         }
+        // What waited for the run to start, now that it has: before any tool runs.
+        foreach ($tagger->started() as $step) {
+            yield $step;
+        }
         $recorded = false;
         $finish = FinishReason::Unknown;
         $providerStop = null;
@@ -1713,6 +1792,7 @@ final readonly class AgentRuntime
         $awaitingApproval = false;
         $reportedCost = null;
         $completedCall = false;
+        $threw = false;
         try {
             $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
@@ -1775,6 +1855,9 @@ final readonly class AgentRuntime
                     $recorded = true;
                 }, $this->starter($session, $runId), $fallback, $blank));
         } catch (Throwable $failure) {
+            // A throw is in flight: the run's end is failRunOn's alone. One it
+            // refused (a lost lease) is never written or announced below.
+            $threw = true;
             $this->failRunOn($session, $runId, $run, $failure);
 
             throw $failure;
@@ -1783,7 +1866,7 @@ final readonly class AgentRuntime
             if ($completedCall) {
                 $run->ledger->recordCost($reportedCost);
             }
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $threw && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
@@ -1818,7 +1901,7 @@ final readonly class AgentRuntime
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
-     * @return Generator<int, StreamEvent>
+     * @return Generator<int, StreamEvent|RunStep>
      */
     private function streamCapped(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
@@ -1871,12 +1954,17 @@ final readonly class AgentRuntime
 
             throw $refused;
         }
+        // What waited for the run to start, now that it has: before any tool runs.
+        foreach ($tagger->started() as $step) {
+            yield $step;
+        }
         $recorded = false;
         $finish = FinishReason::Unknown;
         $providerStop = null;
         $blank = null;
         $steps = 0;
         $awaitingApproval = false;
+        $threw = false;
         try {
             $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
@@ -1933,12 +2021,15 @@ final readonly class AgentRuntime
                     $recorded = true;
                 }, $this->starter($session, $runId), $fallback, $blank));
         } catch (Throwable $failure) {
+            // A throw is in flight: the run's end is failRunOn's alone. One it
+            // refused (a lost lease) is never written or announced below.
+            $threw = true;
             $this->failRunOn($session, $runId, $run, $failure);
 
             throw $failure;
         } finally {
             $unwatch();
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $threw && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $thread = $session->thread();
                     $message = new UserMessage($prompt, $attachments);
@@ -2055,20 +2146,72 @@ final readonly class AgentRuntime
             : ClassLabel::of($failure);
     }
 
+    /**
+     * A run's end refused for a lost lease, carrying the failure the run was
+     * ending with as its cause, so that failure is never lost to the caller.
+     * Anything else, or a loss that already carries a cause, is returned as is.
+     */
+    private static function leaseLostEnding(Session $session, SessionLockLost $lost, Throwable $failure): SessionLockLost
+    {
+        return $lost->isWriteRejected() && $lost->getPrevious() === null && $lost !== $failure
+            ? SessionLockLost::afterRejectedWrite($session->key(), $failure)
+            : $lost;
+    }
+
+    /**
+     * A run whose write was refused for a lost lease writes no end; it is
+     * marked failed only while its own run lease, lapsed, was taken by no
+     * one and the session is provably still this worker's
+     * ({@see Session::markLapsedRunFailed()}). A mark that cannot be written
+     * is the reaper's, or the next run's, to write: never in the caller's way.
+     */
+    private static function markLapsed(Session $session, string $runId): void
+    {
+        try {
+            $session->markLapsedRunFailed($runId);
+        } catch (Throwable) {
+            // The lease loss the caller gets is the failure that matters.
+        }
+    }
+
     private function failRunOn(Session $session, string $runId, RunContext $run, Throwable $failure): void
     {
         // A runner start is settled before its end is written or announced.
         $this->settleStart($runId);
         if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
             // The lease is lost (G-414): the session is another worker's, so
-            // this run writes nothing more, not even its end (as closeRun).
+            // this run writes nothing more, not even its end (as closeRun),
+            // but its failed mark while the session is provably still its own.
+            self::markLapsed($session, $runId);
+
             return;
         }
-        // Only a real cancel (G-285 R6): the code alone is not one.
-        if ($this->cancelledBy($session, $runId, $run, $failure)) {
-            $session->cancelRun($runId);
-        } else {
-            $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
+        // Only a real cancel: the code alone is not one. An end
+        // refused for a lost lease is left to its holder, announced by
+        // nothing here; the caller gets the lease loss, caused by $failure.
+        try {
+            if ($this->cancelledBy($session, $runId, $run, $failure)) {
+                $session->cancelRun($runId);
+            } else {
+                $session->failRun($runId, self::failureOf($failure, $run), self::deadlineFailure($failure, $run));
+            }
+        } catch (SessionLockLost $lost) {
+            throw self::leaseLostEnding($session, $lost, $failure);
+        } catch (\LogicException $unconfirmed) {
+            // An end that could not be read back: the failure the run was
+            // ending with stays its cause, never lost to the caller.
+            throw $unconfirmed->getPrevious() === null && $unconfirmed !== $failure
+                ? new \LogicException($unconfirmed->getMessage(), (int) $unconfirmed->getCode(), $failure)
+                : $unconfirmed;
+        }
+        // The later calls of a step a child's refused call ended,
+        // already answered in the thread: each denied by policy, before the
+        // run's end, as the ports announce them.
+        if ($failure instanceof CallNotAuthorized) {
+            foreach ($failure->endedCalls() as $call) {
+                $this->emitToolDecision(ToolDenied::class, $session, $runId, $this->declaredTool($session, $call->name),
+                    $call->name, $call->argumentsForResult(), 'policy');
+            }
         }
         $this->announceEnd($session, $runId, $run, new RunFailed($session->key(), $runId, ClassLabel::of($failure),
             $run->parentRunId, $run->rootRunId(), harnessAgent: $session->agent()));
@@ -2855,6 +2998,13 @@ final readonly class AgentRuntime
         if ($runId === null) {
             return $offered;
         }
+        // A resume acts only on an offer record the harness can verify: one
+        // the runtime stored with its own step, and, where the step carries
+        // the parking run's mark, the same record that run parked with. The
+        // resuming runtime's own offer never stands in for it.
+        if ((! $scope['trusted'] && ($scope['harness'] ?? false)) || $session->parkOfferChanged($session->thread()->pausedPark())) {
+            throw RunNotPermitted::offerProbeRequired();
+        }
         if ($scope['trusted']) {
             // A tool the resumed step asked a person about is gated for the
             // run that resolves it, whatever the mode now says: a step the
@@ -2864,11 +3014,10 @@ final readonly class AgentRuntime
                 ? $this->gated($session, $tool, $runId) : $tool, $offered);
         }
 
-        // A step with no trusted offer (round 18, A2): the tools it asked a
-        // person about are offered so its resolution can answer each request,
-        // and each needs a person for the WHOLE resumed run, whatever the mode
-        // or the host policy says: a tool the mode does not gate, denied by a
-        // person, never becomes callable by the model without one.
+        // A HOST step, with no offer the runtime recorded: the
+        // tools it asked a person about are offered so its resolution can
+        // answer each request, and each needs a person for the WHOLE resumed
+        // run, whatever the mode or the host policy says.
         return array_map(fn (Tool $tool): Tool => $this->gated($session, $tool, $runId, person: true), $offered);
     }
 
@@ -3078,7 +3227,7 @@ final readonly class AgentRuntime
 
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId], $this->blankTurns[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->blankTurns[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
         app(PendingTools::class)->detach($runId);
@@ -4346,7 +4495,10 @@ final readonly class AgentRuntime
             if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
                 // The lease is lost: the session is another worker's, so this
                 // run settles nothing. What it holds of the run tree is
-                // charged in full once it expires.
+                // charged in full once it expires. A begun run's failed mark
+                // is its caller's: every caller that began the run closes it
+                // ({@see self::closeRun()}), which marks a run whose lease
+                // lapsed, so a second mark here could never be the one written.
                 app(RunTrees::class)->lost($session, $runId);
 
                 throw $failure;
@@ -4370,7 +4522,11 @@ final readonly class AgentRuntime
                 throw $failure;
             }
             // Before any step of this run: a step deadline refusal here is another run's.
-            $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
+            try {
+                $session->failRun($runId, $refused && StepDeadline::builtFor($failure, null) === null ? 'budget' : ClassLabel::of($failure), self::deadlineFailure($failure, null));
+            } catch (SessionLockLost $lost) {
+                throw self::leaseLostEnding($session, $lost, $failure);
+            }
             if (! $refused) {
                 event(new RunFailed(
                     sessionKey: $session->key(),

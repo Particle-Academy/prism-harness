@@ -240,6 +240,15 @@ table is not your first problem. It matters because it sets where the boundary i
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
 
+The session store is trusted storage in exactly the same way. It holds each session's run
+records, leases, and approval and decision state, and the harness relies on what it reads
+there when it decides whether an approved tool call may still run. The harness defends
+against hosts and models; it does not defend against someone who can rewrite the session
+store. The offers and approvals it records are trusted to be written only by the harness.
+Records that are lost or partly edited are treated as unknown and refused, but a consistent
+rewrite of stored run or approval records is not detected. Keep the session store as closed as the thread table: only the
+harness writes to it.
+
 ### What an assistant row's additional content stores
 
 The provider items a step carries in `output_items`, `content_blocks` and `tool_calls` are
