@@ -209,3 +209,47 @@ it('marks for recovery a stored step holding a call the client would run beside 
         ->and($send())->toBeNull()
         ->and(json_encode($this->requests))->not->toContain('computer_call');
 });
+
+// Written here by hand rather than read from the shared file, so that an edit
+// to the file that turns a refused kind into a sent one, or a sent one into a
+// refused one, fails here as well as on the file's bytes.
+dataset('kinds refused whatever the shared file says', [
+    'an Anthropic tool result' => ['anthropic', ['type' => 'tool_result', 'tool_use_id' => 'toolu_9', 'content' => 'x']],
+    'an Anthropic image' => ['anthropic', ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'https://example.com/a.png']]],
+    'an Anthropic document' => ['anthropic', ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => 'x']]],
+    'an Anthropic search result' => ['anthropic', ['type' => 'search_result', 'source' => 's', 'title' => 't', 'content' => [['type' => 'text', 'text' => 'x']]]],
+    'a Responses message from the user' => ['openai_responses', ['type' => 'message', 'role' => 'user', 'content' => [['type' => 'input_text', 'text' => 'x']]]],
+    'a Responses function call output' => ['openai_responses', ['type' => 'function_call_output', 'call_id' => 'call_9', 'output' => 'x']],
+    'a Responses computer call' => ['openai_responses', ['type' => 'computer_call', 'id' => 'cu_9', 'call_id' => 'call_9', 'status' => 'completed', 'action' => ['type' => 'click', 'x' => 1, 'y' => 1], 'pending_safety_checks' => []]],
+    'a Responses computer call output' => ['openai_responses', ['type' => 'computer_call_output', 'call_id' => 'call_9', 'output' => ['type' => 'computer_screenshot', 'image_url' => 'https://example.com/a.png']]],
+    'a Responses local shell call' => ['openai_responses', ['type' => 'local_shell_call', 'id' => 'ls_9', 'call_id' => 'call_9', 'status' => 'completed', 'action' => ['type' => 'exec', 'command' => ['ls'], 'env' => []]]],
+    'a Responses local shell call output' => ['openai_responses', ['type' => 'local_shell_call_output', 'id' => 'ls_9', 'output' => 'x']],
+    'a Responses apply patch call' => ['openai_responses', ['type' => 'apply_patch_call', 'id' => 'ap_9', 'call_id' => 'call_9', 'status' => 'completed', 'operation' => ['type' => 'delete_file', 'path' => 'a']]],
+    'a Responses apply patch call output' => ['openai_responses', ['type' => 'apply_patch_call_output', 'call_id' => 'call_9', 'status' => 'completed']],
+    'a Responses custom tool call' => ['openai_responses', ['type' => 'custom_tool_call', 'id' => 'ct_9', 'call_id' => 'call_9', 'name' => 'n', 'input' => 'x']],
+    'a Responses custom tool call output' => ['openai_responses', ['type' => 'custom_tool_call_output', 'call_id' => 'call_9', 'output' => 'x']],
+    'a Responses MCP approval response' => ['openai_responses', ['type' => 'mcp_approval_response', 'approval_request_id' => 'mr_9', 'approve' => true]],
+    'a Responses shell call run by the client' => ['openai_responses', ['type' => 'shell_call', 'id' => 'sh_9', 'call_id' => 'call_9', 'status' => 'completed', 'action' => ['commands' => ['ls']], 'environment' => ['type' => 'local']]],
+    'a Responses tool search run by the client' => ['openai_responses', ['type' => 'tool_search_call', 'id' => 'ts_9', 'call_id' => 'call_9', 'status' => 'completed', 'execution' => 'client', 'arguments' => []]],
+]);
+
+it('refuses with a code and sends nothing for a stored kind the client runs or only a user sends', function (string $provider, array $item): void {
+    $outcome = storedItemKindsSend($provider, [$item]);
+
+    expect($outcome['code'])->toBe('unreplayable_stored_content')->and($outcome['requests'])->toBe(0);
+})->with('kinds refused whatever the shared file says');
+
+dataset('kinds sent back whatever the shared file says', [
+    'Anthropic text' => ['anthropic', ['type' => 'text', 'text' => 'Done.']],
+    'Anthropic thinking' => ['anthropic', ['type' => 'thinking', 'thinking' => 't', 'signature' => 's']],
+    'Anthropic redacted thinking' => ['anthropic', ['type' => 'redacted_thinking', 'data' => 'd']],
+    'a Responses assistant message' => ['openai_responses', ['type' => 'message', 'id' => 'msg_9', 'status' => 'completed', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]],
+    'Responses reasoning' => ['openai_responses', ['type' => 'reasoning', 'id' => 'rs_9', 'summary' => []]],
+]);
+
+it('sends back as stored a kind its own turn writes', function (string $provider, array $item): void {
+    $outcome = storedItemKindsSend($provider, [$item]);
+
+    expect($outcome['code'])->toBeNull()->and($outcome['requests'])->toBe(1)
+        ->and(storedItemKindsOnWire($provider, $outcome['body']))->toContain($item);
+})->with('kinds sent back whatever the shared file says');
