@@ -533,3 +533,31 @@ it('refuses a sent step whose OpenAI function call carries no call id, with a co
     expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
         ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
 })->with('sent entries');
+
+dataset('items no call of the step', [
+    'a function call output naming the step call' => [['type' => 'function_call_output', 'call_id' => 'call_2', 'output' => 'Bonjour']],
+    'a function call output naming another call' => [['type' => 'function_call_output', 'call_id' => 'call_9', 'output' => 'Bonjour']],
+    'a custom tool call' => [['id' => 'ctc_1', 'type' => 'custom_tool_call', 'status' => 'completed', 'call_id' => 'call_7', 'name' => 'translate', 'input' => 'Hello']],
+    'a custom tool call output' => [['type' => 'custom_tool_call_output', 'call_id' => 'call_7', 'output' => 'Bonjour']],
+    'a computer call' => [['id' => 'cu_1', 'type' => 'computer_call', 'status' => 'completed', 'call_id' => 'call_7', 'action' => ['type' => 'click', 'x' => 1, 'y' => 1], 'pending_safety_checks' => []]],
+    'a local shell call' => [['id' => 'ls_1', 'type' => 'local_shell_call', 'status' => 'completed', 'call_id' => 'call_7', 'action' => ['type' => 'exec', 'command' => ['ls'], 'env' => []]]],
+]);
+
+it('refuses with a code a step whose provider content holds an item that is no call of the step, and stores nothing', function (array $item, string $entry): void {
+    $reply = receiptStep([['fc_2', 'call_2', 'translate', ['text' => 'Hello']]]);
+    $reply['output'][] = $item;
+    $this->replies = [$reply];
+
+    expect(receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Translate?')))->toBe('unreplayable_stored_content')
+        ->and($this->ran)->toBe([])
+        ->and(receiptRows())->toBe([]);
+})->with('items no call of the step', 'sent entries');
+
+it('refuses with a code an answer whose provider content holds an item that is no call of it, and stores nothing', function (array $item): void {
+    $this->replies = [['id' => 'resp_a', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'usage' => receiptUsage(),
+        'output' => [['id' => 'msg_a', 'type' => 'message', 'status' => 'completed', 'role' => 'assistant',
+            'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]], $item]]];
+
+    expect(receiptFailure(fn () => receiptSession()->send('Hello?')))->toBe('unreplayable_stored_content')
+        ->and(receiptRows())->toBe([]);
+})->with('items no call of the step');
