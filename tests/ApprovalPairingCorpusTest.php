@@ -262,7 +262,14 @@ function recordApprovalPairingRow(array $row): array
         // 0.9.0 (G-493): every pending approval recorded approved with no
         // resume, echo registered, then one empty resume or a new message.
         'unsupplied_at_park_resume', 'unsupplied_at_park_new_message', 'unsupplied_after_copy_resume' => (function () use ($row, $pending, $echo): void {
-            approvalPairingRecord($pending, true);
+            if (($row['approval_route'] ?? 'decision') === 'host_row') {
+                // The host writes each approval as approved in a thread row,
+                // past the decision path.
+                approvalPairingSession()->thread()->record([new ToolResultMessage([], array_map(
+                    fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending))]);
+            } else {
+                approvalPairingRecord($pending, true);
+            }
             app(ToolRegistry::class)->register($echo);
             if (PairingCorpusRan::$shim) {
                 // The defect the row must catch: the approved call runs now
