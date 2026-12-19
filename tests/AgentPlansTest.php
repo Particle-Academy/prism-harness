@@ -19,6 +19,7 @@ use Prism\Harness\Plans\PlanView;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Support\G360;
@@ -211,9 +212,14 @@ it('does not activate a draft whose stored call was changed after the person saw
     $row->payload = $payload;
     $row->save();
 
+    // The changed row no longer matches what the provider returned with it,
+    // so the resume may be refused outright; either way no plan is active.
     G360::text('ok');
-    G360::session()->approve($pending->approvalId);
-    expect(g360Plan()['status'])->not->toBe('active');
+    try {
+        G360::session()->approve($pending->approvalId);
+    } catch (PrismStoredContentRefused) {
+    }
+    expect(g360Plan()['status'] ?? null)->not->toBe('active');
 });
 
 it('does not activate a draft from a stored request without the arguments marker', function (): void {
