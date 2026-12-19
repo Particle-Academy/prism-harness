@@ -183,10 +183,33 @@ dataset('receipt entries', ['send', 'sendStructured', 'stream']);
 
 dataset('repeated ids', [
     'two calls sharing a call id' => [[['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]]],
-    'two calls sharing an empty call id' => [[['fc_1', '', 'weather', ['city' => 'Paris']], ['fc_2', '', 'weather', ['city' => 'Rome']]]],
     'a gated and an ungated call sharing a call id' => [[['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'translate', ['text' => 'Hello']]]],
     'two gated calls sharing a call id' => [[['fc_1', 'call_1', 'translate', ['text' => 'Hello']], ['fc_2', 'call_1', 'translate', ['text' => 'Bye']]]],
+    'two calls sharing an item id' => [[['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_1', 'call_2', 'weather', ['city' => 'Rome']]]],
 ]);
+
+// Streamed, core itself refuses a function call without a call id before the
+// step's calls are handed over; sent or structured, the harness refuses it.
+dataset('sent entries', ['send', 'sendStructured']);
+
+it('stores nothing of a sent turn whose calls share an empty call id, and the next send works', function (string $entry): void {
+    $this->replies = [receiptStep([['fc_1', '', 'weather', ['city' => 'Paris']], ['fc_2', '', 'weather', ['city' => 'Rome']]])];
+
+    expect(receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?')))->not->toBeNull()
+        ->and(receiptRows())->toBe([]);
+
+    $answer = $entry === 'sendStructured' ? '{"text":"Done."}' : 'Done.';
+    expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
+})->with('sent entries');
+
+it('runs no call of a streamed step whose calls share an empty call id', function (): void {
+    $this->replies = [receiptStep([['fc_1', '', 'weather', ['city' => 'Paris']], ['fc_2', '', 'weather', ['city' => 'Rome']]])];
+
+    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->not->toBeNull()
+        ->and($this->ran)->toBe([])
+        ->and(array_merge(...array_column(receiptRows(), 2)))->toBe([]);
+});
 
 it('stores nothing of a turn whose step repeats a call id, and the next send works', function (string $entry, array $calls): void {
     $this->replies = [receiptStep($calls)];
@@ -205,7 +228,8 @@ it('stores nothing of a turn whose step repeats a call id, and the next send wor
             ['user', 'Again?', [], []],
             ['assistant', $answer, [], []],
         ])
-        ->and(receiptWireItems($this->requests, $before))->toBe(['message:user:']);
+        // The mode's system prompt, then the new prompt: nothing of the refused turn.
+        ->and(receiptWireItems($this->requests, $before))->toBe(['message:system:', 'message:user:']);
 })->with('receipt entries')->with('repeated ids');
 
 it('ends the turn with duplicate_tool_call_id when the step stops the run', function (string $entry): void {
