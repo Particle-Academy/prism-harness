@@ -1897,8 +1897,17 @@ class Thread extends Model implements ThreadContract
                 }
             }
             $open = self::callsWithoutResult($kept[1]->toolCalls, $results);
+            // Any started mark counts, however it was written: a call it
+            // names may have run.
+            $started = [];
+            foreach ($rows as $row) {
+                $mark = is_array($row->payload) ? ($row->payload[self::STARTED] ?? null) : null;
+                if (is_array($mark) && is_string($mark['approval_id'] ?? null)) {
+                    $started[$mark['approval_id']] = true;
+                }
+            }
             if ($open !== []) {
-                $replaced = [$kept[0], $kept[1], $open];
+                $replaced = [$kept[0], $kept[1], $open, $started];
             }
         }
 
@@ -1952,19 +1961,38 @@ class Thread extends Model implements ThreadContract
                     ]);
                 }
                 if ($replaced !== null) {
-                    [$stepAt, $step, $open] = $replaced;
-                    $payload = MessageMapper::toArray(new ToolResultMessage(array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
-                        toolCallId: $call->id,
-                        toolName: $call->name,
-                        args: $call->argumentsForResult(),
-                        result: self::REPLACED_REASON,
-                        toolCallResultId: $call->resultId,
-                    ), $open)));
+                    [$stepAt, $step, $open, $started] = $replaced;
+                    $requests = array_values($step->toolApprovalRequests);
+                    $results = [];
+                    foreach ($open as $call) {
+                        $request = null;
+                        foreach ($requests as $i => $candidate) {
+                            if ($candidate->toolCallId === $call->id) {
+                                $request = $candidate;
+                                unset($requests[$i]);
+
+                                break;
+                            }
+                        }
+                        // As for a marked step: a call a run started, or one
+                        // no request asked approval for, may have run, so it
+                        // is never recorded as not run.
+                        $unconfirmed = $request === null || isset($started[$request->approvalId]);
+                        $result = (new ToolResult(
+                            toolCallId: $call->id,
+                            toolName: $call->name,
+                            args: $call->argumentsForResult(),
+                            result: $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
+                            toolCallResultId: $call->resultId,
+                        ))->toArray();
+                        $results[] = $unconfirmed ? [...$result, 'code' => self::UNCONFIRMED_CODE] : $result;
+                    }
                     $this->storedMessages()->create([
                         'position' => ++$position,
                         'type' => MessageMapper::TYPE_TOOL_RESULT,
                         'payload' => [
-                            ...$payload,
+                            'tool_results' => $results,
+                            'tool_approval_responses' => [],
                             self::REPLACED_MARK => ['approval_ids' => array_values(array_unique(array_map(
                                 static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests)))],
                             self::ANSWERS_STEP => ['position' => $stepAt],
