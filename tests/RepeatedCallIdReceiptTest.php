@@ -1,0 +1,271 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Schema\StringSchema;
+use Prism\Prism\Streaming\Events\TextDeltaEvent;
+use Prism\Prism\Tool;
+use Tests\Fixtures\Participant;
+
+// A provider step whose tool calls repeat an id within the step cannot say
+// which result belongs to which call. Such a step is refused when it is
+// received: nothing of the turn is stored, no gated call runs, the turn ends
+// with the code duplicate_tool_call_id, and the session's next send works.
+// Streamed, the step is refused before any of its calls runs. Sent or
+// structured, the step is only seen once core has run its ungated calls: they
+// may have run, and that is asserted on its own below.
+//
+// Every assertion reads the stored rows, the request bodies or what the tools
+// were given. Expected values are written out.
+
+beforeEach(function (): void {
+    Http::preventStrayRequests();
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism.providers.xai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'translate']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['translate']);
+
+    $this->ran = [];
+    $this->requests = [];
+    $this->replies = [];
+    $ran = &$this->ran;
+    $requests = &$this->requests;
+    $replies = &$this->replies;
+
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran): string {
+                $ran[] = 'weather:'.$city;
+
+                return "Sunny in {$city}";
+            }),
+        (new Tool)->as('translate')->for('Translate.')->withStringParameter('text', 'Text')
+            ->using(function (string $text) use (&$ran): string {
+                $ran[] = 'translate:'.$text;
+
+                return 'Bonjour';
+            }),
+    ]);
+
+    Http::fake(function (Request $request) use (&$requests, &$replies) {
+        $body = json_decode((string) $request->body(), true);
+        $requests[] = $body;
+        // A structured request is answered with a document.
+        $reply = array_shift($replies) ?? receiptText(isset($body['text']['format']) ? '{"text":"Done."}' : 'Done.');
+        if (($body['stream'] ?? false) === true) {
+            return Http::response(receiptSse($reply), 200, ['Content-Type' => 'text/event-stream']);
+        }
+
+        return Http::response($reply);
+    });
+});
+
+/** @return array<string, mixed> */
+function receiptUsage(): array
+{
+    return ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2];
+}
+
+/** @return array<string, mixed> a Responses reply with text only */
+function receiptText(string $text = 'Done.'): array
+{
+    return ['id' => 'resp_text', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'usage' => receiptUsage(),
+        'output' => [['id' => 'msg_text', 'type' => 'message', 'status' => 'completed', 'role' => 'assistant',
+            'content' => [['type' => 'output_text', 'text' => $text, 'annotations' => []]]]]];
+}
+
+/**
+ * A Responses reply holding one step of function calls.
+ *
+ * @param  list<array{0: string, 1: string, 2: string, 3: array<string, string>}>  $calls  item id, call id, tool, arguments
+ * @return array<string, mixed>
+ */
+function receiptStep(array $calls): array
+{
+    return ['id' => 'resp_step', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'usage' => receiptUsage(),
+        'output' => array_map(fn (array $call): array => ['id' => $call[0], 'type' => 'function_call', 'status' => 'completed',
+            'arguments' => json_encode($call[3]), 'call_id' => $call[1], 'name' => $call[2]], $calls)];
+}
+
+/**
+ * The Responses stream of `$response`, item by item.
+ *
+ * @param  array<string, mixed>  $response
+ */
+function receiptSse(array $response): string
+{
+    $events = [['type' => 'response.created', 'response' => [...$response, 'status' => 'in_progress', 'output' => []]]];
+    foreach ($response['output'] as $index => $item) {
+        if ($item['type'] === 'message') {
+            $text = $item['content'][0]['text'];
+            $events[] = ['type' => 'response.output_item.added', 'output_index' => $index, 'item' => [...$item, 'status' => 'in_progress', 'content' => []]];
+            $events[] = ['type' => 'response.output_text.delta', 'output_index' => $index, 'item_id' => $item['id'], 'content_index' => 0, 'delta' => $text];
+            $events[] = ['type' => 'response.output_text.done', 'output_index' => $index, 'item_id' => $item['id'], 'content_index' => 0, 'text' => $text];
+        } else {
+            $events[] = ['type' => 'response.output_item.added', 'output_index' => $index, 'item' => [...$item, 'status' => 'in_progress', 'arguments' => '']];
+            $events[] = ['type' => 'response.function_call_arguments.delta', 'output_index' => $index, 'item_id' => $item['id'], 'delta' => $item['arguments']];
+            $events[] = ['type' => 'response.function_call_arguments.done', 'output_index' => $index, 'item_id' => $item['id'], 'arguments' => $item['arguments']];
+        }
+        $events[] = ['type' => 'response.output_item.done', 'output_index' => $index, 'item' => $item];
+    }
+    $events[] = ['type' => 'response.completed', 'response' => $response];
+    $newline = chr(10);
+
+    return implode('', array_map(fn (array $event): string => 'event: '.$event['type'].$newline.'data: '.json_encode($event).$newline.$newline, $events));
+}
+
+function receiptSession(): Session
+{
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+}
+
+/** @return array<string, Closure(Session, string): mixed> */
+function receiptEntries(): array
+{
+    return [
+        'send' => fn (Session $session, string $prompt): mixed => $session->send($prompt)->text(),
+        'sendStructured' => fn (Session $session, string $prompt): mixed => $session->sendStructured($prompt,
+            new ObjectSchema('answer', 'The answer', [new StringSchema('text', 'Text')], ['text']))->text(),
+        'stream' => function (Session $session, string $prompt): mixed {
+            $text = '';
+            foreach ($session->stream($prompt) as $event) {
+                if ($event instanceof TextDeltaEvent) {
+                    $text .= $event->delta;
+                }
+            }
+
+            return $text;
+        },
+    ];
+}
+
+/** Every stored row as [type, content or calls or results], oldest first. */
+function receiptRows(): array
+{
+    return DB::table('harness_thread_messages')->orderBy('position')->get()->map(function ($row): array {
+        $payload = json_decode((string) $row->payload, true);
+
+        return [$row->type, $payload['content'] ?? null,
+            array_map(fn (array $call): string => $call['id'].'|'.($call['result_id'] ?? ''), $payload['tool_calls'] ?? []),
+            array_map(fn (array $result): string => (string) $result['tool_call_id'], $payload['tool_results'] ?? [])];
+    })->all();
+}
+
+/** The input items of request `$n` as type:role:call_id. */
+function receiptWireItems(array $requests, int $n): array
+{
+    return array_map(fn (array $item): string => ($item['type'] ?? 'message').':'.($item['role'] ?? '').':'.($item['call_id'] ?? ''), $requests[$n]['input'] ?? []);
+}
+
+/** The error code the turn ended with, or the class of a failure without one. */
+function receiptFailure(Closure $turn): ?string
+{
+    try {
+        $turn();
+    } catch (Throwable $failure) {
+        return $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
+    }
+
+    return null;
+}
+
+dataset('receipt entries', ['send', 'sendStructured', 'stream']);
+
+dataset('repeated ids', [
+    'two calls sharing a call id' => [[['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]]],
+    'two calls sharing an empty call id' => [[['fc_1', '', 'weather', ['city' => 'Paris']], ['fc_2', '', 'weather', ['city' => 'Rome']]]],
+    'a gated and an ungated call sharing a call id' => [[['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'translate', ['text' => 'Hello']]]],
+    'two gated calls sharing a call id' => [[['fc_1', 'call_1', 'translate', ['text' => 'Hello']], ['fc_2', 'call_1', 'translate', ['text' => 'Bye']]]],
+]);
+
+it('stores nothing of a turn whose step repeats a call id, and the next send works', function (string $entry, array $calls): void {
+    $this->replies = [receiptStep($calls)];
+
+    $failure = receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
+
+    expect($failure)->not->toBeNull()
+        ->and(receiptRows())->toBe([]);
+
+    $before = count($this->requests);
+    $text = receiptEntries()[$entry](receiptSession(), 'Again?');
+    $answer = $entry === 'sendStructured' ? '{"text":"Done."}' : 'Done.';
+
+    expect($text)->toBe($answer)
+        ->and(receiptRows())->toBe([
+            ['user', 'Again?', [], []],
+            ['assistant', $answer, [], []],
+        ])
+        ->and(receiptWireItems($this->requests, $before))->toBe(['message:user:']);
+})->with('receipt entries')->with('repeated ids');
+
+it('ends the turn with duplicate_tool_call_id when the step stops the run', function (string $entry): void {
+    // The gated call pauses the step, so core sends nothing after it.
+    $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'translate', ['text' => 'Hello']]])];
+
+    expect(receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
+        ->and(count($this->requests))->toBe(1);
+})->with('receipt entries');
+
+it('runs no gated call of a step whose calls repeat a call id', function (string $entry): void {
+    $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'translate', ['text' => 'Hello']]])];
+
+    receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
+
+    expect(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([]);
+})->with('receipt entries');
+
+it('runs no call of a streamed step whose calls repeat a call id', function (array $calls): void {
+    $this->replies = [receiptStep($calls)];
+
+    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
+        ->and($this->ran)->toBe([])
+        ->and(count($this->requests))->toBe(1);
+})->with('repeated ids');
+
+it('may have run the ungated calls of a sent or structured step before the step is refused', function (string $entry): void {
+    // Core runs a step's ungated calls before the harness receives the step.
+    $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]])];
+
+    receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
+
+    expect($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+        ->and(receiptRows())->toBe([]);
+})->with(['send', 'sendStructured']);
+
+it('keeps a step whose calls have distinct ids', function (): void {
+    $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_2', 'weather', ['city' => 'Rome']]])];
+
+    expect(receiptSession()->send('Weather?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+        ->and(receiptRows())->toBe([
+            ['user', 'Weather?', [], []],
+            ['assistant', '', ['fc_1|call_1', 'fc_2|call_2'], []],
+            ['tool_result', null, [], ['fc_1', 'fc_2']],
+            ['assistant', 'Done.', [], []],
+        ]);
+});
+
+it('refuses parallel xAI calls that share the id the provider gave them', function (): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $call = fn (string $city): array => ['id' => '0', 'type' => 'function', 'function' => ['name' => 'weather', 'arguments' => json_encode(['city' => $city])]];
+    $this->replies = [
+        ['id' => 'x1', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2],
+            'choices' => [['index' => 0, 'finish_reason' => 'tool_calls', 'message' => ['role' => 'assistant', 'content' => null, 'tool_calls' => [$call('Paris'), $call('Rome')]]]]],
+        ['id' => 'x2', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2],
+            'choices' => [['index' => 0, 'finish_reason' => 'stop', 'message' => ['role' => 'assistant', 'content' => 'Done.']]]],
+    ];
+
+    expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBe('duplicate_tool_call_id')
+        ->and(receiptRows())->toBe([]);
+});
