@@ -88,7 +88,7 @@ final class WireIds
             if ($message instanceof AssistantMessage) {
                 $calls = array_values($message->toolCalls);
                 $items = self::items($message, $calls);
-                self::refuseUnheldSharing($items, $calls);
+                self::refuseUnheldSharing($message, $items, $calls);
                 if ($calls === [] && $items === []) {
                     $out[] = $message;
 
@@ -267,12 +267,13 @@ final class WireIds
             }
             $taker = $takers[$k];
             if ($taker !== null && self::repeats($requested, $calls[$taker]) && self::contradicts($calls[$taker], $result)) {
-                throw DuplicateToolCallId::ambiguous();
+                throw self::refused($result->toolCallId, $result);
             }
         }
         foreach ($naming as $id => $count) {
             if ($count !== $called[$id]) {
-                throw DuplicateToolCallId::ambiguous();
+                $named = array_values(array_filter($placed, static fn (ToolResult $result): bool => $result->toolCallId === $id));
+                throw self::refused($id, ...$named);
             }
         }
 
@@ -402,6 +403,23 @@ final class WireIds
     }
 
     /**
+     * The refusal, naming the stored row it comes from (the first of
+     * `$from` read from exactly one, {@see StoredRows}) and `$callId`, or
+     * no row when none is known.
+     */
+    private static function refused(string $callId, object ...$from): DuplicateToolCallId
+    {
+        foreach ($from as $value) {
+            $position = StoredRows::of($value);
+            if ($position !== null) {
+                return DuplicateToolCallId::ambiguous($position, $callId);
+            }
+        }
+
+        return DuplicateToolCallId::ambiguous();
+    }
+
+    /**
      * Refused: a replayed item that holds no call of its message while its
      * id, or its call id, is the id or the call id of a call there. It
      * states that call with another name or other arguments, so it can be
@@ -417,7 +435,7 @@ final class WireIds
      * @throws DuplicateToolCallId
      * @throws UnreplayableStoredContent
      */
-    private static function refuseUnheldSharing(array $items, array $calls): void
+    private static function refuseUnheldSharing(AssistantMessage $message, array $items, array $calls): void
     {
         foreach ($items as $item) {
             if ($item['call'] !== null) {
@@ -430,7 +448,7 @@ final class WireIds
                 continue;
             }
             $named = array_filter($sharing, static fn (ToolCall $call): bool => $call->name === $item['name']);
-            throw $named === [] ? UnreplayableStoredContent::otherTool() : DuplicateToolCallId::ambiguous();
+            throw $named === [] ? UnreplayableStoredContent::otherTool() : self::refused((string) ($item['id'] ?? $item['callId']), $message);
         }
     }
 
@@ -547,7 +565,7 @@ final class WireIds
             $name = ToolResultRuns::storedName($result);
             if ($repeats && (($name !== '' && $name !== $item['name'])
                 || ($result->args !== [] && $item['args'] !== null && CanonicalJson::digest($result->args) !== CanonicalJson::digest($item['args'])))) {
-                throw DuplicateToolCallId::ambiguous();
+                throw self::refused($result->toolCallId, $result);
             }
 
             return $item;
@@ -767,7 +785,7 @@ final class WireIds
                 $own = array_unique(array_filter([$result->toolCallId, $result->toolCallResultId], static fn (?string $id): bool => $id !== null));
                 foreach ($own as $id) {
                     if (isset($used[$id])) {
-                        throw DuplicateToolCallId::ambiguous();
+                        throw self::refused($id, $result);
                     }
                 }
                 foreach ($own as $id) {

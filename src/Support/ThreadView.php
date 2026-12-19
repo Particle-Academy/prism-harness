@@ -283,7 +283,9 @@ final class ThreadView
      *    was resolved ({@see StepRows::standing()}); one that never stood is
      *    not sent.
      *
-     * @return list<array{type: string, payload: array<array-key, mixed>}>
+     * Each row read from exactly one stored row carries that row's position.
+     *
+     * @return list<array{type: string, payload: array<array-key, mixed>, position?: int}>
      */
     public function placed(): array
     {
@@ -331,7 +333,7 @@ final class ThreadView
             $extra = [];
             foreach ($this->owned[$step] ?? [] as $i) {
                 if (! StepRows::isStarted($this->honoured[$i])) {
-                    $extra[] = ['index' => $i, 'type' => $rows[$i]['type'], 'payload' => $rows[$i]['payload']];
+                    $extra[] = ['index' => $i, 'type' => $rows[$i]['type'], 'payload' => $rows[$i]['payload'], 'position' => $rows[$i]['position']];
                 }
             }
             if ($answers !== []) {
@@ -381,19 +383,21 @@ final class ThreadView
             $skip = $row['type'] === MessageMapper::TYPE_TOOL_RESULT
                 && (StepRows::isStarted($payload) || self::isJournal($payload) || ($owner !== null && $owner >= 0));
             if (! $skip) {
-                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
+                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row),
+                    'position' => $row['position']];
             }
             foreach ($extras[$index] ?? [] as $extra) {
                 foreach ($extra as $placed) {
                     // Only the journal's synthesised call is an assistant row
                     // here: the harness's own (round 17, item 4).
-                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy), 'harness' => true];
+                    $out[] = ['type' => $placed['type'], 'payload' => self::withStanding($placed, $standing, $legacy), 'harness' => true,
+                        ...(isset($placed['position']) ? ['position' => $placed['position']] : [])];
                 }
             }
         }
 
-        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => ProviderItems::withDecodedArguments($row['payload'])],
-            ProviderItems::ofHostRows($out));
+        return array_map(static fn (array $row): array => ['type' => $row['type'], 'payload' => ProviderItems::withDecodedArguments($row['payload']),
+            ...(isset($row['position']) ? ['position' => $row['position']] : [])], ProviderItems::ofHostRows($out));
     }
 
     /**

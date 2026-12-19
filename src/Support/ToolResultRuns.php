@@ -175,7 +175,9 @@ class ToolResultRuns
                 $name = WireIds::repeats($counts, $call) ? $result->toolName : $call->name;
                 if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $name) {
                     $stored = self::storedName($result);
+                    $original = $result;
                     $result = new ToolResult($call->id, $name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                    StoredRows::follow($original, $result);
                     if ($stored !== $name) {
                         self::$storedNames ??= new WeakMap;
                         self::$storedNames[$result] = $stored;

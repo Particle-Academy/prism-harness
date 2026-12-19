@@ -235,8 +235,8 @@ final class ProviderItems
      * whose item id was already sent (G-418: a copied text row's message
      * id, say). Its calls were settled by {@see self::withoutCopiedCalls()}.
      *
-     * @param  list<array{type: string, payload: array<array-key, mixed>, harness: bool}>  $rows  in the order they are sent
-     * @return list<array{type: string, payload: array<array-key, mixed>, harness: bool}>
+     * @param  list<array{type: string, payload: array<array-key, mixed>, harness: bool, position?: int}>  $rows  in the order they are sent
+     * @return list<array{type: string, payload: array<array-key, mixed>, harness: bool, position?: int}>
      */
     public static function ofHostRows(array $rows): array
     {

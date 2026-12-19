@@ -35,6 +35,7 @@ use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepRows;
+use Prism\Harness\Support\StoredRows;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\ToolResultRuns;
@@ -489,7 +490,23 @@ class Thread extends Model implements ThreadContract
      */
     private function replayRows(): array
     {
-        return array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']), $this->view()->placed());
+        return array_map(self::readRow(...), $this->view()->placed());
+    }
+
+    /**
+     * A placed row as a Prism message, known to come from its stored row
+     * ({@see StoredRows}) when it was read from exactly one.
+     *
+     * @param  array{type: string, payload: array<array-key, mixed>, position?: int}  $row
+     */
+    private static function readRow(array $row): Message
+    {
+        $message = MessageMapper::fromArray($row['type'], $row['payload']);
+        if (isset($row['position'])) {
+            StoredRows::read($message, $row['position']);
+        }
+
+        return $message;
     }
 
     /**
@@ -522,7 +539,7 @@ class Thread extends Model implements ThreadContract
      */
     public static function requestView(array $rows): array
     {
-        $placed = array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']), self::placedRows($rows));
+        $placed = array_map(self::readRow(...), self::placedRows($rows));
 
         return WireIds::messages(iterator_to_array(ToolResultRuns::fold($placed), false));
     }
