@@ -122,7 +122,9 @@ it('refuses an unpriceable or unbounded call before any provider request', funct
     }
     $attachments = match ($reason) {
         'image' => [Image::fromBase64('eA==', 'image/png')],
-        'document' => [Document::fromText('brief', 'Brief')],
+        // G-391.1: a text document is bounded by its bytes like any text. A PDF
+        // by file id has no justified bound here (no page keys, no window).
+        'document' => [Document::fromFileId('file-offline', 'Brief')],
         default => [],
     };
     $fake = Prism::fake([TextResponseFake::make()]);
