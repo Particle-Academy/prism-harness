@@ -515,9 +515,17 @@ function pairingOracle(array $case): array
     // runs.
     $hostScope = pairingInsertBefore($case) === 'assistant_request' && ($case['mode'] ?? 'normal') === 'normal'
         && array_filter($case['steps'][0]['calls'], fn (array $call): bool => $call['gated']) !== [] ? ($case['insert']['tool'] ?? 'gated') : null;
+    $storedRepeated = false;
     foreach ($case['steps'] as $step) {
         $ids = array_column($step['calls'], 'id');
         $repeated = count($ids) !== count(array_unique($ids));
+        // An earlier step whose calls share an id is stored as the release
+        // that kept such steps stored it, and core refuses to send it back:
+        // the resume of any later step that parks is refused, so none of
+        // that step's gated calls runs on it. As for any refused turn, a call
+        // not denied may run on a later approval: the decision path runs the
+        // approved call before the request core refuses.
+        $refusedLater = ! $refused && $storedRepeated && array_filter($step['calls'], fn (array $call): bool => $call['gated']) !== [];
         $effective = pairingEffectiveFor($case, count($steps));
         $parks = array_filter($step['calls'], fn (array $call): bool => $call['gated']) !== [];
         $unserved = $refused;
@@ -539,7 +547,7 @@ function pairingOracle(array $case): array
         foreach ($step['calls'] as $k => $call) {
             $approved = ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') === 'approve';
             $offered = $hostScope === null || $steps === [] || $hostScope === ($call['gated'] ? 'gated' : 'free');
-            $runs[$k] = ! $unserved && $offered && (! $call['gated'] || (! $refusedHere && ! $stopped && $approved));
+            $runs[$k] = ! $unserved && $offered && (! $call['gated'] || (! $refusedHere && ! $refusedLater && ! $stopped && $approved));
             if ($runs[$k]) {
                 $ran[] = $call['token'];
             }
@@ -547,7 +555,7 @@ function pairingOracle(array $case): array
             // distinct ids that was not denied may run on a later approval.
             // A call a person denied never runs: a denial is final (G-401),
             // and no denied call is exempt from invariant 1.
-            if ($refusedHere && $call['gated'] && ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') !== 'deny') {
+            if (($refusedHere || $refusedLater) && $call['gated'] && ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') !== 'deny') {
                 $may[] = $call['token'];
             }
         }
@@ -555,11 +563,12 @@ function pairingOracle(array $case): array
         // refuses every request after a parked one: its resume, and every
         // later step, is never served.
         $refusedByCore = ! $refused && $repeated && $parks;
-        $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere,
+        $storedRepeated = $storedRepeated || $repeated;
+        $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere || $refusedLater,
             'superseded' => $superseded, 'forged' => $forged,
             // Its gated calls' tool is not offered: they never park.
             'unoffered' => $hostScope !== null && $steps !== [] && $hostScope !== 'gated'];
-        $refused = $refused || $refusedHere || $refusedByCore;
+        $refused = $refused || $refusedHere || $refusedByCore || $refusedLater;
     }
     $recorded = null;
     if (($case['mode'] ?? 'normal') === 'replaced') {
