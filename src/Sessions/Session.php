@@ -1956,7 +1956,9 @@ class Session
      * runner start ended the call before any resume acted on it, so it never
      * ran), `interrupted` (approved, and its call was started but never got
      * a result: it may have run, and it is never run again; G-387 round 15),
-     * or `unknown` (this thread never issued it). An approval in a
+     * `answered_by_host` (never decided, and the host recorded the call's
+     * result itself, so the harness never ran it; G-387 final review, Info
+     * 3c), or `unknown` (this thread never issued it). An approval in a
      * cancelled run never reads `pending`.
      */
     public function approvalStatus(string $approvalId): string
@@ -1998,7 +2000,13 @@ class Session
             return 'cancelled';
         }
 
-        return in_array($approvalId, $thread->pendingApprovalIds(), true) ? 'pending' : 'superseded';
+        if (in_array($approvalId, $thread->pendingApprovalIds(), true)) {
+            return 'pending';
+        }
+
+        // Never decided, and the host recorded the call's result itself
+        // (Info 3c): nothing replaced the step, so it is not superseded.
+        return $thread->answeredByHost($approvalId) ? 'answered_by_host' : 'superseded';
     }
 
     /**

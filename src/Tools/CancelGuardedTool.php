@@ -84,10 +84,8 @@ final class CancelGuardedTool extends Tool
             return ToolRefusals::record($this->runId, $this->name(), self::REFUSAL);
         }
 
-        // The write-ahead journal row of an ungated call core runs inside a
-        // model step, whose step is not stored yet (G-387 round 16): until
-        // its result is durable, the thread says it ran, or may have.
-        RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
+        // Its write-ahead journal row is written by core's pre-dispatch hook,
+        // in the parent, before this runs (G-455, {@see RunHooks::dispatchHook()}).
 
         // While it runs, a successful skill_read inside it is this run's
         // (G-391.4).

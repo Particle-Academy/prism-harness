@@ -926,7 +926,8 @@ final readonly class AgentRuntime
                 $history = $all;
             });
             if ($tools !== []) {
-                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
+                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1)
+                    ->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
@@ -1240,7 +1241,8 @@ final readonly class AgentRuntime
             // delivers it (the next one).
             $this->armBoundary($session, $runId, $run, $offer, null);
             if ($tools !== []) {
-                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
+                $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1)
+                    ->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
@@ -1744,7 +1746,7 @@ final readonly class AgentRuntime
             });
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($tools)->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
@@ -1909,7 +1911,7 @@ final readonly class AgentRuntime
             });
             $tagger->offered($this->toolNames($tools));
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($tools)->beforeToolDispatch(RunHooks::dispatchHook($runId));
             }
             // Its sequential fallback, priced before the first call (G-391.6).
             $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);

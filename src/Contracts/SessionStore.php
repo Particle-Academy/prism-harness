@@ -46,6 +46,21 @@ interface SessionStore
      * if the lock cannot be acquired within $waitSeconds, rather than running
      * the callback anyway.
      *
+     * The contract every implementation keeps (README "Store lock contract"):
+     *  - Inside the lock: every read-decide-write that must not happen twice;
+     *    state is read AFTER the lock is acquired.
+     *  - NOT reentrant: a withLock() on the same key from inside its own
+     *    callback waits and then throws SessionLocked. It never runs the inner
+     *    callback without the lock. Only different keys nest.
+     *  - Readers stay synchronous: the thread-row readers work on rows already
+     *    read and never call the store partway through a read (the per-read
+     *    row index relies on it).
+     *  - A custom store is exclusive per key across every process sharing it,
+     *    bounds the wait, releases on every exit (an exception included),
+     *    expires a dead holder's lock after $ttlSeconds, releases only its own
+     *    hold, and returns the callback's value or rethrows its exception
+     *    unchanged.
+     *
      * @template TReturn
      *
      * @param  Closure(): TReturn  $callback
