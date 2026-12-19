@@ -8,6 +8,7 @@ use BackedEnum;
 use Prism\Harness\Exceptions\UnmappableContent;
 use ReflectionClass;
 use ReflectionNamedType;
+use stdClass;
 
 /**
  * Round-trips the Prism value objects that live inside a message's
@@ -68,6 +69,13 @@ final class ValueObjectMapper
     private const PROPS_KEY = '__prism_props';
 
     /**
+     * The plain objects being encoded right now, by object id.
+     *
+     * @var array<int, true>
+     */
+    private static array $encoding = [];
+
+    /**
      * Encode a value for storage, descending into arrays and objects.
      */
     public static function encode(mixed $value): mixed
@@ -85,6 +93,29 @@ final class ValueObjectMapper
 
         if (! is_object($value)) {
             return $value;
+        }
+
+        // A plain JSON object, as a reply's content holds one: stored as
+        // `{...}`, so an empty one is not written as a list. It has no class
+        // to rebuild and runs no code; its values are encoded like any other.
+        if ($value::class === stdClass::class) {
+            // One that holds itself has no JSON form: refused, as json_encode
+            // would refuse it, rather than walked without end.
+            $id = spl_object_id($value);
+            if (isset(self::$encoding[$id])) {
+                throw UnmappableContent::unstorableObject(stdClass::class);
+            }
+            self::$encoding[$id] = true;
+            try {
+                $object = new stdClass;
+                foreach (get_object_vars($value) as $name => $prop) {
+                    $object->{$name} = self::encode($prop);
+                }
+            } finally {
+                unset(self::$encoding[$id]);
+            }
+
+            return $object;
         }
 
         if (! self::isAllowed($value::class)) {

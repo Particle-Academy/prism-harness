@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Modes;
 
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Fallback\FallbackBinding;
 use Prism\Harness\Subagents\Subagent;
 use Prism\Harness\Support\BlankTurns;
@@ -55,7 +56,19 @@ final readonly class AgentMode
         public int $blankContinuations = BlankTurns::DEFAULT_LIMIT,
         /** The continuation's text: a constant from config, never built from a turn. */
         public string $continuationText = BlankTurns::DEFAULT_TEXT,
+        /** What runs in this mode may cache at the provider (G-391.2). Null is the default policy. */
+        public ?CachePolicy $cache = null,
+        /** Where Volatile context goes: `conversation` (after the history) or `system_prompt` (the pre-0.27 position). */
+        public string $contextPosition = 'conversation',
+        /** A sensitive mode defaults conversation caching to off (G-391.2). */
+        public bool $sensitive = false,
     ) {}
+
+    /** The mode's cache policy: as declared, or the default for its sensitivity. */
+    public function cachePolicy(): CachePolicy
+    {
+        return $this->cache ?? CachePolicy::defaults($this->sensitive);
+    }
 
     /**
      * Whether a named tool needs a human before it runs in this mode.

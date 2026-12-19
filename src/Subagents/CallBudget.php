@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Illuminate\Contracts\Support\Arrayable;
+use Prism\Harness\Context\CacheBreakpoints;
 use Prism\Harness\Contracts\InputTokenCounter;
 use Prism\Harness\Contracts\MediaInspector;
 use Prism\Harness\Exceptions\RunNotPermitted;
@@ -128,6 +129,16 @@ final readonly class CallBudget
         $input = $estimate['tokens'];
         $rates = $this->ratesAt($input, conservative: true);
         $inputPrice = max($rates['inputPerMTok'], $rates['cacheWritePerMTok'] ?? 0, $rates['cacheReadPerMTok'] ?? 0);
+        // A one-hour cache write costs about twice the input price (G-391.2).
+        // A request that asks for one is priced at the one-hour write rate,
+        // and refused when none is configured: the five-minute rate would
+        // under-reserve it.
+        if (self::writesOneHour($request)) {
+            if (! $this->pricesOneHour()) {
+                throw RunNotPermitted::callBudget('budget_unpriced');
+            }
+            $inputPrice = max($inputPrice, $rates['cacheWrite1hPerMTok']);
+        }
 
         $mediaUsd = $estimate['media']->mediaUsd * $this->multiplier();
         $cost = ($input * $inputPrice + $this->maxOutputTokens * $rates['outputPerMTok'])
@@ -480,9 +491,13 @@ final readonly class CallBudget
         // Cache counters are separate from ordinary prompt tokens in Prism's
         // usage contract. Thinking is already part of completionTokens.
         $rates = $this->ratesAt($usage->promptTokens + ($usage->cacheWriteInputTokens ?? 0) + ($usage->cacheReadInputTokens ?? 0));
+        // The one-hour share of the writes, at its own rate (G-391.2); never
+        // more than the writes reported.
+        $writeOneHour = min(max(0, $usage->cacheWrite1hInputTokens ?? 0), max(0, $usage->cacheWriteInputTokens ?? 0));
         $cost = ($usage->promptTokens * $rates['inputPerMTok']
             + $usage->completionTokens * $rates['outputPerMTok']
-            + ($usage->cacheWriteInputTokens ?? 0) * ($rates['cacheWritePerMTok'] ?? $rates['inputPerMTok'])
+            + $writeOneHour * $rates['cacheWrite1hPerMTok']
+            + max(0, ($usage->cacheWriteInputTokens ?? 0) - $writeOneHour) * ($rates['cacheWritePerMTok'] ?? $rates['inputPerMTok'])
             + ($usage->cacheReadInputTokens ?? 0) * ($rates['cacheReadPerMTok'] ?? $rates['inputPerMTok']))
             * ($this->price['multiplier'] ?? 1) / 1_000_000;
 
@@ -502,9 +517,9 @@ final readonly class CallBudget
     /** @param array<string, mixed> $rates */
     private static function validateRates(array $rates): void
     {
-        foreach (['inputPerMTok', 'outputPerMTok', 'cacheWritePerMTok', 'cacheReadPerMTok'] as $key) {
+        foreach (['inputPerMTok', 'outputPerMTok', 'cacheWritePerMTok', 'cacheReadPerMTok', 'cacheWrite1hPerMTok'] as $key) {
             $value = $rates[$key] ?? null;
-            if ($value === null && in_array($key, ['cacheWritePerMTok', 'cacheReadPerMTok'], true)) {
+            if ($value === null && in_array($key, ['cacheWritePerMTok', 'cacheReadPerMTok', 'cacheWrite1hPerMTok'], true)) {
                 continue;
             }
             if ((! is_int($value) && ! is_float($value)) || ! is_finite((float) $value) || $value < 0) {
@@ -542,7 +557,35 @@ final readonly class CallBudget
             'outputPerMTok' => (float) $rates['outputPerMTok'],
             'cacheWritePerMTok' => (float) ($rates['cacheWritePerMTok'] ?? $rates['inputPerMTok']),
             'cacheReadPerMTok' => (float) ($rates['cacheReadPerMTok'] ?? $rates['inputPerMTok']),
+            'cacheWrite1hPerMTok' => (float) ($rates['cacheWrite1hPerMTok'] ?? $rates['cacheWritePerMTok'] ?? $rates['inputPerMTok']),
         ];
+    }
+
+    /** Whether the request carries a one-hour cache mark, from any source the Anthropic map reads. */
+    private static function writesOneHour(TextRequest|StructuredRequest $request): bool
+    {
+        foreach (CacheBreakpoints::hostMarks($request) as $mark) {
+            if ($mark['ttl'] === '1h') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** A one-hour write rate is configured at the base price and on every tier. */
+    private function pricesOneHour(): bool
+    {
+        if (! isset($this->price['cacheWrite1hPerMTok'])) {
+            return false;
+        }
+        foreach ($this->price['tiers'] ?? [] as $tier) {
+            if (is_array($tier) && (isset($tier['cacheWritePerMTok']) || isset($tier['inputPerMTok'])) && ! isset($tier['cacheWrite1hPerMTok'])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private function bytes(mixed $value): int

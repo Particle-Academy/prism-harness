@@ -24,6 +24,14 @@ use Prism\Harness\Sessions\Session;
  *
  * A provider that throws is reported and skipped: the turn goes ahead without
  * its context rather than not at all.
+ *
+ * WHERE IT LANDS (G-391.2). A provider is Volatile unless it also implements
+ * {@see DeclaresStability}. Volatile text is rendered after the conversation
+ * history, as a system message after the newest user message (or a separate
+ * system block after the cached one where the provider cannot take that yet),
+ * never as user text. Stable text joins the cached system block #1. A mode's
+ * `context_position => 'system_prompt'` puts everything back in one system
+ * prompt, as before.
  */
 interface ContextProvider
 {

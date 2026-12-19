@@ -7,12 +7,16 @@ namespace Prism\Harness;
 use Closure;
 use Generator;
 use Illuminate\Container\Container;
+use Prism\Harness\Context\CacheBreakpoints;
+use Prism\Harness\Context\ContextMessages;
 use Prism\Harness\Context\MemoryHooks;
+use Prism\Harness\Context\PromptLayout;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
+use Prism\Harness\Events\CacheMarksDropped;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\HeldToolsCancelled;
@@ -108,6 +112,7 @@ use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -368,6 +373,7 @@ final readonly class AgentRuntime
                     $facts['context_left'] = $start['context_left'];
                 }
                 [$provider, $model, $child, $save] = $this->resolveBinding($session, $mode, $context);
+                $this->refuseCacheRequest($session, $mode, $provider);
                 if ($save) {
                     // A runner start the start gate let through (G-387): its
                     // tree hold, then the child's records in one locked write.
@@ -902,18 +908,14 @@ final readonly class AgentRuntime
                 }
             }
 
+            $sent = [...PortableHistory::forCurrent($history, $provider, $model), ...$turn];
             $generation = Prism::text()
                 ->using($provider, $model)
-                ->withMessages([...PortableHistory::forCurrent($history, $provider, $model), ...$turn])
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
 
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
 
             $offer = new ToolOffer;
@@ -928,6 +930,8 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, $sent,
+                count($turn) === 1 && $turn[0] instanceof UserMessage, $runId);
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
             }
@@ -1135,6 +1139,7 @@ final readonly class AgentRuntime
                 // And how many steps it may take, from facts this runtime holds (G-387).
                 [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
                 [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+                $this->refuseCacheRequest($session, $mode, $provider);
             } catch (Throwable $failure) {
                 // As in send(): no run exists yet, so there is no run state to
                 // fail — only an event to fire.
@@ -1218,19 +1223,15 @@ final readonly class AgentRuntime
             $history = iterator_to_array($session->thread()->messages(), false);
             $userMessage = $prompt === '' || $prerecorded ? null : TurnMessages::of(new UserMessage($prompt, $attachments));
 
+            $sent = $userMessage instanceof UserMessage ? [...PortableHistory::forCurrent($history, $provider, $model), $userMessage] : PortableHistory::forCurrent($history, $provider, $model);
             $generation = Prism::structured()
                 ->using($provider, $model)
                 ->withSchema($schema)
-                ->withMessages($userMessage instanceof UserMessage ? [...PortableHistory::forCurrent($history, $provider, $model), $userMessage] : PortableHistory::forCurrent($history, $provider, $model))
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
 
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
 
             $offer = new ToolOffer;
@@ -1242,6 +1243,8 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools)->withMaxSteps(! $run->capped() ? $this->requestSteps($session, $run) : 1);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools,
+                $sent, $userMessage instanceof UserMessage, $runId);
             if ($budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($budget->maxOutputTokensPerCall);
             }
@@ -1666,6 +1669,7 @@ final readonly class AgentRuntime
         // And how many steps it may take, from facts this runtime holds (G-387).
         [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
         [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+        $this->refuseCacheRequest($session, $mode, $provider);
         $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
             maxSteps: $this->ceilingFor($session, $mode),
             maxSeconds: $this->nullableIntConfig('max_seconds'),
@@ -1721,15 +1725,12 @@ final readonly class AgentRuntime
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
+            $sent = $prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))];
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
@@ -1746,6 +1747,7 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, $sent, ! ($prompt === '' || $recorded), $runId);
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
@@ -1829,6 +1831,7 @@ final readonly class AgentRuntime
         // And how many steps it may take, from facts this runtime holds (G-387).
         [$facts, $paused] = $this->ownFacts($session, $mode, $context, $prompt);
         [$provider, $model] = $this->bindingFor($session, $mode, $context, $membership, $facts);
+        $this->refuseCacheRequest($session, $mode, $provider);
         $run = $this->atMemberDepth($membership, $context ?? RunContext::root($runId, new RunBudget(
             maxSteps: $this->ceilingFor($session, $mode),
             maxCostUsd: $this->floatConfig('max_cost_usd'),
@@ -1886,15 +1889,12 @@ final readonly class AgentRuntime
             $recorded = $this->recordSupersedingPrompt($session, $runId, $prompt, $attachments);
             $this->beginReading($session, $runId, $run);
             $history = iterator_to_array($session->thread()->messages(), false);
+            $sent = $prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))];
             $generation = Prism::text()->using($provider, $model)
-                ->withMessages($prompt === '' || $recorded ? PortableHistory::forCurrent($history, $provider, $model) : [...PortableHistory::forCurrent($history, $provider, $model), TurnMessages::of(new UserMessage($prompt, $attachments))])
+                ->withMessages($sent)
                 ->withTelemetryMetadata(sessionId: $session->key());
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
-            }
-            $systemPrompt = app(MemoryHooks::class)->systemPrompt($this->skills->augmentPrompt($mode->systemPrompt, $mode->skills), $session, $prompt);
-            if ($systemPrompt !== '') {
-                $generation->withSystemPrompt($systemPrompt);
             }
             $offer = new ToolOffer;
             $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $offer);
@@ -1911,6 +1911,7 @@ final readonly class AgentRuntime
             if ($tools !== []) {
                 $generation->withTools($tools);
             }
+            $this->layOut($generation, $session, $mode, $provider, $model, $prompt, $tools, $sent, ! ($prompt === '' || $recorded), $runId);
             // Its sequential fallback, priced before the first call (G-391.6).
             $fallback = $this->fallbackPlan($session, $runId, $mode, $provider, $model, $run);
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->stream($generation, $run,
@@ -2177,6 +2178,112 @@ final readonly class AgentRuntime
             $tagger->observe($event);
             yield $key => $event;
         }
+    }
+
+    /**
+     * A run's cache request, refused BEFORE the run begins (G-391.2): a
+     * session that asks for more caching than its mode allows, or a sensitive
+     * mode whose provider options would mark after its system prompt. Nothing
+     * of the run, no thread row and no run row, is written first. The layout
+     * checks again against the marks the built request carries.
+     */
+    private function refuseCacheRequest(Session $session, AgentMode $mode, string $provider): void
+    {
+        $mode->cachePolicy()->narrowedBy($session->cachePolicy());
+        CacheBreakpoints::refuseSensitive($provider, $mode->sensitive, CacheBreakpoints::optionMarks($mode->providerOptions));
+    }
+
+    /**
+     * Lay the request out for the provider's prompt cache (G-391.2): system
+     * block #1 (mode prompt, skills, Stable context) carrying B1, the
+     * Volatile context after the newest user message or as a separate system
+     * block, and B2 as Anthropic's automatic mark. See {@see PromptLayout}.
+     *
+     * Call it with the tools and messages already on the generation: the
+     * host's own marks are counted from the request first, and the harness's
+     * are the ones left out when there is no room.
+     *
+     * DEGRADES TO NO HINT. Marks are written only where this core can carry
+     * them (Anthropic); OpenAI and Mistral get no key until core sends one.
+     * The harness adds no mark that would take the built request past the
+     * provider's limit: the marks are read from the request objects as core's
+     * Anthropic map builds the body (see {@see CacheBreakpoints::hostMarks()}),
+     * and the harness's own go first. A mark a custom provider adds only in
+     * its own mapping is not seen here.
+     *
+     * @param  list<Tool>  $tools
+     * @param  list<Message>  $messages  the request's messages, as set
+     */
+    private function layOut(TextPending|StructuredPending $generation, Session $session, AgentMode $mode, string $provider, string $model, string $prompt, array $tools, array $messages, bool $newUserTurn, string $runId): PromptLayout
+    {
+        $layout = PromptLayout::build(
+            $provider,
+            $model,
+            $this->skills->augmentPrompt($mode->systemPrompt, $mode->skills),
+            app(MemoryHooks::class)->contexts($session, $prompt),
+            $mode->cachePolicy()->narrowedBy($session->cachePolicy()),
+            $this->toolNames($tools),
+            CacheBreakpoints::hostMarks($generation->toRequest()),
+            $mode->contextPosition,
+            $newUserTurn,
+            $mode->sensitive,
+        );
+        $this->applyLayout($generation, $mode, $layout, $messages);
+
+        // The marks the built request carries, the harness's own included,
+        // counted against the four.
+        if ($layout->systemMark() !== null || $layout->conversationMark) {
+            foreach (['conversation', 'system'] as $mark) {
+                if (! $this->overMarked($generation)) {
+                    break;
+                }
+                if (($mark === 'conversation' && $layout->conversationMark) || ($mark === 'system' && $layout->systemMark() !== null)) {
+                    $layout = $layout->dropping($mark, 'verified_budget');
+                    $this->applyLayout($generation, $mode, $layout, $messages);
+                }
+            }
+        }
+
+        if ($layout->dropped !== []) {
+            event(new CacheMarksDropped($session->key(), $runId, $provider, $model, $layout->dropped, $session->agent()));
+        }
+
+        return $layout;
+    }
+
+    /** @param list<Message> $messages */
+    private function applyLayout(TextPending|StructuredPending $generation, AgentMode $mode, PromptLayout $layout, array $messages): void
+    {
+        $generation->withSystemPrompts(array_map(static function (array $block): SystemMessage {
+            $message = new SystemMessage($block['text']);
+            if ($block['cacheTtl'] !== null) {
+                // Anthropic's default TTL is five minutes; only 1h is spelled.
+                $message->withProviderOptions($block['cacheTtl'] === '1h'
+                    ? ['cacheType' => 'ephemeral', 'cacheTtl' => '1h'] : ['cacheType' => 'ephemeral']);
+            }
+
+            return $message;
+        }, $layout->systemBlocks));
+        $generation->withProviderOptions($layout->conversationMark
+            ? [...$mode->providerOptions, 'cache_control' => ['type' => 'ephemeral']]
+            : $mode->providerOptions);
+        if ($layout->contextMessages !== []) {
+            $generation->withMessages([...$messages, ...array_map(ContextMessages::of(...), $layout->contextMessages)]);
+        }
+    }
+
+    /**
+     * Read from the request objects as core's Anthropic map builds the body,
+     * its breakpoint budget included, never from a provider projection. Core
+     * gives up the automatic and derived marks first, so this is true only
+     * when the explicit marks alone pass the limit. The call budget projects
+     * each model call once, and that projection is its own. A second one here
+     * would run the provider's projection twice, and there is no outcome a
+     * failed projection could give this check that is not a guess.
+     */
+    private function overMarked(TextPending|StructuredPending $generation): bool
+    {
+        return count(CacheBreakpoints::hostMarks($generation->toRequest())) > CacheBreakpoints::LIMIT;
     }
 
     /**
@@ -3133,10 +3240,12 @@ final readonly class AgentRuntime
      */
     private function recordTurn(Session $session, iterable $messages, string $runId, array $tools, array $person = []): void
     {
-        // Materialised once: the thread and the observers both read it.
-        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
-        // Stored as returned (G-391.3): a placeholder this run sent for a
-        // blank turn is recorded as that blank turn, never as its own row.
+        // Materialised once: the thread and the observers both read it. The
+        // run's volatile context was sent, never said: it is not recorded,
+        // or the next turn would replay this turn's memory.
+        $messages = ContextMessages::without($messages);
+        // Stored as returned: a placeholder this run sent for a blank turn
+        // is recorded as that blank turn, never as its own row.
         $messages = ($this->blankTurns[$runId] ?? null)?->stored($messages) ?? $messages;
         // A NESTED PARK (G-387 round 17, item 3): a tool this run ran (an
         // ungated one inside the model step, or an approved one) parked a

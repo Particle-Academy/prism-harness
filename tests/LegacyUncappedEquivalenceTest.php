@@ -27,6 +27,9 @@ it('preserves ordinary uncapped wire bytes, and reports one generation per model
     config()->set('prism-harness.agent.modes.chat.skills', []);
     config()->set('prism-harness.agent.modes.chat.subagents', []);
     config()->set('prism-harness.agent.modes.chat.max_steps', 6);
+    // G-391.2 adds cache marks by default; this pins the bytes with them off,
+    // and PromptCachingTest pins exactly which marks the default adds.
+    config()->set('prism-harness.agent.modes.chat.cache', ['system' => 'off', 'conversation' => 'off']);
     $session = callBudgetSession('legacy-equivalence-'.$shape);
     $events = [];
     $traces = [];

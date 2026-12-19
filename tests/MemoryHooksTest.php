@@ -75,7 +75,8 @@ it('puts provider context into the system prompt, built for the calling session 
 
     expect($seen)->toBe([[$session->key(), 'What do I like?']]);
     $fake->assertRequest(function (array $requests): void {
-        expect($requests[0]->systemPrompts()[0]->content)->toContain('<memory>Ada prefers tea.</memory>');
+        // G-391.2: a Volatile provider's text is its own system block, after the cached one.
+        expect($requests[0]->systemPrompts()[1]->content)->toBe('<memory>Ada prefers tea.</memory>');
     });
 });
 
@@ -88,7 +89,8 @@ it('reaches the streaming path too, not only send()', function (): void {
     }
 
     $fake->assertRequest(function (array $requests): void {
-        expect($requests[0]->systemPrompts()[0]->content)->toContain('<memory>streamed context</memory>');
+        // G-391.2: a Volatile provider's text is its own system block, after the cached one.
+        expect($requests[0]->systemPrompts()[1]->content)->toBe('<memory>streamed context</memory>');
     });
 });
 
@@ -102,7 +104,8 @@ it('skips a provider that throws, and the turn still completes', function (): vo
 
     expect($result->text())->toBe('answered');
     $fake->assertRequest(function (array $requests): void {
-        expect($requests[0]->systemPrompts()[0]->content)->toContain('<memory>still here</memory>');
+        // G-391.2: a Volatile provider's text is its own system block, after the cached one.
+        expect($requests[0]->systemPrompts()[1]->content)->toBe('<memory>still here</memory>');
     });
 });
 

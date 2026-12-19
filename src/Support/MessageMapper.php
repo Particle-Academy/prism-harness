@@ -14,10 +14,12 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * Turns a Prism message into a storable array and back again.
@@ -96,7 +98,7 @@ final class MessageMapper
             // reply in a MessagePartWithCitations object, and a raw array
             // here comes back as an array and TypeErrors inside the
             // provider's mapper on the next call.
-            ValueObjectMapper::encode($message->additionalContent),
+            ValueObjectMapper::encode(self::withoutReplayedMarks($message->additionalContent)),
         );
 
         return [
@@ -130,7 +132,7 @@ final class MessageMapper
                 // One rule for what is a step (G-408): only the objects of a
                 // tool_calls list are calls, here as for every reader.
                 array_map(self::toolCall(...), StepRows::objectCalls($payload['tool_calls'] ?? null) ?? []),
-                ValueObjectMapper::decode(self::arr($payload, 'additional_content')),
+                self::withoutReplayedMarks(ValueObjectMapper::decode(self::arr($payload, 'additional_content'))),
                 array_map(self::approvalRequest(...), self::arr($payload, 'tool_approval_requests')),
             ),
             self::TYPE_TOOL_RESULT => new ToolResultMessage(
@@ -139,6 +141,198 @@ final class MessageMapper
             ),
             default => throw UnmappableContent::unknownMessageType($type),
         };
+    }
+
+    /**
+     * What the provider returned, kept for replay, can carry no cache mark.
+     *
+     * A cache mark is the caller's decision. `content_blocks`,
+     * `thinking_blocks` and `provider_tool_results` are the provider's reply,
+     * replayed as stored, so a mark in them would be a breakpoint the caller
+     * never placed, on every later turn. Removed when a turn is stored, and
+     * again when one is read, so rows stored before this rule are read the
+     * same way.
+     *
+     * Removed: each block's own `cache_control`; every one at any depth in
+     * a block's `content` (a list or an object); every one anywhere in a tool
+     * result (a block carrying `tool_use_id`, or whose type is `tool_result`
+     * or ends in `_tool_result`) and in every `provider_tool_results` entry,
+     * whatever it is called; and the same in a list of blocks nested in
+     * either list. The key in any ASCII case is a mark. Nothing else changes,
+     * byte for byte: a tool call's `input` (a `*_use` block's) is replayed
+     * exactly as the call ran wherever it sits, a thinking block keeps the
+     * signature its provider made over it, data outside a block's content (a
+     * citation) is kept, and an object left with no keys is still an object,
+     * as core sends it.
+     *
+     * `provider_tool_calls` too: core keeps each server tool's use AND its
+     * result there, as a `ProviderToolCall` whose `data` is the raw block.
+     * Every entry loses every mark at any depth, as a `provider_tool_results`
+     * entry does: a `ProviderToolCall`'s `data`, and the whole of a row stored
+     * as a plain array. A `*_use` block's `input` is kept there too.
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function withoutReplayedMarks(mixed $additionalContent): array
+    {
+        $additionalContent = is_array($additionalContent) ? $additionalContent : [];
+        foreach (['content_blocks', 'thinking_blocks'] as $key) {
+            if (is_array($additionalContent[$key] ?? null)) {
+                $additionalContent[$key] = array_map(self::withoutBlockMark(...), $additionalContent[$key]);
+            }
+        }
+        if (is_array($additionalContent['provider_tool_calls'] ?? null)) {
+            $additionalContent['provider_tool_calls'] = array_map(self::withoutCallMark(...), $additionalContent['provider_tool_calls']);
+        }
+        if (is_array($additionalContent['provider_tool_results'] ?? null)) {
+            // Every entry is a provider's tool result, whatever its type is called.
+            $additionalContent['provider_tool_results'] = array_map(
+                static fn (mixed $entry): mixed => is_array($entry) || $entry instanceof stdClass ? self::withoutMarks($entry) : $entry,
+                $additionalContent['provider_tool_results'],
+            );
+        }
+
+        return $additionalContent;
+    }
+
+    /** One stored provider tool call without a mark at any depth; a `*_use` block's `input` kept. */
+    private static function withoutCallMark(mixed $call): mixed
+    {
+        if ($call instanceof ProviderToolCall) {
+            // `data` stays an array, as the value object holds it, even when no key is left.
+            $data = self::withoutMarks($call->data);
+
+            return new ProviderToolCall($call->id, $call->type, $call->status, $data instanceof stdClass ? get_object_vars($data) : $data);
+        }
+
+        return is_array($call) || $call instanceof stdClass ? self::withoutMarks($call) : $call;
+    }
+
+    /**
+     * A replayed block without its own mark and without any in its
+     * `content`; a tool result without any mark at all; a list of blocks
+     * nested here, each the same way. A tool call's `input` is never read.
+     */
+    private static function withoutBlockMark(mixed $block): mixed
+    {
+        if (is_array($block) && array_is_list($block)) {
+            return array_map(self::withoutBlockMark(...), $block);
+        }
+        if (! is_array($block) && ! $block instanceof stdClass) {
+            return $block;
+        }
+        $fields = $block instanceof stdClass ? get_object_vars($block) : $block;
+        $type = $fields['type'] ?? null;
+        $isResult = array_key_exists('tool_use_id', $fields)
+            || (is_string($type) && ($type === 'tool_result' || str_ends_with($type, '_tool_result')));
+        if ($isResult) {
+            return self::withoutMarks($block);
+        }
+        $block = self::withoutOwnMark($block);
+        $content = $fields['content'] ?? null;
+        if (is_array($content) || $content instanceof stdClass) {
+            $content = self::withoutMarks($content);
+            if ($block instanceof stdClass) {
+                $block->content = $content;
+            } else {
+                $block['content'] = $content;
+            }
+        }
+
+        return $block;
+    }
+
+    /**
+     * Whether `$fields` are a tool call's: its `input` is kept as the call ran.
+     *
+     * @param  array<array-key, mixed>  $fields
+     */
+    private static function isToolCall(array $fields): bool
+    {
+        $type = $fields['type'] ?? null;
+
+        return is_string($type) && str_ends_with($type, '_use');
+    }
+
+    /**
+     * Whether `$key` is the mark key in any ASCII case (`Cache_Control` too):
+     * a decoder that matches keys without regard to case reads any of them as
+     * the mark, so each is removed where the mark is, as core removes it. A-Z
+     * alone is folded; a key holding anything else is data.
+     */
+    private static function isMarkKey(int|string $key): bool
+    {
+        return is_string($key) && strlen($key) === 13 && strtr($key, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') === 'cache_control';
+    }
+
+    /**
+     * `$value` without its own mark keys; an object stays an object, and a
+     * map whose only key was a mark is still sent as `{}`.
+     *
+     * @param  array<array-key, mixed>|stdClass  $value
+     * @return array<array-key, mixed>|stdClass
+     */
+    private static function withoutOwnMark(array|stdClass $value): array|stdClass
+    {
+        if ($value instanceof stdClass) {
+            $kept = new stdClass;
+            foreach (get_object_vars($value) as $key => $child) {
+                if (! self::isMarkKey($key)) {
+                    $kept->{$key} = $child;
+                }
+            }
+
+            return $kept;
+        }
+        $removed = false;
+        foreach (array_keys($value) as $key) {
+            if (self::isMarkKey($key)) {
+                unset($value[$key]);
+                $removed = true;
+            }
+        }
+
+        return $removed && $value === [] ? new stdClass : $value;
+    }
+
+    /**
+     * Tool output, every mark at any depth removed. An object stays an
+     * object, as core keeps it: a map that loses its last key, or is left
+     * keyed 0 to n, is still sent as `{...}`, never as a list.
+     *
+     * An object that holds itself is refused, as storing it would be.
+     *
+     * @param  array<array-key, mixed>|stdClass  $value
+     * @param  array<int, true>  $open  the objects being walked, by id
+     * @return array<array-key, mixed>|stdClass
+     */
+    private static function withoutMarks(array|stdClass $value, array $open = []): array|stdClass
+    {
+        $isObject = $value instanceof stdClass;
+        if ($isObject) {
+            if (isset($open[spl_object_id($value)])) {
+                throw UnmappableContent::unstorableObject(stdClass::class);
+            }
+            $open[spl_object_id($value)] = true;
+        }
+        $items = $isObject ? get_object_vars($value) : $value;
+        $wasList = ! $isObject && array_is_list($items);
+        foreach (array_keys($items) as $key) {
+            if (self::isMarkKey($key)) {
+                unset($items[$key]);
+            }
+        }
+        $call = ! $wasList && self::isToolCall($items);
+        foreach ($items as $key => $child) {
+            if ($call && $key === 'input') {
+                continue;
+            }
+            if (is_array($child) || $child instanceof stdClass) {
+                $items[$key] = self::withoutMarks($child, $open);
+            }
+        }
+
+        return $isObject || (! $wasList && array_is_list($items)) ? (object) $items : $items;
     }
 
     /**

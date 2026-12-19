@@ -24,18 +24,29 @@ it('passes a mode\'s provider options to every run, sent or streamed', function 
         expect($requests)->toHaveCount(2);
 
         foreach ($requests as $request) {
-            expect($request->providerOptions())->toBe(['thinking' => ['type' => 'adaptive'], 'effort' => 'medium']);
+            // Unchanged, plus the harness's own moving cache mark (G-391.2).
+            expect($request->providerOptions())->toBe(['thinking' => ['type' => 'adaptive'], 'effort' => 'medium', 'cache_control' => ['type' => 'ephemeral']]);
         }
     });
 });
 
-it('sends no provider options when a mode declares none', function (): void {
+it('sends no provider options of its own when a mode declares none and caches no conversation', function (): void {
+    config()->set('prism-harness.agent.modes.chat.cache', ['conversation' => 'off']);
     $fake = Prism::fake([TextResponseFake::make()->withText('a')]);
     $ada = Participant::create(['name' => 'Ada']);
 
     app(PrismHarness::class)->for($ada)->session('chat')->send('hello');
 
     $fake->assertRequest(fn (array $requests) => expect($requests[0]->providerOptions())->toBe([]));
+});
+
+it('adds only the moving cache mark when a mode declares no options (G-391.2)', function (): void {
+    $fake = Prism::fake([TextResponseFake::make()->withText('a')]);
+    $ada = Participant::create(['name' => 'Ada']);
+
+    app(PrismHarness::class)->for($ada)->session('chat')->send('hello');
+
+    $fake->assertRequest(fn (array $requests) => expect($requests[0]->providerOptions())->toBe(['cache_control' => ['type' => 'ephemeral']]));
 });
 
 it('refuses provider options that are not a map, rather than running without them', function (mixed $declared): void {

@@ -21,7 +21,7 @@
         "php": "^8.2",
         "ext-mbstring": "*",
         "laravel/framework": "^12.69.0|^13.30.0",
-        "particle-academy/prism": "^0.156"
+        "particle-academy/prism": "^0.157"
     },
     "require-dev": {
         "laravel/pint": "^1.30",
