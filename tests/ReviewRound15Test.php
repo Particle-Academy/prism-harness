@@ -787,9 +787,12 @@ it('reads a parked step whose tool_calls mix an object call with non-objects as 
     $thread = r15Session()->thread();
     $thread->storedMessages()->create(['position' => 1, 'type' => 'user', 'run_id' => null,
         'payload' => ['content' => 'Weather?', 'additional_content' => [], 'additional_attributes' => []]]);
-    $thread->storedMessages()->create(['position' => 2, 'type' => 'assistant', 'run_id' => null,
+    // The runtime's own step (it carries the offer record the runtime keeps):
+    // only such a step can be approved.
+    $thread->storedMessages()->make(['position' => 2, 'type' => 'assistant', 'run_id' => null,
         'payload' => ['content' => '', 'tool_calls' => ['x', r15Call('Paris'), null, 3], 'additional_content' => [],
-            'tool_approval_requests' => [['approval_id' => 'apr_mix', 'tool_call_id' => 'call_paris']], 'harness_tool_names' => ['weather']]]);
+            'tool_approval_requests' => [['approval_id' => 'apr_mix', 'tool_call_id' => 'call_paris']], 'harness_tool_names' => ['weather']]])
+        ->forceFill(['harness_written' => true])->save();
     G360::text('Done.');
 
     expect(r15Session()->thread()->pendingApprovalIds())->toBe(['apr_mix']);

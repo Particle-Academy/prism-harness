@@ -20,9 +20,11 @@ use Prism\Prism\Tool;
  * pipeline produced, so a skill declaring a tool the run was never
  * authorised for, or a padded or look-alike name, activates nothing.
  *
- * A held-back tool that is already in the stored offer of the step a resume
- * acts on is active from the start: the resume offers exactly what that
- * step was offered (the G-229.1 invariant), activations included.
+ * A resume of a parked step releases a held-back tool only when one of the
+ * skills THIS runtime declares for it was read in the parking chain, with
+ * the declaration it has here: what the parking runtime offered never
+ * releases it by itself, and neither does a skill this runtime does not
+ * declare for it, or declares differently.
  *
  * @internal
  */
@@ -49,9 +51,10 @@ final class ToolOffer
      * @param  list<Tool>  $resolved  the pipeline's output
      * @param  array<string, list<string>>  $declared  by mode skill: the names it declares
      * @param  bool  $resumed  the offer was scoped to a parked step's stored offer
+     * @param  list<string>  $readAtPark  the skills read in that step's parking chain that release here
      * @return list<Tool> what the first request offers
      */
-    public function settle(array $resolved, array $declared, bool $resumed): array
+    public function settle(array $resolved, array $declared, bool $resumed, array $readAtPark = []): array
     {
         $this->all = $resolved;
         $names = array_map(static fn (Tool $tool): string => $tool->name(), $resolved);
@@ -64,7 +67,7 @@ final class ToolOffer
             $this->bySkill[$skill] = $kept;
             foreach ($kept as $name) {
                 $this->held[$name] = true;
-                if ($resumed) {
+                if ($resumed && in_array($skill, $readAtPark, true)) {
                     $this->applied[$name] = true;
                 }
             }

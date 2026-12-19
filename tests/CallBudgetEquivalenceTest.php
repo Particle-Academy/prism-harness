@@ -9,6 +9,7 @@ use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Prism\Facades\Prism;
@@ -25,6 +26,20 @@ use Prism\Prism\ValueObjects\ToolCall;
 require_once __DIR__.'/Support/CallBudgetFixtures.php';
 
 require_once __DIR__.'/Support/CallBudgetHttpFixtures.php';
+
+/**
+ * Mark the session's newest step that asks for approval as the runtime parks
+ * it, with its own offer record (its calls' tools): only such a step can be
+ * approved. A step with no offer record the harness can verify can only be
+ * denied.
+ */
+function callBudgetEquivalenceRuntimeStep(Session $session): void
+{
+    $step = $session->thread()->storedMessages()->where('type', 'assistant')->orderByDesc('position')->get()
+        ->first(fn ($row): bool => ($row->payload['tool_approval_requests'] ?? []) !== []);
+    $names = array_values(array_unique(array_column($step->payload['tool_calls'], 'name')));
+    $step->forceFill(['harness_written' => true, 'payload' => [...$step->payload, 'harness_tool_names' => $names]])->save();
+}
 
 it('keeps a nonbinding capped run equivalent to the legacy provider call sequence and transcript', function (string $shape): void {
     config()->set('prism.providers.anthropic.api_key', 'test-only');
@@ -68,6 +83,7 @@ it('forwards the owner budget through the public approval resume methods', funct
         new AssistantMessage('', [new ToolCall('approved', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved')]),
     ]);
+    callBudgetEquivalenceRuntimeStep($session);
     $run = callBudgetContext(0.0);
     $fake = Prism::fake([TextResponseFake::make()]);
     expect(fn () => match ($method) {
@@ -167,6 +183,7 @@ it('bounds approved tool results before the resumed model call and never execute
         new AssistantMessage('', [new ToolCall('approved-call', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved-call')]),
     ]);
+    callBudgetEquivalenceRuntimeStep($session);
     recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [
         new ToolApprovalResponse('approval', true),
     ])]);
@@ -214,6 +231,7 @@ it('writes approved stream results before yielding resolution events and survive
         new AssistantMessage('', [new ToolCall('approved', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved')]),
     ]);
+    callBudgetEquivalenceRuntimeStep($session);
     recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [
         new ToolApprovalResponse('approval', true),
     ])]);
@@ -251,6 +269,7 @@ it('honors tree cancellation before executing an already-approved side effect', 
             new ToolApprovalResponse('approval', true),
         ]),
     ]);
+    callBudgetEquivalenceRuntimeStep($session);
     $run = callBudgetContext();
     $run->ledger->cancel('cancelled');
     $fake = Prism::fake([TextResponseFake::make()]);

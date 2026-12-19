@@ -62,6 +62,10 @@ it('rechecks cancellation after resolving and persisting an approved side effect
         new AssistantMessage('', [new ToolCall('approved-call', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved-call')]),
     ]);
+    // The step as the runtime parks it, with its own offer record: only such
+    // a step can be approved.
+    $step = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
+    $step->forceFill(['harness_written' => true, 'payload' => [...$step->payload, 'harness_tool_names' => ['tick']]])->save();
     recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('approval', true)])]);
     // A resume: a new message would supersede the parked step (DECISION B).
     expect(fn () => callBudgetRun($shape, $session, $run, prompt: ''))->toThrow(RunNotPermitted::class);

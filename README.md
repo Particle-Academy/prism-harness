@@ -1472,9 +1472,15 @@ tools: [booking]
   A skill declaring a tool the run was not authorised for, outside the mode or narrowed away
   by the caller, never brings it in. A declared name must be EXACTLY a tool name (letters,
   digits, `_ . : -`, at most 128); a padded or look-alike name is dropped, never normalised.
-- An activated gated tool stays gated, and the tool policy applies to it unchanged. The
-  offer stored beside a pending approval is the step's, activations included, so a resume
-  offers exactly what was offered when it asked.
+- An activated gated tool stays gated, and the tool policy applies to it unchanged.
+- A parked call runs only if the runtime that executes it would offer it now; a tool a skill
+  holds back runs only if that skill was read in the parking chain. The step a run parks on
+  records the skills read in its parking chain (that run, and the runs it resumed), each with
+  the tools it declared then; a resume releases a held-back tool only when one of ITS OWN
+  mode's skills declaring that tool is among them with the same declaration, whichever runtime
+  parked the step. A skill of the same name that declared other tools, or whose `SKILL.md`
+  changed its tools since, releases nothing. A call it does not release is answered
+  `Tool call was not run because its tool is not offered` and never runs.
 - The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
 - Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
 - `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,
@@ -1732,14 +1738,26 @@ arguments, is read as a copy, whether or not that call has a result (as is one t
 earlier step's approval or provider item ids): it is not a step, is not sent, and replaces
 nothing, so a host step never sends a call id a second time. To ask the model's question again,
 record the new call under a new id.
-Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
-paused step has no offer the runtime stored, every tool its approval requests name needs a
-person for the whole resumed run, whatever the mode or the host policy says.
+Arguments stored as a JSON string are the value they encode; an empty string is `{}`. A paused
+step with no offer the runtime stored with it (a step a host recorded, or one an earlier version
+parked) can only be denied. Approving one of its calls is refused with `RunNotPermitted`, code
+`offer_probe_required` (`schema_not_migrated` until the trust column exists), before anything is
+recorded, and so is a resume while one of its calls is undecided and none is denied. A batch of
+decisions with a denial in it is recorded with each of its approvals as a denial (`Tool call was
+not run because its step has no offer record the harness can verify`): the resume then answers
+every open call of the step in one write (a denied call with its denial, a call left undecided
+the same way, a call no approval was asked for as interrupted or not offered), runs none of them,
+offers the continuation only the tools the step asked about, each needing a person, and the run
+moves on. A new message replaces such a step, as it replaces any paused step. **Upgrading:**
+approvals left pending by an earlier version can only be denied, or superseded by a new message.
+A step approved but not yet started under 0.26.x will not run after the upgrade: finish it, or
+re-ask, before upgrading.
+A resume is also refused with `offer_probe_required`, before it writes anything, when the offer
+a runtime step was parked with no longer matches the record its parking run kept.
 Of two results recorded for one call, the model is sent the first, the one every reader counts.
 Every harness mark, and the tool offer a parked step carries, is read only on a row the runtime
 itself wrote, recorded in the `harness_written` column (no public write sets it, and a run id is
-never proof): on any other row it is read as absent, and a step with no offer the runtime stored
-is offered the tools its own approval requests name. **Run the package migrations before you
+never proof): on any other row it is read as absent. **Run the package migrations before you
 deploy this version:** until the `harness_written` column exists no run starts
 (`RunNotPermitted`, code `schema_not_migrated`). A call whose start was refused because a denial
 stands for it reads `Not run: this call was denied before it started.` A thread is read once per locked operation and then only the rows

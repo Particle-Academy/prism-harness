@@ -92,6 +92,10 @@ function parkOnStoredApproval(Session $session, string $approvalId): void
         new UserMessage('go'),
         new AssistantMessage('', [new ToolCall('call_1', 'execute_op', [])], toolApprovalRequests: [new ToolApprovalRequest($approvalId, 'call_1')]),
     ]);
+    // As the runtime parks it, with its own offer record: only such a step
+    // can be approved.
+    $step = $session->thread()->storedMessages()->where('type', 'assistant')->orderByDesc('position')->firstOrFail();
+    $step->forceFill(['harness_written' => true, 'payload' => [...$step->payload, 'harness_tool_names' => ['execute_op']]])->save();
 }
 
 it('records an approval decision in the thread so another worker can read it', function (): void {

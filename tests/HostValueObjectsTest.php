@@ -279,11 +279,12 @@ it('refuses a request passed to approve() whose serialised form names another ap
         ->and($this->events)->toBe([]);
 });
 
-it('runs a call whose tool was supplied when it parked, once approved', function (): void {
+it('never runs a host step\'s call whose tool was supplied when it parked: approving it is refused', function (): void {
     app(ToolRegistry::class)->register(hostValuesTool('later', $this->ran));
     hostValuesParkAndApprove([new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l')], [new ToolApprovalRequest('apr_l', 'call_l')], ['apr_l'], $this->ran);
 
-    expect($this->ran)->toBe(['later:boom']);
+    expect($this->ran)->toBe([])
+        ->and(hostValuesStoredDecisions())->toBe([]);
 });
 
 it('accepts a subclass that only adds fields of its own, and stores it as core does', function (): void {
@@ -293,13 +294,15 @@ it('accepts a subclass that only adds fields of its own, and stores it as core d
     $out = hostValuesTry(fn () => hostValuesSession()->thread()->record([new UserMessage('Do.'), new AssistantMessage('', [$call],
         toolApprovalRequests: [new HostValuesStoredRequest('apr_l', 'call_l', ['host_note' => 'x'])])]));
     G360::text('Resolved.');
-    $decided = hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_l', true, ['host_note' => 'y'])]));
+    // A host step is deny-only: the subclass decision is a denial.
+    $decided = hostValuesTry(fn () => hostValuesSession()->decide([new HostValuesStoredDecision('apr_l', false, ['host_note' => 'y'])]));
     $step = collect(hostValuesRows())->firstWhere('type', 'assistant')['payload'];
 
     expect($out)->toBe('recorded')
         ->and($decided)->toBe('recorded')
-        ->and($this->ran)->toBe(['later:boom'])
-        ->and($this->events)->toBe(['approved'])
+        ->and($this->ran)->toBe([])
+        ->and($this->events)->toBe(['denied'])
+        ->and(hostValuesStoredDecisions())->toBe([['approval_id' => 'apr_l', 'approved' => false]])
         ->and(json_encode($step))->not->toContain('host_note');
 });
 

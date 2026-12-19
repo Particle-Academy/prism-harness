@@ -254,6 +254,14 @@ class Session
     public const REPEATED_CALL_ID_REASON = 'Tool call was not run because another call in this step has the same id';
 
     /**
+     * The outcome of a call a person approved on a paused step with no offer
+     * record the harness can verify, in a batch that denies another call of
+     * it: such a step can only be denied, so the approval is recorded as a
+     * denial, by policy, and the call never runs.
+     */
+    public const UNVERIFIABLE_OFFER_REASON = 'Tool call was not run because its step has no offer record the harness can verify';
+
+    /**
      * The mode a runner start's commit (b) writes (G-387): PROVISIONAL like
      * the rest of (b), read as the mode before it until the start's task row
      * exists ({@see self::mode()}).
@@ -1392,10 +1400,14 @@ class Session
     {
         // A subclass may call this directly: the same plain values.
         $decisions = HostValues::decisions($decisions);
+        // The paused step every judgement below is made on, read first: the
+        // write stores the decisions only while it is still the paused step.
+        $judged = $this->thread()->pausedStepIdentity();
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
         $decisions = $this->deniedWhenCallIdsRepeat($decisions);
+        $decisions = $this->deniedWhenOfferUnverifiable($decisions, $policyDenied);
         // A decision the resuming turn could not act on at all (a lost child
         // binding, a cancelled or spent context) is refused here, with
         // nothing recorded, rather than consumed by a resume that refuses.
@@ -1412,25 +1424,25 @@ class Session
         $read = $this->confirmReplacedRunEnded(null);
 
         // Announced only once written (G-472): see AgentRuntime::recordToolDecisions().
-        $announce = $this->runtime?->recordToolDecisions($this, $decisions);
+        $announce = $this->runtime?->recordToolDecisions($this, $decisions, $policyDenied);
         $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
         $runId = $this->run()['id'] ?? null;
         $lease = $this->runLease();
-        $write = function (?array $begun) use ($row, $runId, $lease, $announce): void {
-            // Under the run lease the resumer holds: checked inside
-            // the write's transaction, so a resumer whose lease lapsed after
-            // the pending check above writes no decision. Written by a run
-            // start, it is written only while the slot still holds the run
-            // that start wrote, checked in the same transaction.
+        $write = function (?array $begun) use ($row, $runId, $lease, $announce, $judged): void {
+            // Under the run lease the resumer holds (when there is one), and
+            // bound to the step judged above: both checked inside the write's
+            // transaction, under the thread row lock, so a resumer whose lease
+            // lapsed after the pending check, or a paused step that is no
+            // longer the one judged, writes no decision and announces none.
+            // Written by a run start, it is written only while the slot still
+            // holds the run that start wrote, checked in the same transaction.
             $thread = $this->thread();
-            $record = $lease === null
-                ? static fn () => $thread->record($row, $runId)
-                : fn () => $thread->recordUnderLease($row, $runId, $lease, $begun === null ? null : function () use ($begun): void {
-                    $this->cachedState = null;
-                    if (self::slotVersion($this->storedRun()) !== self::slotVersion($begun)) {
-                        throw RunNotPermitted::priorRunUnconfirmed();
-                    }
-                });
+            $record = fn () => $thread->recordUnderLease($row, $runId, $lease, $judged, $begun === null ? null : function () use ($begun): void {
+                $this->cachedState = null;
+                if (self::slotVersion($this->storedRun()) !== self::slotVersion($begun)) {
+                    throw RunNotPermitted::priorRunUnconfirmed();
+                }
+            });
             // Stored as the harness's own decision row: only decisions
             // recorded here authorize a call to run, on every step.
             /** @var Closure(): mixed $during */
@@ -1495,6 +1507,66 @@ class Session
             static fn (ToolApprovalResponse $decision): ToolApprovalResponse => new ToolApprovalResponse($decision->approvalId, false, self::REPEATED_CALL_ID_REASON),
             $decisions,
         );
+    }
+
+    /**
+     * A paused step with no offer record the harness can verify (a host
+     * step, or one an earlier version parked) can only be denied. In a
+     * batch with a denial in it, each approval is recorded as denied, so the
+     * step can never be resumed into an approval, and so is every approval
+     * recorded earlier whose call never started; the resume then answers
+     * every open call of the step, in one write, and runs none
+     * ({@see AgentRuntime}). A batch with no denial is returned unchanged;
+     * the runtime refuses it (offer_probe_required) before anything is
+     * recorded.
+     *
+     * A step whose offer record changed since it parked is handled the same
+     * way, but only for a batch of denials: each approval recorded earlier
+     * whose call never started is denied in the same write. A batch with an
+     * approval in it is returned unchanged, and the runtime refuses the whole
+     * batch before anything is recorded.
+     *
+     * @param  list<ToolApprovalResponse>  $decisions
+     * @param  list<string>|null  $policy
+     *
+     * @param-out list<string> $policy the approval ids recorded as denied here, not by their person
+     *
+     * @return list<ToolApprovalResponse>
+     */
+    protected function deniedWhenOfferUnverifiable(array $decisions, ?array &$policy = null): array
+    {
+        $policy = [];
+        $denies = array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => ! $decision->approved) !== [];
+        if (! $denies) {
+            return $decisions;
+        }
+        $scope = $this->thread()->approvalToolScope();
+        if ($scope === null) {
+            return $decisions;
+        }
+        if ($scope['trusted'] && (! $this->pausedOfferChanged()
+            || array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => $decision->approved) !== [])) {
+            return $decisions;
+        }
+        foreach ($decisions as $decision) {
+            if ($decision->approved) {
+                $policy[] = $decision->approvalId;
+            }
+        }
+        $decisions = array_map(static fn (ToolApprovalResponse $decision): ToolApprovalResponse => $decision->approved
+            ? new ToolApprovalResponse($decision->approvalId, false, self::UNVERIFIABLE_OFFER_REASON) : $decision, $decisions);
+        // An approval recorded earlier (by an earlier version) whose call
+        // never started is denied in the same write, so the step is closed
+        // whole and its resume is never refused after this write.
+        $named = array_fill_keys(array_map(static fn (ToolApprovalResponse $decision): string => $decision->approvalId, $decisions), true);
+        foreach ($this->thread()->approvedIdsAwaitingRun() as $approvalId) {
+            if (! isset($named[$approvalId])) {
+                $policy[] = $approvalId;
+                $decisions[] = new ToolApprovalResponse($approvalId, false, self::UNVERIFIABLE_OFFER_REASON);
+            }
+        }
+
+        return $decisions;
     }
 
     /**
@@ -2775,6 +2847,21 @@ class Session
         }
 
         return ! is_string($entry['park_offer'] ?? null) || ! hash_equals($entry['park_offer'], $park['offer']);
+    }
+
+    /**
+     * Whether the paused step is open and its offer record changed since its
+     * run parked ({@see self::parkOfferChanged()}). Such a step is treated as
+     * one with no offer record the harness can verify: it can only be
+     * denied, and a resume of it runs none of its calls.
+     *
+     * @internal Read by the runtime and by the decision path.
+     */
+    public function pausedOfferChanged(): bool
+    {
+        $thread = $this->thread();
+
+        return $thread->supersedes() && $this->parkOfferChanged($thread->pausedPark());
     }
 
     /**

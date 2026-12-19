@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -158,10 +159,24 @@ it('never runs a host step\'s fresh calls approved in the same record (R3)', fun
         new AssistantMessage('', [new ToolCall('call_h1', 'alpha', [])], [], [new ToolApprovalRequest('apr_h1', 'call_h1')]),
         new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('apr_h1', true)]),
     ]);
-    decisionContinue($session);
+    // The host step has no offer record the harness can verify, so the
+    // resume is refused with nothing written and the approval is never acted
+    // on; a new message replaces the step, and the call never runs.
+    $refused = null;
+    try {
+        $session->send('');
+    } catch (RunNotPermitted $caught) {
+        $refused = $caught->code();
+    }
+
+    expect($refused)->toBe('offer_probe_required')
+        ->and($GLOBALS['decision']['handlers'])->toBe(['alpha' => 0, 'bravo' => 0])
+        ->and(decisionResults($session)['alpha'] ?? null)->toBeNull();
+
+    $session->send('Something else.');
 
     expect($GLOBALS['decision']['handlers'])->toBe(['alpha' => 0, 'bravo' => 0])
-        ->and(decisionResults($session)['alpha'] ?? null)->toBe(Thread::HISTORY_APPROVAL_RESULT);
+        ->and(decisionResults($session)['alpha'] ?? null)->toBe(Thread::SUPERSEDED_RESULT);
 });
 
 it('runs a call decided through decide(), and stores that decision as the harness\'s own row', function (): void {
