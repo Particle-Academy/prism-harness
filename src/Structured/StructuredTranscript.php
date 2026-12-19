@@ -78,14 +78,40 @@ final class StructuredTranscript
             $messages[] = new ToolResultMessage($last->toolResults);
         }
 
+        // The answer holds no calls, so it keeps no provider content that
+        // holds one: the last step's tool blocks or items are its calls, and
+        // were written with that step above, or never ran.
+        $content = self::withoutCalls($response->additionalContent);
         $messages[] = new AssistantMessage(
             $response->text,
             [],
-            $response->structured === null
-                ? $response->additionalContent
-                : [...$response->additionalContent, 'structured' => $response->structured],
+            $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
         );
 
         return $messages;
+    }
+
+    /**
+     * Provider content without the Anthropic content blocks or OpenAI output
+     * items that hold a tool call or a tool result. A message is sent from
+     * its own text when its provider content is gone.
+     *
+     * @param  array<string, mixed>  $content
+     * @return array<string, mixed>
+     */
+    private static function withoutCalls(array $content): array
+    {
+        $blocks = $content['content_blocks'] ?? null;
+        if (is_array($blocks) && array_filter($blocks, static fn (mixed $block): bool => is_array($block)
+            && in_array($block['type'] ?? null, ['tool_use', 'tool_result'], true)) !== []) {
+            unset($content['content_blocks']);
+        }
+        $items = $content['output_items'] ?? null;
+        if (is_array($items) && array_filter($items, static fn (mixed $item): bool => is_array($item)
+            && in_array($item['type'] ?? null, ['function_call', 'function_call_output'], true)) !== []) {
+            unset($content['output_items']);
+        }
+
+        return $content;
     }
 }
