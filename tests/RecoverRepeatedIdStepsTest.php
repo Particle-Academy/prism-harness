@@ -480,3 +480,32 @@ it('ends an ungated call of a recovered step whose result never landed as unconf
         ['fc_2', 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
     ])->and($recovery['tool_approval_responses'])->toBe([]);
 });
+
+it('marks a stored step whose content gives a call another item id as not matching its calls, and sends neither afterwards', function (): void {
+    // Distinct call ids; the stored output item for call_2 names the item fc_9,
+    // while the call it answers to is the item fc_2.
+    ['session' => $session, 'fixture' => $fixture] = recoverDistinctSession();
+    $payload = json_decode((string) DB::table('harness_thread_messages')->where('position', 2)->value('payload'), true, flags: JSON_THROW_ON_ERROR);
+    $payload['additional_content']['output_items'][1]['id'] = 'fc_9';
+    DB::table('harness_thread_messages')->where('position', 2)->update(['payload' => json_encode($payload, JSON_THROW_ON_ERROR)]);
+    app()->forgetInstance(PrismHarness::class);
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat');
+
+    expect(array_column(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()), 'position'))->toBe([2]);
+
+    $marks = array_values(array_filter(recoverRows(), fn (array $row): bool => isset($row[2]['unreplayable'])));
+    expect($marks)->toHaveCount(1)
+        ->and($marks[0][2]['unreplayable']['reason'])->toBe('stored_content_mismatch')
+        ->and(array_column($marks[0][2]['tool_approval_responses'], 'reason'))->toBe([
+            'Tool call was not run because its step cannot be replayed: its stored content does not match its calls',
+            'Tool call was not run because its step cannot be replayed: its stored content does not match its calls',
+        ]);
+
+    $session->send('Again?');
+
+    $body = json_encode($this->requests[0]);
+    expect($this->ran)->toBe([])
+        ->and($body)->not->toContain('"fc_9"')
+        ->and($body)->not->toContain('"fc_2"')
+        ->and($body)->not->toContain('"call_2"');
+});
