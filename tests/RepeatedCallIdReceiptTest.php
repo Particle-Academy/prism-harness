@@ -104,6 +104,9 @@ function receiptStep(array $calls): array
  */
 function receiptSse(array $response): string
 {
+    if (($response['object'] ?? null) === 'chat.completion') {
+        return receiptChatSse($response);
+    }
     $events = [['type' => 'response.created', 'response' => [...$response, 'status' => 'in_progress', 'output' => []]]];
     foreach ($response['output'] as $index => $item) {
         if ($item['type'] === 'message') {
@@ -122,6 +125,26 @@ function receiptSse(array $response): string
     $newline = chr(10);
 
     return implode('', array_map(fn (array $event): string => 'event: '.$event['type'].$newline.'data: '.json_encode($event).$newline.$newline, $events));
+}
+
+/** A chat completion reply (as xAI gives one) as the stream xAI would send. */
+function receiptChatSse(array $response): string
+{
+    $message = $response['choices'][0]['message'];
+    $delta = ['role' => 'assistant'];
+    if (is_string($message['content'] ?? null)) {
+        $delta['content'] = $message['content'];
+    }
+    if (isset($message['tool_calls'])) {
+        $delta['tool_calls'] = array_map(fn (array $call, int $index): array => ['index' => $index, ...$call], $message['tool_calls'], array_keys($message['tool_calls']));
+    }
+    $chunks = [
+        ['id' => $response['id'], 'object' => 'chat.completion.chunk', 'created' => 1, 'model' => $response['model'], 'choices' => [['index' => 0, 'delta' => $delta, 'finish_reason' => null]]],
+        ['id' => $response['id'], 'object' => 'chat.completion.chunk', 'created' => 1, 'model' => $response['model'], 'choices' => [['index' => 0, 'delta' => [], 'finish_reason' => $response['choices'][0]['finish_reason']]], 'usage' => $response['usage']],
+    ];
+    $newline = chr(10);
+
+    return implode('', array_map(fn (array $chunk): string => 'data: '.json_encode($chunk).$newline.$newline, $chunks)).'data: [DONE]'.$newline.$newline;
 }
 
 function receiptSession(): Session
@@ -378,3 +401,36 @@ it('keeps an OpenAI step whose output holds another call\'s output, and never se
     expect(json_encode(array_slice($this->requests, $before)))->not->toContain('call_9')
         ->and($this->ran)->toBe([]);
 });
+
+it('keeps a streamed xAI step of ungated calls that share the id xAI gave them, and runs each once', function (): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $this->replies = receiptXaiReplies([['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]);
+
+    expect(receiptEntries()['stream'](receiptSession(), 'Weather?'))->toBe('Done.')
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+        ->and(receiptRows())->toBe([
+            ['user', 'Weather?', [], []],
+            ['assistant', '', ['0|', '0|'], []],
+            ['tool_result', null, [], ['0', '0']],
+            ['assistant', 'Done.', [], []],
+        ]);
+});
+
+it('refuses a streamed xAI step that shares an id with a gated call, stores nothing, runs no gated call, and the next send works', function (array $calls): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $this->replies = receiptXaiReplies($calls);
+
+    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
+        ->and(receiptRows())->toBe([]);
+
+    $this->replies = [receiptXaiReplies([])[1]];
+    expect(receiptSession()->send('Again?')->text())->toBe('Done.')
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]]);
+})->with([
+    'a gated and an ungated call' => [[['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
+    'an ungated and a gated call' => [[['translate', ['text' => 'Hello']], ['weather', ['city' => 'Paris']]]],
+    'two gated calls' => [[['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
+]);
