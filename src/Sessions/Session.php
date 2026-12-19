@@ -113,7 +113,7 @@ class Session
      * start in the same held lock: the lease it was checked under, the slot
      * as read when the run it replaces was accounted for, and its write.
      *
-     * @var array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): Closure(): void}|null
+     * @var array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): (Closure(): void)}|null
      */
     private ?array $decisionWrite = null;
 
@@ -1463,7 +1463,7 @@ class Session
      * The decision waiting for this run start, cleared as it is taken: only
      * one checked under the lease held now.
      *
-     * @return array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): Closure(): void}|null
+     * @return array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): (Closure(): void)}|null
      */
     private function takeDecisionWrite(): ?array
     {

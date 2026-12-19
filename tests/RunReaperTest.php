@@ -18,6 +18,7 @@ use Prism\Harness\Events\RunIndexOverflowed;
 use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\RunSuspect;
+use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -2233,14 +2234,14 @@ it('never puts back the slot of a run whose decision was written when announcing
     G360::calls([['weather', ['city' => 'Detroit']]]);
     $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
     $before = g391Web()->run();
-    Event::listen(Prism\Harness\Events\ToolApproved::class, function (): void {
+    Event::listen(ToolApproved::class, function (): void {
         throw new DomainException('a listener broke');
     });
 
     G360::text('Never asked for.');
     expect(fn () => g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]))
         ->toThrow(DomainException::class, 'a listener broke');
-    Event::forget(Prism\Harness\Events\ToolApproved::class);
+    Event::forget(ToolApproved::class);
 
     // The decision is durable, so the slot is not put back: the run that
     // wrote it ends failed, having run nothing.
