@@ -82,25 +82,67 @@ function repeatStepReply(string $provider, ?string $arguments, int $n): array
         'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2]];
 }
 
-/** @return list<int> how many times each request carries call `call_h` */
-function repeatStepSent(array $bodies): array
+/**
+ * How many calls one request carries, once it is shown that it carries each
+ * call once: every call id once, each call answered exactly once after it,
+ * no answer naming a call the request does not carry, and the earlier
+ * step's answer sent exactly once.
+ */
+function repeatStepCallsSent(array $body): int
 {
-    return array_map(static function (array $body): int {
-        $count = 0;
-        foreach ($body['input'] ?? [] as $item) {
-            $count += ($item['type'] ?? null) === 'function_call' && $item['call_id'] === 'call_h' ? 1 : 0;
+    $events = [];
+    foreach ($body['input'] ?? [] as $item) {
+        match ($item['type'] ?? null) {
+            'function_call' => $events[] = ['call', $item['call_id'], null],
+            'function_call_output' => $events[] = ['answer', $item['call_id'], (string) $item['output']],
+            default => null,
+        };
+    }
+    foreach ($body['messages'] ?? [] as $message) {
+        foreach ($message['tool_calls'] ?? [] as $call) {
+            $events[] = ['call', $call['id'], null];
         }
-        foreach ($body['messages'] ?? [] as $message) {
-            foreach ($message['tool_calls'] ?? [] as $call) {
-                $count += $call['id'] === 'call_h' ? 1 : 0;
-            }
-            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
-                $count += ($block['type'] ?? null) === 'tool_use' && $block['id'] === 'call_h' ? 1 : 0;
-            }
+        if (($message['role'] ?? null) === 'tool') {
+            $events[] = ['answer', $message['tool_call_id'], (string) $message['content']];
         }
+        foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
+            match ($block['type'] ?? null) {
+                'tool_use' => $events[] = ['call', $block['id'], null],
+                'tool_result' => $events[] = ['answer', $block['tool_use_id'], is_string($block['content']) ? $block['content'] : json_encode($block['content'])],
+                default => null,
+            };
+        }
+    }
 
-        return $count;
-    }, $bodies);
+    $calls = [];
+    $answers = [];
+    foreach ($events as $at => [$kind, $id, $text]) {
+        if ($kind === 'call') {
+            $calls[] = $id;
+
+            continue;
+        }
+        $answers[] = $text;
+        // An answer follows its own call.
+        $callAt = null;
+        foreach ($events as $earlier => $event) {
+            if ($event[0] === 'call' && $event[1] === $id) {
+                $callAt = $earlier;
+            }
+        }
+        expect($callAt)->not->toBeNull()->and($callAt)->toBeLessThan($at);
+    }
+    // Every call id once in the request.
+    expect($calls)->toBe(array_values(array_unique($calls)));
+    // Each call answered exactly once.
+    foreach ($calls as $id) {
+        expect(array_values(array_filter($events, fn (array $event): bool => $event[0] === 'answer' && $event[1] === $id)))->toHaveCount(1);
+    }
+    expect($answers)->toHaveCount(count($calls))
+        // The earlier step's answer is sent once, never dropped.
+        ->and(array_values(array_filter($answers, fn (?string $text): bool => $text === 'Earlier answer')))->toHaveCount(1);
+
+    return count($calls);
 }
 
 function repeatStepStoredSteps(Session $session, string $id = 'call_h'): int
@@ -140,8 +182,8 @@ foreach (REPEAT_STEP_EARLIER as $earlier => $arguments) {
         expect($this->ran)->toBe(['none'])
             // Stored: the earlier step and the repeat.
             ->and(repeatStepStoredSteps($session))->toBe(2)
-            // Sent in the requests after it: the earlier step's call and the repeat's.
-            ->and(repeatStepSent($bodies))->toBe([1, 2, 2]);
+            // Sent in the requests after it, each once with its own answer: the earlier step's call and the repeat's.
+            ->and(array_map(repeatStepCallsSent(...), $bodies))->toBe([1, 2, 2]);
     });
 }
 
@@ -177,8 +219,8 @@ foreach (REPEAT_STEP_PROVIDERS as $label => [$provider, $model, $format]) {
             expect($this->ran)->toBe($earlier === 'usable' ? ['Paris'] : [])
                 // Stored: the earlier step and the repeat.
                 ->and(repeatStepStoredSteps($session, $responses ? 'fc_h' : 'call_h'))->toBe(2)
-                // Sent after it: the earlier step's call and the repeat's.
-                ->and(repeatStepSent($bodies))->toBe([1, 2]);
+                // Sent after it, each once with its own answer: the earlier step's call and the repeat's.
+                ->and(array_map(repeatStepCallsSent(...), $bodies))->toBe([1, 2]);
         });
     }
 }

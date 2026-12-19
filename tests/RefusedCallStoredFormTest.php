@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Tools\ToolRegistry;
@@ -82,9 +83,17 @@ foreach (REFUSED_FORM_PROVIDERS as $label => [$provider, $model, $format]) {
         $session->send('Weather?');
         $session->send('And now?');
 
+        // The stored bytes, as the table holds them.
+        $stored = DB::table('harness_thread_messages')->where('thread_id', $session->thread()->getKey())
+            ->where('type', 'assistant')->orderBy('position')->pluck('payload')->all();
         $calls = [];
-        foreach ($session->thread()->storedMessages()->where('type', 'assistant')->reorder('position')->get() as $row) {
-            foreach ($row->payload['tool_calls'] ?? [] as $call) {
+        foreach ($stored as $payload) {
+            expect($payload)->toBeString()
+                // Never the arguments the model wrote, and never an empty list or map in their place.
+                ->not->toContain('city')
+                ->not->toContain('"arguments":[]')
+                ->not->toContain('"arguments":{}');
+            foreach (json_decode($payload, true, flags: JSON_THROW_ON_ERROR)['tool_calls'] ?? [] as $call) {
                 $calls[] = $call;
             }
         }
