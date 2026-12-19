@@ -21,8 +21,9 @@ use Prism\Prism\ValueObjects\ToolCall;
 /**
  * Whether one step's tool calls repeat an id within the step: their ids,
  * their result ids (the call id a provider pairs results by, where it has
- * one), the call ids their approval requests name, or those requests'
- * approval ids. An empty id is an id. Ids are compared exactly.
+ * one), the keys their results are paired by (the result id, else the id),
+ * the call ids their approval requests name, or those requests' approval
+ * ids. An empty id is an id. Ids are compared exactly.
  *
  * @internal
  */
@@ -39,11 +40,14 @@ final class StepCallIds
     public static function repeatCalls(array $calls): bool
     {
         return self::repeats(array_map(static fn (ToolCall $call): string => $call->id, $calls))
-            || self::repeats(array_values(array_filter(array_map(static fn (ToolCall $call): ?string => $call->resultId, $calls), static fn (?string $id): bool => $id !== null)));
+            || self::repeats(array_values(array_filter(array_map(static fn (ToolCall $call): ?string => $call->resultId, $calls), static fn (?string $id): bool => $id !== null)))
+            // The key each call's result is paired by: its result id when it
+            // has one, its id otherwise.
+            || self::repeats(array_map(static fn (ToolCall $call): string => $call->resultId ?? $call->id, $calls));
     }
 
     /**
-     * Refuse the streamed step at the first call whose id or result id an
+     * Refuse the streamed step at the first call whose id, result id or pairing key an
      * earlier call of the same step already used. Core yields every call of
      * a streamed step before it runs any of them, so a consumer that stops
      * here leaves every call of the step unrun. `$seen` is the step's ids so
@@ -69,7 +73,7 @@ final class StepCallIds
             return;
         }
         $call = $event->toolCall;
-        $keys = ['id:'.$call->id];
+        $keys = ['id:'.$call->id, 'pair:'.($call->resultId ?? $call->id)];
         if ($call->resultId !== null) {
             $keys[] = 'result:'.$call->resultId;
         }
