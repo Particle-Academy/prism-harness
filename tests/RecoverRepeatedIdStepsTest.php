@@ -316,6 +316,43 @@ it('refuses a row carrying a key only the harness writes, and stores nothing', f
     expect(recoverRows())->toBe($before);
 })->with('reserved keys');
 
+it('refuses a row carrying a key only the harness writes that another writer saves while recovery runs', function (): void {
+    ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
+    $thrown = null;
+    \Prism\Harness\Models\ThreadMessage::created(function (\Prism\Harness\Models\ThreadMessage $row) use ($session, &$thrown): void {
+        if ($thrown !== null || ! array_key_exists('unreplayable', $row->payload)) {
+            return;
+        }
+        try {
+            $session->thread()->storedMessages()->create(['position' => 99, 'type' => 'tool_result',
+                'payload' => ['tool_results' => [], 'tool_approval_responses' => [], 'recovery_denial' => ['code' => 'recovered_unreplayable']]]);
+            $thrown = 'saved';
+        } catch (ReservedRowKey $refused) {
+            $thrown = $refused->code();
+        }
+    });
+
+    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
+
+    expect($thrown)->toBe('reserved_row_key')
+        ->and(DB::table('harness_thread_messages')->where('position', 99)->count())->toBe(0);
+});
+
+it('saves through the model a row whose payload is not a list of keys without a type error', function (): void {
+    ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
+    $row = $session->thread()->storedMessages()->make(['position' => 99, 'type' => 'user']);
+    $row->setRawAttributes([...$row->getAttributes(), 'payload' => null]);
+
+    try {
+        $row->save();
+        $outcome = 'saved';
+    } catch (Throwable $failure) {
+        $outcome = $failure instanceof TypeError ? 'type error' : 'refused';
+    }
+
+    expect($outcome)->not->toBe('type error');
+});
+
 it('refuses to give a stored row a key only the harness writes, and keeps the row as it was', function (array $extra): void {
     ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
     $before = recoverRows();
