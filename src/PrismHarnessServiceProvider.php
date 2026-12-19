@@ -22,6 +22,9 @@ use Prism\Harness\Contracts\ContextRecall;
 use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Contracts\SummaryBudget;
 use Prism\Harness\Contracts\WorkflowLedgerStore;
+use Prism\Harness\Fallback\FallbackTimer;
+use Prism\Harness\Fallback\LimitWindows;
+use Prism\Harness\Fallback\SleepingTimer;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Math\DoMathManager;
 use Prism\Harness\Modes\ModeRegistry;
@@ -46,6 +49,7 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ContextRecallTool;
 use Prism\Harness\Tools\DoMathTool;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolPolicySlot;
 use Prism\Harness\Tools\ToolRegistry;
@@ -123,6 +127,13 @@ class PrismHarnessServiceProvider extends ServiceProvider
             ->provide(new PlanContextProvider($app->make(Plans::class))));
         $this->app->singleton(Plans::class, fn ($app): Plans => new Plans);
         $this->app->singleton(RunTrees::class, fn (): RunTrees => new RunTrees);
+        // G-391.6: what this process has read about provider limit windows,
+        // and the one place a failed step waits before its next attempt.
+        $this->app->singleton(LimitWindows::class, fn (): LimitWindows => new LimitWindows);
+        // SCOPED: a new request or job starts with no run attached and no
+        // marks (G-391.6 review), whatever an earlier unit of work left.
+        $this->app->scoped(PendingTools::class, fn (): PendingTools => new PendingTools);
+        $this->app->singletonIf(FallbackTimer::class, fn (): FallbackTimer => new SleepingTimer);
         // The run reaper (G-391.5). Every part is injectable: a host binds its
         // own Clock, RunProbe or WorkerRegistry (a supervisor that knows its
         // workers, say) and the reaper uses it.

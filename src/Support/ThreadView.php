@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Models\Thread;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolResult;
 
@@ -426,7 +427,12 @@ final class ThreadView
             $skip = $row['type'] === MessageMapper::TYPE_TOOL_RESULT
                 && (StepRows::isStarted($payload) || self::isJournal($payload) || ($owner !== null && $owner >= 0));
             if (! $skip) {
-                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
+                // A blank turn the runtime flagged is sent as the placeholder
+                // it was sent as live (G-391.3): read from the HONOURED payload,
+                // so a host row's flag is never obeyed.
+                $out[] = BlankTurns::isFlaggedBlank($row['type'], $payload)
+                    ? ['type' => $row['type'], 'payload' => self::asStored(BlankTurns::placeholder()), 'harness' => StepRows::isHarnessRow($row)]
+                    : ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
             }
             foreach ($extras[$index] ?? [] as $extra) {
                 foreach ($extra as $placed) {
@@ -524,7 +530,7 @@ final class ThreadView
      *
      * @return array<array-key, mixed>
      */
-    private static function asStored(ToolResultMessage $message): array
+    private static function asStored(Message $message): array
     {
         return json_decode((string) json_encode(MessageMapper::toArray($message), JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
     }
