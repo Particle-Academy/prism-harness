@@ -21,6 +21,7 @@ use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Contracts\FencedSessionStore;
+use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\PrismHarness;
@@ -30,6 +31,7 @@ use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StepCallIds;
+use Prism\Harness\Support\StoredStepCheck;
 use Prism\Harness\Support\ToolResultRuns;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
@@ -424,6 +426,7 @@ class Thread extends Model implements ThreadContract
      */
     private function replayed(): Generator
     {
+        $omit = $this->unreplayableRows(report: true)['omit'];
         $messages = [];
         $positions = [];
         $marks = [];
@@ -431,7 +434,7 @@ class Thread extends Model implements ThreadContract
         $interrupted = $this->interruptedCalls();
         foreach ($this->storedMessages()->lazy() as $stored) {
             $position = (int) $stored->position;
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 // A step marked unreplayable, and the rows answering its
                 // calls, are never replayed (see recoverRepeatedIdSteps()).
                 continue;
@@ -939,12 +942,19 @@ class Thread extends Model implements ThreadContract
     public function recordedDecisions(): array
     {
         $standing = [];
+        ['omit' => $omit, 'recovery' => $recovery] = $this->unreplayableRows();
         foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_TOOL_RESULT)->reorder('position')->cursor() as $stored) {
+            $at = (int) $stored->position;
+            // A row recovery did not write is never read; recovery's own
+            // records only denials.
+            if (isset($omit[$at]) && ! isset($recovery[$at])) {
+                continue;
+            }
             $payload = $stored->payload ?? null;
             foreach (is_array($payload) && is_array($payload['tool_approval_responses'] ?? null) ? $payload['tool_approval_responses'] : [] as $response) {
                 if (is_array($response) && is_string($response['approval_id'] ?? null)) {
                     $id = $response['approval_id'];
-                    $standing[$id] = ($standing[$id] ?? true) && ($response['approved'] ?? false) === true;
+                    $standing[$id] = ! isset($recovery[$at]) && ($standing[$id] ?? true) && ($response['approved'] ?? false) === true;
                 }
             }
         }
@@ -987,9 +997,10 @@ class Thread extends Model implements ThreadContract
      */
     public function repeatedIdApprovalIds(): array
     {
+        $omit = $this->unreplayableRows()['omit'];
         $ids = [];
         foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->reorder('position')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $message = self::storedMessage($stored);
@@ -1122,7 +1133,11 @@ class Thread extends Model implements ThreadContract
                 return false;
             }
             $after = $this->storedMessages()->where('type', MessageMapper::TYPE_TOOL_RESULT)->where('position', '>', max($position, $readUpTo ?? 0));
+            ['omit' => $omit, 'recovery' => $recovery] = $this->unreplayableRows();
             foreach ($after->cursor() as $stored) {
+                if (isset($omit[(int) $stored->position]) && ! isset($recovery[(int) $stored->position])) {
+                    continue;
+                }
                 foreach ($stored->payload['tool_approval_responses'] ?? [] as $response) {
                     if (is_array($response) && ($response['approval_id'] ?? null) === $approvalId && ($response['approved'] ?? null) !== true) {
                         return false;
@@ -1166,13 +1181,14 @@ class Thread extends Model implements ThreadContract
      */
     private function interruptedCalls(): array
     {
+        $omit = $this->unreplayableRows()['omit'];
         // The run that started a call still reads it as awaiting its result
         // while it runs: what it records for the call is that result.
         $key = $this->sessionKeyOrNull();
         $running = $key === null ? null : Session::heldRun($key);
         $rows = [];
         foreach ($this->storedMessages()->reorder('position')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $rows[(int) $stored->position] = $stored;
@@ -1287,10 +1303,11 @@ class Thread extends Model implements ThreadContract
      */
     private function resolvableStep(): ?array
     {
+        $omit = $this->unreplayableRows()['omit'];
         $rows = [];
         $started = [];
         foreach ($this->storedMessages()->reorder('position', 'desc')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $message = self::storedMessage($stored);
@@ -1524,7 +1541,7 @@ class Thread extends Model implements ThreadContract
             return false;
         }
         $stored = $this->storedMessages()->where('position', $position)->first();
-        if (self::isUnreplayable($stored)) {
+        if (isset($this->unreplayableRows()['omit'][$position])) {
             return false;
         }
         $step = $stored === null ? null : self::storedMessage($stored);
@@ -1544,11 +1561,12 @@ class Thread extends Model implements ThreadContract
     /** The position of the newest tool-call step `$runId` recorded, or null. */
     private function newestStepOf(?string $runId): ?int
     {
+        $omit = $this->unreplayableRows()['omit'];
         if ($runId === null) {
             return null;
         }
         foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->where('run_id', $runId)->reorder('position', 'desc')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $message = self::storedMessage($stored);
@@ -1570,55 +1588,213 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Whether a step's tool call ids, its requests' tool call ids, or its
-     * requests' approval ids repeat. An empty id is an id.
+     * Whether a step repeats an id within the step: a call's id, a call's
+     * result id, the call id a request names, or a request's approval id
+     * ({@see StepCallIds::repeat()}). An empty id is an id.
      */
     private static function stepRepeatsCallIds(AssistantMessage $step): bool
     {
-        $callIds = array_map(static fn (ToolCall $call): string => $call->id, $step->toolCalls);
-        $requestCallIds = array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step->toolApprovalRequests);
-        $approvalIds = array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests);
-
-        return count($callIds) !== count(array_unique($callIds, SORT_STRING))
-            || count($requestCallIds) !== count(array_unique($requestCallIds, SORT_STRING))
-            || count($approvalIds) !== count(array_unique($approvalIds, SORT_STRING));
+        return StepCallIds::repeat($step);
     }
 
-    /** The payload key marking a stored row unreplayable (see recoverRepeatedIdSteps()). */
+    /** The payload key of a recovery row naming the step it marks unreplayable (see recoverRepeatedIdSteps()). */
     public const UNREPLAYABLE = 'unreplayable';
 
     /** The payload key carrying the code of a denial recovery recorded. */
     public const RECOVERY_DENIAL = 'recovery_denial';
 
-    /** The result and denial reason of a call whose step was marked unreplayable. */
+    /** The payload key marking a row the harness itself wrote. */
+    public const HARNESS = 'harness';
+
+    /** The code recovery records on each call it ends and each request it denies. */
+    public const RECOVERED_CODE = 'recovered_unreplayable';
+
+    /** The code recovery records on a call that may have run: one a run started, or one no request asked approval for, with no result. */
+    public const UNCONFIRMED_CODE = 'prior_run_unconfirmed';
+
+    /** The result and denial reason of a call whose step was marked unreplayable because two of its calls shared an id. */
     public const RECOVERED_REASON = 'Tool call was not run because its step cannot be replayed: two of its calls shared an id';
 
-    /** Whether a stored row is marked unreplayable. */
-    private static function isUnreplayable(mixed $stored): bool
-    {
-        $payload = is_object($stored) ? ($stored->payload ?? null) : null;
+    /** The result and denial reason of a call whose step was marked unreplayable because core refuses its stored content. */
+    public const RECOVERED_MISMATCH_REASON = 'Tool call was not run because its step cannot be replayed: its stored content does not match its calls';
 
-        return is_array($payload) && array_key_exists(self::UNREPLAYABLE, $payload);
+    /** @var array<string, string> */
+    private const RECOVERY_REASONS = [
+        'repeated_call_id' => self::RECOVERED_REASON,
+        'stored_content_mismatch' => self::RECOVERED_MISMATCH_REASON,
+    ];
+
+    /**
+     * Why a stored step cannot be replayed: its calls repeat an id
+     * (`repeated_call_id`), or core refuses its stored content
+     * (`stored_content_mismatch`). Null when it can.
+     */
+    private static function unreplayableReason(AssistantMessage $step): ?string
+    {
+        if (self::stepRepeatsCallIds($step)) {
+            return 'repeated_call_id';
+        }
+
+        return StoredStepCheck::refused($step) ? 'stored_content_mismatch' : null;
     }
 
     /**
-     * Mark every stored step whose tool calls repeat an id within the step
-     * ({@see StepCallIds}: an id, a result id, a request's call id or an
-     * approval id) unreplayable, with the tool result rows answering its
-     * calls: rows after the step and before the next step with tool calls
-     * that name this step, or whose every result and decision names only this
-     * step's calls and approvals. Each row is kept as it is, with the marker
-     * {@see self::UNREPLAYABLE} `{reason, recovered_at}` added. A marked row
-     * is never replayed and holds no step, call or result for anything that
-     * decides what runs. Nothing runs and no call is answered: each approval
-     * request of the step whose call has no result closes as not run, with
-     * one result row recording a denial for each (coded
-     * `recovered_unreplayable`), itself marked.
+     * The stored rows no request replays, by position (`omit`), and the
+     * recovery rows honoured (`recovery`).
+     *
+     * A row carrying a recovery key is never replayed. It is honoured only
+     * when it is a tool result row the harness wrote (`harness: true`) that
+     * names one earlier step, at the same position in its mark and in its
+     * answers-step key, that step is one that cannot be replayed (see
+     * unreplayableReason()), and no earlier recovery row named it. Then that
+     * step and the tool result rows answering its calls (after it and before
+     * the next step with tool calls, naming it, or naming only its calls and
+     * approvals) are left out too. Any other such row is ignored: nothing in
+     * it is read, and with `$report` a {@see RecoveryRowIgnored} says so.
+     *
+     * @return array{omit: array<int, true>, recovery: array<int, true>}
+     */
+    private function unreplayableRows(bool $report = false): array
+    {
+        $rows = [];
+        $candidates = [];
+        foreach ($this->storedMessages()->reorder('position')->cursor() as $stored) {
+            $rows[(int) $stored->position] = $stored;
+            $payload = $stored->payload ?? null;
+            if (is_array($payload) && (array_key_exists(self::UNREPLAYABLE, $payload) || array_key_exists(self::RECOVERY_DENIAL, $payload))) {
+                $candidates[] = (int) $stored->position;
+            }
+        }
+        if ($candidates === []) {
+            return ['omit' => [], 'recovery' => []];
+        }
+        $steps = [];
+        foreach ($rows as $position => $stored) {
+            if (($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT) {
+                $message = self::storedMessage($stored);
+                if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                    $steps[$position] = $message;
+                }
+            }
+        }
+        $omit = [];
+        $recovery = [];
+        $honoured = [];
+        foreach ($candidates as $at) {
+            $omit[$at] = true;
+            $payload = $rows[$at]->payload;
+            $claimed = is_array($payload[self::UNREPLAYABLE] ?? null) ? ($payload[self::UNREPLAYABLE]['position'] ?? null) : null;
+            $claimed = is_int($claimed) ? $claimed : null;
+            $valid = $claimed !== null
+                && $rows[$at]->type === MessageMapper::TYPE_TOOL_RESULT
+                && ($payload[self::HARNESS] ?? null) === true
+                && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $claimed
+                && isset(self::RECOVERY_REASONS[$payload[self::UNREPLAYABLE]['reason'] ?? ''])
+                && $claimed < $at
+                && isset($steps[$claimed])
+                && ! isset($honoured[$claimed])
+                && self::unreplayableReason($steps[$claimed]) !== null;
+            if ($valid) {
+                $honoured[$claimed] = true;
+                $recovery[$at] = true;
+            } elseif ($report) {
+                event(new RecoveryRowIgnored($this->sessionKeyOrNull(), $at, $claimed));
+            }
+        }
+        $positions = array_keys($steps);
+        foreach (array_keys($honoured) as $position) {
+            $omit[$position] = true;
+            $next = PHP_INT_MAX;
+            foreach ($positions as $candidate) {
+                if ($candidate > $position) {
+                    $next = $candidate;
+
+                    break;
+                }
+            }
+            foreach ($this->rowsAnswering($steps[$position], $position, $next, $rows) as $at) {
+                $omit[$at] = true;
+            }
+        }
+
+        return ['omit' => $omit, 'recovery' => $recovery];
+    }
+
+    /**
+     * The positions of the tool result rows answering the calls of the step
+     * at `$position`: after it and before `$next`, naming it in their
+     * answers-step key, or (with no such key) naming only its calls and
+     * approvals.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     * @return list<int>
+     */
+    private function rowsAnswering(AssistantMessage $step, int $position, int $next, array $rows): array
+    {
+        $callIds = [];
+        foreach ($step->toolCalls as $call) {
+            $callIds[$call->id] = true;
+            if ($call->resultId !== null) {
+                $callIds[$call->resultId] = true;
+            }
+        }
+        $approvalIds = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests), true);
+        $own = [];
+        foreach ($rows as $at => $row) {
+            if ($at <= $position || $at >= $next || $row->type !== MessageMapper::TYPE_TOOL_RESULT) {
+                continue;
+            }
+            $payload = $row->payload;
+            if (! is_array($payload) || array_key_exists(self::UNREPLAYABLE, $payload) || array_key_exists(self::RECOVERY_DENIAL, $payload)) {
+                continue;
+            }
+            $mark = $payload[self::ANSWERS_STEP]['position'] ?? null;
+            if (is_int($mark)) {
+                if ($mark === $position) {
+                    $own[] = $at;
+                }
+
+                continue;
+            }
+            $message = self::storedMessage($row);
+            if (! $message instanceof ToolResultMessage || ($message->toolResults === [] && $message->toolApprovalResponses === [])) {
+                continue;
+            }
+            $named = array_filter($message->toolResults, static fn (ToolResult $result): bool => ! isset($callIds[$result->toolCallId])
+                && ($result->toolCallResultId === null || ! isset($callIds[$result->toolCallResultId]))) === []
+                && array_filter($message->toolApprovalResponses, static fn (ToolApprovalResponse $response): bool => ! isset($approvalIds[$response->approvalId])) === [];
+            if ($named) {
+                $own[] = $at;
+            }
+        }
+
+        return $own;
+    }
+
+    /**
+     * Mark every stored step that cannot be replayed unreplayable: a step
+     * whose tool calls repeat an id within the step ({@see StepCallIds}: an
+     * id, a result id, a request's call id or an approval id; reason
+     * `repeated_call_id`), or one whose stored content core refuses to send
+     * back (reason `stored_content_mismatch`).
+     *
+     * No stored row is rewritten. For each step ONE tool result row is
+     * appended, written by the harness (`harness: true`) and naming the step
+     * (`unreplayable: {reason, recovered_at, position}`, the answers-step key
+     * at the same position, `recovery_denial: {code}`). It ends each call of
+     * the step that no result answers as not run, and denies each request of
+     * the step whose call has none, each with the reason and the code
+     * `recovered_unreplayable`. The step, the rows answering its calls and
+     * this row are never replayed, and nothing in the row answers a call in
+     * any later request: it is a record. When the steps marked were the only
+     * ones after an earlier step that asked for approval, that step's calls
+     * without a result are ended as replaced, as a later step ends them,
+     * so none of them runs.
      *
      * Holds the session as a turn does: throws SessionLocked, having changed
-     * nothing, while a run holds it or has begun and not finished. A dry run
-     * returns the same list and writes nothing. A step already marked is not
-     * marked again.
+     * nothing, while a run holds it or has begun and not finished. The rows
+     * are written in one transaction. A dry run returns the same list and
+     * writes nothing. A step already marked is not marked again.
      *
      * @internal Called through {@see PrismHarness::recoverRepeatedIdSteps()}.
      *
@@ -1652,74 +1828,48 @@ class Thread extends Model implements ThreadContract
     /** @return list<array{position: int, call_ids: list<string>}> */
     private function recoverSteps(bool $dryRun): array
     {
-        /** @var list<ThreadMessage> $rows */
+        $omit = $this->unreplayableRows()['omit'];
         $rows = [];
-        foreach ($this->storedMessages()->get() as $row) {
-            if (! self::isUnreplayable($row)) {
-                $rows[] = $row;
+        foreach ($this->storedMessages()->reorder('position')->get() as $row) {
+            if (! isset($omit[(int) $row->position])) {
+                $rows[(int) $row->position] = $row;
             }
         }
         $steps = [];
-        foreach ($rows as $row) {
-            $message = self::storedMessage($row);
+        foreach ($rows as $position => $row) {
+            $message = $row->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($row) : null;
             if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
-                $steps[] = [(int) $row->position, $message, $row];
+                $steps[] = [$position, $message];
             }
         }
         $marked = [];
-        foreach ($steps as $index => [$position, $step, $assistant]) {
-            if (! StepCallIds::repeat($step)) {
+        $kept = null;
+        foreach ($steps as $index => [$position, $step]) {
+            $reason = self::unreplayableReason($step);
+            if ($reason === null) {
+                $kept = [$position, $step, $steps[$index + 1][0] ?? PHP_INT_MAX];
+
                 continue;
             }
-            $next = $steps[$index + 1][0] ?? PHP_INT_MAX;
-            $callIds = [];
-            foreach ($step->toolCalls as $call) {
-                $callIds[$call->id] = true;
-                if ($call->resultId !== null) {
-                    $callIds[$call->resultId] = true;
-                }
-            }
-            $approvalIds = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests), true);
-            $own = [];
             $results = [];
-            foreach ($rows as $row) {
-                $at = (int) $row->position;
-                if ($at <= $position || $at >= $next || $row->type !== MessageMapper::TYPE_TOOL_RESULT) {
-                    continue;
-                }
-                $payload = $row->payload;
-                $mark = $payload[self::ANSWERS_STEP]['position'] ?? null;
-                $message = self::storedMessage($row);
-                if (is_int($mark)) {
-                    if ($mark === $position) {
-                        $own[] = $row;
-                        $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
-                    }
-
-                    continue;
-                }
-                if (! $message instanceof ToolResultMessage || ($message->toolResults === [] && $message->toolApprovalResponses === [])) {
-                    continue;
-                }
-                $named = array_filter($message->toolResults, static fn (ToolResult $result): bool => ! isset($callIds[$result->toolCallId])
-                    && ($result->toolCallResultId === null || ! isset($callIds[$result->toolCallResultId]))) === []
-                    && array_filter($message->toolApprovalResponses, static fn (ToolApprovalResponse $response): bool => ! isset($approvalIds[$response->approvalId])) === [];
-                if ($named) {
-                    $own[] = $row;
-                    $results = [...$results, ...$message->toolResults];
+            $started = [];
+            foreach ($this->rowsAnswering($step, $position, $steps[$index + 1][0] ?? PHP_INT_MAX, $rows) as $at) {
+                $message = self::storedMessage($rows[$at]);
+                $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
+                // Any started mark counts, however it was written: a call it
+                // names may have run.
+                $mark = is_array($rows[$at]->payload) ? ($rows[$at]->payload[self::STARTED] ?? null) : null;
+                if (is_array($mark) && is_string($mark['approval_id'] ?? null)) {
+                    $started[$mark['approval_id']] = true;
                 }
             }
-            $requested = [];
-            foreach ($step->toolApprovalRequests as $request) {
-                $requested[$request->toolCallId] = true;
-            }
-            $open = array_values(array_filter(self::callsWithoutResult($step->toolCalls, $results), static fn (ToolCall $call): bool => isset($requested[$call->id])));
             $marked[] = [
+                'started' => $started,
                 'position' => $position,
                 'call_ids' => array_map(static fn (ToolCall $call): string => $call->resultId ?? $call->id, array_values($step->toolCalls)),
-                'rows' => [$assistant, ...$own],
+                'reason' => $reason,
                 'step' => $step,
-                'open' => $open,
+                'open' => self::callsWithoutResult($step->toolCalls, $results),
             ];
         }
         $list = array_map(static fn (array $step): array => ['position' => $step['position'], 'call_ids' => $step['call_ids']], $marked);
@@ -1727,36 +1877,101 @@ class Thread extends Model implements ThreadContract
             return $list;
         }
 
-        $marker = [self::UNREPLAYABLE => ['reason' => 'repeated_call_id', 'recovered_at' => Carbon::now('UTC')->toIso8601ZuluString('microsecond')]];
-        DB::connection($this->getConnectionName())->transaction(function () use ($marked, $marker): void {
-            $position = (int) $this->storedMessages()->max('position');
-            foreach ($marked as $step) {
-                foreach ($step['rows'] as $row) {
-                    $row->forceFill(['payload' => [...$row->payload, ...$marker]])->save();
+        // The newest step that can be replayed, when every step after it is
+        // one marked now: those were what ended it, and once they are left
+        // out nothing does. Its calls without a result end as replaced.
+        $replaced = null;
+        if ($kept !== null && $kept[1]->toolApprovalRequests !== [] && $kept[2] !== PHP_INT_MAX
+            && array_filter($steps, static fn (array $step): bool => $step[0] > $kept[0]) !== []) {
+            $results = [];
+            foreach ($this->rowsAnswering($kept[1], $kept[0], $kept[2], $rows) as $at) {
+                $message = self::storedMessage($rows[$at]);
+                $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
+            }
+            // Results recorded after the steps marked still answer it.
+            foreach ($rows as $at => $row) {
+                $mark = is_array($row->payload) ? ($row->payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+                if ($at > $kept[2] && $mark === $kept[0]) {
+                    $message = self::storedMessage($row);
+                    $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
                 }
-                // Each request whose call has no result closes as not run:
-                // a denial recovery records, kept with the step, never replayed.
-                $denied = array_values(array_filter($step['step']->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => array_filter(
-                    $step['open'], static fn (ToolCall $call): bool => $call->id === $request->toolCallId) !== []));
-                if ($step['open'] === []) {
-                    continue;
+            }
+            $open = self::callsWithoutResult($kept[1]->toolCalls, $results);
+            if ($open !== []) {
+                $replaced = [$kept[0], $kept[1], $open];
+            }
+        }
+
+        $at = Carbon::now('UTC')->toIso8601ZuluString('microsecond');
+        DB::connection($this->getConnectionName())->transaction(function () use ($marked, $replaced, $at): void {
+            ThreadMessage::writingRecovery(function () use ($marked, $replaced, $at): void {
+                $position = (int) $this->storedMessages()->max('position');
+                foreach ($marked as $step) {
+                    $reason = self::RECOVERY_REASONS[$step['reason']];
+                    // Each call is matched to its own request by position, so
+                    // calls that share an id keep their own requests.
+                    $requests = array_values($step['step']->toolApprovalRequests);
+                    $results = [];
+                    $denied = [];
+                    foreach ($step['open'] as $call) {
+                        $request = null;
+                        foreach ($requests as $i => $candidate) {
+                            if ($candidate->toolCallId === $call->id) {
+                                $request = $candidate;
+                                unset($requests[$i]);
+
+                                break;
+                            }
+                        }
+                        // A call a run started, or one no request asked
+                        // approval for, may have run: it is never recorded
+                        // as not run, and its approval is not denied.
+                        $unconfirmed = $request === null || isset($step['started'][$request->approvalId]);
+                        $results[] = [...(new ToolResult(
+                            toolCallId: $call->id,
+                            toolName: $call->name,
+                            args: $call->argumentsForResult(),
+                            result: $unconfirmed ? self::INTERRUPTED_RESULT : $reason,
+                            toolCallResultId: $call->resultId,
+                        ))->toArray(), 'code' => $unconfirmed ? self::UNCONFIRMED_CODE : self::RECOVERED_CODE];
+                        if (! $unconfirmed) {
+                            $denied[] = [...(new ToolApprovalResponse($request->approvalId, false, $reason))->toArray(), 'code' => self::RECOVERED_CODE];
+                        }
+                    }
+                    $this->storedMessages()->create([
+                        'position' => ++$position,
+                        'type' => MessageMapper::TYPE_TOOL_RESULT,
+                        'payload' => [
+                            'tool_results' => $results,
+                            'tool_approval_responses' => $denied,
+                            self::ANSWERS_STEP => ['position' => $step['position']],
+                            self::RECOVERY_DENIAL => ['code' => self::RECOVERED_CODE],
+                            self::UNREPLAYABLE => ['reason' => $step['reason'], 'recovered_at' => $at, 'position' => $step['position']],
+                            self::HARNESS => true,
+                        ],
+                    ]);
                 }
-                $payload = MessageMapper::toArray(new ToolResultMessage(
-                    array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
+                if ($replaced !== null) {
+                    [$stepAt, $step, $open] = $replaced;
+                    $payload = MessageMapper::toArray(new ToolResultMessage(array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
                         toolCallId: $call->id,
                         toolName: $call->name,
                         args: $call->argumentsForResult(),
-                        result: self::RECOVERED_REASON,
+                        result: self::REPLACED_REASON,
                         toolCallResultId: $call->resultId,
-                    ), $step['open']),
-                    array_map(static fn (ToolApprovalRequest $request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, false, self::RECOVERED_REASON), $denied),
-                ));
-                $this->storedMessages()->create([
-                    'position' => ++$position,
-                    'type' => MessageMapper::TYPE_TOOL_RESULT,
-                    'payload' => [...$payload, self::ANSWERS_STEP => ['position' => $step['position']], self::RECOVERY_DENIAL => ['code' => 'recovered_unreplayable'], ...$marker],
-                ]);
-            }
+                    ), $open)));
+                    $this->storedMessages()->create([
+                        'position' => ++$position,
+                        'type' => MessageMapper::TYPE_TOOL_RESULT,
+                        'payload' => [
+                            ...$payload,
+                            self::REPLACED_MARK => ['approval_ids' => array_values(array_unique(array_map(
+                                static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests)))],
+                            self::ANSWERS_STEP => ['position' => $stepAt],
+                        ],
+                    ]);
+                }
+            });
         });
         $this->afterRecording();
 
@@ -1776,10 +1991,11 @@ class Thread extends Model implements ThreadContract
      */
     public function replacedApprovalIds(): array
     {
+        $omit = $this->unreplayableRows()['omit'];
         $ids = [];
         $steps = [];
         foreach ($this->storedMessages()->reorder('position')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $payload = $stored->payload ?? null;
@@ -1926,9 +2142,10 @@ class Thread extends Model implements ThreadContract
      */
     public function approvalToolNames(): ?array
     {
+        $omit = $this->unreplayableRows()['omit'];
         $decisions = [];
         foreach ($this->storedMessages()->reorder('position', 'desc')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             $payload = $stored->payload;
@@ -1993,10 +2210,11 @@ class Thread extends Model implements ThreadContract
      */
     public function approvalRunSteps(): ?int
     {
+        $omit = $this->unreplayableRows()['omit'];
         $paused = null;
         $steps = 0;
         foreach ($this->storedMessages()->reorder('position', 'desc')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             if ($stored->type === MessageMapper::TYPE_USER) {
@@ -2028,9 +2246,10 @@ class Thread extends Model implements ThreadContract
      */
     public function turnSteps(): int
     {
+        $omit = $this->unreplayableRows()['omit'];
         $steps = 0;
         foreach ($this->storedMessages()->reorder('position', 'desc')->cursor() as $stored) {
-            if (self::isUnreplayable($stored)) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
             if ($stored->type === MessageMapper::TYPE_USER) {

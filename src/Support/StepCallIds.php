@@ -76,17 +76,42 @@ final class StepCallIds
      * Refuse messages a provider step produced when one of their steps
      * repeats an id, before any of them is stored.
      *
+     * With `$gatedTools` (a provider that gives parallel calls one id), a
+     * step whose calls only share their ids, none of them naming a gated
+     * tool and the step asking no approval, is kept.
+     *
      * @param  iterable<mixed>  $messages
+     * @param  list<string>|null  $gatedTools
      *
      * @throws DuplicateToolCallId
      */
-    public static function assertDistinct(iterable $messages): void
+    public static function assertDistinct(iterable $messages, ?array $gatedTools = null): void
     {
         foreach ($messages as $message) {
-            if ($message instanceof AssistantMessage && $message->toolCalls !== [] && self::repeat($message)) {
-                throw DuplicateToolCallId::inStep();
+            if (! $message instanceof AssistantMessage || $message->toolCalls === [] || ! self::repeat($message)) {
+                continue;
+            }
+            if ($gatedTools !== null && self::sharedIdsOnly($message, $gatedTools)) {
+                continue;
+            }
+
+            throw DuplicateToolCallId::inStep();
+        }
+    }
+
+    /** @param list<string> $gatedTools */
+    private static function sharedIdsOnly(AssistantMessage $step, array $gatedTools): bool
+    {
+        if ($step->toolApprovalRequests !== []) {
+            return false;
+        }
+        foreach ($step->toolCalls as $call) {
+            if ($call->resultId !== null || in_array($call->name, $gatedTools, true)) {
+                return false;
             }
         }
+
+        return true;
     }
 
     /** @param list<string> $ids */

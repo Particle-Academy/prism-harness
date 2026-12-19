@@ -23,6 +23,7 @@ use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -52,6 +53,8 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Enums\FinishReason;
+use Prism\Prism\Enums\Provider;
+use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
@@ -184,7 +187,7 @@ final readonly class AgentRuntime
                     rootRunId: $context?->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
 
             $session->beginRun($runId, $mode->name, $provider, $model);
@@ -326,7 +329,7 @@ final readonly class AgentRuntime
                 return $agentResponse;
             } catch (Throwable $failure) {
                 if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
-                    throw $failure;
+                    throw self::surfaced($failure);
                 }
                 $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
 
@@ -338,7 +341,7 @@ final readonly class AgentRuntime
                     rootRunId: $run->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
@@ -409,7 +412,7 @@ final readonly class AgentRuntime
                     rootRunId: $context?->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
 
             $session->beginRun($runId, $mode->name, $provider, $model);
@@ -548,7 +551,7 @@ final readonly class AgentRuntime
                 );
             } catch (Throwable $failure) {
                 if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
-                    throw $failure;
+                    throw self::surfaced($failure);
                 }
                 $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
 
@@ -560,7 +563,7 @@ final readonly class AgentRuntime
                     rootRunId: $run->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
@@ -933,7 +936,7 @@ final readonly class AgentRuntime
                 exception: $failure::class,
             ));
 
-            throw $failure;
+            throw self::surfaced($failure);
         } finally {
             if ($namedRun !== null && $collected !== null) {
                 $namedRun->ledger->recordSteps(count($collected['response']->steps));
@@ -1077,7 +1080,7 @@ final readonly class AgentRuntime
             $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
             event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId()));
 
-            throw $failure;
+            throw self::surfaced($failure);
         } finally {
             if ($completedCall) {
                 $run->ledger->recordCost($reportedCost);
@@ -1173,7 +1176,7 @@ final readonly class AgentRuntime
             $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
             event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId()));
 
-            throw $failure;
+            throw self::surfaced($failure);
         } finally {
             if (($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
@@ -1651,6 +1654,26 @@ final readonly class AgentRuntime
     }
 
     /**
+     * Whether a step of ungated calls that share an id is kept rather than
+     * refused: only on xAI, which gives parallel calls one id and whose
+     * requests pair results by position. Keyed on the provider alone, never
+     * on the id. A step with a gated call is refused there as everywhere.
+     */
+    private function exemptUngatedRepeats(Session $session): bool
+    {
+        return ($session->provider() ?? $this->stringConfig('provider', $session)) === Provider::XAI->value;
+    }
+
+    /**
+     * A failure as the caller receives it: core's refusal to send stored
+     * content back carries the harness's code.
+     */
+    private static function surfaced(Throwable $failure): Throwable
+    {
+        return $failure instanceof PrismStoredContentRefused ? UnreplayableStoredContent::from($failure) : $failure;
+    }
+
+    /**
      * @param  iterable<Message>  $messages
      * @param  list<Tool>  $tools
      */
@@ -1662,7 +1685,10 @@ final readonly class AgentRuntime
         // anything of the turn is written: its results could not say which
         // call each answers, and a provider can refuse every later request
         // that replays it.
-        StepCallIds::assertDistinct($messages);
+        StepCallIds::assertDistinct($messages, $this->exemptUngatedRepeats($session) ? array_values(array_map(
+            static fn (Tool $tool): string => $tool->name(),
+            array_filter($tools, static fn (Tool $tool): bool => $tool->hasApprovalConfigured()),
+        )) : null);
         $session->thread()->recordForRun($messages, $runId, array_map(static fn (Tool $tool): string => $tool->name(), $tools), Session::answering($session->key()));
         // AFTER the durable record, so an observer can never lose a turn the
         // thread kept, and its failure (isolated in MemoryHooks) cannot undo one.
@@ -1879,7 +1905,7 @@ final readonly class AgentRuntime
                 }
             }
 
-            throw $failure;
+            throw self::surfaced($failure);
         }
     }
 

@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Models;
 
+use Closure;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Prism\Harness\Exceptions\ReservedRowKey;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\Contracts\Message;
 
@@ -34,6 +36,57 @@ class ThreadMessage extends Model
         'run_id',
         'payload',
     ];
+
+    /**
+     * The payload keys only the harness writes: recovery's marks and the
+     * harness origin. A row carrying one is written only by recovery and is
+     * never rewritten; a row an earlier release stored with one is read as it
+     * was.
+     */
+    public const RESERVED_KEYS = ['unreplayable', 'recovery_denial', 'harness'];
+
+    private static bool $recovering = false;
+
+    /**
+     * Run `$write` as recovery's own write, the one writer of the reserved keys.
+     *
+     * @internal Called by Thread::recoverRepeatedIdSteps() only.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $write
+     * @return T
+     */
+    public static function writingRecovery(Closure $write): mixed
+    {
+        $was = self::$recovering;
+        self::$recovering = true;
+        try {
+            return $write();
+        } finally {
+            self::$recovering = $was;
+        }
+    }
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $row): void {
+            if ($row->exists) {
+                $original = $row->getOriginal('payload');
+                foreach (self::RESERVED_KEYS as $key) {
+                    if (is_array($original) && array_key_exists($key, $original)) {
+                        throw ReservedRowKey::in($key);
+                    }
+                }
+            }
+            $payload = $row->payload;
+            foreach (self::RESERVED_KEYS as $key) {
+                if (array_key_exists($key, $payload) && (! self::$recovering || $row->exists)) {
+                    throw ReservedRowKey::in($key);
+                }
+            }
+        });
+    }
 
     /**
      * @return array<string, string>
