@@ -11,6 +11,16 @@ A step is refused before anything from its turn is stored, and the next send wor
 
 On xAI, parallel calls can be given the same id. A step whose calls share only that id is kept, sent or streamed, as long as none of its calls names a tool that needs approval and the step asks for no approval. Each of its calls runs once. A structured turn on xAI is not exempt: a step whose calls share an id is refused with `duplicate_tool_call_id`.
 
+Which stored provider content can be sent back is decided by one list that the harness shares with core, `resources/stored-item-kinds.json`. Each kind a turn stores is either sent back as stored, kept and not sent back (OpenAI keeps provider-run items beside a step this way), or refused with `unreplayable_stored_content`. These are refused:
+
+- a call or result that the client would run or answer;
+- content that only a user turn carries;
+- on Anthropic, a kind the list does not name that is shaped like a tool call or result;
+- on OpenAI's Responses format, any kind the list does not name;
+- an entry with no plain type.
+
+Provider-run calls that core keeps beside a step's own content are judged by the same list. A new provider-run output kind on Responses is refused until a release adds it to the list.
+
 A sent or structured step reaches the harness only after core has run its calls that need no approval. Those calls can therefore have run before the step is refused.
 
 Both exceptions implement `Prism\Harness\Contracts\HasErrorCode`, so match on `code()`.
