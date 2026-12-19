@@ -100,13 +100,13 @@ function setAsideWireCallIds(array $body): array
     return $ids;
 }
 
-/** Every text a request body sends, in order. */
+/** Every text a request body sends from the conversation, in order (the mode's system prompt aside). */
 function setAsideWireTexts(array $body): array
 {
     $texts = [];
     foreach ([...($body['input'] ?? []), ...($body['messages'] ?? [])] as $item) {
         foreach (is_array($item['content'] ?? null) ? $item['content'] : [['text' => $item['content'] ?? null]] as $part) {
-            if (is_string($part['text'] ?? null)) {
+            if (is_string($part['text'] ?? null) && ! in_array($item['role'] ?? null, ['system', 'developer'], true)) {
                 $texts[] = ($item['role'] ?? '?').':'.$part['text'];
             }
         }
