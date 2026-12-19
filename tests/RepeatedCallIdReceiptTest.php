@@ -345,3 +345,33 @@ it('refuses an xAI step that shares an id with a gated call, stores nothing, run
     'a gated and an ungated call' => [[['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
     'two gated calls' => [[['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
 ]);
+
+dataset('content naming other calls', [
+    'an OpenAI step whose output holds another call\'s output' => ['openai', fn (): array => [...receiptStep([['fc_1', 'call_1', 'translate', ['text' => 'Hello']]]),
+        'output' => [...receiptStep([['fc_1', 'call_1', 'translate', ['text' => 'Hello']]])['output'],
+            ['id' => 'fco_9', 'type' => 'function_call_output', 'call_id' => 'call_9', 'output' => 'Bonjour']]]],
+    'an Anthropic step whose content holds another call\'s result' => ['anthropic', fn (): array => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-test',
+        'content' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'translate', 'input' => ['text' => 'Hello']],
+            ['type' => 'tool_result', 'tool_use_id' => 'toolu_9', 'content' => 'Bonjour']],
+        'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 1, 'output_tokens' => 1]]],
+]);
+
+it('refuses a step whose provider content names calls other than its own when it is received: nothing is stored, nothing runs, and the next send works', function (string $provider, Closure $reply): void {
+    config()->set('prism.providers.anthropic.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'anthropic' ? 'claude-test' : 'gpt-4o');
+    $this->replies = [$reply()];
+
+    expect(receiptFailure(fn () => receiptSession()->send('Translate it.')))->toBe('unreplayable_stored_content')
+        ->and($this->ran)->toBe([])
+        ->and(receiptRows())->toBe([]);
+
+    $this->replies = [$provider === 'anthropic'
+        ? ['id' => 'msg_2', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-test', 'content' => [['type' => 'text', 'text' => 'Done.']],
+            'stop_reason' => 'end_turn', 'stop_sequence' => null, 'usage' => ['input_tokens' => 1, 'output_tokens' => 1]]
+        : receiptText()];
+    $before = count($this->requests);
+    expect(receiptSession()->send('Again?')->text())->toBe('Done.')
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]])
+        ->and(json_encode(array_slice($this->requests, $before)))->not->toContain('Translate it.');
+})->with('content naming other calls');
