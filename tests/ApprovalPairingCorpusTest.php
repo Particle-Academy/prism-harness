@@ -556,18 +556,22 @@ it('reports a decision refused at record time in refusals, in the corpus shape',
         ->and($outcome['decided'])->toBe([null]);
 })->with(PairingCorpusRan::UNSUPPLIED);
 
-// An approval a host writes as a thread row, past the decision path, is the
-// approval the row's run is governed by: recorded, and acted on as stored.
-it('records a host row approval as written, past the decision path', function (string $supersede, string $outcome): void {
+// An approval a host writes as a thread row, past the decision path, is
+// recorded as written. A step parked with no offer the harness recorded is
+// resumed by no route: the resume is refused and the call never runs.
+it('records a host row approval as written, past the decision path', function (string $supersede, ?string $outcome): void {
     $got = recordApprovalPairingRow([
         'id' => 'host-row-route', 'approval_route' => 'host_row', 'supersede' => $supersede,
         'calls' => [['id' => 'c1', 'name' => 'echo', 'args' => ['n' => 1]]], 'rounds' => [],
     ]);
 
-    expect($got)->toBe(['approvals' => 1, 'free' => 0, 'ran' => [], 'decided' => [true],
-        'outcomes' => [$outcome], 'refusals' => [], 'wire_outcomes' => [$outcome]]);
+    $expected = ['approvals' => 1, 'free' => 0, 'ran' => [], 'decided' => [true], 'outcomes' => [$outcome], 'refusals' => []];
+    if ($outcome === null) {
+        $expected['resume_refusals'] = ['offer_probe_required'];
+    }
+    expect($got)->toBe([...$expected, 'wire_outcomes' => [$outcome]]);
 })->with([
-    'resume' => ['unsupplied_at_park_resume', 'Tool call was not run because its tool is not offered'],
+    'resume' => ['unsupplied_at_park_resume', null],
     'new message' => ['unsupplied_at_park_new_message', 'Tool call was not run because a later step replaced it'],
-    'after a copy' => ['unsupplied_after_copy_resume', 'Tool call was not run because its tool is not offered'],
+    'after a copy' => ['unsupplied_after_copy_resume', null],
 ]);
