@@ -2,7 +2,11 @@
 
 declare(strict_types=1);
 
+use Composer\InstalledVersions;
+use Composer\Semver\VersionParser;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -120,7 +124,74 @@ it('expires the unparsed call 0.26.4 stored instead of running it with that text
     expect($this->received)->toBe([])
         ->and(legacyToolResults($session))->toContain(LEGACY_EXPIRED)
         ->and(legacyToolResults($session))->not->toContain('Par');
-});
+})->skip(fn (): bool => legacyCoreRefusesItsContent(), 'This core refuses to send the step back; see the recovery tests below.');
+
+/** Whether the installed core refuses to send back the stored content 0.26.4 kept for an unparsed call (it does from 0.156.2). */
+function legacyCoreRefusesItsContent(): bool
+{
+    return InstalledVersions::satisfies(new VersionParser, 'particle-academy/prism', '>=0.156.2');
+}
+
+/** Every stored row as [position, type, payload], oldest first. */
+function legacyRows(): array
+{
+    return DB::table('harness_thread_messages')->orderBy('position')->get()
+        ->map(fn ($row): array => [(int) $row->position, $row->type, json_decode((string) $row->payload, true)])->all();
+}
+
+/** The error code a turn ended with, or the class of a failure without one. */
+function legacyFailure(Closure $turn): ?string
+{
+    try {
+        $turn();
+    } catch (Throwable $failure) {
+        return $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
+    }
+
+    return null;
+}
+
+it('refuses a decision on the unparsed call 0.26.4 stored, with a code, and runs nothing, on a core that will not send its content back', function (string $decision): void {
+    $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
+    Http::fakeSequence()->push(anthropicText());
+
+    $session = legacySession($fixture);
+
+    expect(legacyFailure(fn () => $session->{$decision}($fixture['approval_id'])))->toBe('unreplayable_stored_content')
+        ->and($this->received)->toBe([]);
+})->with(['approve', 'deny'])->skip(fn (): bool => ! legacyCoreRefusesItsContent(), 'This core sends the step back; see the expiry tests above.');
+
+it('recovers the step 0.26.4 stored for an unparsed call, then sends without it and runs nothing', function (): void {
+    $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
+    Http::fake(['*' => Http::response(anthropicText())]);
+
+    $session = legacySession($fixture);
+    $before = legacyRows();
+
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()))->toBe([
+        ['thread_id' => $session->thread()->getKey(), 'session_key' => $session->key(), 'position' => 2, 'call_ids' => ['toolu_1']],
+    ]);
+
+    $rows = legacyRows();
+    $recovery = $rows[count($before)][2];
+    $recovery['unreplayable']['recovered_at'] = 'AT';
+    $reason = 'Tool call was not run because its step cannot be replayed: its stored content does not match its calls';
+    expect(array_slice($rows, 0, count($before)))->toBe($before)
+        ->and($recovery)->toBe([
+            'tool_results' => [['tool_call_id' => 'toolu_1', 'tool_name' => 'translate', 'args' => ['input' => '{"city": "Par'], 'result' => $reason,
+                'tool_call_result_id' => null, 'artifacts' => [], 'code' => 'recovered_unreplayable']],
+            'tool_approval_responses' => [['approval_id' => $fixture['approval_id'], 'approved' => false, 'reason' => $reason, 'code' => 'recovered_unreplayable']],
+            'harness_answers_step' => ['position' => 2],
+            'recovery_denial' => ['code' => 'recovered_unreplayable'],
+            'unreplayable' => ['reason' => 'stored_content_mismatch', 'recovered_at' => 'AT', 'position' => 2],
+            'harness' => true,
+        ]);
+
+    expect($session->send('Again?')->text())->toBe('Done.')
+        ->and($this->received)->toBe([]);
+    Http::assertSent(fn (Illuminate\Http\Client\Request $request): bool => ! str_contains((string) $request->body(), 'toolu_1')
+        && str_contains((string) $request->body(), 'Again?'));
+})->skip(fn (): bool => ! legacyCoreRefusesItsContent(), 'This core sends the step back, so nothing marks it.');
 
 it('expires once an approval an earlier release stored on a real call, then asks again and runs the new approval once', function (string $name): void {
     $fixture = legacyFixture($name);
@@ -168,4 +239,4 @@ it('leaves a denied legacy approval denied', function (): void {
 
     expect($this->received)->toBe([])
         ->and(legacyToolResults($session))->not->toContain(LEGACY_EXPIRED);
-});
+})->skip(fn (): bool => legacyCoreRefusesItsContent(), 'This core refuses to send the step back; see the recovery tests above.');

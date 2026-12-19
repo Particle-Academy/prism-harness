@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Composer\InstalledVersions;
+use Composer\Semver\VersionParser;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -256,15 +258,28 @@ it('runs no call of a streamed step whose calls repeat a call id', function (arr
         ->and(count($this->requests))->toBe(1);
 })->with('repeated ids');
 
-it('may have run the ungated calls of a sent or structured step before the step is refused', function (string $entry): void {
-    // Core runs a step's ungated calls before the harness receives the step.
+it('ends a sent or structured turn with a code, stores nothing, and the next send works, when core refuses the step it ran', function (string $entry): void {
+    // Core runs a step's ungated calls before the harness receives the step;
+    // a core that refuses to send such a step back ends the run there.
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]])];
 
-    receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
+    $code = receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
 
-    expect($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+    expect($code)->toBe(receiptCoreRefusesRepeatedIds() ? 'unreplayable_stored_content' : 'duplicate_tool_call_id')
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
         ->and(receiptRows())->toBe([]);
+
+    $this->replies = [];
+    $answer = $entry === 'sendStructured' ? '{"text":"Done."}' : 'Done.';
+    expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
 })->with(['send', 'sendStructured']);
+
+/** Whether the installed core refuses to send back a step whose calls share a call id (it does from 0.156.2). */
+function receiptCoreRefusesRepeatedIds(): bool
+{
+    return InstalledVersions::satisfies(new VersionParser, 'particle-academy/prism', '>=0.156.2');
+}
 
 it('keeps a step whose calls have distinct ids', function (): void {
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_2', 'weather', ['city' => 'Rome']]])];
@@ -279,17 +294,54 @@ it('keeps a step whose calls have distinct ids', function (): void {
         ]);
 });
 
-it('refuses parallel xAI calls that share the id the provider gave them', function (): void {
-    config()->set('prism-harness.agent.provider', 'xai');
-    config()->set('prism-harness.agent.model', 'grok-test');
-    $call = fn (string $city): array => ['id' => '0', 'type' => 'function', 'function' => ['name' => 'weather', 'arguments' => json_encode(['city' => $city])]];
-    $this->replies = [
-        ['id' => 'x1', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2],
-            'choices' => [['index' => 0, 'finish_reason' => 'tool_calls', 'message' => ['role' => 'assistant', 'content' => null, 'tool_calls' => [$call('Paris'), $call('Rome')]]]]],
-        ['id' => 'x2', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2],
+/**
+ * An xAI reply holding one step of calls that all carry the id xAI gives
+ * parallel calls.
+ *
+ * @param  list<array{0: string, 1: array<string, string>}>  $calls  tool, arguments
+ * @return list<array<string, mixed>>
+ */
+function receiptXaiReplies(array $calls): array
+{
+    $usage = ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2];
+
+    return [
+        ['id' => 'x1', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => $usage,
+            'choices' => [['index' => 0, 'finish_reason' => 'tool_calls', 'message' => ['role' => 'assistant', 'content' => null,
+                'tool_calls' => array_map(fn (array $call): array => ['id' => '0', 'type' => 'function', 'function' => ['name' => $call[0], 'arguments' => json_encode($call[1])]], $calls)]]]],
+        ['id' => 'x2', 'object' => 'chat.completion', 'created' => 1, 'model' => 'grok-test', 'usage' => $usage,
             'choices' => [['index' => 0, 'finish_reason' => 'stop', 'message' => ['role' => 'assistant', 'content' => 'Done.']]]],
     ];
+}
+
+it('keeps an xAI step of ungated calls that share the id xAI gave them, and runs each once', function (): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $this->replies = receiptXaiReplies([['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]);
+
+    expect(receiptSession()->send('Weather?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+        ->and(receiptRows())->toBe([
+            ['user', 'Weather?', [], []],
+            ['assistant', '', ['0|', '0|'], []],
+            ['tool_result', null, [], ['0', '0']],
+            ['assistant', 'Done.', [], []],
+        ]);
+});
+
+it('refuses an xAI step that shares an id with a gated call, stores nothing, runs no gated call, and the next send works', function (array $calls): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $this->replies = receiptXaiReplies($calls);
 
     expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBe('duplicate_tool_call_id')
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
         ->and(receiptRows())->toBe([]);
-});
+
+    $this->replies = [receiptXaiReplies([])[1]];
+    expect(receiptSession()->send('Again?')->text())->toBe('Done.')
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]]);
+})->with([
+    'a gated and an ungated call' => [[['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
+    'two gated calls' => [[['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
+]);

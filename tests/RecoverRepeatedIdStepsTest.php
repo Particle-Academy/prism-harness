@@ -6,7 +6,9 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Events\StepMarkedUnreplayable;
+use Prism\Harness\Exceptions\ReservedRowKey;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -143,47 +145,51 @@ it('recovers a step the published harness stored with repeated ids, and the next
         && $event->position === 2 && $event->callIds === $callIds);
 })->with('stored repeated-id steps');
 
-it('marks the step and the rows answering its calls unreplayable, and keeps what they hold', function (string $name, array $callIds, array $marked): void {
+it('keeps every stored row as it was and appends one recovery row for the step', function (string $name, array $callIds, array $marked): void {
     ['session' => $session, 'fixture' => $fixture] = recoverSession($name);
-
-    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
-
-    $rows = DB::table('harness_thread_messages')->orderBy('position')->get();
-    foreach ($fixture['rows'] as $index => $original) {
-        $row = $rows[$index];
-        $payload = json_decode((string) $row->payload, true);
-        expect($row->type)->toBe($original['type']);
-        if (in_array($index + 1, $marked, true)) {
-            $marker = $payload['unreplayable'];
-            unset($payload['unreplayable']);
-            expect($payload)->toBe($original['payload'])
-                ->and(array_keys($marker))->toBe(['reason', 'recovered_at'])
-                ->and($marker['reason'])->toBe('repeated_call_id')
-                ->and($marker['recovered_at'])->toMatch('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00)\z/');
-        } else {
-            expect($payload)->toBe($original['payload']);
-        }
-    }
-})->with('stored repeated-id steps');
-
-it('closes each pending approval of a recovered step as not run, with a coded denial', function (string $name): void {
-    ['session' => $session, 'fixture' => $fixture] = recoverSession($name);
-    $requests = $fixture['rows'][1]['payload']['tool_approval_requests'];
+    $step = $fixture['rows'][1]['payload'];
+    $answered = $name === 'v0.26.11-openai-ungated-finished';
 
     app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
 
     $rows = DB::table('harness_thread_messages')->orderBy('position')->get();
     expect($rows)->toHaveCount(count($fixture['rows']) + 1);
-    $denial = json_decode((string) $rows[count($fixture['rows'])]->payload, true);
+    foreach ($fixture['rows'] as $index => $original) {
+        expect($rows[$index]->type)->toBe($original['type'])
+            ->and((int) $rows[$index]->position)->toBe($index + 1)
+            ->and(json_decode((string) $rows[$index]->payload, true))->toBe($original['payload']);
+    }
 
-    expect($rows[count($fixture['rows'])]->type)->toBe('tool_result')
-        ->and($denial['recovery_denial'])->toBe(['code' => 'recovered_unreplayable'])
-        ->and($denial['unreplayable']['reason'])->toBe('repeated_call_id')
-        ->and(array_map(fn (array $response): array => [$response['approval_id'], $response['approved'], $response['reason']], $denial['tool_approval_responses']))
-        ->toBe(array_map(fn (array $request): array => [$request['approval_id'], false, RECOVERED_REASON], $requests))
-        ->and(array_map(fn (array $result): array => [$result['tool_call_id'], $result['result']], $denial['tool_results']))
-        ->toBe(array_map(fn (array $call): array => [$call['id'], RECOVERED_REASON], $fixture['rows'][1]['payload']['tool_calls']));
-})->with(['v0.26.11-openai-gated-parked', 'v0.26.11-anthropic-gated-parked']);
+    $row = $rows[count($fixture['rows'])];
+    $payload = json_decode((string) $row->payload, true);
+    $at = $payload['unreplayable']['recovered_at'] ?? null;
+    expect($row->type)->toBe('tool_result')
+        ->and((int) $row->position)->toBe(count($fixture['rows']) + 1)
+        ->and($at)->toMatch('/\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\z/');
+    $payload['unreplayable']['recovered_at'] = 'AT';
+
+    expect($payload)->toBe([
+        'tool_results' => $answered ? [] : array_map(fn (array $call): array => [
+            'tool_call_id' => $call['id'],
+            'tool_name' => $call['name'],
+            'args' => is_array($call['arguments']) ? $call['arguments'] : json_decode($call['arguments'], true),
+            'result' => RECOVERED_REASON,
+            'tool_call_result_id' => $call['result_id'],
+            'artifacts' => [],
+            'code' => 'recovered_unreplayable',
+        ], $step['tool_calls']),
+        'tool_approval_responses' => $answered ? [] : array_map(fn (array $request): array => [
+            'approval_id' => $request['approval_id'],
+            'approved' => false,
+            'reason' => RECOVERED_REASON,
+            'code' => 'recovered_unreplayable',
+        ], $step['tool_approval_requests']),
+        'harness_answers_step' => ['position' => 2],
+        'recovery_denial' => ['code' => 'recovered_unreplayable'],
+        'unreplayable' => ['reason' => 'repeated_call_id', 'recovered_at' => 'AT', 'position' => 2],
+        'harness' => true,
+    ]);
+})->with('stored repeated-id steps');
 
 it('runs no call of a recovered step when its approvals are answered afterwards', function (string $name, bool $approved): void {
     ['session' => $session, 'fixture' => $fixture] = recoverSession($name);
@@ -240,4 +246,200 @@ it('recovers a list of threads', function (): void {
         ['thread_id' => $first->thread()->getKey(), 'session_key' => $first->key(), 'position' => 2, 'call_ids' => ['call_1', 'call_1']],
         ['thread_id' => $second->thread()->getKey(), 'session_key' => $second->key(), 'position' => 2, 'call_ids' => ['call_1', 'call_1']],
     ]);
+});
+
+/** Every stored row as [type, payload], oldest first. */
+function recoverRows(): array
+{
+    return DB::table('harness_thread_messages')->orderBy('position')->get()
+        ->map(fn ($row): array => [(int) $row->position, $row->type, json_decode((string) $row->payload, true)])->all();
+}
+
+/** A row written straight into the table, as a database client would, past every harness write. */
+function recoverInsertRow(Session $session, int $position, string $type, array $payload): void
+{
+    DB::table('harness_thread_messages')->insert([
+        'thread_id' => $session->thread()->getKey(),
+        'position' => $position,
+        'type' => $type,
+        'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+}
+
+/** A row shaped as recovery writes one, claiming the step at `$claimed`. */
+function recoverShapedRow(int $claimed, array $results = [], array $responses = []): array
+{
+    return [
+        'tool_results' => $results,
+        'tool_approval_responses' => $responses,
+        'harness_answers_step' => ['position' => $claimed],
+        'recovery_denial' => ['code' => 'recovered_unreplayable'],
+        'unreplayable' => ['reason' => 'repeated_call_id', 'recovered_at' => '2026-01-01T00:00:00.000000Z', 'position' => $claimed],
+        'harness' => true,
+    ];
+}
+
+/** The OpenAI parked step with distinct call ids: nothing in it repeats. */
+function recoverDistinctSession(): array
+{
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    DB::table('harness_thread_messages')->where('position', 2)->update(['payload' => json_encode((function (array $payload): array {
+        $payload['tool_calls'][1]['result_id'] = 'call_2';
+        $payload['additional_content']['output_items'][1]['call_id'] = 'call_2';
+
+        return $payload;
+    })($fixture['rows'][1]['payload']), JSON_THROW_ON_ERROR)]);
+    app()->forgetInstance(PrismHarness::class);
+
+    return ['session' => app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat'), 'fixture' => $fixture];
+}
+
+dataset('reserved keys', [
+    'the unreplayable mark' => [['unreplayable' => ['reason' => 'repeated_call_id', 'recovered_at' => '2026-01-01T00:00:00.000000Z', 'position' => 2]]],
+    'a recovery denial' => [['recovery_denial' => ['code' => 'recovered_unreplayable']]],
+    'the harness origin' => [['harness' => true]],
+]);
+
+it('refuses a row carrying a key only the harness writes, and stores nothing', function (array $extra): void {
+    ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
+    $before = recoverRows();
+
+    expect(fn () => $session->thread()->storedMessages()->create(['position' => 4, 'type' => 'tool_result',
+        'payload' => [...recoverShapedRow(2), ...$extra]]))->toThrow(ReservedRowKey::class);
+    expect(fn () => $session->thread()->storedMessages()->create(['position' => 4, 'type' => 'tool_result',
+        'payload' => ['tool_results' => [], 'tool_approval_responses' => [], ...$extra]]))->toThrow(ReservedRowKey::class);
+
+    expect(recoverRows())->toBe($before);
+})->with('reserved keys');
+
+it('refuses to give a stored row a key only the harness writes, and keeps the row as it was', function (array $extra): void {
+    ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
+    $before = recoverRows();
+    $row = $session->thread()->storedMessages()->where('position', 2)->firstOrFail();
+
+    expect(fn () => $row->forceFill(['payload' => [...$row->payload, ...$extra]])->save())->toThrow(ReservedRowKey::class);
+    expect(recoverRows())->toBe($before);
+})->with('reserved keys');
+
+it('reads a stored row that already carries the harness origin as it did', function (): void {
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    recoverInsertRow($session, 1, 'user', ['content' => 'Hi?', 'additional_content' => [], 'additional_attributes' => []]);
+    recoverInsertRow($session, 2, 'assistant', ['content' => 'Hello.', 'tool_calls' => [], 'additional_content' => [], 'tool_approval_requests' => [], 'harness' => true]);
+
+    expect($session->send('Again?')->text())->toBe('Done.')
+        ->and(recoverWireTexts($this->requests[0]))->toBe(['user:Hi?', 'assistant:Hello.', 'user:Again?']);
+});
+
+it('ignores and reports a recovery row claiming a step nothing flags, and the step stays as it was', function (): void {
+    ['session' => $session, 'fixture' => $fixture] = recoverDistinctSession();
+    $approvals = array_column($fixture['rows'][1]['payload']['tool_approval_requests'], 'approval_id');
+    recoverInsertRow($session, 3, 'tool_result', recoverShapedRow(2,
+        [['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'NOT THE HARNESS', 'tool_call_result_id' => 'call_1', 'artifacts' => [], 'code' => 'recovered_unreplayable']],
+        array_map(fn (string $id): array => ['approval_id' => $id, 'approved' => false, 'reason' => 'NOT THE HARNESS', 'code' => 'recovered_unreplayable'], $approvals)));
+    Event::fake([RecoveryRowIgnored::class, StepMarkedUnreplayable::class]);
+
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread(), dryRun: true))->toBe([]);
+
+    $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $approvals));
+
+    expect($this->ran)->toBe(['Paris', 'Rome'])
+        ->and(recoverWireCallIds($this->requests[0]))->toBe(['function_call:call_1', 'function_call:call_2', 'function_call_output:call_1', 'function_call_output:call_2'])
+        ->and(json_encode($this->requests))->not->toContain('NOT THE HARNESS');
+    Event::assertDispatched(RecoveryRowIgnored::class, fn (RecoveryRowIgnored $event): bool => $event->sessionKey === $session->key()
+        && $event->position === 3 && $event->claimed === 2);
+    Event::assertNotDispatched(StepMarkedUnreplayable::class);
+});
+
+it('honours only the first recovery row claiming a step, and ignores and reports any other', function (): void {
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
+    recoverInsertRow($session, 5, 'tool_result', recoverShapedRow(2, [], [['approval_id' => $fixture['rows'][1]['payload']['tool_approval_requests'][0]['approval_id'], 'approved' => true, 'reason' => 'SECOND', 'code' => 'recovered_unreplayable']]));
+    Event::fake([RecoveryRowIgnored::class]);
+    $before = recoverRows();
+
+    expect($session->send('Again?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe([])
+        ->and(recoverWireCallIds($this->requests[0]))->toBe([])
+        ->and(json_encode($this->requests))->not->toContain('SECOND');
+    Event::assertDispatched(RecoveryRowIgnored::class, fn (RecoveryRowIgnored $event): bool => $event->position === 5 && $event->claimed === 2);
+
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()))->toBe([])
+        ->and(array_slice(recoverRows(), 0, count($before)))->toBe($before);
+});
+
+it('never sends the recovery row, nor any result or decision it records', function (string $name): void {
+    ['session' => $session, 'fixture' => $fixture] = recoverSession($name);
+    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
+
+    $session->send('Again?');
+
+    $body = json_encode($this->requests[0]);
+    expect($body)->not->toContain(RECOVERED_REASON)
+        ->and($body)->not->toContain('recovered_unreplayable');
+    foreach ($fixture['rows'][1]['payload']['tool_calls'] as $call) {
+        expect($body)->not->toContain('"'.$call['id'].'"');
+        if ($call['result_id'] !== null) {
+            expect($body)->not->toContain('"'.$call['result_id'].'"');
+        }
+    }
+})->with(['v0.26.11-openai-gated-parked', 'v0.26.11-openai-ungated-finished', 'v0.26.11-anthropic-gated-parked']);
+
+it('gives an earlier step the recovered step alone replaced the replaced denial, so none of its calls runs', function (bool $approved): void {
+    // Rows composed from the released fixtures: a parked step with distinct
+    // ids, then the repeated-id step after it, with no denial between them,
+    // as releases before replaced steps were ended stored them.
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    $earlier = $fixture['rows'][1]['payload'];
+    $earlier['tool_calls'] = [['id' => 'fc_0', 'name' => 'weather', 'arguments' => '{"city":"Oslo"}', 'result_id' => 'call_0', 'reasoning_id' => null, 'reasoning_summary' => null]];
+    $earlier['additional_content']['output_items'] = [['id' => 'fc_0', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Oslo"}', 'call_id' => 'call_0', 'name' => 'weather']];
+    $earlier['tool_approval_requests'] = [['approval_id' => 'apr_earlier', 'tool_call_id' => 'fc_0', 'arguments_format' => 1]];
+    DB::table('harness_thread_messages')->where('position', 2)->update(['position' => 3]);
+    recoverInsertRow($session, 2, 'assistant', $earlier);
+    app()->forgetInstance(PrismHarness::class);
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat');
+
+    expect(array_column(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()), 'position'))->toBe([3]);
+
+    $rows = recoverRows();
+    $replaced = array_values(array_filter($rows, fn (array $row): bool => isset($row[2]['harness_replaced'])));
+    expect($replaced)->toHaveCount(1)
+        ->and($replaced[0][2])->toBe([
+            'tool_results' => [['tool_call_id' => 'fc_0', 'tool_name' => 'weather', 'args' => ['city' => 'Oslo'], 'result' => 'Tool call was not run because a later step replaced it', 'tool_call_result_id' => 'call_0', 'artifacts' => []]],
+            'tool_approval_responses' => [],
+            'harness_replaced' => ['approval_ids' => ['apr_earlier']],
+            'harness_answers_step' => ['position' => 2],
+        ]);
+
+    try {
+        $session->decide([new ToolApprovalResponse('apr_earlier', $approved)]);
+    } catch (Throwable) {
+        // Refused or answered: either way nothing may run.
+    }
+
+    expect($this->ran)->toBe([]);
+})->with(['approved' => [true], 'denied' => [false]]);
+
+it('treats a stored step whose calls repeat a result id as repeating, when its approvals are answered', function (): void {
+    // Item ids fc_1 and fc_2 differ; both calls carry the call id call_1.
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    $approvals = array_column($fixture['rows'][1]['payload']['tool_approval_requests'], 'approval_id');
+
+    try {
+        $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $approvals));
+    } catch (Throwable) {
+        // Refused or answered: either way nothing may run.
+    }
+
+    $decisions = [];
+    foreach (recoverRows() as [, $type, $payload]) {
+        foreach ($payload['tool_approval_responses'] ?? [] as $response) {
+            $decisions[] = [$response['approval_id'], $response['approved']];
+        }
+    }
+    expect($this->ran)->toBe([])
+        ->and($decisions)->toBe(array_map(fn (string $id): array => [$id, false], $approvals));
 });
