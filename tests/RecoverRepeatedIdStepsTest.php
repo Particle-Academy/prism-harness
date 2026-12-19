@@ -630,3 +630,18 @@ it('marks a stored step whose content does not match its calls, and the next sen
         ->and($body)->not->toContain('toolu_1')
         ->and($body)->toContain('Again?');
 })->with('stored content not matching its calls');
+
+it('lists in a dry run a structured answer an earlier release stored with a call in its content, and writes and dispatches nothing', function (): void {
+    // As 0.26.11 stored the answer of an Anthropic structured turn that
+    // produced its document through a tool.
+    $session = recoverStoredStep('anthropic', ['content' => '', 'tool_calls' => [],
+        'additional_content' => ['content_blocks' => [['type' => 'tool_use', 'id' => 'toolu_doc', 'name' => 'output_structured_data', 'input' => ['title' => 'T']]],
+            'structured' => ['title' => 'T']], 'tool_approval_requests' => []]);
+    $before = recoverRows();
+    Event::fake([StepMarkedUnreplayable::class, RecoveryRowIgnored::class]);
+
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread(), dryRun: true))->toBe([
+        ['thread_id' => $session->thread()->getKey(), 'session_key' => $session->key(), 'position' => 2, 'call_ids' => []],
+    ])->and(recoverRows())->toBe($before);
+    Event::assertNothingDispatched();
+});

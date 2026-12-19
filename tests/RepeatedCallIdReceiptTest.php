@@ -519,3 +519,17 @@ it('keeps at receipt exactly the steps recovery leaves alone', function (string 
 
     expect($left)->toBe($kept);
 })->with('exemption rows');
+
+it('refuses a sent step whose OpenAI function call carries no call id, with a code, stores nothing, runs no gated call, and the next send works', function (string $entry): void {
+    $reply = receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_2', 'translate', ['text' => 'Hello']]]);
+    unset($reply['output'][1]['call_id']);
+    $this->replies = [$reply];
+
+    expect(receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?')))->toBe('unreplayable_stored_content')
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
+        ->and(receiptRows())->toBe([]);
+
+    $answer = $entry === 'sendStructured' ? '{"text":"Done."}' : 'Done.';
+    expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
+        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
+})->with('sent entries');
