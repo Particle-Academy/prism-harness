@@ -8,6 +8,7 @@ use Illuminate\Contracts\Support\Arrayable;
 use Prism\Harness\Contracts\InputTokenCounter;
 use Prism\Harness\Contracts\MediaInspector;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Support\JsonCarried;
 use Prism\Prism\Exceptions\PrismUnprojectableRequestException;
 use Prism\Prism\Providers\Provider;
 use Prism\Prism\Structured\Request as StructuredRequest;
@@ -367,8 +368,11 @@ final readonly class CallBudget
                             $total += $this->imageBound();
                         }
                     }
+                    // The metadata's plain copy, resolved once ({@see JsonCarried}):
+                    // counting it asks no JsonSerializable in it again.
                     $data['tool_results'][$index]['artifacts'] = array_map(fn ($artifact): array => [
-                        'id' => $artifact->id, 'mime_type' => $artifact->mimeType, 'metadata' => $artifact->metadata,
+                        'id' => $artifact->id, 'mime_type' => $artifact->mimeType,
+                        'metadata' => (JsonCarried::artifacts([$artifact])[0] ?? null)->metadata ?? [],
                     ], $result->artifacts);
                 }
             }

@@ -13,6 +13,7 @@ use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Support\StepDeadline;
+use Prism\Harness\Support\Utf8Text;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
@@ -87,6 +88,15 @@ final class PrismLlmClient implements LlmClient
      */
     public function complete(string $prompt, array $options = []): array
     {
+        // Text no request could carry is refused first: no lock, row, lease
+        // or request, and the same coded refusal a turn's prompt gets.
+        Utf8Text::admit(
+            $prompt,
+            $this->stringOption($options, 'system'),
+            $this->stringOption($options, 'model'),
+            $this->stringOption($options, 'provider'),
+        );
+
         // A spent run is refused before the lock, the thread or the provider.
         $this->budget()->assertAvailable();
 

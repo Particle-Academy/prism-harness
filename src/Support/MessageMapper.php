@@ -18,6 +18,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * Turns a Prism message into a storable array and back again.
@@ -68,7 +69,7 @@ final class MessageMapper
             ],
             $message instanceof AssistantMessage => self::assistantToArray($message),
             $message instanceof ToolResultMessage => [
-                'tool_results' => array_values(array_map(fn (ToolResult $r): array => $r->toArray(), $message->toolResults)),
+                'tool_results' => array_values(array_map(self::storableToolResult(...), $message->toolResults)),
                 'tool_approval_responses' => array_values(array_map(
                     fn (ToolApprovalResponse $r): array => $r->toArray(),
                     $message->toolApprovalResponses,
@@ -76,6 +77,25 @@ final class MessageMapper
             ],
             default => throw UnmappableContent::unknownMessageType($message::class),
         };
+    }
+
+    /**
+     * A tool result as stored, its artifacts' metadata as their plain copy
+     * ({@see JsonCarried}). Metadata JSON would write as something else (a
+     * closure, an enum, a private property as `{}`) is refused with the code,
+     * so nothing of the write happens; a tool the harness wraps has already
+     * been made the tool failing before it reaches here.
+     *
+     * @return array<string, mixed>
+     */
+    private static function storableToolResult(ToolResult $result): array
+    {
+        $artifacts = JsonCarried::artifacts($result->artifacts);
+        if ($artifacts === null) {
+            throw UnmappableContent::unserialisableValue();
+        }
+
+        return [...$result->toArray(), 'artifacts' => array_map(static fn (Artifact $artifact): array => $artifact->toArray(), $artifacts)];
     }
 
     /**
@@ -96,7 +116,7 @@ final class MessageMapper
             // reply in a MessagePartWithCitations object, and a raw array
             // here comes back as an array and TypeErrors inside the
             // provider's mapper on the next call.
-            ValueObjectMapper::encode($message->additionalContent),
+            self::storableAdditionalContent($message->additionalContent),
         );
 
         return [
@@ -130,7 +150,7 @@ final class MessageMapper
                 // One rule for what is a step (G-408): only the objects of a
                 // tool_calls list are calls, here as for every reader.
                 array_map(self::toolCall(...), StepRows::objectCalls($payload['tool_calls'] ?? null) ?? []),
-                ValueObjectMapper::decode(self::arr($payload, 'additional_content')),
+                self::storedAdditionalContent(self::arr($payload, 'additional_content')),
                 array_map(self::approvalRequest(...), self::arr($payload, 'tool_approval_requests')),
             ),
             self::TYPE_TOOL_RESULT => new ToolResultMessage(
@@ -170,6 +190,62 @@ final class MessageMapper
         }
 
         return array_values($parts);
+    }
+
+    /**
+     * An assistant turn's additional content, encoded for storage. Its
+     * `citations` and `provider_tool_calls` are read back exactly as
+     * {@see self::storedAdditionalContent()} will read them, so a list that
+     * names anything its position cannot hold is refused now, before anything
+     * is written, not on a later read.
+     *
+     * @param  array<array-key, mixed>  $content
+     */
+    private static function storableAdditionalContent(array $content): mixed
+    {
+        $encoded = ValueObjectMapper::encode($content);
+        if (is_array($encoded)) {
+            // Each is a list core builds, and an object keyed 0, 1, ... in
+            // order there is that list, stored as one. What core cannot read
+            // there is refused, so no later call replays it: core indexes
+            // `citations` as a list, and iterates `provider_tool_calls`,
+            // which it builds keyed from 1 after a reasoning item itself.
+            foreach (['citations' => 'a list', 'provider_tool_calls' => 'an array'] as $key => $required) {
+                $value = $encoded[$key] ?? null;
+                if ($value instanceof stdClass && array_is_list(get_object_vars($value))) {
+                    $encoded[$key] = $value = get_object_vars($value);
+                }
+                $readable = $key === 'citations' ? is_array($value) && array_is_list($value) : is_array($value) || $value instanceof stdClass;
+                if ($value !== null && ! $readable) {
+                    throw UnmappableContent::unreadableShape($key, $required);
+                }
+            }
+            self::storedAdditionalContent($encoded);
+        }
+
+        return $encoded;
+    }
+
+    /**
+     * An assistant turn's additional content, read back. The harness stores
+     * value objects at two positions, each a list core builds from a reply:
+     * `citations` (citation parts) and `provider_tool_calls` (the provider's
+     * own tool calls); each element is rebuilt there. Every other key is the
+     * provider's own content, returned as data however its maps are keyed.
+     *
+     * @param  array<array-key, mixed>  $content
+     * @return array<array-key, mixed>
+     */
+    private static function storedAdditionalContent(array $content): array
+    {
+        if (is_array($content['citations'] ?? null) && array_is_list($content['citations'])) {
+            $content['citations'] = array_map(ValueObjectMapper::decodeCitationPart(...), $content['citations']);
+        }
+        if (is_array($content['provider_tool_calls'] ?? null) && array_is_list($content['provider_tool_calls'])) {
+            $content['provider_tool_calls'] = array_map(ValueObjectMapper::decodeProviderToolCall(...), $content['provider_tool_calls']);
+        }
+
+        return $content;
     }
 
     /**

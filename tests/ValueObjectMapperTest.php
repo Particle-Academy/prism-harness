@@ -8,9 +8,9 @@ use Prism\Prism\Providers\Gemini\ValueObjects\MessagePartWithSearchGroundings;
 use Prism\Prism\ValueObjects\MessagePartWithCitations;
 
 it('round-trips a core value object', function (): void {
-    $encoded = ValueObjectMapper::encode(['part' => new MessagePartWithCitations(outputText: 'hello')]);
+    $encoded = ValueObjectMapper::encode(new MessagePartWithCitations(outputText: 'hello'));
 
-    expect(ValueObjectMapper::decode($encoded)['part'])
+    expect(ValueObjectMapper::decode($encoded))
         ->toBeInstanceOf(MessagePartWithCitations::class)
         ->outputText->toBe('hello');
 });
@@ -20,11 +20,9 @@ it('round-trips a value object belonging to a provider', function (): void {
     // harness could not store a Gemini response that used search grounding —
     // a provider Prism supports and the harness did not, while claiming to be
     // provider-agnostic.
-    $encoded = ValueObjectMapper::encode([
-        'groundings' => new MessagePartWithSearchGroundings(text: 'hello', startIndex: 0, endIndex: 5),
-    ]);
+    $encoded = ValueObjectMapper::encode(new MessagePartWithSearchGroundings(text: 'hello', startIndex: 0, endIndex: 5));
 
-    expect(ValueObjectMapper::decode($encoded)['groundings'])
+    expect(ValueObjectMapper::decode($encoded))
         ->toBeInstanceOf(MessagePartWithSearchGroundings::class)
         ->text->toBe('hello')
         ->endIndex->toBe(5);
@@ -62,4 +60,21 @@ it('refuses an application class', function (): void {
         '__prism_class' => 'App\Models\User',
         '__prism_props' => [],
     ]))->toThrow(UnmappableContent::class);
+});
+
+it('reads a record only where it is asked to: one nested in data is returned as data', function (): void {
+    $record = ['__prism_class' => 'App'.chr(92).'Models'.chr(92).'User', '__prism_props' => []];
+
+    expect(ValueObjectMapper::decode(['input' => $record]))->toBe(['input' => $record])
+        ->and(ValueObjectMapper::decode([$record]))->toBe([$record]);
+});
+
+it('refuses to store a plain object that holds itself', function (): void {
+    $loop = new stdClass;
+    $loop->items = [new stdClass];
+    $loop->items[0]->back = $loop;
+
+    expect(fn (): mixed => ValueObjectMapper::encode(['x' => $loop]))->toThrow(UnmappableContent::class)
+        // The refusal leaves nothing behind: plain objects store afterwards.
+        ->and(json_encode(ValueObjectMapper::encode(['x' => (object) ['a' => new stdClass, 'b' => []]])))->toBe('{"x":{"a":{},"b":[]}}');
 });

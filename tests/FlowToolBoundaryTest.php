@@ -26,6 +26,7 @@ use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\UnserialisableResult;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolRegistry;
@@ -126,7 +127,7 @@ beforeEach(function (): void {
     config()->set('prism-harness.agent.default', 'flow');
     config()->set('prism-harness.agent.modes', [
         'flow' => [
-            'tools' => ['plain', 'gated_bool', 'gated_closure', 'mode_gated', 'optional_args', 'offer_refused', 'call_refused', 'throwing_gate'],
+            'tools' => ['plain', 'unsendable', 'gated_bool', 'gated_closure', 'mode_gated', 'optional_args', 'offer_refused', 'call_refused', 'throwing_gate'],
             'requires_approval' => ['mode_gated'],
             'max_steps' => 3,
         ],
@@ -171,6 +172,12 @@ beforeEach(function (): void {
             throw new RuntimeException('approval store offline');
         }),
         $tool('outside_mode'),
+        (new Tool)->as('unsendable')->for('Probe.')->withStringParameter('target', 'Target')
+            ->using(function (string $target = 'default') use (&$ran): string {
+                $ran['unsendable'] = ($ran['unsendable'] ?? 0) + 1;
+
+                return "bad \xB1\x31";
+            }),
     ]);
 });
 
@@ -1330,3 +1337,19 @@ it('leaves ordinary turns as they were after a workflow model call', function ()
     expect(flowSession()->send('again')->text())->toBe('done')
         ->and($this->ran['plain'])->toBe(1);
 });
+
+it('fails a workflow tool whose result cannot be serialised, with the fixed message', function (string $shape): void {
+    $this->replies = [flowCall('unsendable'), flowText(), flowText()];
+
+    $result = runFlowShape($shape, 'unsendable', flowSession());
+
+    // The tool ran, and its result is a failure the run can read. It never
+    // reaches the workflow's data, and the model is never told an emptied
+    // result as though the tool had succeeded.
+    expect($this->ran['unsendable'])->toBe(1)
+        ->and($result->ok)->toBeFalse()
+        ->and((string) $result->error)->toContain(UnserialisableResult::MESSAGE)
+        ->and(json_encode($result->outputs))->not->toBeFalse()
+        ->and(count($this->hosts))->toBe($shape === 'tool_use alone' ? 0 : 1);
+})->with(['agent', 'llm_call then tool_use', 'tool_use alone'])
+    ->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);

@@ -9,6 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Models\Casts\StoredPayloadCast;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Prism\Contracts\Message;
@@ -109,7 +110,7 @@ class ThreadMessage extends Model
     protected function casts(): array
     {
         return [
-            'payload' => 'array',
+            'payload' => StoredPayloadCast::class,
             'position' => 'integer',
             'harness_written' => 'boolean',
         ];

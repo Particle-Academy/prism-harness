@@ -4,15 +4,19 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use JsonException;
 use Prism\Harness\Exceptions\InconsistentHostValue;
 use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Support\Json;
+use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use stdClass;
 
 /**
  * The value objects a host hands the harness, checked against their own
@@ -70,10 +74,12 @@ final class HostValues
 
     /**
      * Refuse a host's tool result holding a value JSON cannot carry, in any
-     * field (its result, its arguments, its artifacts), before anything is
-     * written. A host's result is the host's value, not a tool's return:
-     * only a tool's own return, in a run, is recorded as the tool failing
-     * ({@see UnserialisableResult}).
+     * field (its result, its arguments, its artifacts), and any message
+     * whose stored row could not be read back (one nested deeper than the
+     * reader takes, measured in the row, not in the value alone), before
+     * anything is written. A host's result is the host's value, not a tool's
+     * return: only a tool's own return, in a run, is recorded as the tool
+     * failing ({@see UnserialisableResult}).
      *
      * @param  list<Message>  $messages
      *
@@ -82,15 +88,80 @@ final class HostValues
     public static function assertSerialisable(array $messages): void
     {
         foreach ($messages as $message) {
-            if (! $message instanceof ToolResultMessage) {
-                continue;
-            }
-            foreach ($message->toolResults as $result) {
-                if (json_encode($result->toArray()) === false) {
-                    throw UnmappableContent::unserialisableValue();
+            if ($message instanceof ToolResultMessage) {
+                foreach ($message->toolResults as $result) {
+                    if (json_encode($result->toArray()) === false) {
+                        throw UnmappableContent::unserialisableValue();
+                    }
                 }
             }
+            if (! StoredPayload::fits(MessageMapper::toArray($message))) {
+                throw UnmappableContent::unserialisableValue();
+            }
         }
+    }
+
+    /**
+     * Refuse a host's tool call whose arguments, stored, would be sent back
+     * to a provider as something else, before anything is written, and pass
+     * each call on with its arguments as that one checked encoding read back,
+     * so what was checked is what is stored. A call is stored as the object
+     * it runs with, and core decodes the stored text for the wire folding
+     * every populated object into an array, so an object keyed `0`, `1`, ...
+     * in order nested in arguments given as an array would be stored as that
+     * object and sent as a list. A model's arguments from a built-in provider
+     * are decoded from provider text with that fold already, so they cannot
+     * hold one; a custom provider's, given as an array, could.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     *
+     * @throws InconsistentHostValue
+     */
+    public static function replayable(array $messages): array
+    {
+        return array_map(static fn (Message $message): Message => $message instanceof AssistantMessage && $message->toolCalls !== []
+            ? new AssistantMessage(
+                $message->content,
+                array_map(self::replayableCall(...), $message->toolCalls),
+                $message->additionalContent,
+                $message->toolApprovalRequests,
+            )
+            : $message, $messages);
+    }
+
+    /**
+     * The call, with arguments given as an array replaced by its stored
+     * encoding read back as plain data, when that encoding is sent as itself
+     * once read back. Arguments core refuses are stored as its marker, so
+     * they are passed on as they are; a row JSON cannot write or read back is
+     * refused as unserialisable after this, so any other failure here refuses
+     * the call.
+     *
+     * @throws InconsistentHostValue
+     */
+    private static function replayableCall(ToolCall $call): ToolCall
+    {
+        if ($call->hasMalformedArguments()) {
+            return $call;
+        }
+        try {
+            $stored = json_encode($call->argumentsAsObject(), JSON_THROW_ON_ERROR);
+
+            // A populated map encodes as the object it was: core refuses
+            // arguments keyed by integers, so the top level is never a list.
+            $replayed = json_encode(Json::decode($stored, preservingContainerTypes: true), JSON_THROW_ON_ERROR) === $stored;
+            $read = is_array($call->arguments) ? json_decode($stored, false, 512, JSON_THROW_ON_ERROR) : null;
+        } catch (JsonException) {
+            $replayed = false;
+        }
+        if (! $replayed) {
+            throw InconsistentHostValue::of('tool call');
+        }
+
+        return $read instanceof stdClass
+            ? new ToolCall($call->id, $call->name, get_object_vars($read), $call->resultId, $call->reasoningId, $call->reasoningSummary)
+            : $call;
     }
 
     /**
@@ -124,10 +195,45 @@ final class HostValues
         return self::same('tool call', $call, new ToolCall($call->id, $call->name, $call->arguments, $call->resultId, $call->reasoningId, $call->reasoningSummary), ['arguments_malformed']);
     }
 
-    /** @throws InconsistentHostValue */
+    /**
+     * The plain result carries its artifacts' metadata as their plain copy,
+     * resolved once ({@see JsonCarried}), so nothing after this asks a
+     * JsonSerializable in it again. Metadata JSON does not carry as itself
+     * is refused here, before anything is written.
+     *
+     * @throws InconsistentHostValue
+     * @throws UnmappableContent unserialisable_value
+     */
     private static function result(ToolResult $result): ToolResult
     {
-        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts));
+        $artifacts = JsonCarried::artifacts($result->artifacts);
+        if ($artifacts === null) {
+            throw UnmappableContent::unserialisableValue();
+        }
+        self::artifacts($result->artifacts, $artifacts);
+
+        return self::same('tool result', $result, new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $artifacts));
+    }
+
+    /**
+     * Each artifact as given checked against its plain copy, in order: an
+     * artifact subclass whose serialised form says other than its properties
+     * is refused, as the tool result that holds it. The plain copies are what
+     * is sent and stored, so a disagreeing artifact would otherwise be stored
+     * as its properties, whatever its own serialised form says.
+     *
+     * @param  array<array-key, mixed>  $artifacts  the artifacts as given
+     * @param  list<Artifact>  $plain  their plain copies ({@see JsonCarried::artifacts()})
+     *
+     * @throws InconsistentHostValue
+     */
+    public static function artifacts(array $artifacts, array $plain): void
+    {
+        foreach (array_values($artifacts) as $at => $artifact) {
+            if ($artifact instanceof Artifact && isset($plain[$at])) {
+                self::same('tool result', $artifact, $plain[$at]);
+            }
+        }
     }
 
     /**

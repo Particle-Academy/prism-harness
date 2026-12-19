@@ -7,6 +7,7 @@ namespace Prism\Harness\Voice;
 use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Exceptions\UnsafeAudioSource;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\Utf8Text;
 use Prism\Prism\Enums\Provider;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\ValueObjects\GeneratedAudio;
@@ -147,6 +148,9 @@ final readonly class VoiceExchange
      */
     public function speak(string $text): GeneratedAudio
     {
+        // No request can carry text that is not UTF-8: refused before one is built.
+        Utf8Text::admit($text);
+
         return Prism::audio()
             ->using($this->speakProvider, $this->speakModel)
             ->withInput($text)
