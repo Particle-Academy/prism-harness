@@ -6,6 +6,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Events\StepMarkedUnreplayable;
 use Prism\Harness\Exceptions\ReservedRowKey;
@@ -545,3 +546,80 @@ it('ends a call of the earlier step that a run started as unconfirmed, never as 
         ->and($body)->toContain('Tool call was interrupted, it may have run')
         ->and($body)->not->toContain('a later step replaced it');
 })->with(['approved' => [true], 'denied' => [false]]);
+
+/** A thread whose step's stored row is `$payload` (OpenAI, gated weather), read back as another worker would. */
+function recoverStoredStep(string $provider, array $payload, array $results = []): Session
+{
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'anthropic' ? 'claude-test' : 'gpt-4o');
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $session->thread()->storedMessages()->create(['position' => 1, 'type' => 'user', 'payload' => ['content' => 'Weather in Paris and Rome?', 'additional_content' => []]]);
+    recoverInsertRow($session, 2, 'assistant', $payload);
+    if ($results !== []) {
+        recoverInsertRow($session, 3, 'tool_result', ['tool_results' => $results, 'tool_approval_responses' => []]);
+    }
+    app()->forgetInstance(PrismHarness::class);
+
+    return app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat');
+}
+
+dataset('stored content not matching its calls', [
+    // Two calls without a provider call id, paired by their own ids; their
+    // stored items name each other's.
+    'items swapping the call ids of calls paired by their own ids' => ['openai', fn (): array => ['content' => '', 'tool_calls' => [
+        ['id' => 'fc_1', 'name' => 'weather', 'arguments' => '{"city":"Paris"}', 'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null],
+        ['id' => 'fc_2', 'name' => 'weather', 'arguments' => '{"city":"Paris"}', 'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => ['output_items' => [
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'fc_2', 'name' => 'weather'],
+        ['id' => 'fc_2', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'fc_1', 'name' => 'weather'],
+    ]], 'tool_approval_requests' => [], 'harness_tool_names' => ['weather']], [
+        ['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny', 'tool_call_result_id' => null, 'artifacts' => []],
+        ['tool_call_id' => 'fc_2', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny', 'tool_call_result_id' => null, 'artifacts' => []],
+    ]],
+    'an item naming a call id none of its calls is paired by' => ['openai', fn (): array => ['content' => '', 'tool_calls' => [
+        ['id' => 'fc_1', 'name' => 'weather', 'arguments' => '{"city":"Paris"}', 'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => ['output_items' => [
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'call_9', 'name' => 'weather'],
+    ]], 'tool_approval_requests' => [], 'harness_tool_names' => ['weather']], [
+        ['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny', 'tool_call_result_id' => null, 'artifacts' => []],
+    ]],
+    'an answer with no calls whose content holds a call' => ['anthropic', fn (): array => ['content' => '{"title": "T"}', 'tool_calls' => [],
+        'additional_content' => ['content_blocks' => [['type' => 'text', 'text' => '{"title": "T"}'], ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'weather', 'input' => ['city' => 'Paris']]]],
+        'tool_approval_requests' => []], []],
+    'an answer with no calls whose items hold a call' => ['openai', fn (): array => ['content' => 'Done.', 'tool_calls' => [],
+        'additional_content' => ['output_items' => [['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'call_1', 'name' => 'weather']]],
+        'tool_approval_requests' => []], []],
+]);
+
+it('refuses to send a thread whose stored step\'s content does not match its calls, runs nothing, and sends nothing', function (string $provider, Closure $payload, array $results): void {
+    $session = recoverStoredStep($provider, $payload(), $results);
+
+    $code = null;
+    try {
+        $session->send('Again?');
+    } catch (HasErrorCode $failure) {
+        $code = $failure->code();
+    }
+
+    expect($code)->toBe('unreplayable_stored_content')
+        ->and($this->requests)->toBe([])
+        ->and($this->ran)->toBe([]);
+})->with('stored content not matching its calls');
+
+it('marks a stored step whose content does not match its calls, and the next send works without it', function (string $provider, Closure $payload, array $results): void {
+    $session = recoverStoredStep($provider, $payload(), $results);
+
+    expect(array_column(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()), 'position'))->toBe([2]);
+    $marks = array_values(array_filter(recoverRows(), fn (array $row): bool => isset($row[2]['unreplayable'])));
+    expect($marks)->toHaveCount(1)
+        ->and($marks[0][2]['unreplayable']['reason'])->toBe('stored_content_mismatch');
+
+    app()->forgetInstance(PrismHarness::class);
+    app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('Again?');
+
+    $body = json_encode($this->requests[0]);
+    expect($this->ran)->toBe([])
+        ->and($body)->not->toContain('"fc_1"')
+        ->and($body)->not->toContain('toolu_1')
+        ->and($body)->toContain('Again?');
+})->with('stored content not matching its calls');
