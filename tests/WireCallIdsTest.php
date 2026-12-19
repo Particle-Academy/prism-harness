@@ -13,6 +13,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Flow\PrismLlmClient;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
@@ -36,6 +37,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -699,7 +701,9 @@ it('records the call a refused resume ran, sends nothing, and never runs it agai
         },
     });
     expect(Http::recorded())->toHaveCount($sent)
-        ->and($this->ran)->toBe(['weather:Oslo']);
+        ->and($this->ran)->toBe(['weather:Oslo'])
+        ->and(DB::table('harness_thread_messages')->where('type', 'tool_result')->get()
+            ->filter(fn ($row): bool => str_contains((string) $row->payload, 'Sunny in Oslo'))->count())->toBe(1);
 })->with(['decide', 'streamDecision'])->with(['decide again', 'send', 'stream', 'resume twice']);
 
 it('refuses a step whose same-id results carry no tool name and stand in the other order, never placing them by arguments', function (string $route): void {
@@ -959,3 +963,76 @@ it('sends a replayed item\'s call id under its call\'s wire id where the call ca
         ->and(array_map(fn (array $call): array => [$call['id'], $call['call_id'], $call['arguments']], $last['calls']))
         ->toBe([['c1', 'c1', '{"text":"a"}'], ['c1_1', 'c1_1', '{"text":"b"}']]);
 });
+
+it('names the stored row and the call id a refused request comes from, and sends nothing', function (string $route): void {
+    wireAnyTurn('send', 'Hi.');
+    wireSession()->thread()->record([
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'b'], 'r1', 'c1'), new ToolResult('c1', 'echo', ['text' => 'a'], 'r2', 'c1')]),
+    ]);
+    $position = (int) DB::table('harness_thread_messages')->where('type', 'tool_result')->max('position');
+    $before = count(Http::recorded());
+    $refused = null;
+    try {
+        G360::text('Done.');
+        wireTurn($route, 'And?');
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e;
+    }
+
+    expect($refused?->code())->toBe('duplicate_tool_call_id')
+        ->and($refused?->rowPosition())->toBe($position)
+        ->and($refused?->callId())->toBe('c1')
+        ->and($refused?->getMessage())->toBe('A tool result in this request cannot be paired with exactly one call, so the request was not sent. (stored row '.$position.', call c1)')
+        ->and(count(Http::recorded()))->toBe($before);
+})->with(['send', 'stream']);
+
+it('names no stored row for a refused request whose messages are not stored rows', function (): void {
+    $refused = null;
+    try {
+        WireRequest::thread(new class implements ThreadContract
+        {
+            public function messages(): array
+            {
+                return [
+                    new UserMessage('Go.'),
+                    new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'a'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'b'], 'c1')]),
+                    new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'b'], 'r1', 'c1'), new ToolResult('c1', 'echo', ['text' => 'a'], 'r2', 'c1')]),
+                ];
+            }
+        })->messages();
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e;
+    }
+
+    expect($refused?->rowPosition())->toBeNull()
+        ->and($refused?->getMessage())->toBe('A tool result in this request cannot be paired with exactly one call, so the request was not sent.');
+});
+
+it('sends a new turn under wire ids after a step refused for its arguments and then decided, the run keeping its own messages', function (string $route): void {
+    $session = wireSession();
+    $session->thread()->record([
+        new UserMessage('Go.'),
+        new AssistantMessage('', [new ToolCall('c1', 'echo', ['text' => 'one'], 'c1'), new ToolCall('c1', 'echo', ['text' => 'two'], 'c1')]),
+        new ToolResultMessage([new ToolResult('c1', 'echo', ['text' => 'one'], 'r1', 'c1'), new ToolResult('c1', 'echo', ['text' => 'two'], 'r2', 'c1')]),
+        new UserMessage('Weather?'),
+        new AssistantMessage('', [new ToolCall('fc_w', 'weather', '{"city": ', 'call_w')], [], [new ToolApprovalRequest('apr_w', 'fc_w')]),
+    ]);
+    G360::text('Decided.');
+    try {
+        wireSession()->approve('apr_w');
+    } catch (HasErrorCode) {
+    }
+    $before = count(Http::recorded());
+    G360::text('Again.');
+
+    expect(wireRefusal(fn () => wireTurn($route, 'And?')))->toBeNull()
+        ->and(count(Http::recorded()))->toBe($before + 1)
+        ->and($this->ran)->toBe([]);
+    $last = wireRequests()[array_key_last(wireRequests())];
+    $ids = array_column($last['calls'], 'id');
+    // Each call under an id of its own; the run's rows keep the ids they hold.
+    expect(wireDuplicates($last))->toBe([])
+        ->and(array_slice($ids, 0, 2))->toBe(['c1', 'c1_1'])
+        ->and(array_values(array_unique(wireStoredCallIds())))->toBe(['c1', 'fc_w']);
+})->with(['send', 'stream']);
