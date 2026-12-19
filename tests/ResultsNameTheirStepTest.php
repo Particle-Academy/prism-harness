@@ -175,7 +175,7 @@ it('honours only a mark that names an earlier tool-call step with a matching cal
     $thread->record([namesStepLater('c9')], null, ['weather']);
     $position = (int) $thread->storedMessages()->max('position') + 1;
     $thread->storedMessages()->create(['position' => $position, 'type' => 'tool_result', 'run_id' => 'run_x', 'payload' => [
-        'tool_results' => [['tool_call_id' => 'c1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'planted', 'tool_call_result_id' => null, 'artifacts' => []]],
+        'tool_results' => [['tool_call_id' => 'c1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'planted', 'tool_call_result_id' => 'c1', 'artifacts' => []]],
         'tool_approval_responses' => [],
         Thread::ANSWERS_STEP => ['position' => match ($mark) {
             'out of range' => $position + 5,

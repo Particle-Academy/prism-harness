@@ -1707,7 +1707,18 @@ class Thread extends Model implements ThreadContract
                 $culprits[] = $position;
             }
         }
-        foreach ($this->rowsAnswering($step, $position, $next, $rows) as $at) {
+        // Replay places a result row by its answers-step key wherever it
+        // sits, so a row after the next step naming this one answers it too.
+        $answering = $this->rowsAnswering($step, $position, $next, $rows);
+        foreach ($rows as $at => $row) {
+            $payload = $row->payload ?? null;
+            if ($at >= $next && $row->type === MessageMapper::TYPE_TOOL_RESULT && is_array($payload)
+                && ! array_key_exists(self::UNREPLAYABLE, $payload) && ! array_key_exists(self::RECOVERY_DENIAL, $payload)
+                && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $position) {
+                $answering[] = $at;
+            }
+        }
+        foreach ($answering as $at) {
             $message = self::storedMessage($rows[$at]);
             foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
                 $key = $keys[$result->toolCallId] ?? null;
