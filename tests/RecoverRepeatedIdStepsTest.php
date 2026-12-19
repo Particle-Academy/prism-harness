@@ -336,7 +336,7 @@ it('reads a stored row that already carries the harness origin as it did', funct
         ->and(recoverWireTexts($this->requests[0]))->toBe(['user:Hi?', 'assistant:Hello.', 'user:Again?']);
 });
 
-it('ignores and reports a recovery row claiming a step nothing flags, and the step stays as it was', function (): void {
+it('keeps the denials of a recovery row claiming a step nothing flags, replays the step with them, and reports its marking ignored', function (): void {
     ['session' => $session, 'fixture' => $fixture] = recoverDistinctSession();
     $approvals = array_column($fixture['rows'][1]['payload']['tool_approval_requests'], 'approval_id');
     recoverInsertRow($session, 3, 'tool_result', recoverShapedRow(2,
@@ -348,9 +348,10 @@ it('ignores and reports a recovery row claiming a step nothing flags, and the st
 
     $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $approvals));
 
-    expect($this->ran)->toBe(['Paris', 'Rome'])
-        ->and(recoverWireCallIds($this->requests[0]))->toBe(['function_call:call_1', 'function_call:call_2', 'function_call_output:call_1', 'function_call_output:call_2'])
-        ->and(json_encode($this->requests))->not->toContain('NOT THE HARNESS');
+    // A recovery row can only deny, so its denials stand even where its
+    // marking is not honoured: approving the calls afterwards runs none.
+    expect($this->ran)->toBe([])
+        ->and(recoverWireCallIds($this->requests[0]))->toBe(['function_call:call_1', 'function_call:call_2', 'function_call_output:call_1', 'function_call_output:call_2']);
     Event::assertDispatched(RecoveryRowIgnored::class, fn (RecoveryRowIgnored $event): bool => $event->sessionKey === $session->key()
         && $event->position === 3 && $event->claimed === 2);
     Event::assertNotDispatched(StepMarkedUnreplayable::class);

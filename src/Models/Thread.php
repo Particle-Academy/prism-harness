@@ -1638,11 +1638,27 @@ class Thread extends Model implements ThreadContract
     /**
      * Why a stored step cannot be replayed, asked as a received step is
      * ({@see StepCallIds::unreplayable()}), for the provider this thread's
-     * session sends to. Null when it can be.
+     * session sends to, of the step as replay sends it (see sentForm()).
+     * Null when it can be.
      */
     private function unreplayableReason(AssistantMessage $step): ?string
     {
-        return StepCallIds::unreplayable($step, $this->replayProvider());
+        return StepCallIds::unreplayable(self::sentForm($step), $this->replayProvider());
+    }
+
+    /**
+     * A stored step as replay sends it: a row the harness recorded as
+     * stored, a row a host recorded from its own text and calls (see
+     * withOwnProviderContent()).
+     */
+    private static function sentForm(AssistantMessage $step): AssistantMessage
+    {
+        if (($step->additionalContent[self::HOST_ROW] ?? null) !== true) {
+            return $step;
+        }
+        $sent = self::withOwnProviderContent($step);
+
+        return $sent instanceof AssistantMessage ? $sent : $step;
     }
 
     /**
@@ -1660,15 +1676,16 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * The rows that keep a result answering a call of the step from pairing
-     * with it on OpenAI's Responses format, by position: the step's own when
-     * it sends that call with no call id, else each result row naming
-     * another call id. There a call is sent with its call id (with stored
-     * output items, the item's call id, which core requires to be the call's
-     * call id, else its id) and its result with the result's call id, so the
-     * two pair only when those are the same and not null. Chat Completions
-     * and other providers pair a result by the call's id, as the rows
-     * answering the step already do.
+     * The rows that keep a call of the step from pairing with its result on
+     * OpenAI's Responses format, by position: the step's own when it sends a
+     * call with no call id, answered or not, else each result row naming
+     * another call id. The step is read as replay sends it (see
+     * sentForm()). There a call is sent with its call id (with output
+     * items, the item's call id, which core requires to be the call's call
+     * id, else its id) and its result with the result's call id, so the two
+     * pair only when those are the same and not null. Chat Completions and
+     * other providers pair a result by the call's id, as the rows answering
+     * the step already do.
      *
      * @param  array<int, mixed>  $rows  stored rows by position
      * @return list<int>
@@ -1679,23 +1696,22 @@ class Thread extends Model implements ThreadContract
             || (config('prism.providers.openai.api_format') ?? 'responses') !== 'responses') {
             return [];
         }
-        $items = $step->additionalContent['output_items'] ?? null;
+        $sent = self::sentForm($step);
+        $items = $sent->additionalContent['output_items'] ?? null;
         $sentAsItems = is_array($items) && $items !== [];
         $keys = [];
-        foreach ($step->toolCalls as $call) {
-            $keys[$call->id."\0".$call->name] = $sentAsItems ? ($call->resultId ?? $call->id) : $call->resultId;
-        }
         $culprits = [];
+        foreach ($sent->toolCalls as $call) {
+            $keys[$call->id] = $sentAsItems ? ($call->resultId ?? $call->id) : $call->resultId;
+            if ($keys[$call->id] === null) {
+                $culprits[] = $position;
+            }
+        }
         foreach ($this->rowsAnswering($step, $position, $next, $rows) as $at) {
             $message = self::storedMessage($rows[$at]);
             foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
-                $name = $result->toolCallId."\0".$result->toolName;
-                if (! array_key_exists($name, $keys)) {
-                    continue;
-                }
-                if ($keys[$name] === null) {
-                    $culprits[] = $position;
-                } elseif ($result->toolCallResultId !== $keys[$name]) {
+                $key = $keys[$result->toolCallId] ?? null;
+                if ($key !== null && $result->toolCallResultId !== $key) {
                     $culprits[] = $at;
                 }
             }
@@ -1779,17 +1795,24 @@ class Thread extends Model implements ThreadContract
 
     /**
      * The stored rows no request replays, by position (`omit`), and the
-     * recovery rows honoured (`recovery`).
+     * recovery rows whose denials stand (`recovery`).
      *
-     * A row carrying a recovery key is never replayed. It is honoured only
-     * when it is a tool result row the harness wrote (`harness: true`) that
-     * names one earlier step, at the same position in its mark and in its
-     * answers-step key, that step is one that cannot be replayed (see
-     * unreplayableReason()), and no earlier recovery row named it. Then that
-     * step and the tool result rows answering its calls (after it and before
-     * the next step with tool calls, naming it, or naming only its calls and
-     * approvals) are left out too. Any other such row is ignored: nothing in
-     * it is read, and with `$report` a {@see RecoveryRowIgnored} says so.
+     * A row carrying a recovery key stands as a denial when it is a tool
+     * result row the harness wrote (`harness: true`) that names one earlier
+     * step, at the same position in its mark and in its answers-step key,
+     * and no earlier recovery row named that step. Its denials then count
+     * wherever it sits and whatever the thread is later sent with: a call
+     * recovery recorded as denied never runs.
+     *
+     * Its marking is honoured only while that step still cannot be replayed
+     * (see stepReason()). Then the step, the tool result rows answering its
+     * calls (after it and before the next step with tool calls, naming it,
+     * or naming only its calls and approvals) and the row itself are left
+     * out. When the step can be replayed, the row is replayed as the step's
+     * results, with its calls still denied, and with `$report` a
+     * {@see RecoveryRowIgnored} says its marking was not honoured. Any other
+     * such row is left out and nothing in it is read, and with `$report` a
+     * {@see RecoveryRowIgnored} says so.
      *
      * @return array{omit: array<int, true>, recovery: array<int, true>}
      */
@@ -1822,26 +1845,41 @@ class Thread extends Model implements ThreadContract
         $omit = [];
         $recovery = [];
         $honoured = [];
+        $named = [];
         foreach ($candidates as $at) {
-            $omit[$at] = true;
             $payload = $rows[$at]->payload;
             $claimed = is_array($payload[self::UNREPLAYABLE] ?? null) ? ($payload[self::UNREPLAYABLE]['position'] ?? null) : null;
             $claimed = is_int($claimed) ? $claimed : null;
-            $valid = $claimed !== null
+            $stands = $claimed !== null
                 && $rows[$at]->type === MessageMapper::TYPE_TOOL_RESULT
                 && ($payload[self::HARNESS] ?? null) === true
                 && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $claimed
                 && isset(self::RECOVERY_REASONS[$payload[self::UNREPLAYABLE]['reason'] ?? ''])
                 && $claimed < $at
                 && (isset($steps[$claimed]) || isset($answers[$claimed]))
-                && ! isset($honoured[$claimed])
-                && (isset($steps[$claimed])
-                    ? $this->stepReason($steps[$claimed], $claimed, self::nextStep(array_keys($steps), $claimed), $rows)
-                    : $this->unreplayableReason($answers[$claimed])) !== null;
-            if ($valid) {
+                && ! isset($named[$claimed]);
+            if (! $stands) {
+                $omit[$at] = true;
+                if ($report) {
+                    event(new RecoveryRowIgnored($this->sessionKeyOrNull(), $at, $claimed));
+                }
+
+                continue;
+            }
+            // Its denials stand from here on, whatever the step reads as now.
+            $named[$claimed] = true;
+            $recovery[$at] = true;
+            $unreplayable = (isset($steps[$claimed])
+                ? $this->stepReason($steps[$claimed], $claimed, self::nextStep(array_keys($steps), $claimed), $rows)
+                : $this->unreplayableReason($answers[$claimed])) !== null;
+            if ($unreplayable) {
                 $honoured[$claimed] = true;
-                $recovery[$at] = true;
-            } elseif ($report) {
+            }
+            if ($unreplayable || ! isset($steps[$claimed])) {
+                // A row with no calls has no results to replay this with.
+                $omit[$at] = true;
+            }
+            if (! $unreplayable && $report) {
                 event(new RecoveryRowIgnored($this->sessionKeyOrNull(), $at, $claimed));
             }
         }
