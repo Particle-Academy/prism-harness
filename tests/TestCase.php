@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Schema;
 use Orchestra\Testbench\TestCase as Orchestra;
 use Prism\Harness\PrismHarnessServiceProvider;
+use Prism\Harness\Support\ThreadReads;
 use Prism\Prism\PrismServiceProvider;
 
 abstract class TestCase extends Orchestra
@@ -29,10 +30,25 @@ abstract class TestCase extends Orchestra
     protected function setUp(): void
     {
         self::blockRealTransfers();
+        self::closeThreadReadScopes();
 
         parent::setUp();
 
         Http::preventStrayRequests();
+    }
+
+    /**
+     * Each test starts as a new process would: no thread read scope open and
+     * no thread rows kept. A test that stands for a killed worker takes a
+     * session's lock and never releases it; a killed process keeps nothing,
+     * but the test process would keep that scope open, and a later test whose
+     * thread reuses the same id, row count and second would be served the
+     * earlier test's rows.
+     */
+    private static function closeThreadReadScopes(): void
+    {
+        (new \ReflectionProperty(ThreadReads::class, 'depth'))->setValue(null, 0);
+        (new \ReflectionProperty(ThreadReads::class, 'kept'))->setValue(null, []);
     }
 
     /** Point every proxy variable at {@see self::BLOCKED_PROXY}, with no exemptions. */
