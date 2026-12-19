@@ -15,6 +15,8 @@ use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\SystemMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
@@ -187,4 +189,65 @@ foreach (['sent' => false, 'streamed' => true] as $how => $streamed) {
                 ->and(lineUpStoredRows($session->thread()->getKey()))->toBe($before);
         });
     }
+}
+
+foreach (['sent' => false, 'streamed' => true] as $how => $streamed) {
+    $loose = [
+        'core reads the prompt as a different value that compares loosely equal to it' => static fn (array $read): array => array_map(
+            static fn (Message $message): Message => $message instanceof UserMessage && $message->content === '1' ? new UserMessage('1.0') : $message, $read),
+        'core reads the prompt as a message of another class with the same text' => static fn (array $read): array => array_map(
+            static fn (Message $message): Message => $message instanceof UserMessage && $message->content === '1' ? new SystemMessage('1') : $message, $read),
+    ];
+    foreach ($loose as $label => $misread) {
+        it("refuses a {$how} request with a code and records, runs and sends nothing when {$label}", function () use ($misread, $streamed): void {
+            $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+            $session->send('Weather in Paris?');
+            $before = lineUpStoredRows($session->thread()->getKey());
+            LineUpTextRequest::$read = $misread;
+
+            $thrown = null;
+            try {
+                if ($streamed) {
+                    foreach ($session->stream('1') as $event) {
+                        // Read to the end.
+                    }
+                } else {
+                    $session->send('1');
+                }
+            } catch (Throwable $failure) {
+                $thrown = $failure;
+            }
+            LineUpTextRequest::$read = null;
+
+            expect(lineUpCode($thrown ?? new RuntimeException))->toBe('unmappable_content')
+                ->and($this->sent)->toBe(2)
+                ->and($this->ran)->toBe(['Paris'])
+                ->and(lineUpStoredRows($session->thread()->getKey()))->toBe($before);
+        });
+    }
+
+    it("stores and sends the run's own messages, not core's read of them, on a {$how} request", function () use ($streamed): void {
+        $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+        $session->send('Weather in Paris?');
+        // Core's read of the step holding the call carries other text under
+        // the same call: the run's own message is the one stored and sent.
+        LineUpTextRequest::$read = static fn (array $read): array => array_map(
+            static fn (Message $message): Message => $message instanceof AssistantMessage && $message->toolCalls !== []
+                ? new AssistantMessage('core read this', $message->toolCalls, $message->additionalContent) : $message, $read);
+
+        if ($streamed) {
+            foreach ($session->stream('And now?') as $event) {
+                // Read to the end.
+            }
+        } else {
+            $session->send('And now?');
+        }
+        LineUpTextRequest::$read = null;
+
+        $sent = array_map(static fn (array $pair): string => $pair[0]->body(), Http::recorded()->all());
+        $stored = json_encode(lineUpStoredRows($session->thread()->getKey()));
+        expect($this->sent)->toBe(3)
+            ->and(end($sent))->not->toContain('core read this')
+            ->and($stored)->not->toContain('core read this');
+    });
 }
