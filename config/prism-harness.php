@@ -378,6 +378,11 @@ return [
                 // Agent plans (G-360) are off unless this is true AND
                 // plans.enabled below is true.
                 // 'plans' => true,
+
+                // Prompt caching (G-391.2). Defaults shown; see README.
+                // 'cache' => ['system' => '5m', 'conversation' => 'on', 'key' => 'auto'],
+                // 'sensitive' => false,
+                // 'context_position' => 'conversation',
             ],
         ],
     ],

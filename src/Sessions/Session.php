@@ -9,6 +9,7 @@ use Generator;
 use Illuminate\Database\Eloquent\Model;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
@@ -23,6 +24,7 @@ use Prism\Harness\Events\RunCancelRequested;
 use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\PlansDisabled;
+use Prism\Harness\Exceptions\ProviderToolUndeclared;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -30,6 +32,7 @@ use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\Modes\ProviderTools;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
@@ -307,6 +310,32 @@ class Session
     }
 
     /**
+     * The provider tools the run that started this child sent, as plain
+     * declarations, or null for a session that is not a subagent child (one
+     * a host runs itself): every turn on a child sends only what its mode
+     * declares that is the SAME tool as one of these
+     * ({@see ProviderTools::within()}). Fails closed: a linked child whose
+     * record is missing, unconfirmed, saved without a bound or holding one
+     * that does not read, is bounded to none.
+     *
+     * @internal Read by the runtime and the subagent runner.
+     *
+     * @return ?list<array{type: string, name: ?string, options: array<string, mixed>}>
+     */
+    public function childProviderTools(): ?array
+    {
+        [$saved, $confirmed] = $this->storedChild();
+        if ($saved === null) {
+            return $this->isLinkedChild() ? [] : null;
+        }
+        if (! $confirmed || ! array_key_exists('provider_tools', $saved)) {
+            return [];
+        }
+
+        return ProviderTools::storedBound($saved['provider_tools']);
+    }
+
+    /**
      * The nesting depth the subagent runner gave this session's child runs,
      * or 0 for a session that has never been a child.
      *
@@ -417,8 +446,9 @@ class Session
      * @param  array{session: string, plan: string}|null  $planLedger
      * @param  array{session: string, run: string}|null  $tree
      * @param  array{tree: array{session: string, run: string}|null, plan_ledger: array{session: string, plan: string}|null}|null  $confirmedRefs  the refs a provisional record reads as until it is confirmed
+     * @param  list<array{type: string, name: ?string, options: array<string, mixed>}>  $providerTools  the provider tools the starting run sent
      */
-    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null): self
+    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null, array $providerTools = []): self
     {
         $this->assertWritableResolution();
         $child = [
@@ -427,6 +457,9 @@ class Session
             'parent_mode_provider' => $binding->parentModeProvider,
             'parent_mode_model' => $binding->parentModeModel,
             'depth' => $depth,
+            // The provider tools the starting run sent: every turn on the
+            // child sends only the same tools ({@see self::childProviderTools()}).
+            'provider_tools' => $providerTools,
         ];
         if ($planLedger !== null) {
             $child['plan_ledger'] = $planLedger;
@@ -721,6 +754,66 @@ class Session
     public function usingMaxSteps(int $steps): self
     {
         return $this->write('max_steps', max(1, $steps));
+    }
+
+    /**
+     * The cache policy this session's runs ask for (G-391.2), or null for the
+     * mode's. A run may NARROW its mode's policy and never widen it: a wider
+     * request is refused with `cache_policy_widened` when the run starts.
+     */
+    public function cachePolicy(): ?CachePolicy
+    {
+        $cache = $this->state()['cache'] ?? null;
+        if (! is_array($cache)) {
+            return null;
+        }
+        try {
+            return CachePolicy::fromArray($cache);
+        } catch (\InvalidArgumentException) {
+            // A stored policy that no longer reads is the narrowest one, never the default.
+            return CachePolicy::off();
+        }
+    }
+
+    public function usingCache(?CachePolicy $policy): self
+    {
+        return $this->write('cache', $policy?->toArray());
+    }
+
+    /**
+     * The provider tools this session's runs keep, by name, or null for all
+     * the mode declares. A run may NARROW its mode's provider tools and never
+     * add one: a name the mode does not declare is refused with
+     * `provider_tool_undeclared` when the run starts.
+     *
+     * @return ?list<string>
+     */
+    public function providerTools(): ?array
+    {
+        $names = $this->state()['provider_tools'] ?? null;
+        if ($names === null) {
+            return null;
+        }
+        try {
+            return ProviderTools::requested($names);
+        } catch (ProviderToolUndeclared) {
+            // A stored list that no longer reads is the narrowest one, never the mode's.
+            return [];
+        }
+    }
+
+    /**
+     * Narrow the provider tools this session's runs send to the ones named;
+     * null for all the mode declares. Names only: a run cannot supply a
+     * declaration, so it cannot add a tool or widen one's options.
+     *
+     * @param  ?list<string>  $names
+     *
+     * @throws ProviderToolUndeclared when it is not a list of names
+     */
+    public function usingProviderTools(?array $names): self
+    {
+        return $this->write('provider_tools', ProviderTools::requested($names));
     }
 
     /**

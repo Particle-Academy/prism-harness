@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness;
 
 use Illuminate\Database\Eloquent\Model;
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\Session;
 
@@ -22,7 +23,17 @@ class PendingSession
         protected readonly PrismHarness $harness,
         protected readonly Model|ParticipantRef $participant,
         protected readonly ?object $actor = null,
+        protected readonly ?CachePolicy $cache = null,
     ) {}
+
+    /**
+     * Narrow the cache policy of the sessions this opens (G-391.2). Never
+     * wider than the mode's: a wider policy is refused when a run starts.
+     */
+    public function cache(CachePolicy $policy): self
+    {
+        return new self($this->harness, $this->participant, $this->actor, $policy);
+    }
 
     public function asActor(object $actor): self
     {
@@ -30,11 +41,13 @@ class PendingSession
             throw new \LogicException('Typed participants require a registered actor adapter.');
         }
 
-        return new self($this->harness, $this->participant, $actor);
+        return new self($this->harness, $this->participant, $actor, $this->cache);
     }
 
     public function session(?string $scope = null): Session
     {
-        return $this->harness->session($this->participant, $scope, $this->actor);
+        $session = $this->harness->session($this->participant, $scope, $this->actor);
+
+        return $this->cache === null ? $session : $session->usingCache($this->cache);
     }
 }

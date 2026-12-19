@@ -687,6 +687,184 @@ rather than running without the option you believe is on.
 Extended thinking survives a stored thread: the signature Anthropic needs on a later tool-use
 turn is recorded with the assistant message and replayed with it.
 
+## Provider tools per mode
+
+Provider tools are tools the provider runs itself, such as Anthropic's `web_fetch`. A mode
+declares the ones its runs may use, and every model request in a run of that mode carries
+them, through Prism's `withProviderTools()`:
+
+```php
+'modes' => [
+    'research' => [
+        'system_prompt' => '...',
+        'provider_tools' => [
+            ['type' => 'web_fetch_20250910', 'name' => 'web_fetch', 'options' => ['max_uses' => 5, 'allowed_domains' => ['example.com']]],
+        ],
+    ],
+],
+```
+
+Each entry is a `type`, an optional `name` and `options`, or a Prism `ProviderTool`.
+
+- **Off by default.** A mode that declares none sends none. The harness has no default
+  provider tool.
+- **The mode's list is the only allow-list.** The `type` reaches Prism as you declared it, and
+  the provider decides which types and versions it accepts. The harness keeps no list of its own.
+- **A run can only narrow it.** Name the tools a session's runs keep:
+
+  ```php
+  $session->usingProviderTools(['web_fetch'])->send('Summarise https://example.com/a');
+  $session->usingProviderTools([])->send('No fetching for this one.');
+  $session->usingProviderTools(null); // back to everything the mode declares
+  ```
+
+  A run names tools; it cannot pass a declaration, so it cannot add a tool or change one's
+  options. A name the mode does not declare is refused with
+  `ProviderToolUndeclared` (code `provider_tool_undeclared`) before anything is sent or
+  recorded: "The provider tool [code_execution] is not declared by this mode. A run may narrow
+  its mode's provider tools, never add one." Names are matched exactly, so `"web_fetch "` or
+  `"Web_Fetch"` is refused, not matched.
+- **A subagent is offered only provider tools its parent run sent.** A child run sends a tool
+  its own mode declares only when the run that started it sent the same tool: the same
+  `type`, the same `name` (or both without one) and the same `options`, compared as data with
+  map key order ignored. Sharing a name is not enough: a child's `web_fetch` with other
+  `allowed_domains` or `max_uses` than the parent's is left out of the child's request, not
+  refused. To pass a tool down, declare it identically in both modes. A grandchild is bounded
+  by what the child sent, and so on down the tree; a parent that sent none leaves its children
+  none. The bound is saved with the child, so every later turn on it (a new message, a resume
+  after an approval) keeps it, and it fails closed: a child whose saved record holds no bound
+  it can read sends none. Only a session the runner never started is bounded by its own mode
+  alone.
+- A tool is identified by its `name`, or by its `type` when it has none. Declaring the same
+  one twice, a malformed entry, or options that are not plain data are refused when the mode
+  is resolved. So are `type` or `name` inside `options`.
+- **Declarations are copied.** The harness copies what you declare to plain data when the
+  mode is built, and sends fresh Prism objects on each request. Changing your own object
+  afterwards changes nothing.
+- **Cache marks count.** A `cache_control` in a provider tool's options is a cache mark, and
+  it counts against Anthropic's four like any other (see Prompt caching). When the marks you
+  set leave no room, the harness leaves its own marks out.
+- **Results are stored like any reply.** A `web_fetch` result is kept with the assistant turn
+  like any other provider content, with every cache mark removed, and replayed from there.
+
+## Prompt caching
+
+Each mode has a cache policy. You state what may be cached; the harness places the markers.
+
+```php
+'modes' => [
+    'support' => [
+        'cache' => [
+            'system' => '5m',        // off | 5m | 1h: tools, mode prompt, skills, Stable context
+            'conversation' => 'on',  // off | on: a moving mark on the newest message of each step
+            'key' => 'auto',         // off | auto: a prompt-cache key for providers that take one
+        ],
+        'sensitive' => false,                // true: context and conversation are never cached
+        'context_position' => 'conversation', // or 'system_prompt' for the pre-0.27 layout
+    ],
+],
+```
+
+The default is `5m` / `on` / `auto`. A mode marked `sensitive` never caches its context or conversation (below). A
+malformed `cache`, `context_position` or `sensitive` value is refused when the mode is resolved.
+
+A request is laid out as follows:
+
+1. The tools, in the mode's order.
+2. System block #1: the mode prompt, its skills and any Stable context.
+3. The conversation history.
+4. The newest user message.
+5. The Volatile context, as a system message.
+
+**Context moves out of the system prompt.** By default a `ContextProvider` is Volatile. Its text
+goes after the conversation, so a memory that changes every turn no longer forces the whole
+history to be processed again:
+
+- **OpenAI and Mistral:** a system message after the newest user message.
+- **Anthropic:** a separate system block after the cached one. Anthropic cannot take a system
+  message inside the conversation yet.
+
+Context is never sent as user text, and it is never recorded in the thread.
+
+To put the context back in one system prompt, as before 0.27, set
+`'context_position' => 'system_prompt'`. That prompt is not marked for caching, because it changes.
+
+**Stable context.** A provider whose text is the same on every turn and for every participant
+implements `DeclaresStability`. Its text joins the cached block:
+
+```php
+final class Handbook implements ContextProvider, DeclaresStability
+{
+    public function context(Session $session, string $prompt): string { /* shared text */ }
+    public function stability(): CacheStability { return CacheStability::Stable; }
+}
+```
+
+Never declare per-user text Stable. It would make the cached prefix per-user.
+
+**Anthropic markers.** The harness writes two `cache_control` marks: one on system block #1, and
+Anthropic's automatic mark for the conversation.
+
+- Your own marks are counted first, as Prism core's Anthropic map sends them. These include
+  tool, system prompt and message `cacheType`, `cache_control` in a provider tool's options,
+  `tool_result_cache_type`, `withCacheHint` on messages and system prompts, and a top-level
+  `cache_control`. Core's own budget applies too: the automatic mark and hint-derived marks give
+  way first.
+- Provider content the harness stores and replays (`content_blocks`,
+  `thinking_blocks`, `provider_tool_results`) never keeps a cache mark of its
+  own: a block's `cache_control`, and that of each block in a result's
+  `content` (whatever the result's type is called), is removed when the row is written and whenever it is read, so a
+  replayed step never carries a mark nobody placed. A `cache_control` key in
+  any ASCII letter case (`Cache_Control`, `CACHE_CONTROL`) on replayed content
+  is stripped the same way and never sent, because a decoder that ignores case
+  reads it as the mark. A tool call's `input` is never touched: an argument
+  named `cache_control`, in any case, is kept byte for byte, as is a thinking
+  `signature`.
+- When the total would pass Anthropic's limit of four, the harness leaves out its own marks:
+  the conversation mark first, then the system mark.
+- A one-hour system mark is never placed after a five-minute mark.
+- Anything the harness leaves out is reported in a `CacheMarksDropped` event.
+- The harness counts the marks it can read from the request. A custom provider that adds marks only
+  inside its own request mapping is not counted against the limit, and must enforce the limit itself.
+
+**OpenAI and Mistral keys.** These providers cache automatically. The harness derives a
+`prompt_cache_key` from the provider, the model, the tool names and the mode prompt only. It
+never uses a session, a participant, a tenant or Stable context. The key is not sent yet: Prism
+core does not carry it.
+
+**Narrowing per run.** A session can ask for less caching than its mode, never more:
+
+```php
+PrismHarness::for($user)->cache(new CachePolicy('off', 'off', 'off'))->session('support');
+$session->usingCache(new CachePolicy(system: '5m', conversation: 'off'));
+```
+
+A wider policy is refused with `cache_policy_widened` when the run starts.
+
+**Cost caps.** A capped run that writes a one-hour cache needs a `cacheWrite1hPerMTok` price on
+the model, and on every tier. Without it the run is refused with `budget_unpriced`, because the
+five-minute rate would under-reserve it.
+
+
+**Stable context and sensitive modes.** Context is Volatile unless its source
+explicitly declares it Stable (`DeclaresStability::stability()` returning `Stable`); nothing is Stable by default. Stable text
+joins the cached system block, so it is shared with every later request that
+hits that cache: never declare per-user or per-tenant text Stable. A mode
+flagged `sensitive` goes further, whatever its sources declare:
+
+- every context is Volatile, so none of it sits in the cached block;
+- conversation caching is off (declaring it on is refused with
+  `mode_malformed`);
+- a host cache mark after the system prompt (`provider_options.cache_control`,
+  `tool_result_cache_type`, or a marked message) is refused with
+  `cache_policy_widened` before anything is sent, because it would cache the
+  context and the conversation. It is decided by the marks the request would
+  carry, on every provider, whatever it is called: a provider registered under
+  another name may send them as Anthropic does. A `cache_control` in any form
+  that is not null (an array, an object from decoded JSON, a string) is a mark,
+  because core sends it, and it counts toward the four;
+- context never feeds the prompt-cache key, sensitive or not.
+
 ## Provider and model per mode, subagent and agent
 
 Several agents can share one app, each on its own provider and model. A mode and a subagent
@@ -1888,7 +2066,7 @@ the host owns account persistence and coordination across workers. Child output-
 ceilings can narrow, never raise, the parent's ceiling. Config-based budgets use
 `max_output_tokens_per_call` (under `prism-harness.agent` or a subagent declaration).
 
-Harness requires Prism core `^0.155`; the provider request projection API it uses here arrived in 0.152.
+Harness requires Prism core `^0.157`; the provider request projection API it uses here arrived in 0.152.
 The input bound counts UTF-8 **bytes** of the configured provider's projected JSON
 request, plus 64 tokens per message/tool for framing. Anthropic and OpenAI projections
 include the actual message mapping, tools, provider options and structured instructions.

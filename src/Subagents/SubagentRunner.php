@@ -9,6 +9,7 @@ use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Modes\ProviderTools;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\ClassLabel;
@@ -164,6 +165,10 @@ final readonly class SubagentRunner
                 $parentMode ?? $this->modeOf($parent),
                 sameAgent: $childAgent === $parent->agent(),
             )), $parentRunId, $parent->key());
+        // Read before anything is written: a parent whose provider tools do
+        // not read fails the start closed, framed, like any other read.
+        $parentModeResolved = $parentMode ?? $this->modeOf($parent);
+        $parentProviderTools = $parentModeResolved === null ? [] : ProviderTools::sentBy($parent, $parentModeResolved);
         $child = $this->harness->forAgent($childAgent)->session(
             $parent->participant(), $subagent->scopeUnder($parent->scope()), $parent->actor(),
         );
@@ -188,7 +193,11 @@ final readonly class SubagentRunner
         }
 
         try {
-            $response = $this->runtime->startChild($child, $task, $childContext, $subagent->mode, $parent, $context->rootRunId(), $facts['tree_left'], $facts['read']);
+            $response = $this->runtime->startChild($child, $task, $childContext, $subagent->mode, $parent, $context->rootRunId(), $facts['tree_left'], $facts['read'],
+                // The provider tools the parent's run sends: the child sends
+                // only the same tools, and so on down the tree. A parent with
+                // no mode to read sends none, so its child is given none.
+                $parentProviderTools);
 
             return new SubagentResult(
                 subagent: $subagent->name,

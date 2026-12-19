@@ -6,6 +6,7 @@ namespace Prism\Harness\Modes;
 
 use InvalidArgumentException;
 use Prism\Harness\Console\HarnessDoctorCommand;
+use Prism\Harness\Context\CachePolicy;
 use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Fallback\FallbackChain;
 use Prism\Harness\Sessions\SessionAddress;
@@ -176,8 +177,47 @@ final class ModeRegistry
             $plans,
             FallbackChain::parse($mode['fallback'] ?? [], sprintf('Harness mode [%s]', $name)),
             StepDeadline::parse($mode['step_deadline'] ?? null, sprintf('harness mode [%s]', $name)),
-            ...self::blankContinuationsFor($name, $mode),
+            ...[...self::blankContinuationsFor($name, $mode), ...$this->cacheFor($name, $mode), 'providerTools' => $this->providerToolsFor($name, $mode)],
         );
+    }
+
+    /**
+     * G-391.2: `cache` (system off|5m|1h, conversation off|on, key off|auto),
+     * `context_position` (conversation|system_prompt) and `sensitive`.
+     * Refused when malformed, never ignored: a typo must not leave a
+     * sensitive mode's conversation cached.
+     *
+     * @param  array<string, mixed>  $mode
+     * @return array{cache: CachePolicy, contextPosition: string, sensitive: bool}
+     */
+    private function cacheFor(string $name, array $mode): array
+    {
+        $sensitive = $mode['sensitive'] ?? false;
+        $position = $mode['context_position'] ?? 'conversation';
+        $declared = $mode['cache'] ?? [];
+        if (! is_bool($sensitive) || ! in_array($position, ['conversation', 'system_prompt'], true)
+            || ! is_array($declared) || ($declared !== [] && array_is_list($declared))) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed cache, context_position or sensitive setting.', $name));
+        }
+        try {
+            $cache = CachePolicy::fromArray($declared, $sensitive);
+        } catch (InvalidArgumentException) {
+            throw new InvalidArgumentException(sprintf('Harness mode [%s] declares a malformed cache, context_position or sensitive setting.', $name));
+        }
+
+        return ['cache' => $cache, 'contextPosition' => $position, 'sensitive' => $sensitive];
+    }
+
+    /**
+     * The mode's `provider_tools`, checked and copied (see {@see ProviderTools}).
+     * Absent is none: no provider tool is ever on by default.
+     *
+     * @param  array<string, mixed>  $mode
+     * @return list<array{type: string, name: ?string, options: array<string, mixed>}>
+     */
+    private function providerToolsFor(string $name, array $mode): array
+    {
+        return ProviderTools::normalise($name, $mode['provider_tools'] ?? []);
     }
 
     /**
