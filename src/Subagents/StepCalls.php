@@ -8,6 +8,7 @@ use Closure;
 use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Support\StepCallIds;
 use Prism\Harness\Support\ToolCallArguments;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -154,7 +155,9 @@ final readonly class StepCalls
                 function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                     $collected = ['messages' => $messages->all(), 'response' => $response];
                 });
+            $stepIds = [];
             foreach ($collector->collect() as $event) {
+                StepCallIds::observe($event, $stepIds);
                 if ($event instanceof ErrorEvent) {
                     $failed = true;
                     $failureFinish = FinishReason::Error;

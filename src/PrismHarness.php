@@ -6,6 +6,7 @@ namespace Prism\Harness;
 
 use Illuminate\Database\Eloquent\Model;
 use Prism\Harness\Contracts\AgentTaskSource;
+use Prism\Harness\Events\StepMarkedUnreplayable;
 use Prism\Harness\Exceptions\InvalidTaskLease;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Participants\ParticipantAdapters;
@@ -117,6 +118,50 @@ class PrismHarness
             leaseSeconds: $this->taskLease(),
             lockWaitSeconds: $this->taskLockWait(),
         );
+    }
+
+    /**
+     * Recover threads whose stored steps repeat a tool call id within a step,
+     * so their conversations can go on.
+     *
+     * A result names its call only by id, so a step whose calls share one (a
+     * call id, or a Responses item id under different call ids) cannot say
+     * which result belongs to which call, and a provider can refuse every
+     * later request that replays it. Such steps were stored by releases that
+     * did not check the ids when they received a step.
+     *
+     * Every such step is marked unreplayable on its stored rows, which are
+     * kept as they are with `unreplayable: {reason: "repeated_call_id",
+     * recovered_at}` added. It, and the tool result rows answering its calls,
+     * are left out of every later request. None of its calls runs, now or
+     * later, and none is answered: each pending approval of the step closes
+     * as not run, recorded as a denial (code `recovered_unreplayable`), so a
+     * decision sent for it afterwards runs nothing. One
+     * {@see StepMarkedUnreplayable} is dispatched per step.
+     *
+     * Never done automatically: the host decides when. Each thread is held as
+     * a turn holds its session, so this throws SessionLocked, having changed
+     * that thread not at all, while a run holds it. A dry run returns the same
+     * list and writes and dispatches nothing. A step already marked is not
+     * marked again, so a second call returns an empty list.
+     *
+     * @param  Thread|iterable<Thread>  $threads
+     * @return list<array{thread_id: mixed, session_key: ?string, position: int, call_ids: list<string>}>
+     */
+    public function recoverRepeatedIdSteps(Thread|iterable $threads, bool $dryRun = false): array
+    {
+        $marked = [];
+        foreach ($threads instanceof Thread ? [$threads] : $threads as $thread) {
+            $key = $thread->sessionKey();
+            foreach ($thread->recoverRepeatedIdSteps($dryRun) as $step) {
+                $marked[] = ['thread_id' => $thread->getKey(), 'session_key' => $key, ...$step];
+                if (! $dryRun) {
+                    event(new StepMarkedUnreplayable($key, $step['position'], $step['call_ids']));
+                }
+            }
+        }
+
+        return $marked;
     }
 
     public function stores(): SessionStoreManager

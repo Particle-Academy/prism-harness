@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Structured;
 
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Support\StepCallIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Structured\Response;
 use Prism\Prism\Structured\Step;
@@ -37,6 +39,18 @@ final class StructuredTranscript
      */
     public static function of(Response $response, ?UserMessage $prompt): array
     {
+        // A step whose calls repeat an id is refused before anything of the
+        // turn is stored, including a step whose calls are not written below
+        // (a step left waiting on approvals).
+        foreach ($response->steps as $step) {
+            if (StepCallIds::repeatCalls($step->toolCalls)) {
+                throw DuplicateToolCallId::inStep();
+            }
+        }
+        if (StepCallIds::repeatCalls($response->toolCalls)) {
+            throw DuplicateToolCallId::inStep();
+        }
+
         $messages = [];
 
         if ($prompt instanceof UserMessage) {
