@@ -443,3 +443,39 @@ it('treats a stored step whose calls repeat a result id as repeating, when its a
     expect($this->ran)->toBe([])
         ->and($decisions)->toBe(array_map(fn (string $id): array => [$id, false], $approvals));
 });
+
+it('ends a call of a recovered step that may have run as unconfirmed, and denies only the requests whose calls never started', function (): void {
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    $requests = $fixture['rows'][1]['payload']['tool_approval_requests'];
+    // The run approved the first call and recorded that it started; its result never landed.
+    $session->thread()->storedMessages()->create(['position' => 3, 'type' => 'tool_result',
+        'payload' => Prism\Harness\Models\Thread::startedPayload('fc_1', 'weather', $requests[0]['approval_id'], 2)]);
+
+    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
+
+    $rows = recoverRows();
+    $recovery = end($rows)[2];
+    expect($recovery['tool_results'])->toBe([
+        ['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Tool call was interrupted, it may have run',
+            'tool_call_result_id' => 'call_1', 'artifacts' => [], 'code' => 'prior_run_unconfirmed'],
+        ['tool_call_id' => 'fc_2', 'tool_name' => 'weather', 'args' => ['city' => 'Rome'], 'result' => RECOVERED_REASON,
+            'tool_call_result_id' => 'call_1', 'artifacts' => [], 'code' => 'recovered_unreplayable'],
+    ])->and($recovery['tool_approval_responses'])->toBe([
+        ['approval_id' => $requests[1]['approval_id'], 'approved' => false, 'reason' => RECOVERED_REASON, 'code' => 'recovered_unreplayable'],
+    ]);
+});
+
+it('ends an ungated call of a recovered step whose result never landed as unconfirmed', function (): void {
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-ungated-finished');
+    // Only the step: its calls' results were never recorded.
+    DB::table('harness_thread_messages')->where('position', '>', 2)->delete();
+
+    app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
+
+    $rows = recoverRows();
+    $recovery = end($rows)[2];
+    expect(array_map(fn (array $entry): array => [$entry['tool_call_id'], $entry['result'], $entry['code']], $recovery['tool_results']))->toBe([
+        ['fc_1', 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+        ['fc_2', 'Tool call was interrupted, it may have run', 'prior_run_unconfirmed'],
+    ])->and($recovery['tool_approval_responses'])->toBe([]);
+});
