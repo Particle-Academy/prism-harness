@@ -1656,13 +1656,14 @@ class Thread extends Model implements ThreadContract
     private function stepReason(AssistantMessage $step, int $position, int $next, array $rows): ?string
     {
         return $this->unreplayableReason($step)
-            ?? ($this->answersMisPaired($step, $position, $next, $rows) ? 'stored_content_mismatch' : null);
+            ?? ($this->misPairedRows($step, $position, $next, $rows) !== [] ? 'stored_content_mismatch' : null);
     }
 
     /**
-     * Whether a result row answering a call of the step would be sent under
-     * another call id than the call itself is sent with, on OpenAI's
-     * Responses format. There a call is sent with its call id (with stored
+     * The rows that keep a result answering a call of the step from pairing
+     * with it on OpenAI's Responses format, by position: the step's own when
+     * it sends that call with no call id, else each result row naming
+     * another call id. There a call is sent with its call id (with stored
      * output items, the item's call id, which core requires to be the call's
      * call id, else its id) and its result with the result's call id, so the
      * two pair only when those are the same and not null. Chat Completions
@@ -1670,12 +1671,13 @@ class Thread extends Model implements ThreadContract
      * answering the step already do.
      *
      * @param  array<int, mixed>  $rows  stored rows by position
+     * @return list<int>
      */
-    private function answersMisPaired(AssistantMessage $step, int $position, int $next, array $rows): bool
+    private function misPairedRows(AssistantMessage $step, int $position, int $next, array $rows): array
     {
         if ($step->toolCalls === [] || $this->replayProvider() !== 'openai'
             || (config('prism.providers.openai.api_format') ?? 'responses') !== 'responses') {
-            return false;
+            return [];
         }
         $items = $step->additionalContent['output_items'] ?? null;
         $sentAsItems = is_array($items) && $items !== [];
@@ -1683,17 +1685,68 @@ class Thread extends Model implements ThreadContract
         foreach ($step->toolCalls as $call) {
             $keys[$call->id."\0".$call->name] = $sentAsItems ? ($call->resultId ?? $call->id) : $call->resultId;
         }
+        $culprits = [];
         foreach ($this->rowsAnswering($step, $position, $next, $rows) as $at) {
             $message = self::storedMessage($rows[$at]);
             foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
                 $name = $result->toolCallId."\0".$result->toolName;
-                if (array_key_exists($name, $keys) && ($keys[$name] === null || $result->toolCallResultId !== $keys[$name])) {
-                    return true;
+                if (! array_key_exists($name, $keys)) {
+                    continue;
+                }
+                if ($keys[$name] === null) {
+                    $culprits[] = $position;
+                } elseif ($result->toolCallResultId !== $keys[$name]) {
+                    $culprits[] = $at;
                 }
             }
         }
 
-        return false;
+        return array_values(array_unique($culprits));
+    }
+
+    /**
+     * Every stored row the replay check refuses, by position, with why: an
+     * assistant row that cannot be replayed (see unreplayableReason()), and a
+     * row keeping a result from pairing with its call (see misPairedRows()).
+     * Rows a recovery leaves out are not checked.
+     *
+     * @internal The suite's check that every row the harness writes passes
+     *     its own replay check.
+     *
+     * @return array<int, string>
+     */
+    public function replayRefusedRows(): array
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = [];
+        $steps = [];
+        foreach ($this->storedMessages()->reorder('position')->cursor() as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && ($message->toolCalls !== [] || self::carriesProviderContent($message))) {
+                $steps[$position] = $message;
+            }
+        }
+        $refused = [];
+        $positions = array_keys(array_filter($steps, static fn (AssistantMessage $step): bool => $step->toolCalls !== []));
+        foreach ($steps as $position => $step) {
+            $reason = $this->unreplayableReason($step);
+            if ($reason !== null) {
+                $refused[$position] = $reason;
+
+                continue;
+            }
+            foreach ($this->misPairedRows($step, $position, self::nextStep($positions, $position), $rows) as $at) {
+                $refused[$at] = 'stored_content_mismatch';
+            }
+        }
+        ksort($refused);
+
+        return $refused;
     }
 
     /** Whether a stored assistant row carries provider content (Anthropic content blocks or OpenAI output items). */
@@ -1810,7 +1863,7 @@ class Thread extends Model implements ThreadContract
     /**
      * Refuse to send the thread while a stored step has a result row
      * answering one of its calls under another key than core pairs it by
-     * (see answersMisPaired()), until the thread is recovered.
+     * (see misPairedRows()), until the thread is recovered.
      *
      * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
      *
@@ -1836,7 +1889,7 @@ class Thread extends Model implements ThreadContract
         }
         $positions = array_keys($steps);
         foreach ($steps as $position => $step) {
-            if ($this->answersMisPaired($step, $position, self::nextStep($positions, $position), $rows)) {
+            if ($this->misPairedRows($step, $position, self::nextStep($positions, $position), $rows) !== []) {
                 throw UnreplayableStoredContent::stored();
             }
         }
