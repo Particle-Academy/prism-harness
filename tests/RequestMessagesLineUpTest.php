@@ -150,33 +150,41 @@ $misreads = [
         array_map(static fn (int $at): int => $at + 1, array_keys(array_values($held))), array_values($held))],
 ];
 
-foreach ($misreads as $label => [$side, $misread]) {
-    it("refuses the request with a code and records, runs and sends nothing when {$label}", function () use ($side, $misread): void {
-        $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
-        $session->send('Weather in Paris?');
-        expect($this->ran)->toBe(['Paris'])->and($this->sent)->toBe(2)->and(LineUpTextRequest::$reads)->toBeGreaterThan(0);
+foreach (['sent' => false, 'streamed' => true] as $how => $streamed) {
+    foreach ($misreads as $label => [$side, $misread]) {
+        it("refuses a {$how} request with a code and records, runs and sends nothing when {$label}", function () use ($side, $misread, $streamed): void {
+            $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+            $session->send('Weather in Paris?');
+            expect($this->ran)->toBe(['Paris'])->and($this->sent)->toBe(2)->and(LineUpTextRequest::$reads)->toBeGreaterThan(0);
 
-        $before = lineUpStoredRows($session->thread()->getKey());
-        if ($side === 'read') {
-            LineUpTextRequest::$read = $misread;
-        } else {
-            LineUpTextRequest::$held = $misread;
-        }
+            $before = lineUpStoredRows($session->thread()->getKey());
+            if ($side === 'read') {
+                LineUpTextRequest::$read = $misread;
+            } else {
+                LineUpTextRequest::$held = $misread;
+            }
 
-        $thrown = null;
-        try {
-            $session->send('And now?');
-        } catch (Throwable $failure) {
-            $thrown = $failure;
-        }
-        LineUpTextRequest::$read = null;
-        LineUpTextRequest::$held = null;
+            $thrown = null;
+            try {
+                if ($streamed) {
+                    foreach ($session->stream('And now?') as $event) {
+                        // Read to the end.
+                    }
+                } else {
+                    $session->send('And now?');
+                }
+            } catch (Throwable $failure) {
+                $thrown = $failure;
+            }
+            LineUpTextRequest::$read = null;
+            LineUpTextRequest::$held = null;
 
-        expect($thrown)->not->toBeNull()
-            ->and(lineUpCode($thrown))->toBe('unmappable_content')
-            // Nothing went to the provider, no tool ran, and the stored bytes are as they were.
-            ->and($this->sent)->toBe(2)
-            ->and($this->ran)->toBe(['Paris'])
-            ->and(lineUpStoredRows($session->thread()->getKey()))->toBe($before);
-    });
+            expect($thrown)->not->toBeNull()
+                ->and(lineUpCode($thrown))->toBe('unmappable_content')
+                // Nothing went to the provider, no tool ran, and the stored bytes are as they were.
+                ->and($this->sent)->toBe(2)
+                ->and($this->ran)->toBe(['Paris'])
+                ->and(lineUpStoredRows($session->thread()->getKey()))->toBe($before);
+        });
+    }
 }
