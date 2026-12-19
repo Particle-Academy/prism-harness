@@ -156,8 +156,9 @@ final readonly class StepCalls
                     $collected = ['messages' => $messages->all(), 'response' => $response];
                 });
             $stepIds = [];
+            $exemption = StepCallIds::exemptionFor($generation);
             foreach ($collector->collect() as $event) {
-                StepCallIds::observe($event, $stepIds);
+                StepCallIds::observe($event, $stepIds, $exemption);
                 if ($event instanceof ErrorEvent) {
                     $failed = true;
                     $failureFinish = FinishReason::Error;

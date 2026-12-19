@@ -903,10 +903,11 @@ final readonly class AgentRuntime
             );
 
             $stepIds = [];
+            $exemption = StepCallIds::exemptionFor($generation);
             foreach ($collector->collect() as $event) {
                 // Stops the stream at a call whose id the step already used,
                 // before core runs any call of the step.
-                StepCallIds::observe($event, $stepIds);
+                StepCallIds::observe($event, $stepIds, $exemption);
                 // Core resolves a resumed run's approvals first, and yields
                 // each resolved call's result before the provider's stream
                 // starts. Kept, in case the turn ends before core's own

@@ -194,8 +194,9 @@ final readonly class BudgetedCalls
                         $collected = ['messages' => $messages->all(), 'response' => $response];
                     });
                 $stepIds = [];
+                $exemption = StepCallIds::exemptionFor($generation);
                 foreach ($collector->collect() as $event) {
-                    StepCallIds::observe($event, $stepIds);
+                    StepCallIds::observe($event, $stepIds, $exemption);
                     if ($event instanceof StepFinishEvent) {
                         $billingSteps++;
                         $billing = $event->additionalContent;

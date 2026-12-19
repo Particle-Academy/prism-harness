@@ -6,10 +6,14 @@ namespace Prism\Harness\Support;
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\UnreplayableStoredContent;
+use Prism\Prism\Enums\Provider;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StepStartEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Streaming\Events\ToolCallEvent;
+use Prism\Prism\Structured\PendingRequest as StructuredPending;
+use Prism\Prism\Text\PendingRequest as TextPending;
+use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -45,11 +49,16 @@ final class StepCallIds
      * here leaves every call of the step unrun. `$seen` is the step's ids so
      * far; a step boundary clears it.
      *
+     * With `$gatedTools` (see assertDistinct()), calls that only share their
+     * ids are kept while none of the step's calls names a gated tool or
+     * carries a result id; the step is refused at the first call that does.
+     *
      * @param  array<string, true>  $seen
+     * @param  list<string>|null  $gatedTools
      *
      * @throws DuplicateToolCallId
      */
-    public static function observe(StreamEvent $event, array &$seen): void
+    public static function observe(StreamEvent $event, array &$seen, ?array $gatedTools = null): void
     {
         if ($event instanceof StepStartEvent || $event instanceof StepFinishEvent) {
             $seen = [];
@@ -59,18 +68,46 @@ final class StepCallIds
         if (! $event instanceof ToolCallEvent) {
             return;
         }
-        $keys = ['id:'.$event->toolCall->id];
-        if ($event->toolCall->resultId !== null) {
-            $keys[] = 'result:'.$event->toolCall->resultId;
+        $call = $event->toolCall;
+        $keys = ['id:'.$call->id];
+        if ($call->resultId !== null) {
+            $keys[] = 'result:'.$call->resultId;
         }
+        if ($gatedTools !== null && ($call->resultId !== null || in_array($call->name, $gatedTools, true))) {
+            $seen["\0gated"] = true;
+        }
+        $repeats = isset($seen["\0repeats"]);
         foreach ($keys as $key) {
-            if (isset($seen[$key])) {
-                throw DuplicateToolCallId::inStep();
-            }
+            $repeats = $repeats || isset($seen[$key]);
+        }
+        if ($repeats && ($gatedTools === null || isset($seen["\0gated"]))) {
+            throw DuplicateToolCallId::inStep();
+        }
+        if ($repeats) {
+            $seen["\0repeats"] = true;
         }
         foreach ($keys as $key) {
             $seen[$key] = true;
         }
+    }
+
+    /**
+     * The gated tool names a streamed step of `$generation` is observed with
+     * (see observe()): only on xAI, which gives parallel calls one id; null
+     * (every repeat refused) on every other provider.
+     *
+     * @return list<string>|null
+     */
+    public static function exemptionFor(TextPending|StructuredPending $generation): ?array
+    {
+        if ($generation->providerKey() !== Provider::XAI->value) {
+            return null;
+        }
+
+        return array_values(array_map(
+            static fn (Tool $tool): string => $tool->name(),
+            array_filter($generation->toRequest()->tools(), static fn (Tool $tool): bool => $tool->hasApprovalConfigured()),
+        ));
     }
 
     /**
