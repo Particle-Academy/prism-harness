@@ -113,7 +113,7 @@ class Session
      * start in the same held lock: the lease it was checked under, the slot
      * as read when the run it replaces was accounted for, and its write.
      *
-     * @var array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): void}|null
+     * @var array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): Closure(): void}|null
      */
     private ?array $decisionWrite = null;
 
@@ -1417,7 +1417,9 @@ class Session
         $row = [new ToolResultMessage(toolApprovalResponses: $decisions)];
         $runId = $this->run()['id'] ?? null;
         $lease = $this->runLease();
-        $write = function (?array $begun) use ($row, $runId, $lease, $announce): void {
+        // Writes the decision, and returns what follows its commit: its
+        // announcement and the plan's read of it.
+        $write = function (?array $begun) use ($row, $runId, $lease, $announce): Closure {
             // Under the run lease the resumer holds: checked inside
             // the write's transaction, so a resumer whose lease lapsed after
             // the pending check above writes no decision. Written by a run
@@ -1433,13 +1435,16 @@ class Session
                     }
                 });
             }
-            if ($announce !== null) {
-                $announce();
-            }
 
-            // A plan held on one of these approvals reads the decision from the
-            // thread, before the run resumes.
-            app(Plans::class)->decided($this);
+            return function () use ($announce): void {
+                if ($announce !== null) {
+                    $announce();
+                }
+
+                // A plan held on one of these approvals reads the decision from the
+                // thread, before the run resumes.
+                app(Plans::class)->decided($this);
+            };
         };
         if ($this->decisionsWaitForStart && $lease !== null) {
             // Written by the run start that follows in this held lock, once
@@ -1449,7 +1454,7 @@ class Session
 
             return $decisions;
         }
-        $write(null);
+        $write(null)();
 
         return $decisions;
     }
@@ -1458,7 +1463,7 @@ class Session
      * The decision waiting for this run start, cleared as it is taken: only
      * one checked under the lease held now.
      *
-     * @return array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): void}|null
+     * @return array{token: string, read: list<mixed>|null, write: Closure(array<string, mixed>): Closure(): void}|null
      */
     private function takeDecisionWrite(): ?array
     {
@@ -1709,11 +1714,25 @@ class Session
         // not start.
         if ($decided !== null) {
             try {
-                ($decided['write'])($values['run']);
+                $committed = ($decided['write'])($values['run']);
             } catch (\Throwable $failure) {
                 $this->restoreReplacedSlot($values['run'], $read, $priorHistory);
                 if (! $recordedBefore) {
                     $this->forgetRunTree($id);
+                }
+
+                throw $failure;
+            }
+            // The decision is durable now, so the slot is never put back: a
+            // failure after its commit ends this run failed, and the call it
+            // approved never runs.
+            try {
+                $committed();
+            } catch (\Throwable $failure) {
+                try {
+                    $this->failRun($id, ClassLabel::of($failure));
+                } catch (\Throwable $unended) {
+                    report(new \RuntimeException('A run whose decision announcement failed could not be ended failed: '.ClassLabel::of($unended).'.'));
                 }
 
                 throw $failure;

@@ -2228,7 +2228,7 @@ it('keeps no durable record of a run whose start was put back because its decisi
         ->and(runRecordOf(g391Web()->key()))->toBe($record);
 });
 
-it('never puts back the slot of a run whose decision was written when announcing it throws: the run ends failed and the call never runs', function (): void {
+it('never puts back the slot of a run whose decision was written when announcing it throws: that run ends failed, and the decision stands', function (): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     G360::calls([['weather', ['city' => 'Detroit']]]);
     $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
@@ -2243,15 +2243,17 @@ it('never puts back the slot of a run whose decision was written when announcing
     Event::forget(Prism\Harness\Events\ToolApproved::class);
 
     // The decision is durable, so the slot is not put back: the run that
-    // wrote it ends failed, and its approved call never runs.
+    // wrote it ends failed, having run nothing.
     $slot = g391Web()->run();
     expect($this->ran['weather'])->toBe(0)
         ->and(decidedApprovals())->toBe([$approvalId => true])
         ->and($slot['id'])->not->toBe($before['id'])
         ->and($slot['status'])->toBe('failed');
 
-    G360::text('Later turn.');
+    // The person's decision stands, and a later turn acts on it once.
+    G360::text('Sunny it is.');
     g391Worker()->send('');
 
-    expect($this->ran['weather'])->toBe(0);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(decidedApprovals())->toBe([$approvalId => true]);
 });
