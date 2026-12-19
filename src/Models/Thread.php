@@ -1211,7 +1211,7 @@ class Thread extends Model implements ThreadContract
                     break;
                 }
             }
-            if ($call === null || $this->hasOwnResult($rows, $start['step'], $call)) {
+            if ($call === null || $this->hasOwnResult($rows, $start['step'], $call, $omit)) {
                 continue;
             }
             $interrupted[$at] = ['step' => $start['step'], 'approval_id' => $start['approval_id'], 'result' => self::interruptedResult($call)];
@@ -1226,8 +1226,9 @@ class Thread extends Model implements ThreadContract
      * no mark in the step's own segment.
      *
      * @param  array<int, mixed>  $rows
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
      */
-    private function hasOwnResult(array $rows, int $position, ToolCall $call): bool
+    private function hasOwnResult(array $rows, int $position, ToolCall $call, array $omit): bool
     {
         $inSegment = true;
         foreach ($rows as $at => $stored) {
@@ -1244,7 +1245,7 @@ class Thread extends Model implements ThreadContract
                 continue;
             }
             $mark = $stored->payload[self::ANSWERS_STEP]['position'] ?? null;
-            $mine = is_int($mark) ? $mark === $position && $this->answersStep($message, $mark, $at) : $inSegment;
+            $mine = is_int($mark) ? $mark === $position && $this->answersStep($message, $mark, $at, $omit) : $inSegment;
             if (! $mine) {
                 continue;
             }
@@ -1317,7 +1318,7 @@ class Thread extends Model implements ThreadContract
                 foreach (array_reverse($rows) as [$row, $mark, $at]) {
                     // A harness row naming another step answers that step,
                     // not this one (G-407), when its mark is valid.
-                    if ($mark !== null && $mark !== $position && $this->answersStep($row, $mark, $at)) {
+                    if ($mark !== null && $mark !== $position && $this->answersStep($row, $mark, $at, $omit)) {
                         continue;
                     }
                     $results = [...$results, ...$row->toolResults];
@@ -1533,17 +1534,17 @@ class Thread extends Model implements ThreadContract
 
     /**
      * Whether `$row`, stored at `$at`, validly answers the step at `$position`:
-     * an earlier tool-call step with a call of each result's id and tool name.
+     * an earlier tool-call step with a call of each result's id and tool name,
+     * and not one of the rows left out.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
      */
-    private function answersStep(ToolResultMessage $row, int $position, int $at): bool
+    private function answersStep(ToolResultMessage $row, int $position, int $at, array $omit): bool
     {
-        if ($position >= $at) {
+        if ($position >= $at || isset($omit[$position])) {
             return false;
         }
         $stored = $this->storedMessages()->where('position', $position)->first();
-        if (isset($this->unreplayableRows()['omit'][$position])) {
-            return false;
-        }
         $step = $stored === null ? null : self::storedMessage($stored);
         if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
             return false;

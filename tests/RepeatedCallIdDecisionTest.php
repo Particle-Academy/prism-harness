@@ -69,7 +69,7 @@ function g392HarnessFake(string $firstId, string $secondId): void
  *
  * @return list<ToolApprovalRequest>
  */
-function g392HarnessReleased(): array
+function repeatedDecisionReleased(): array
 {
     g392HarnessSession()->send('Weather in Paris and Rome?');
     ReleasedSteps::stored();
@@ -114,7 +114,7 @@ dataset('g392 harness decisions', [
 it('runs no call of a step whose two calls share one id, and reports both denied', function (string $path, array $decisions): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessReleased();
+    $pending = repeatedDecisionReleased();
 
     expect($pending)->toHaveCount(2)
         ->and($pending[0]->toolCallId)->toBe($pending[1]->toolCallId);
@@ -127,7 +127,7 @@ it('runs no call of a step whose two calls share one id, and reports both denied
 it('runs no call of a repeated-id step when its approvals are answered one at a time', function (bool $first): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessReleased();
+    $pending = repeatedDecisionReleased();
 
     ReleasedSteps::turn(fn (): mixed => g392HarnessSession()->approve($pending[$first ? 0 : 1]));
 
@@ -137,7 +137,7 @@ it('runs no call of a repeated-id step when its approvals are answered one at a 
 it('records the denial reason for a repeated-id step', function (): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessReleased();
+    $pending = repeatedDecisionReleased();
 
     ReleasedSteps::turn(fn (): mixed => g392HarnessSession()->decide(g392HarnessDecisions($pending, [true, true])));
 
@@ -159,7 +159,7 @@ it('records the denial reason for a repeated-id step', function (): void {
 it('still decides each call by its own approval when the ids are distinct', function (string $path, array $decisions): void {
     g392HarnessFake('call_paris', 'call_rome');
 
-    $pending = g392HarnessReleased();
+    $pending = repeatedDecisionReleased();
 
     ReleasedSteps::turn(fn (): mixed => g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, $decisions)));
 

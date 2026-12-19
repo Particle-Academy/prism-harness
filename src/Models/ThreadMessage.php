@@ -39,9 +39,12 @@ class ThreadMessage extends Model
 
     /**
      * The payload keys only the harness writes: recovery's marks and the
-     * harness origin. A row carrying one is written only by recovery and is
-     * never rewritten; a row an earlier release stored with one is read as it
-     * was.
+     * harness origin. A model save of a new row carrying one is refused
+     * outside recovery, and so is a model save of a row carrying one. A
+     * write past the model (the query builder, a database client) is not
+     * refused here: the readers honour such a row only where recovery itself
+     * would have written it, and there it can only deny. A row an earlier
+     * release stored with one is read as it was.
      */
     public const RESERVED_KEYS = ['unreplayable', 'recovery_denial', 'harness'];
 

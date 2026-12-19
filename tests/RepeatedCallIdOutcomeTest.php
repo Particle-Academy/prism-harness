@@ -73,7 +73,7 @@ function g392OutcomeFake(array $calls): void
  *
  * @return list<ToolApprovalRequest>
  */
-function g392OutcomeReleased(string $prompt): array
+function repeatedOutcomeReleased(string $prompt): array
 {
     g392OutcomeSession()->send($prompt);
     ReleasedSteps::stored();
@@ -124,7 +124,7 @@ function g392OutcomeResumes(): array
 it('gives a gated call that shares its id with an ungated call that ran exactly one outcome, the denial', function (string $resume): void {
     g392OutcomeFake([['w', 'weather', 'Paris'], ['w', 'clock', 'Paris']]);
 
-    $pending = g392OutcomeReleased('Weather and time in Paris?');
+    $pending = repeatedOutcomeReleased('Weather and time in Paris?');
 
     expect($pending)->toHaveCount(1)
         ->and($this->ran)->toBe(['clock Paris']);
@@ -143,7 +143,7 @@ it('gives a gated call that shares its id with an ungated call that ran exactly 
 it('matches results to calls by position when an ungated call comes first', function (): void {
     g392OutcomeFake([['w', 'clock', 'Rome'], ['w', 'weather', 'Paris'], ['', 'weather', 'Oslo'], ['', 'clock', 'Oslo']]);
 
-    $pending = g392OutcomeReleased('Go.');
+    $pending = repeatedOutcomeReleased('Go.');
 
     ReleasedSteps::turn(fn (): mixed => g392OutcomeSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
 
@@ -159,7 +159,7 @@ it('matches results to calls by position when an ungated call comes first', func
 it('reports the decisions a decision stream recorded, not the ones it was sent', function (): void {
     g392OutcomeFake([['w', 'weather', 'Paris'], ['w', 'clock', 'Paris']]);
 
-    $pending = g392OutcomeReleased('Weather and time in Paris?');
+    $pending = repeatedOutcomeReleased('Weather and time in Paris?');
 
     $recorded = [];
     ReleasedSteps::turn(function () use ($pending, &$recorded): void {
@@ -177,7 +177,7 @@ it('reports the decisions a decision stream recorded, not the ones it was sent',
 it('leaves a distinct-id step decided call by call', function (): void {
     g392OutcomeFake([['w1', 'weather', 'Paris'], ['c1', 'clock', 'Paris']]);
 
-    $pending = g392OutcomeReleased('Weather and time in Paris?');
+    $pending = repeatedOutcomeReleased('Weather and time in Paris?');
 
     ReleasedSteps::turn(fn (): mixed => g392OutcomeSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]));
 
