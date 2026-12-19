@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
@@ -45,7 +46,36 @@ it('charges the parent before its tool runs and refuses the next call after canc
         ->toBe($shape === 'structured'
             ? ['user', 'assistant', 'tool_result', 'assistant']
             : ['user', 'assistant', 'tool_result']);
-})->with(['send', 'structured', 'stream']);
+})->with(['send', 'stream']);
+
+it('ends a structured turn whose step content names a call its step does not hold with a code, and stores nothing', function (): void {
+    // Core's structured step keeps the tool_use block in its content and
+    // none of its calls, so the step is refused when it is received. The
+    // ungated tool ran inside core before the harness received the step.
+    $session = callBudgetSession('tree-cancel-structured');
+    $run = RunContext::root('synthetic-cancel', new RunBudget(6));
+    $invoked = 0;
+    replaceCallBudgetTool((new Tool)->as('tick')->for('Count')->using(function () use ($run, &$invoked): string {
+        $invoked++;
+        $run->ledger->cancel('synthetic host cancellation');
+
+        return 'completed before cancellation';
+    }));
+    Http::fakeSequence()->push(budgetHttpReply(1));
+
+    $code = null;
+    try {
+        callBudgetRun('structured', $session, $run);
+    } catch (HasErrorCode $failure) {
+        $code = $failure->code();
+    }
+
+    expect($code)->toBe('unreplayable_stored_content')
+        ->and($invoked)->toBe(1)
+        ->and($session->thread()->storedMessages()->count())->toBe(0);
+    Http::assertSentCount(1);
+    Http::assertSent(fn ($request): bool => array_map(fn (array $message): string => $message['role'], json_decode((string) $request->body(), true)['messages']) === ['user']);
+});
 
 it('rechecks cancellation after resolving and persisting an approved side effect', function (string $shape): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['tick']);
