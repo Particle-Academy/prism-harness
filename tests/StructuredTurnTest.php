@@ -18,6 +18,8 @@ use Prism\Prism\Structured\Step;
 use Prism\Prism\Testing\StructuredResponseFake;
 use Prism\Prism\Testing\TextResponseFake;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\Meta;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -200,7 +202,8 @@ it('records the tool rounds behind the answer', function (): void {
                     finishReason: FinishReason::ToolCalls,
                     usage: new Usage(1, 1),
                     meta: new Meta('fake', 'fake'),
-                    messages: [],
+                    // As core reads the request: the run's own messages.
+                    messages: [new UserMessage('Plan the release')],
                     systemPrompts: [],
                     structured: [],
                     toolCalls: [$call],
@@ -211,7 +214,7 @@ it('records the tool rounds behind the answer', function (): void {
                     finishReason: FinishReason::Stop,
                     usage: new Usage(1, 1),
                     meta: new Meta('fake', 'fake'),
-                    messages: [],
+                    messages: [new UserMessage('Plan the release'), new AssistantMessage('', [$call]), new ToolResultMessage([$result])],
                     systemPrompts: [],
                     structured: planDocument(),
                 ),

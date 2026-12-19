@@ -70,7 +70,8 @@ it('reads a paused run as awaiting approval rather than as a failure', function 
                     providerToolCalls: [],
                     usage: new Usage(1, 1),
                     meta: new Meta('x', 'y'),
-                    messages: [],
+                    // As core reads the request: the run's own messages.
+                    messages: [new UserMessage('go')],
                     systemPrompts: [],
                     toolApprovalRequests: [new ToolApprovalRequest('apr_1', 'call_1')],
                 ),
@@ -216,7 +217,8 @@ it('records which tools a run invoked, by name and not by argument', function ()
                 providerToolCalls: [],
                 usage: new Usage(1, 1),
                 meta: new Meta('x', 'y'),
-                messages: [],
+                // As core reads the request: the run's own messages.
+                messages: [new UserMessage('go')],
                 systemPrompts: [],
             ),
         ])),

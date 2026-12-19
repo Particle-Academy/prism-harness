@@ -61,9 +61,9 @@ function callBudgetSchema(): ObjectSchema
 }
 
 /** @return list<TextResponse|StructuredResponse> */
-function callBudgetResponses(string $shape, bool $finish = false, array $costs = [0.04, 0.04, 0.04]): array
+function callBudgetResponses(string $shape, bool $finish = false, array $costs = [0.04, 0.04, 0.04], string $prompt = 'go'): array
 {
-    $messages = [new UserMessage('go')];
+    $messages = [new UserMessage($prompt)];
     $responses = [];
     foreach ($costs as $index => $cost) {
         $terminal = $finish && $index === array_key_last($costs);

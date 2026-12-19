@@ -30,9 +30,9 @@ use ReflectionProperty;
  * So what core read is put back, POSITION BY POSITION, to the messages the
  * request holds: each message the run gave it, in its place. The read keeps
  * the request's order and length, so each position is the message it was
- * read from. A position is taken only when it is that same message, or the
- * same kind of message naming the same calls (or answering the same calls)
- * in the same order. When any position is not, or the request's own
+ * read from. A position is taken only when it is that same message, one of
+ * the same class holding the same values, or the same kind of message naming
+ * the same calls (or answering the same calls) in the same order. When any position is not, or the request's own
  * messages cannot be read, which message is the run's could only be guessed:
  * the request is refused (`unmappable_content`), and nothing of it is kept,
  * run or sent. Each request is checked before it is sent, so a refusal comes
@@ -155,7 +155,8 @@ final class CallerMessages
 
     private static function samePlace(Message $read, Message $held): bool
     {
-        if ($read === $held) {
+        // The same message, or one of the same class holding the same values.
+        if ($read === $held || $read == $held) {
             return true;
         }
         if ($read instanceof AssistantMessage && $held instanceof AssistantMessage) {
