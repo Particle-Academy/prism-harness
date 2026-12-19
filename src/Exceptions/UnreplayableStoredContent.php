@@ -28,6 +28,11 @@ final class UnreplayableStoredContent extends RuntimeException implements HasErr
         return new self('A provider step held content naming calls other than its own, so the step was refused and nothing of the turn was stored.');
     }
 
+    public static function stored(): self
+    {
+        return new self('A stored step of the conversation holds provider content that does not match its calls, so nothing was sent. Recover the thread to clear it.');
+    }
+
     public static function from(Throwable $refused): self
     {
         return new self('Core refused to send a step of the conversation back to the provider, so the run ended and nothing of the turn was stored.', 0, $refused);

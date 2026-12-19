@@ -23,6 +23,7 @@ use Prism\Harness\Contracts\EvictionSink;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
@@ -451,7 +452,16 @@ class Thread extends Model implements ThreadContract
 
                 continue;
             }
-            $messages[] = self::withOwnProviderContent($stored->toPrismMessage());
+            $message = $stored->toPrismMessage();
+            // A row the harness wrote is sent as stored or not at all: when
+            // its provider content does not match its calls, nothing is sent
+            // until the thread is recovered. A host's row is sent from its
+            // own text and calls instead (see withOwnProviderContent()).
+            if ($message instanceof AssistantMessage && ($message->additionalContent[self::HOST_ROW] ?? null) !== true
+                && $this->unreplayableReason($message) === 'stored_content_mismatch') {
+                throw UnreplayableStoredContent::stored();
+            }
+            $messages[] = self::withOwnProviderContent($message);
             $positions[$position] = count($messages) - 1;
             if (($stored->payload[self::NEW_OUTCOMES] ?? null) === true) {
                 $additive[spl_object_id($messages[count($messages) - 1])] = true;
@@ -1634,6 +1644,12 @@ class Thread extends Model implements ThreadContract
         return StepCallIds::unreplayable($step, $this->replayProvider());
     }
 
+    /** Whether a stored assistant row carries provider content (Anthropic content blocks or OpenAI output items). */
+    private static function carriesProviderContent(AssistantMessage $message): bool
+    {
+        return ! empty($message->additionalContent['content_blocks']) || ! empty($message->additionalContent['output_items']);
+    }
+
     /**
      * The provider this thread's session sends to: the one the session was
      * set to use, else its agent's, else the harness's. Null when none is
@@ -1687,11 +1703,14 @@ class Thread extends Model implements ThreadContract
             return ['omit' => [], 'recovery' => []];
         }
         $steps = [];
+        $answers = [];
         foreach ($rows as $position => $stored) {
             if (($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT) {
                 $message = self::storedMessage($stored);
                 if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
                     $steps[$position] = $message;
+                } elseif ($message instanceof AssistantMessage && self::carriesProviderContent($message)) {
+                    $answers[$position] = $message;
                 }
             }
         }
@@ -1709,9 +1728,9 @@ class Thread extends Model implements ThreadContract
                 && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $claimed
                 && isset(self::RECOVERY_REASONS[$payload[self::UNREPLAYABLE]['reason'] ?? ''])
                 && $claimed < $at
-                && isset($steps[$claimed])
+                && (isset($steps[$claimed]) || isset($answers[$claimed]))
                 && ! isset($honoured[$claimed])
-                && $this->unreplayableReason($steps[$claimed]) !== null;
+                && $this->unreplayableReason($steps[$claimed] ?? $answers[$claimed]) !== null;
             if ($valid) {
                 $honoured[$claimed] = true;
                 $recovery[$at] = true;
@@ -1722,6 +1741,10 @@ class Thread extends Model implements ThreadContract
         $positions = array_keys($steps);
         foreach (array_keys($honoured) as $position) {
             $omit[$position] = true;
+            if (! isset($steps[$position])) {
+                // A row with no calls has no rows answering it.
+                continue;
+            }
             $next = PHP_INT_MAX;
             foreach ($positions as $candidate) {
                 if ($candidate > $position) {
@@ -1890,6 +1913,16 @@ class Thread extends Model implements ThreadContract
                 'open' => self::callsWithoutResult($step->toolCalls, $results),
             ];
         }
+        // A row with no calls whose provider content holds one cannot be
+        // replayed either: it is marked, with no calls to end.
+        foreach ($rows as $position => $row) {
+            $message = $row->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($row) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls === [] && self::carriesProviderContent($message)
+                && ($reason = $this->unreplayableReason($message)) !== null) {
+                $marked[] = ['started' => [], 'position' => $position, 'call_ids' => [], 'reason' => $reason, 'step' => $message, 'open' => []];
+            }
+        }
+        usort($marked, static fn (array $a, array $b): int => $a['position'] <=> $b['position']);
         $list = array_map(static fn (array $step): array => ['position' => $step['position'], 'call_ids' => $step['call_ids']], $marked);
         if ($dryRun || $marked === []) {
             return $list;

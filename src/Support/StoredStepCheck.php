@@ -17,9 +17,9 @@ use Throwable;
  * blocks, OpenAI's output items), so the answer is core's, never a copy of
  * its rule. A core that refuses nothing answers false.
  *
- * One clause is the harness's own, as core does not ask it: a stored output
- * item must name the item id of a call it answers to (the same call id),
- * wherever both carry one.
+ * One clause is the harness's own, as core does not ask all of it: a stored
+ * output item carrying a call id must pair with a call by the key core pairs
+ * results by, and name that call's item id where it carries one.
  *
  * @internal
  */
@@ -53,8 +53,10 @@ final class StoredStepCheck
     }
 
     /**
-     * Whether a stored output item names an item id that no call with its
-     * call id carries (each call carrying an item id of its own).
+     * Whether a stored output item does not pair with a call as core pairs
+     * them, by the key a call's result is paired by (its result id, else its
+     * id): an item carrying a call id that is no call's key, or naming an
+     * item id that no call with that key carries.
      */
     private static function itemIdsDiffer(AssistantMessage $step): bool
     {
@@ -63,16 +65,16 @@ final class StoredStepCheck
             return false;
         }
         foreach ($items as $item) {
-            if (! is_array($item) || ($item['type'] ?? null) !== 'function_call' || ! is_string($item['id'] ?? null)) {
+            if (! is_array($item) || ($item['type'] ?? null) !== 'function_call' || ! is_string($item['call_id'] ?? null)) {
                 continue;
             }
             $ids = [];
             foreach ($step->toolCalls as $call) {
-                if ($call->resultId !== null && $call->resultId === ($item['call_id'] ?? null)) {
+                if (($call->resultId ?? $call->id) === $item['call_id']) {
                     $ids[] = $call->id;
                 }
             }
-            if ($ids !== [] && ! in_array($item['id'], $ids, true)) {
+            if ($ids === [] || (is_string($item['id'] ?? null) && ! in_array($item['id'], $ids, true))) {
                 return true;
             }
         }
