@@ -3,8 +3,11 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Events\ToolApproved;
+use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
@@ -95,8 +98,8 @@ function offerBindSession(): Session
     return app(PrismHarness::class)->for(Participant::firstOrCreate(['name' => 'Ada']))->session('top')->usingMode('top');
 }
 
-/** Park on [alpha, later], `later` unsupplied; then register `later`. */
-function offerBindPark(): void
+/** Park on [alpha, later], `later` unsupplied; then register `later`. With `$both`, `later` is registered first, so the park asks a person about both. */
+function offerBindPark(bool $both = false): void
 {
     config()->set('prism.providers.openai.api_key', 'synthetic-offline');
     config()->set('prism-harness.agent.provider', 'openai');
@@ -108,18 +111,24 @@ function offerBindPark(): void
 
         return 'ran:alpha';
     }));
+    $later = static fn () => app(ToolRegistry::class)->register((new Tool)->as('later')->for('An inert probe.')->using(function (): string {
+        $GLOBALS['offerBind']['ran'][] = 'later';
+
+        return 'ran:later';
+    }));
+    if ($both) {
+        $later();
+    }
     Http::fake(function () {
         $n = ++$GLOBALS['offerBind']['requests'];
 
         return Http::response($n === 1 ? offerBindCalls(['alpha', 'later']) : (string) file_get_contents(__DIR__.'/Fixtures/openai/text-reply.json'));
     });
     offerBindSession()->send('go');
-    expect(offerBindSession()->thread()->pendingApprovalIds())->toHaveCount(1);
-    app(ToolRegistry::class)->register((new Tool)->as('later')->for('An inert probe.')->using(function (): string {
-        $GLOBALS['offerBind']['ran'][] = 'later';
-
-        return 'ran:later';
-    }));
+    expect(offerBindSession()->thread()->pendingApprovalIds())->toHaveCount($both ? 2 : 1);
+    if (! $both) {
+        $later();
+    }
 }
 
 /** Approve the pending request and resume; what it threw, if anything. */
@@ -157,6 +166,39 @@ it('V0: resumes an untouched park, runs the approved call and never the unsuppli
         ->and(offerBindResults(offerBindSession())['later'] ?? null)->toBeString()->not->toBe('ran:later');
 });
 
+/** Edits that change the paused step's offer record after it parked. */
+function offerBindChanges(): array
+{
+    return [
+        'V1: unsupplied emptied' => [function (array $p): array {
+            $p[Thread::UNSUPPLIED_AT_PARK] = [];
+
+            return $p;
+        }],
+        'V1: unsupplied emptied, names widened' => [function (array $p): array {
+            $p[Thread::UNSUPPLIED_AT_PARK] = [];
+            $p['harness_tool_names'] = ['alpha', 'later'];
+
+            return $p;
+        }],
+        'V2: unsupplied removed' => [function (array $p): array {
+            unset($p[Thread::UNSUPPLIED_AT_PARK]);
+
+            return $p;
+        }],
+        'names widened' => [function (array $p): array {
+            $p['harness_tool_names'] = ['alpha', 'later'];
+
+            return $p;
+        }],
+        'names removed' => [function (array $p): array {
+            unset($p['harness_tool_names']);
+
+            return $p;
+        }],
+    ];
+}
+
 it('refuses a resume whose offer record no longer matches the one the run parked with (V1, V2)', function (Closure $edit): void {
     offerBindPark();
     offerBindEdit($edit, offerBindSession());
@@ -168,34 +210,103 @@ it('refuses a resume whose offer record no longer matches the one the run parked
         ->and($threw?->getMessage())->toBe(RunNotPermitted::OFFER_PROBE_REQUIRED)
         ->and($GLOBALS['offerBind']['ran'])->toBe([])
         ->and($GLOBALS['offerBind']['requests'])->toBe(1);
+})->with(offerBindChanges());
+
+/** Widen the paused step's recorded offer by one name, whatever it recorded. */
+function offerBindWiden(Session $session): void
+{
+    offerBindEdit(fn (array $p): array => [...$p, 'harness_tool_names' => [...($p['harness_tool_names'] ?? []), 'extra']], $session);
+}
+
+/** What a refused decision may not leave behind: stored rows, pending approvals and provider requests. */
+function offerBindSnapshot(): array
+{
+    $thread = offerBindSession()->thread();
+
+    return [$thread->storedMessages()->count(), $thread->pendingApprovalIds(), $GLOBALS['offerBind']['requests']];
+}
+
+it('records a denial of a step whose offer changed since it parked, and runs none of its calls', function (Closure $edit): void {
+    offerBindPark();
+    offerBindEdit($edit, offerBindSession());
+    $id = offerBindSession()->thread()->pendingApprovalIds()[0];
+    Event::fake([ToolApproved::class, ToolDenied::class]);
+
+    offerBindSession()->deny($id, 'Not now.');
+
+    $results = offerBindResults(offerBindSession());
+    expect($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and($results['alpha'] ?? null)->toBeString()->not->toBe('ran:alpha')
+        ->and($results['later'] ?? null)->toBeString()->not->toBe('ran:later')
+        ->and(offerBindSession()->thread()->pendingApprovalIds())->toBe([])
+        ->and($GLOBALS['offerBind']['requests'])->toBe(2);
+    Event::assertNotDispatched(ToolApproved::class);
+    Event::assertDispatched(ToolDenied::class, fn (ToolDenied $event): bool => $event->tool === 'alpha' && $event->decidedBy === 'person' && $event->reason === null);
+    // The continuation is offered no tool the changed record added.
+    $tools = array_column(json_decode((string) Http::recorded()[1][0]->body(), true)['tools'] ?? [], 'name');
+    expect(array_diff($tools, ['alpha']))->toBe([]);
+
+    // The step is closed: a later resume runs nothing.
+    offerBindSession()->send('');
+    expect($GLOBALS['offerBind']['ran'])->toBe([]);
+})->with(offerBindChanges());
+
+it('refuses an approval of a step whose offer changed since it parked, storing nothing and leaving it pending', function (string $how): void {
+    offerBindPark(both: $how === 'mixed');
+    offerBindWiden(offerBindSession());
+    $before = offerBindSnapshot();
+    [$alpha] = $before[1];
+    $act = match ($how) {
+        'approve' => fn () => offerBindSession()->approve($alpha),
+        'decide' => fn () => offerBindSession()->decide([new ToolApprovalResponse($alpha, true)]),
+        'streamed' => fn () => iterator_to_array(offerBindSession()->streamDecision([new ToolApprovalResponse($alpha, true)]), false),
+        'mixed' => fn () => offerBindSession()->decide([new ToolApprovalResponse($alpha, true), new ToolApprovalResponse($before[1][1], false)]),
+    };
+    Event::fake([ToolApproved::class, ToolDenied::class]);
+
+    expect(fn () => $act())->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+
+    expect(offerBindSnapshot())->toBe($before)
+        ->and($GLOBALS['offerBind']['ran'])->toBe([]);
+    Event::assertNotDispatched(ToolApproved::class);
+    Event::assertNotDispatched(ToolDenied::class);
 })->with([
-    'V1: unsupplied emptied' => [function (array $p): array {
-        $p[Thread::UNSUPPLIED_AT_PARK] = [];
-
-        return $p;
-    }],
-    'V1: unsupplied emptied, names widened' => [function (array $p): array {
-        $p[Thread::UNSUPPLIED_AT_PARK] = [];
-        $p['harness_tool_names'] = ['alpha', 'later'];
-
-        return $p;
-    }],
-    'V2: unsupplied removed' => [function (array $p): array {
-        unset($p[Thread::UNSUPPLIED_AT_PARK]);
-
-        return $p;
-    }],
-    'names widened' => [function (array $p): array {
-        $p['harness_tool_names'] = ['alpha', 'later'];
-
-        return $p;
-    }],
-    'names removed' => [function (array $p): array {
-        unset($p['harness_tool_names']);
-
-        return $p;
-    }],
+    'approve()' => 'approve',
+    'decide()' => 'decide',
+    'streamDecision()' => 'streamed',
+    'an approval beside a denial' => 'mixed',
 ]);
+
+it('refuses at resume a step whose offer changed after an approval was recorded, or with nothing decided', function (bool $approved): void {
+    offerBindPark();
+    $id = offerBindSession()->thread()->pendingApprovalIds()[0];
+    if ($approved) {
+        // Recorded while the offer was unchanged, with no resume.
+        (fn () => $this->recordDecisions([new ToolApprovalResponse($id, true)]))->call(offerBindSession());
+    }
+    offerBindWiden(offerBindSession());
+    $before = offerBindSnapshot();
+
+    expect(fn () => offerBindSession()->send(''))->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+
+    expect(offerBindSnapshot())->toBe($before)
+        ->and($GLOBALS['offerBind']['ran'])->toBe([]);
+})->with(['an approval recorded before the change' => true, 'nothing decided' => false]);
+
+it('closes the whole step when a denial follows an approval recorded before the offer changed', function (): void {
+    offerBindPark(both: true);
+    [$alpha, $later] = offerBindSession()->thread()->pendingApprovalIds();
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($alpha, true)]))->call(offerBindSession());
+    offerBindWiden(offerBindSession());
+    Event::fake([ToolApproved::class, ToolDenied::class]);
+
+    offerBindSession()->deny($later);
+
+    expect($GLOBALS['offerBind']['ran'])->toBe([])
+        ->and(offerBindResults(offerBindSession()))->toBe(['alpha' => Session::UNVERIFIABLE_OFFER_REASON, 'later' => 'User denied tool execution'])
+        ->and(offerBindSession()->thread()->pendingApprovalIds())->toBe([]);
+    Event::assertDispatched(ToolDenied::class, fn (ToolDenied $event): bool => $event->tool === 'alpha' && $event->decidedBy === 'policy' && $event->reason === Session::UNVERIFIABLE_OFFER_REASON);
+});
 
 it('V3: resumes a step stripped of its mark and offer flags within its own recorded names', function (): void {
     offerBindPark();

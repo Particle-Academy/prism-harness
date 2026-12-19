@@ -23,7 +23,8 @@ use Tests\Fixtures\Participant;
 // parked, with a call approved and never started, is closed by a person's
 // denial of any of its calls: the approved call is denied with it, in the
 // same write, and none runs. A step whose offer record changed since it
-// parked refuses a denial before anything is written.
+// parked is closed the same way by a denial; an approval of it is refused
+// before anything is written (OfferRecordBindingTest).
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -153,27 +154,30 @@ it('refuses an approval, or a resume, of a step an earlier version parked with a
         ->and(denyLegacySession()->thread()->approvedIdsAwaitingRun())->toBe([$ids['call_a']]);
 })->with(['approve' => 'approve', 'resume' => 'resume']);
 
-it('refuses a denial of a step whose offer record changed since it parked, writing nothing', function (string $how): void {
+it('records a denial of a step whose offer record changed since it parked, and closes the step with none of it run', function (string $how): void {
     $ids = denyLegacyPark();
     denyLegacyEdit(fn (array $payload): array => [...$payload, 'harness_tool_names' => ['weather', 'clock', 'extra']]);
-    $rows = denyLegacySession()->thread()->storedMessages()->count();
-    $sent = $this->requests;
     Event::fake([ToolApproved::class, ToolDenied::class]);
 
     $deny = [new ToolApprovalResponse($ids['call_b'], false, 'No.')];
-    expect(fn () => match ($how) {
+    match ($how) {
         'decide' => denyLegacySession()->decide($deny),
         'streamed' => iterator_to_array(denyLegacySession()->streamDecision($deny), false),
-    })->toThrow(RunNotPermitted::class, RunNotPermitted::OFFER_PROBE_REQUIRED);
+    };
 
-    expect(denyLegacySession()->thread()->storedMessages()->count())->toBe($rows)
-        ->and($this->requests)->toBe($sent)
-        ->and($this->ran)->toBe([])
-        ->and(denyLegacySession()->thread()->pendingApprovalIds())->toBe(array_values($ids));
-    Event::assertNotDispatched(ToolDenied::class);
-
-    // A new message replaces it, and nothing of it runs.
-    denyLegacySession()->send('Something else.');
+    // The denied call is answered as denied, the undecided one as core
+    // answers an unanswered request, in one write; neither runs.
     expect($this->ran)->toBe([])
-        ->and(denyLegacySession()->thread()->pendingApprovalIds())->toBe([]);
+        ->and(denyLegacyOutcomes())->toBe(['weather' => ['No approval response provided'], 'clock' => ['No.']])
+        ->and(denyLegacySession()->thread()->pendingApprovalIds())->toBe([])
+        ->and($this->requests)->toBe(2);
+    Event::assertNotDispatched(ToolApproved::class);
+    // Each call announced denied once: the one the person denied, and the
+    // one left undecided, answered as no person approved it.
+    expect(Event::dispatched(ToolDenied::class)->map(fn (array $args): array => [$args[0]->tool, $args[0]->decidedBy])->sort()->values()->all())
+        ->toBe([['clock', 'person'], ['weather', 'person']]);
+
+    // Closed: a later resume runs nothing.
+    denyLegacySession()->send('');
+    expect($this->ran)->toBe([]);
 })->with(['decide' => 'decide', 'streamed' => 'streamed']);

@@ -129,6 +129,25 @@ final class ApprovalToolScopeTest extends TestCase
         self::assertCount(1, $row['offers']);
     }
 
+    /**
+     * A denial of a step whose recorded offer was changed or removed after
+     * its run parked: recorded, and its resume answers every call of the
+     * step and runs none. The continuation is offered only the tool the step
+     * asked a person about, never the ceiling.
+     *
+     * @param  array{counts: array<string, int>, offers: list<list<string>>, threw: ?RunNotPermitted}  $row
+     */
+    private function assertDeniedAndClosed(array $row): void
+    {
+        self::assertNull($row['threw']);
+        self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
+        self::assertGreaterThan(1, count($row['offers']));
+        foreach (array_slice($row['offers'], 1) as $offer) {
+            self::assertSame([], array_values(array_diff($offer, ['scope_safe'])));
+        }
+        self::assertSame([], $row['session']->thread()->pendingApprovalIds());
+    }
+
     public function test_fresh_narrowed_control(): void
     {
         $row = $this->exercise(['scope_safe'], null);
@@ -210,8 +229,8 @@ final class ApprovalToolScopeTest extends TestCase
         Log::shouldHaveReceived('warning')->once()->with('Pending approval has no valid stored tool scope.');
     }
 
-    /** Denied as well: the resume is refused, and nothing runs. */
-    public function test_a_denied_step_whose_recorded_offer_was_removed_is_never_resumed(): void
+    /** Denied: the denial is recorded, the step is closed, and nothing of it runs. */
+    public function test_a_denied_step_whose_recorded_offer_was_removed_runs_none_of_its_calls(): void
     {
         $row = $this->exercise(null, false, function (Session $session): void {
             $pending = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
@@ -219,7 +238,7 @@ final class ApprovalToolScopeTest extends TestCase
             unset($payload['harness_tool_names']);
             $pending->update(['payload' => $payload]);
         });
-        $this->assertOfferProbeRequired($row);
+        $this->assertDeniedAndClosed($row);
     }
 
     public function test_a_malformed_stored_scope_cannot_restore_the_ceiling(): void
@@ -231,8 +250,8 @@ final class ApprovalToolScopeTest extends TestCase
             $pending->update(['payload' => $payload]);
             $session->thread()->record([new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('not-pending', true)])]);
         });
-        // Never the ceiling, and never the requested tools in its place.
-        $this->assertOfferProbeRequired($row);
+        // Never the ceiling: only the tool the step asked about, needing a person.
+        $this->assertDeniedAndClosed($row);
     }
 
     public function test_a_stored_scope_emptied_after_the_park_is_never_resumed(): void
