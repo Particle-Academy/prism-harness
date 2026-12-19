@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Composer\InstalledVersions;
 use Composer\Semver\VersionParser;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
@@ -189,7 +190,7 @@ it('recovers the step 0.26.4 stored for an unparsed call, then sends without it 
 
     expect($session->send('Again?')->text())->toBe('Done.')
         ->and($this->received)->toBe([]);
-    Http::assertSent(fn (Illuminate\Http\Client\Request $request): bool => ! str_contains((string) $request->body(), 'toolu_1')
+    Http::assertSent(fn (Request $request): bool => ! str_contains((string) $request->body(), 'toolu_1')
         && str_contains((string) $request->body(), 'Again?'));
 })->skip(fn (): bool => ! legacyCoreRefusesItsContent(), 'This core sends the step back, so nothing marks it.');
 

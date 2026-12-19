@@ -59,7 +59,7 @@ beforeEach(function (): void {
         $n++;
         if ($n === 1) {
             return Http::response(['id' => 'resp_g397', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
-            'output' => [$call('Paris'), $call('Rome')], 'usage' => $usage]);
+                'output' => [$call('Paris'), $call('Rome')], 'usage' => $usage]);
         }
 
         return Http::response(['id' => 'resp_g397_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',

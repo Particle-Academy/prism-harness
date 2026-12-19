@@ -51,7 +51,7 @@ beforeEach(function (): void {
         $n++;
         if ($n === 1) {
             return Http::response(['id' => 'resp_i', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
-            'output' => [$call(), $call()], 'usage' => $usage]);
+                'output' => [$call(), $call()], 'usage' => $usage]);
         }
 
         return Http::response(['id' => 'resp_i_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',

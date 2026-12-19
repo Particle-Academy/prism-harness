@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Events\StepMarkedUnreplayable;
 use Prism\Harness\Exceptions\ReservedRowKey;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -449,7 +450,7 @@ it('ends a call of a recovered step that may have run as unconfirmed, and denies
     $requests = $fixture['rows'][1]['payload']['tool_approval_requests'];
     // The run approved the first call and recorded that it started; its result never landed.
     $session->thread()->storedMessages()->create(['position' => 3, 'type' => 'tool_result',
-        'payload' => Prism\Harness\Models\Thread::startedPayload('fc_1', 'weather', $requests[0]['approval_id'], 2)]);
+        'payload' => Thread::startedPayload('fc_1', 'weather', $requests[0]['approval_id'], 2)]);
 
     app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread());
 

@@ -38,6 +38,14 @@ it('stores, through ReleasedSteps, the rows the released harness stored for a st
     ReleasedSteps::rename($map);
     $rows = DB::table('harness_thread_messages')->orderBy('position')->get()->map(fn ($row): array => ['type' => $row->type, 'payload' => json_decode((string) $row->payload, true)])->all();
     $fixture = json_decode((string) file_get_contents(__DIR__.'/Fixtures/repeated-id-steps/'.$name.'.json'), true);
-    $strip = function (array $rows): array { foreach ($rows as &$r) { foreach ($r['payload']['tool_approval_requests'] ?? [] as $i => $q) { $r['payload']['tool_approval_requests'][$i]['approval_id'] = 'X'; } } return $rows; };
+    $strip = function (array $rows): array {
+        foreach ($rows as &$r) {
+            foreach ($r['payload']['tool_approval_requests'] ?? [] as $i => $q) {
+                $r['payload']['tool_approval_requests'][$i]['approval_id'] = 'X';
+            }
+        }
+
+return $rows;
+    };
     expect($strip($rows))->toBe($strip($fixture['rows']));
 })->with([['v0.26.11-openai-gated-parked', true, 'openai'], ['v0.26.11-openai-ungated-finished', false, 'openai'], ['v0.26.11-anthropic-gated-parked', true, 'anthropic']]);
