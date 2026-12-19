@@ -6,11 +6,13 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StoredItemKinds;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
@@ -175,3 +177,35 @@ it('handles each kind as its class when a thread holding it is sent', function (
 it('handles each vector as its expected class when a thread holding it is sent', function (string $provider, mixed $item, string $expected, array $alongside): void {
     storedItemKindsExpect($provider, $item, $expected, $alongside);
 })->with('stored item vectors');
+
+it('marks for recovery a stored step holding a call the client would run beside its content, and sends the thread once recovered', function (): void {
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $computer = ['id' => 'cu_1', 'type' => 'computer_call', 'status' => 'completed', 'call_id' => 'call_7', 'action' => ['type' => 'click', 'x' => 1, 'y' => 1], 'pending_safety_checks' => []];
+    $rows = [['user', ['content' => 'q', 'additional_content' => [], 'additional_attributes' => []]],
+        ['assistant', MessageMapper::toArray(new AssistantMessage('Done.', [], ['provider_tool_calls' => [new ProviderToolCall('cu_1', 'computer_call', 'completed', $computer)]]))]];
+    foreach ($rows as $i => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $session->thread()->getKey(), 'position' => $i + 1, 'type' => $type,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    }
+    app()->forgetInstance(PrismHarness::class);
+    $send = function (): ?string {
+        app()->forgetInstance(PrismHarness::class);
+        try {
+            app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('e');
+        } catch (Throwable $failure) {
+            return $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
+        }
+
+        return null;
+    };
+
+    expect($send())->toBe('unreplayable_stored_content')->and($this->requests)->toBe([]);
+
+    $marked = app(PrismHarness::class)->recoverRepeatedIdSteps(Thread::query()->firstOrFail());
+
+    expect(array_column($marked, 'position'))->toBe([2])
+        ->and($send())->toBeNull()
+        ->and(json_encode($this->requests))->not->toContain('computer_call');
+});
