@@ -347,9 +347,6 @@ it('refuses an xAI step that shares an id with a gated call, stores nothing, run
 ]);
 
 dataset('content naming other calls', [
-    'an OpenAI step whose output holds another call\'s output' => ['openai', fn (): array => [...receiptStep([['fc_1', 'call_1', 'translate', ['text' => 'Hello']]]),
-        'output' => [...receiptStep([['fc_1', 'call_1', 'translate', ['text' => 'Hello']]])['output'],
-            ['id' => 'fco_9', 'type' => 'function_call_output', 'call_id' => 'call_9', 'output' => 'Bonjour']]]],
     'an Anthropic step whose content holds another call\'s result' => ['anthropic', fn (): array => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-test',
         'content' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'translate', 'input' => ['text' => 'Hello']],
             ['type' => 'tool_result', 'tool_use_id' => 'toolu_9', 'content' => 'Bonjour']],
@@ -374,4 +371,19 @@ it('refuses a step whose provider content names calls other than its own when it
     expect(receiptSession()->send('Again?')->text())->toBe('Done.')
         ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]])
         ->and(json_encode(array_slice($this->requests, $before)))->not->toContain('Translate it.');
-})->with('content naming other calls');
+})->with('content naming other calls')
+    ->skip(fn (): bool => ! receiptCoreRefusesRepeatedIds(), 'Before 0.156.2 core sends such content back as stored; the harness asks core which content it refuses.');
+
+it('keeps an OpenAI step whose output holds another call\'s output, and never sends that output', function (): void {
+    // Core replays only an output item it can send back as the step's own.
+    $step = receiptStep([['fc_1', 'call_1', 'translate', ['text' => 'Hello']]]);
+    $this->replies = [[...$step, 'output' => [...$step['output'], ['id' => 'fco_9', 'type' => 'function_call_output', 'call_id' => 'call_9', 'output' => 'Bonjour']]]];
+
+    expect(receiptFailure(fn () => receiptSession()->send('Translate it.')))->toBeNull()
+        ->and($this->ran)->toBe([]);
+
+    $before = count($this->requests);
+    receiptSession()->send('Again?');
+    expect(json_encode(array_slice($this->requests, $before)))->not->toContain('call_9')
+        ->and($this->ran)->toBe([]);
+});
