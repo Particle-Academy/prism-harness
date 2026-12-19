@@ -114,26 +114,19 @@ function repeatStepCallsSent(array $body): int
         }
     }
 
-    $calls = [];
+    $calls = array_values(array_map(fn (array $event): string => $event[1], array_filter($events, fn (array $event): bool => $event[0] === 'call')));
+    // Every call id once in the request.
+    expect($calls)->toBe(array_values(array_unique($calls)));
     $answers = [];
     foreach ($events as $at => [$kind, $id, $text]) {
-        if ($kind === 'call') {
-            $calls[] = $id;
-
+        if ($kind !== 'answer') {
             continue;
         }
         $answers[] = $text;
         // An answer follows its own call.
-        $callAt = null;
-        foreach ($events as $earlier => $event) {
-            if ($event[0] === 'call' && $event[1] === $id) {
-                $callAt = $earlier;
-            }
-        }
-        expect($callAt)->not->toBeNull()->and($callAt)->toBeLessThan($at);
+        $callAt = array_search(['call', $id, null], $events, true);
+        expect($callAt)->toBeInt()->and($callAt)->toBeLessThan($at);
     }
-    // Every call id once in the request.
-    expect($calls)->toBe(array_values(array_unique($calls)));
     // Each call answered exactly once.
     foreach ($calls as $id) {
         expect(array_values(array_filter($events, fn (array $event): bool => $event[0] === 'answer' && $event[1] === $id)))->toHaveCount(1);
