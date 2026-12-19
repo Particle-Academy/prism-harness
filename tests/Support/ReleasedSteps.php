@@ -5,8 +5,6 @@ declare(strict_types=1);
 namespace Tests\Support;
 
 use Closure;
-use Composer\InstalledVersions;
-use Composer\Semver\VersionParser;
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Sessions\Session;
@@ -123,10 +121,10 @@ final class ReleasedSteps
     }
 
     /**
-     * Run a turn on a session holding such a step. A core that refuses to
-     * send such a step back (0.156.2 on) ends the turn with the code
+     * Run a turn on a session holding such a step. Core refuses to send such
+     * a step back, which ends the turn with the code
      * `unreplayable_stored_content` until the host recovers the thread; that
-     * refusal, and only on such a core, is let through (null). Anything the
+     * refusal, and only that, is let through (null). Anything the
      * turn ran or stored before it is still there to be asserted.
      *
      * @param  Closure(): mixed  $turn
@@ -136,18 +134,12 @@ final class ReleasedSteps
         try {
             return $turn();
         } catch (Throwable $failure) {
-            if ($failure instanceof HasErrorCode && $failure->code() === 'unreplayable_stored_content' && self::coreRefusesRepeatedIds()) {
+            if ($failure instanceof HasErrorCode && $failure->code() === 'unreplayable_stored_content') {
                 return null;
             }
 
             throw $failure;
         }
-    }
-
-    /** Whether the installed core refuses to send back a step whose calls share an id (it does from 0.156.2). */
-    public static function coreRefusesRepeatedIds(): bool
-    {
-        return InstalledVersions::satisfies(new VersionParser, 'particle-academy/prism', '>=0.156.2');
     }
 
     /**

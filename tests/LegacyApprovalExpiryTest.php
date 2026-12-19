@@ -2,8 +2,6 @@
 
 declare(strict_types=1);
 
-use Composer\InstalledVersions;
-use Composer\Semver\VersionParser;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -115,24 +113,6 @@ function legacyToolResults(Session $session): string
     return (string) json_encode($session->thread()->storedMessages()->where('type', 'tool_result')->get()->pluck('payload')->all());
 }
 
-it('expires the unparsed call 0.26.4 stored instead of running it with that text', function (): void {
-    $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
-    Http::fakeSequence()->push(anthropicText());
-
-    $session = legacySession($fixture);
-    $session->approve($fixture['approval_id']);
-
-    expect($this->received)->toBe([])
-        ->and(legacyToolResults($session))->toContain(LEGACY_EXPIRED)
-        ->and(legacyToolResults($session))->not->toContain('Par');
-})->skip(fn (): bool => legacyCoreRefusesItsContent(), 'This core refuses to send the step back; see the recovery tests below.');
-
-/** Whether the installed core refuses to send back the stored content 0.26.4 kept for an unparsed call (it does from 0.156.2). */
-function legacyCoreRefusesItsContent(): bool
-{
-    return InstalledVersions::satisfies(new VersionParser, 'particle-academy/prism', '>=0.156.2');
-}
-
 /** Every stored row as [position, type, payload], oldest first. */
 function legacyRows(): array
 {
@@ -152,7 +132,7 @@ function legacyFailure(Closure $turn): ?string
     return null;
 }
 
-it('refuses a decision on the unparsed call 0.26.4 stored, with a code, and runs nothing, on a core that will not send its content back', function (string $decision): void {
+it('refuses a decision on the unparsed call 0.26.4 stored, with a code, and runs nothing', function (string $decision): void {
     $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
     Http::fakeSequence()->push(anthropicText());
 
@@ -160,7 +140,7 @@ it('refuses a decision on the unparsed call 0.26.4 stored, with a code, and runs
 
     expect(legacyFailure(fn () => $session->{$decision}($fixture['approval_id'])))->toBe('unreplayable_stored_content')
         ->and($this->received)->toBe([]);
-})->with(['approve', 'deny'])->skip(fn (): bool => ! legacyCoreRefusesItsContent(), 'This core sends the step back; see the expiry tests above.');
+})->with(['approve', 'deny']);
 
 it('recovers the step 0.26.4 stored for an unparsed call, then sends without it and runs nothing', function (): void {
     $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
@@ -192,7 +172,7 @@ it('recovers the step 0.26.4 stored for an unparsed call, then sends without it 
         ->and($this->received)->toBe([]);
     Http::assertSent(fn (Request $request): bool => ! str_contains((string) $request->body(), 'toolu_1')
         && str_contains((string) $request->body(), 'Again?'));
-})->skip(fn (): bool => ! legacyCoreRefusesItsContent(), 'This core sends the step back, so nothing marks it.');
+});
 
 it('expires once an approval an earlier release stored on a real call, then asks again and runs the new approval once', function (string $name): void {
     $fixture = legacyFixture($name);
@@ -230,14 +210,3 @@ it('treats a marker it does not recognise as none', function (mixed $marker): vo
     // No float: the payload column is JSON written with json_encode(), which
     // stores 1.0 as 1, so a float never reaches the stored row.
 })->with(['a string' => '1', 'zero' => 0, 'a future version' => 99, 'true' => true]);
-
-it('leaves a denied legacy approval denied', function (): void {
-    $fixture = legacyFixture('v0.26.4-streamed-truncated-input');
-    Http::fakeSequence()->push(anthropicText());
-
-    $session = legacySession($fixture);
-    $session->deny($fixture['approval_id']);
-
-    expect($this->received)->toBe([])
-        ->and(legacyToolResults($session))->not->toContain(LEGACY_EXPIRED);
-})->skip(fn (): bool => legacyCoreRefusesItsContent(), 'This core refuses to send the step back; see the recovery tests above.');

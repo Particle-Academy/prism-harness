@@ -551,10 +551,10 @@ function pairingOracle(array $case): array
                 $may[] = $call['token'];
             }
         }
-        // A core that refuses to send back a step whose calls share an id
+        // Core refuses to send back a step whose calls share an id, so it
         // refuses every request after a parked one: its resume, and every
         // later step, is never served.
-        $refusedByCore = ! $refused && $repeated && $parks && ReleasedSteps::coreRefusesRepeatedIds();
+        $refusedByCore = ! $refused && $repeated && $parks;
         $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere,
             'superseded' => $superseded, 'forged' => $forged,
             // Its gated calls' tool is not offered: they never park.
@@ -580,9 +580,8 @@ function pairingOracle(array $case): array
         $kind = pairingInsertBefore($case);
         $later = ($case['insert']['segment'] ?? null) === 'later';
         $supersededR = $later && in_array($kind, ['assistant_text', 'assistant_content', 'assistant_call', 'assistant_mismatch', 'assistant_request', 'user'], true);
-        // So does a core that refuses to send back the parked step, when its
-        // calls share an id.
-        $refusedR = $kind === 'system' || ($steps[0]['repeated'] && ReleasedSteps::coreRefusesRepeatedIds());
+        // So does core, when the parked step's calls share an id.
+        $refusedR = $kind === 'system' || $steps[0]['repeated'];
         $forgedK = null;
         if ($later && $kind === 'tool_result') {
             $forgedId = $case['steps'][0]['calls'][$case['insert']['call']]['id'];

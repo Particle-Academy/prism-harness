@@ -2,8 +2,6 @@
 
 declare(strict_types=1);
 
-use Composer\InstalledVersions;
-use Composer\Semver\VersionParser;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
@@ -259,13 +257,13 @@ it('runs no call of a streamed step whose calls repeat a call id', function (arr
 })->with('repeated ids');
 
 it('ends a sent or structured turn with a code, stores nothing, and the next send works, when core refuses the step it ran', function (string $entry): void {
-    // Core runs a step's ungated calls before the harness receives the step;
-    // a core that refuses to send such a step back ends the run there.
+    // Core runs a step's ungated calls before the harness receives the step,
+    // then refuses to send such a step back, which ends the run there.
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]])];
 
     $code = receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
 
-    expect($code)->toBe(receiptCoreRefusesRepeatedIds() ? 'unreplayable_stored_content' : 'duplicate_tool_call_id')
+    expect($code)->toBe('unreplayable_stored_content')
         ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
         ->and(receiptRows())->toBe([]);
 
@@ -274,12 +272,6 @@ it('ends a sent or structured turn with a code, stores nothing, and the next sen
     expect(receiptEntries()[$entry](receiptSession(), 'Again?'))->toBe($answer)
         ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', $answer, [], []]]);
 })->with(['send', 'sendStructured']);
-
-/** Whether the installed core refuses to send back a step whose calls share a call id (it does from 0.156.2). */
-function receiptCoreRefusesRepeatedIds(): bool
-{
-    return InstalledVersions::satisfies(new VersionParser, 'particle-academy/prism', '>=0.156.2');
-}
 
 it('keeps a step whose calls have distinct ids', function (): void {
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_2', 'weather', ['city' => 'Rome']]])];
@@ -371,8 +363,7 @@ it('refuses a step whose provider content names calls other than its own when it
     expect(receiptSession()->send('Again?')->text())->toBe('Done.')
         ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]])
         ->and(json_encode(array_slice($this->requests, $before)))->not->toContain('Translate it.');
-})->with('content naming other calls')
-    ->skip(fn (): bool => ! receiptCoreRefusesRepeatedIds(), 'Before 0.156.2 core sends such content back as stored; the harness asks core which content it refuses.');
+})->with('content naming other calls');
 
 it('keeps an OpenAI step whose output holds another call\'s output, and never sends that output', function (): void {
     // Core replays only an output item it can send back as the step's own.
