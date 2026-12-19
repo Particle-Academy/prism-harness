@@ -548,3 +548,19 @@ it('reports a decision refused at record time in refusals, in the corpus shape',
         ->and($outcome['ran'])->toBe([])
         ->and($outcome['decided'])->toBe([null]);
 })->with(PairingCorpusRan::UNSUPPLIED);
+
+// An approval a host writes as a thread row, past the decision path, is the
+// approval the row's run is governed by: recorded, and acted on as stored.
+it('records a host row approval as written, past the decision path', function (string $supersede, string $outcome): void {
+    $got = recordApprovalPairingRow([
+        'id' => 'host-row-route', 'approval_route' => 'host_row', 'supersede' => $supersede,
+        'calls' => [['id' => 'c1', 'name' => 'echo', 'args' => ['n' => 1]]], 'rounds' => [],
+    ]);
+
+    expect($got)->toBe(['approvals' => 1, 'free' => 0, 'ran' => [], 'decided' => [true],
+        'outcomes' => [$outcome], 'refusals' => [], 'wire_outcomes' => [$outcome]]);
+})->with([
+    'resume' => ['unsupplied_at_park_resume', 'Tool call was not run because its tool is not offered'],
+    'new message' => ['unsupplied_at_park_new_message', 'Tool call was not run because a later step replaced it'],
+    'after a copy' => ['unsupplied_after_copy_resume', 'Tool call was not run because its tool is not offered'],
+]);
