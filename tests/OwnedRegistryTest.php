@@ -287,7 +287,7 @@ it('offers only explicitly listed named subagents and keeps their real call on t
     $modes->register('reply', ['tools' => [], 'subagents' => $declaration], 'support');
     $participant = Participant::create(['name' => 'Ada']);
     $harness = app(PrismHarness::class)->forAgent('support');
-    $fake = Prism::fake([...callBudgetResponses('send', true, [0.0]), ...callBudgetResponses('send', true, [0.0])]);
+    $fake = Prism::fake([...callBudgetResponses('send', true, [0.0]), ...callBudgetResponses('send', true, [0.0], 'child task')]);
     expect($harness->effectiveTools('delegate', $participant, 'same'))->toBe([['name' => 'worker', 'owner' => 'harness.subagent', 'source' => 'builtin']])
         ->and($harness->effectiveTools('reply', $participant, 'same'))->toBe([]);
     $fake->assertCallCount(0);

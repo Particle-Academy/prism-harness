@@ -65,16 +65,22 @@ it('records nothing more on later turns after a streamed call whose arguments co
     $fresh()->send('two');
     $fresh()->send('three');
 
-    // The rows v0.26.7 records for the same turns: one per message, and no
-    // resolution recorded on a turn that resolved nothing. Round 16: the
-    // rebuilt step core hands back (row 5) is no longer the paused one, and
-    // the replay gives its call, which has no stored outcome, one (G-387,
-    // item 3), so the request stays valid and the last turn has nothing
-    // left to resolve: the gated case no longer records the resolution
-    // v0.26.7 recorded for it.
-    $expected = ['user', 'assistant', 'tool_result', 'assistant', 'assistant', 'user', 'assistant', 'assistant', 'user', 'assistant'];
+    // One row per message, and no resolution recorded on a turn that
+    // resolved nothing. The step core sends again with the refused call's
+    // arguments removed is the stored step, never a new one: no later turn
+    // records it again, so its call is sent once, with its one outcome.
+    $expected = ['user', 'assistant', 'tool_result', 'assistant', 'user', 'assistant', 'user', 'assistant'];
     expect($runs)->toBe(0)
         ->and($fresh()->thread()->storedMessages()->orderBy('position')->pluck('type')->all())->toBe($expected);
+    // Every later request carries the call once, with one answer.
+    $later = array_slice(Http::recorded()->all(), 2);
+    expect($later)->toHaveCount(2);
+    foreach ($later as [$request]) {
+        $messages = json_decode((string) $request->body(), true)['messages'];
+        $calls = array_merge(...array_map(static fn (array $m): array => array_column($m['tool_calls'] ?? [], 'id'), $messages));
+        $answers = array_column(array_filter($messages, static fn (array $m): bool => ($m['role'] ?? null) === 'tool'), 'tool_call_id');
+        expect($calls)->toBe(['call_1'])->and($answers)->toBe(['call_1']);
+    }
 })->with(['gated', 'ungated']);
 
 it('runs nothing when a refused call with unparseable arguments is approved twice', function (): void {

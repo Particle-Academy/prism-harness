@@ -40,6 +40,19 @@ final class UnmappableContent extends RuntimeException implements HasErrorCode
         return $refusal;
     }
 
+    /**
+     * The messages a request reads back as do not line up, position by
+     * position, with the messages the run gave it, or the run's own cannot be
+     * read from the request. Which of them is the run's could only be
+     * guessed, so the request is refused before it is sent: nothing is
+     * recorded, no tool runs and nothing goes to the provider. One fixed
+     * sentence, with nothing of the messages in it.
+     */
+    public static function unalignedRequest(): self
+    {
+        return new self('The messages of this request do not line up with the messages the run holds, so the request was refused.');
+    }
+
     public static function unknownMessageType(string $type): self
     {
         return new self(

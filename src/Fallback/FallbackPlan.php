@@ -10,6 +10,7 @@ use Prism\Harness\Events\HarnessEvent;
 use Prism\Harness\Events\RunFallbackSkipped;
 use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Subagents\CallBudget;
+use Prism\Harness\Support\CallerMessages;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Exceptions\PrismRateLimitedException;
@@ -285,12 +286,12 @@ final class FallbackPlan
 
     private function rebind(TextPending|StructuredPending $generation, FallbackBinding $binding): void
     {
-        $messages = $generation->toRequest()->messages();
+        $messages = CallerMessages::of($generation->toRequest());
         $generation->using($binding->provider, $binding->model);
         // A provider's options go only to that provider: Anthropic's
         // `thinking` is not OpenAI's, and the harness does not translate.
         $generation->withProviderOptions($binding->provider === $this->primary->provider ? $this->primaryOptions : []);
-        $generation->withMessages(PortableHistory::forBinding(array_values($messages), $binding, $this->primary));
+        $generation->withMessages(PortableHistory::forBinding($messages, $binding, $this->primary));
     }
 
     private function emit(HarnessEvent $event): void

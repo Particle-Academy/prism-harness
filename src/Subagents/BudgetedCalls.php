@@ -10,6 +10,7 @@ use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\CallerMessages;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
@@ -102,6 +103,8 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
+                                // Refused before it is sent when its messages do not line up with the run's own.
+                                CallerMessages::check($request);
                                 $response = $generation->asText();
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
@@ -125,13 +128,15 @@ final readonly class BudgetedCalls
                             $billing = $response->additionalContent;
                             $outcome = 'completed';
                             // Prism::fake may omit steps. Real handlers supply one per call.
+                            // Each step keeps the messages the run gave it, not core's copies of them.
+                            $held = CallerMessages::held($request);
                             if ($response->steps->isEmpty()) {
                                 $builder->addStep(new Step($response->text, $response->finishReason, $response->toolCalls,
-                                    $response->toolResults, [], $response->usage, $response->meta, $request->messages(),
+                                    $response->toolResults, [], $response->usage, $response->meta, CallerMessages::of($request),
                                     $request->systemPrompts(), $response->additionalContent, $response->raw));
                             } else {
                                 foreach ($response->steps as $step) {
-                                    $builder->addStep($step);
+                                    $builder->addStep(CallerMessages::textStep($step, $held));
                                 }
                             }
                             $combined = $builder->toResponse();
@@ -221,6 +226,8 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
+                                // Refused before it is sent when its messages do not line up with the run's own.
+                                CallerMessages::check($request);
                                 $response = $generation->asStructured();
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
@@ -243,8 +250,10 @@ final readonly class BudgetedCalls
                             $usage = $response->usage;
                             $billing = $response->additionalContent;
                             $outcome = 'completed';
+                            // Each step keeps the messages the run gave it, not core's copies of them.
+                            $held = CallerMessages::held($request);
                             if ($response->steps->isEmpty()) {
-                                $messages = [...$request->messages(), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
+                                $messages = [...CallerMessages::of($request), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
                                 if ($response->toolResults !== []) {
                                     $messages[] = new ToolResultMessage($response->toolResults);
                                 }
@@ -254,7 +263,7 @@ final readonly class BudgetedCalls
                                     additionalContent: $response->additionalContent, raw: $response->raw));
                             } else {
                                 foreach ($response->steps as $step) {
-                                    $builder->addStep($step);
+                                    $builder->addStep(CallerMessages::structuredStep($step, $held));
                                 }
                             }
                             // Continuation uses core's step messages and its actual tool
@@ -386,6 +395,8 @@ final readonly class BudgetedCalls
                         $polled = -INF;
                         $stoppable = true;
                         try {
+                            // Refused before it is sent when its messages do not line up with the run's own.
+                            CallerMessages::check($request);
                             foreach ($collector->collect() as $event) {
                                 $approved->announce();
                                 if ($event instanceof TextDeltaEvent) {
@@ -479,8 +490,8 @@ final readonly class BudgetedCalls
                             $messages[] = new AssistantMessage($response->text, [], $response->additionalContent);
                         }
                         $continuation = $blank->after($isBlank, $isBlank ? BlankTurns::lastAssistant($messages) : null, $run);
-                        $sent = $continuation === null ? [...$request->messages(), ...$messages]
-                            : $blank->continueWith([...$request->messages(), ...$messages], $continuation);
+                        $sent = $continuation === null ? [...CallerMessages::of($request), ...$messages]
+                            : $blank->continueWith([...CallerMessages::of($request), ...$messages], $continuation);
                         $record($continuation === null ? $messages : [...$messages, $continuation], $response);
                         $generation->withMessages($sent);
                     } catch (Throwable $failure) {
