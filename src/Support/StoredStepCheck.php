@@ -34,6 +34,12 @@ final class StoredStepCheck
         if (self::itemIdsDiffer($step)) {
             return true;
         }
+        foreach (['anthropic' => 'anthropic', 'openai' => 'openai_responses'] as $name => $list) {
+            if (($provider === null || $provider === $name)
+                && StoredItemKinds::refuses($list, $step->additionalContent[StoredItemKinds::FIELDS[$list]] ?? null, static fn (array $entry): bool => self::ownsCall($step, $entry))) {
+                return true;
+            }
+        }
 
         $maps = array_filter([
             'anthropic' => static fn (): array => AnthropicMessageMap::map([$step]),
@@ -50,6 +56,52 @@ final class StoredStepCheck
         }
 
         return false;
+    }
+
+    /**
+     * Whether a stored entry is one of the step's tool calls: an Anthropic
+     * tool_use with a call's id, name and input, or an OpenAI function_call
+     * with the call id a call's result is paired by, its name and arguments.
+     *
+     * @param  array<array-key, mixed>  $entry
+     */
+    private static function ownsCall(AssistantMessage $step, array $entry): bool
+    {
+        $anthropic = ($entry['type'] ?? null) === 'tool_use';
+        $arguments = $anthropic ? ($entry['input'] ?? null) : (is_string($entry['arguments'] ?? null) ? json_decode($entry['arguments'], true) : null);
+        if (! is_array($arguments)) {
+            return false;
+        }
+        foreach ($step->toolCalls as $call) {
+            $id = $anthropic ? $call->id : ($call->resultId ?? $call->id);
+            if (($entry[$anthropic ? 'id' : 'call_id'] ?? null) === $id && ($entry['name'] ?? null) === $call->name
+                && self::canonical($arguments) === self::canonical($call->arguments())) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** `$value` as one string, its object keys in order; an empty list reads as an empty object. */
+    private static function canonical(mixed $value): string
+    {
+        $sort = static function (mixed $value) use (&$sort): mixed {
+            if (! is_array($value)) {
+                return $value;
+            }
+            if ($value === []) {
+                return new \stdClass;
+            }
+            $value = array_map($sort, $value);
+            if (! array_is_list($value)) {
+                ksort($value, SORT_STRING);
+            }
+
+            return $value;
+        };
+
+        return (string) json_encode($sort($value), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
     }
 
     /**
