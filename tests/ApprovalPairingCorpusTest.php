@@ -531,3 +531,17 @@ it('fails both unsupplied-at-park rows for a runtime that runs the approved call
 // refused (offer_probe_required) before any reader of the supplied-at-park
 // record runs, so no reader can make the row fail. The record is read only
 // on a step the runtime wrote.
+
+// A decision the harness refuses to record is reported where the corpus
+// reads every refused decision: in `refusals`, in the order it was refused.
+it('reports a decision refused at record time in refusals, in the corpus shape', function (string $supersede): void {
+    $outcome = recordApprovalPairingRow([
+        'id' => 'record-refusal-shape', 'approval_route' => 'decision', 'supersede' => $supersede,
+        'calls' => [['id' => 'c1', 'name' => 'echo', 'args' => ['n' => 1]]], 'rounds' => [],
+    ]);
+
+    expect($outcome['refusals'] ?? null)->toBe(['offer_probe_required'])
+        ->and($outcome)->not->toHaveKey('decision_refusals')
+        ->and($outcome['ran'])->toBe([])
+        ->and($outcome['decided'])->toBe([null]);
+})->with(PairingCorpusRan::UNSUPPLIED);
