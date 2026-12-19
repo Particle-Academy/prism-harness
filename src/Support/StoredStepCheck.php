@@ -8,6 +8,8 @@ use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Providers\Anthropic\Maps\MessageMap as AnthropicMessageMap;
 use Prism\Prism\Providers\OpenAI\Maps\MessageMap as OpenAIMessageMap;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\ProviderToolCall;
+use Prism\Prism\ValueObjects\ToolCall;
 use Throwable;
 
 /**
@@ -36,7 +38,7 @@ final class StoredStepCheck
         }
         foreach (['anthropic' => 'anthropic', 'openai' => 'openai_responses'] as $name => $list) {
             if (($provider === null || $provider === $name)
-                && StoredItemKinds::refuses($list, $step->additionalContent[StoredItemKinds::FIELDS[$list]] ?? null, static fn (array $entry): bool => self::ownsCall($step, $entry))) {
+                && StoredItemKinds::refuses($list, self::entries($step, $list), static fn (array $entry): bool => self::ownsCall($step, $entry))) {
                 return true;
             }
         }
@@ -59,6 +61,44 @@ final class StoredStepCheck
     }
 
     /**
+     * The step's stored provider content as the shared list classifies it:
+     * its content blocks or output items, and the provider tool calls and
+     * results core keeps beside them (each as the provider gave it). Null
+     * when it holds none; a field that is not a list is returned as is.
+     */
+    private static function entries(AssistantMessage $step, string $list): mixed
+    {
+        $content = $step->additionalContent;
+        $field = $content[StoredItemKinds::FIELDS[$list]] ?? null;
+        $kept = [];
+        foreach ($list === 'anthropic' ? ['provider_tool_calls', 'provider_tool_results'] : ['provider_tool_calls'] as $key) {
+            $value = $content[$key] ?? null;
+            if ($value === null) {
+                continue;
+            }
+            if (! is_array($value)) {
+                return $value;
+            }
+            foreach ($value as $entry) {
+                if ($entry instanceof ProviderToolCall) {
+                    $entry = $list === 'anthropic' ? $entry->toArray() : $entry->data;
+                }
+                // An Anthropic entry with no type is server tool use, as core reads it.
+                $kept[] = $list === 'anthropic' && $key === 'provider_tool_calls' && is_array($entry) && ! array_key_exists('type', $entry)
+                    ? [...$entry, 'type' => 'server_tool_use'] : $entry;
+            }
+        }
+        if ($kept === []) {
+            return $field;
+        }
+        if ($field !== null && (! is_array($field) || ! array_is_list($field))) {
+            return $field;
+        }
+
+        return [...($field ?? []), ...$kept];
+    }
+
+    /**
      * Whether a stored entry is one of the step's tool calls: an Anthropic
      * tool_use with a call's id, name and input, or an OpenAI function_call
      * with the call id a call's result is paired by, its name and arguments.
@@ -68,19 +108,26 @@ final class StoredStepCheck
     private static function ownsCall(AssistantMessage $step, array $entry): bool
     {
         $anthropic = ($entry['type'] ?? null) === 'tool_use';
-        $arguments = $anthropic ? ($entry['input'] ?? null) : (is_string($entry['arguments'] ?? null) ? json_decode($entry['arguments'], true) : null);
-        if (! is_array($arguments)) {
-            return false;
-        }
+        $arguments = self::argumentsKey(new ToolCall('', '', $anthropic ? ($entry['input'] ?? null) : ($entry['arguments'] ?? null)));
         foreach ($step->toolCalls as $call) {
             $id = $anthropic ? $call->id : ($call->resultId ?? $call->id);
             if (($entry[$anthropic ? 'id' : 'call_id'] ?? null) === $id && ($entry['name'] ?? null) === $call->name
-                && self::canonical($arguments) === self::canonical($call->arguments())) {
+                && $arguments === self::argumentsKey($call)) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * A call's arguments as core sends them back: decoded and in key order,
+     * and none at all when they are unusable, so that a stored entry and the
+     * call it records compare as the provider would receive them.
+     */
+    private static function argumentsKey(ToolCall $call): string
+    {
+        return self::canonical($call->argumentsForResult());
     }
 
     /** `$value` as one string, its object keys in order; an empty list reads as an empty object. */

@@ -1776,10 +1776,16 @@ class Thread extends Model implements ThreadContract
         return $refused;
     }
 
-    /** Whether a stored assistant row carries provider content (Anthropic content blocks or OpenAI output items). */
+    /** Whether a stored assistant row carries provider content (Anthropic content blocks, OpenAI output items, or the provider tool calls and results core keeps beside them). */
     private static function carriesProviderContent(AssistantMessage $message): bool
     {
-        return ! empty($message->additionalContent['content_blocks']) || ! empty($message->additionalContent['output_items']);
+        foreach (['content_blocks', 'output_items', 'provider_tool_calls', 'provider_tool_results'] as $key) {
+            if (! empty($message->additionalContent[$key])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
