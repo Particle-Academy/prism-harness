@@ -38,6 +38,14 @@ enum TaskState: string
     /** Held by exactly one worker, until its lease expires or it is released. */
     case Claimed = 'claimed';
 
+    /**
+     * Waiting on a tool of the session's run that outlasts its turn
+     * (G-391.6 A): never claimed, never lease-expired, never released or
+     * extended by a worker. It returns to `claimed` when the tool settles,
+     * or reads as `claimed` once its hold has passed.
+     */
+    case Held = 'held';
+
     case Done = 'done';
 
     case Failed = 'failed';
