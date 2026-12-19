@@ -104,7 +104,7 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
-                                $response = WireRequest::text($generation, static fn (): TextResponse => $generation->asText());
+                                $response = WireRequest::text($generation, $generation->asText(...));
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
                             } finally {
@@ -223,7 +223,7 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
-                                $response = WireRequest::structured($generation, static fn (): StructuredResponse => $generation->asStructured());
+                                $response = WireRequest::structured($generation, $generation->asStructured(...));
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
                             } finally {
@@ -375,7 +375,7 @@ final readonly class BudgetedCalls
                     $failureFinish = null;
                     try {
                         $run->ledger->recordSteps(1);
-                        $collector = new StreamCollector(WireRequest::stream($generation, static fn (): Generator => $generation->asStream()), null,
+                        $collector = new StreamCollector(WireRequest::stream($generation, $generation->asStream(...)), null,
                             function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                                 $collected = ['messages' => $messages->all(), 'response' => $response];
                             });

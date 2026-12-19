@@ -94,7 +94,7 @@ final readonly class StepCalls
                     $generating = RunHooks::generating($run);
                     try {
                         try {
-                            $response = WireRequest::text($generation, static fn (): TextResponse => $generation->asText());
+                            $response = WireRequest::text($generation, $generation->asText(...));
                         } catch (Throwable $failure) {
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
@@ -200,7 +200,7 @@ final readonly class StepCalls
                     $generating = RunHooks::generating($run);
                     try {
                         try {
-                            $response = WireRequest::structured($generation, static fn (): StructuredResponse => $generation->asStructured());
+                            $response = WireRequest::structured($generation, $generation->asStructured(...));
                         } catch (Throwable $failure) {
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
@@ -331,7 +331,7 @@ final readonly class StepCalls
                     // Only an attempt that gave the host NOTHING may be tried
                     // again on another binding (G-391.6).
                     $yielded = false;
-                    $collector = new StreamCollector(WireRequest::stream($generation, static fn (): Generator => $generation->asStream()), null,
+                    $collector = new StreamCollector(WireRequest::stream($generation, $generation->asStream(...)), null,
                         function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                             $collected = ['messages' => $messages->all(), 'response' => $response];
                         });
