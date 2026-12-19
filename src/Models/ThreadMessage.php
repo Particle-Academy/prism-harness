@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Models;
 
-use Closure;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Prism\Harness\Exceptions\ReservedRowKey;
@@ -48,27 +47,24 @@ class ThreadMessage extends Model
      */
     public const RESERVED_KEYS = ['unreplayable', 'recovery_denial', 'harness'];
 
-    private static bool $recovering = false;
+    /** Whether this row is one recovery itself is writing, the one writer of the reserved keys. */
+    private bool $recoveryRow = false;
 
     /**
-     * Run `$write` as recovery's own write, the one writer of the reserved keys.
+     * Create one of recovery's own rows: the only rows a model save may
+     * give the reserved keys.
      *
      * @internal Called by Thread::recoverRepeatedIdSteps() only.
      *
-     * @template T
-     *
-     * @param  Closure(): T  $write
-     * @return T
+     * @param  array<string, mixed>  $attributes
      */
-    public static function writingRecovery(Closure $write): mixed
+    public static function createRecoveryRow(Thread $thread, array $attributes): self
     {
-        $was = self::$recovering;
-        self::$recovering = true;
-        try {
-            return $write();
-        } finally {
-            self::$recovering = $was;
-        }
+        $row = $thread->storedMessages()->make($attributes);
+        $row->recoveryRow = true;
+        $row->save();
+
+        return $row;
     }
 
     protected static function booted(): void
@@ -82,9 +78,10 @@ class ThreadMessage extends Model
                     }
                 }
             }
-            $payload = $row->payload;
+            // Read as stored: a row may be saved with no payload at all.
+            $payload = $row->getAttribute('payload');
             foreach (self::RESERVED_KEYS as $key) {
-                if (array_key_exists($key, $payload) && (! self::$recovering || $row->exists)) {
+                if (is_array($payload) && array_key_exists($key, $payload) && (! $row->recoveryRow || $row->exists)) {
                     throw ReservedRowKey::in($key);
                 }
             }

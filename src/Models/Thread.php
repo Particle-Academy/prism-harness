@@ -2152,93 +2152,91 @@ class Thread extends Model implements ThreadContract
 
         $at = Carbon::now('UTC')->toIso8601ZuluString('microsecond');
         DB::connection($this->getConnectionName())->transaction(function () use ($marked, $replaced, $at): void {
-            ThreadMessage::writingRecovery(function () use ($marked, $replaced, $at): void {
-                $position = (int) $this->storedMessages()->max('position');
-                foreach ($marked as $step) {
-                    $reason = self::RECOVERY_REASONS[$step['reason']];
-                    // Each call is matched to its own request by position, so
-                    // calls that share an id keep their own requests.
-                    $requests = array_values($step['step']->toolApprovalRequests);
-                    $results = [];
-                    $denied = [];
-                    foreach ($step['open'] as $call) {
-                        $request = null;
-                        foreach ($requests as $i => $candidate) {
-                            if ($candidate->toolCallId === $call->id) {
-                                $request = $candidate;
-                                unset($requests[$i]);
+            $position = (int) $this->storedMessages()->max('position');
+            foreach ($marked as $step) {
+                $reason = self::RECOVERY_REASONS[$step['reason']];
+                // Each call is matched to its own request by position, so
+                // calls that share an id keep their own requests.
+                $requests = array_values($step['step']->toolApprovalRequests);
+                $results = [];
+                $denied = [];
+                foreach ($step['open'] as $call) {
+                    $request = null;
+                    foreach ($requests as $i => $candidate) {
+                        if ($candidate->toolCallId === $call->id) {
+                            $request = $candidate;
+                            unset($requests[$i]);
 
-                                break;
-                            }
-                        }
-                        // A call a run started, or one no request asked
-                        // approval for, may have run: it is never recorded
-                        // as not run, and its approval is not denied.
-                        $unconfirmed = $request === null || isset($step['started'][$request->approvalId]);
-                        $results[] = [...(new ToolResult(
-                            toolCallId: $call->id,
-                            toolName: $call->name,
-                            args: $call->argumentsForResult(),
-                            result: $unconfirmed ? self::INTERRUPTED_RESULT : $reason,
-                            toolCallResultId: $call->resultId,
-                        ))->toArray(), 'code' => $unconfirmed ? self::UNCONFIRMED_CODE : self::RECOVERED_CODE];
-                        if (! $unconfirmed) {
-                            $denied[] = [...(new ToolApprovalResponse($request->approvalId, false, $reason))->toArray(), 'code' => self::RECOVERED_CODE];
+                            break;
                         }
                     }
-                    $this->storedMessages()->create([
-                        'position' => ++$position,
-                        'type' => MessageMapper::TYPE_TOOL_RESULT,
-                        'payload' => [
-                            'tool_results' => $results,
-                            'tool_approval_responses' => $denied,
-                            self::ANSWERS_STEP => ['position' => $step['position']],
-                            self::RECOVERY_DENIAL => ['code' => self::RECOVERED_CODE],
-                            self::UNREPLAYABLE => ['reason' => $step['reason'], 'recovered_at' => $at, 'position' => $step['position']],
-                            self::HARNESS => true,
-                        ],
-                    ]);
-                }
-                if ($replaced !== null) {
-                    [$stepAt, $step, $open, $started] = $replaced;
-                    $requests = array_values($step->toolApprovalRequests);
-                    $results = [];
-                    foreach ($open as $call) {
-                        $request = null;
-                        foreach ($requests as $i => $candidate) {
-                            if ($candidate->toolCallId === $call->id) {
-                                $request = $candidate;
-                                unset($requests[$i]);
-
-                                break;
-                            }
-                        }
-                        // As for a marked step: a call a run started, or one
-                        // no request asked approval for, may have run, so it
-                        // is never recorded as not run.
-                        $unconfirmed = $request === null || isset($started[$request->approvalId]);
-                        $result = (new ToolResult(
-                            toolCallId: $call->id,
-                            toolName: $call->name,
-                            args: $call->argumentsForResult(),
-                            result: $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
-                            toolCallResultId: $call->resultId,
-                        ))->toArray();
-                        $results[] = $unconfirmed ? [...$result, 'code' => self::UNCONFIRMED_CODE] : $result;
+                    // A call a run started, or one no request asked
+                    // approval for, may have run: it is never recorded
+                    // as not run, and its approval is not denied.
+                    $unconfirmed = $request === null || isset($step['started'][$request->approvalId]);
+                    $results[] = [...(new ToolResult(
+                        toolCallId: $call->id,
+                        toolName: $call->name,
+                        args: $call->argumentsForResult(),
+                        result: $unconfirmed ? self::INTERRUPTED_RESULT : $reason,
+                        toolCallResultId: $call->resultId,
+                    ))->toArray(), 'code' => $unconfirmed ? self::UNCONFIRMED_CODE : self::RECOVERED_CODE];
+                    if (! $unconfirmed) {
+                        $denied[] = [...(new ToolApprovalResponse($request->approvalId, false, $reason))->toArray(), 'code' => self::RECOVERED_CODE];
                     }
-                    $this->storedMessages()->create([
-                        'position' => ++$position,
-                        'type' => MessageMapper::TYPE_TOOL_RESULT,
-                        'payload' => [
-                            'tool_results' => $results,
-                            'tool_approval_responses' => [],
-                            self::REPLACED_MARK => ['approval_ids' => array_values(array_unique(array_map(
-                                static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests)))],
-                            self::ANSWERS_STEP => ['position' => $stepAt],
-                        ],
-                    ]);
                 }
-            });
+                ThreadMessage::createRecoveryRow($this, [
+                    'position' => ++$position,
+                    'type' => MessageMapper::TYPE_TOOL_RESULT,
+                    'payload' => [
+                        'tool_results' => $results,
+                        'tool_approval_responses' => $denied,
+                        self::ANSWERS_STEP => ['position' => $step['position']],
+                        self::RECOVERY_DENIAL => ['code' => self::RECOVERED_CODE],
+                        self::UNREPLAYABLE => ['reason' => $step['reason'], 'recovered_at' => $at, 'position' => $step['position']],
+                        self::HARNESS => true,
+                    ],
+                ]);
+            }
+            if ($replaced !== null) {
+                [$stepAt, $step, $open, $started] = $replaced;
+                $requests = array_values($step->toolApprovalRequests);
+                $results = [];
+                foreach ($open as $call) {
+                    $request = null;
+                    foreach ($requests as $i => $candidate) {
+                        if ($candidate->toolCallId === $call->id) {
+                            $request = $candidate;
+                            unset($requests[$i]);
+
+                            break;
+                        }
+                    }
+                    // As for a marked step: a call a run started, or one
+                    // no request asked approval for, may have run, so it
+                    // is never recorded as not run.
+                    $unconfirmed = $request === null || isset($started[$request->approvalId]);
+                    $result = (new ToolResult(
+                        toolCallId: $call->id,
+                        toolName: $call->name,
+                        args: $call->argumentsForResult(),
+                        result: $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
+                        toolCallResultId: $call->resultId,
+                    ))->toArray();
+                    $results[] = $unconfirmed ? [...$result, 'code' => self::UNCONFIRMED_CODE] : $result;
+                }
+                $this->storedMessages()->create([
+                    'position' => ++$position,
+                    'type' => MessageMapper::TYPE_TOOL_RESULT,
+                    'payload' => [
+                        'tool_results' => $results,
+                        'tool_approval_responses' => [],
+                        self::REPLACED_MARK => ['approval_ids' => array_values(array_unique(array_map(
+                            static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests)))],
+                        self::ANSWERS_STEP => ['position' => $stepAt],
+                    ],
+                ]);
+            }
         });
         $this->afterRecording();
 

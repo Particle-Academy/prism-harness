@@ -11,6 +11,7 @@ use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Events\StepMarkedUnreplayable;
 use Prism\Harness\Exceptions\ReservedRowKey;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -319,7 +320,7 @@ it('refuses a row carrying a key only the harness writes, and stores nothing', f
 it('refuses a row carrying a key only the harness writes that another writer saves while recovery runs', function (): void {
     ['session' => $session] = recoverSession('v0.26.11-openai-gated-parked');
     $thrown = null;
-    \Prism\Harness\Models\ThreadMessage::created(function (\Prism\Harness\Models\ThreadMessage $row) use ($session, &$thrown): void {
+    ThreadMessage::created(function (ThreadMessage $row) use ($session, &$thrown): void {
         if ($thrown !== null || ! array_key_exists('unreplayable', $row->payload)) {
             return;
         }
