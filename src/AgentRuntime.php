@@ -2197,6 +2197,12 @@ final readonly class AgentRuntime
             }
         } catch (SessionLockLost $lost) {
             throw self::leaseLostEnding($session, $lost, $failure);
+        } catch (\LogicException $unconfirmed) {
+            // An end that could not be read back: the failure the run was
+            // ending with stays its cause, never lost to the caller.
+            throw $unconfirmed->getPrevious() === null && $unconfirmed !== $failure
+                ? new \LogicException($unconfirmed->getMessage(), (int) $unconfirmed->getCode(), $failure)
+                : $unconfirmed;
         }
         // The later calls of a step a child's refused call ended,
         // already answered in the thread: each denied by policy, before the
