@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Models\Thread;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolResult;
 
@@ -47,6 +48,16 @@ final class ThreadView
     /** @var list<array<array-key, mixed>> each row's payload as every reader sees it ({@see StepRows::honouredPayload()}) */
     public readonly array $honoured;
 
+    /**
+     * Each row's payload as the RUN decides on it: {@see self::$honoured},
+     * with every approval on a result row of a step that the harness did not
+     * write read as history ({@see Thread::HISTORY_APPROVAL_RESULT}). Read
+     * only where the harness decides whether a call runs.
+     *
+     * @var list<array<array-key, mixed>>
+     */
+    public readonly array $authorizing;
+
     /** @var array<int, int> by stored position, the row's index */
     public readonly array $at;
 
@@ -88,16 +99,19 @@ final class ThreadView
         $this->steps = $steps;
         $this->firstAsker = $firstAsker;
         $this->owners = StepRows::owners($rows);
-        // Only decisions the session recorded through decide() authorize a
-        // call on a step this build stored: an approval on any other row of
-        // that step is history, read as a denial with its own fixed text.
+        $this->honoured = $honoured;
+        // What the run decides on, and nothing else: only decisions the
+        // session recorded through decide() authorize a call, so an approval
+        // on any other row of a step is history there, read as a denial with
+        // its own fixed text, on every step, including one an earlier build
+        // stored. Every reader, and the replay, keep the rows as recorded.
+        $authorizing = $honoured;
         foreach ($this->owners as $index => $owner) {
-            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])
-                && array_key_exists(Thread::UNSUPPLIED_AT_PARK, $rows[$owner]['payload'])) {
-                $honoured[$index] = self::approvalsAsHistory($honoured[$index]);
+            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])) {
+                $authorizing[$index] = self::approvalsAsHistory($authorizing[$index]);
             }
         }
-        $this->honoured = $honoured;
+        $this->authorizing = $authorizing;
         $owned = [];
         foreach ($this->owners as $index => $owner) {
             if ($owner !== null && $owner >= 0 && ! self::isJournal($honoured[$index])) {
@@ -165,17 +179,18 @@ final class ThreadView
     /**
      * The result payloads that belong to the step at `$index`, oldest first.
      * `$exceptStartedBy`: that run's started rows are left out.
+     * `$authorizing`: as the run decides on them ({@see self::$authorizing}).
      *
      * @return list<array<array-key, mixed>>
      */
-    public function ownedPayloads(int $index, ?string $exceptStartedBy = null): array
+    public function ownedPayloads(int $index, ?string $exceptStartedBy = null, bool $authorizing = false): array
     {
         $out = [];
         foreach ($this->owned[$index] ?? [] as $i) {
             if ($exceptStartedBy !== null && StepRows::isStarted($this->honoured[$i]) && ($this->rows[$i]['run_id'] ?? null) === $exceptStartedBy) {
                 continue;
             }
-            $out[] = $this->honoured[$i];
+            $out[] = $authorizing ? $this->authorizing[$i] : $this->honoured[$i];
         }
 
         return $out;
@@ -412,7 +427,12 @@ final class ThreadView
             $skip = $row['type'] === MessageMapper::TYPE_TOOL_RESULT
                 && (StepRows::isStarted($payload) || self::isJournal($payload) || ($owner !== null && $owner >= 0));
             if (! $skip) {
-                $out[] = ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
+                // A blank turn the runtime flagged is sent as the placeholder
+                // it was sent as live (G-391.3): read from the HONOURED payload,
+                // so a host row's flag is never obeyed.
+                $out[] = BlankTurns::isFlaggedBlank($row['type'], $payload)
+                    ? ['type' => $row['type'], 'payload' => self::asStored(BlankTurns::placeholder()), 'harness' => StepRows::isHarnessRow($row)]
+                    : ['type' => $row['type'], 'payload' => $this->sent($index, $row, $standing, $legacy), 'harness' => StepRows::isHarnessRow($row)];
             }
             foreach ($extras[$index] ?? [] as $extra) {
                 foreach ($extra as $placed) {
@@ -510,7 +530,7 @@ final class ThreadView
      *
      * @return array<array-key, mixed>
      */
-    private static function asStored(ToolResultMessage $message): array
+    private static function asStored(Message $message): array
     {
         return json_decode((string) json_encode(MessageMapper::toArray($message), JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
     }

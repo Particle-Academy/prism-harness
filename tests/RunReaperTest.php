@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use Closure;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
@@ -14,7 +16,11 @@ use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunIndexOverflowed;
 use Prism\Harness\Events\RunReaped;
+use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\RunSuspect;
+use Prism\Harness\Exceptions\PlanRefused;
+use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Runs\Clock;
@@ -31,9 +37,16 @@ use Prism\Harness\Runs\WorkerRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Subagents\RunBudget;
+use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Support\DurableFence;
+use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use RuntimeException;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
@@ -450,7 +463,9 @@ it('never takes a lease a new holder took while the reaper stalled, nor deletes 
         // The new holder's lease is still the session's, unexpired.
         ->and(DB::table('harness_run_leases')->where('session_hash', hash('sha256', $key))->value('token'))->toBe($lease['token'])
         ->and(g391Web()->run()['id'])->toBe($runId)
-        ->and(g391Web()->run()['status'])->toBe('running');
+        ->and(g391Web()->run()['status'])->toBe('running')
+        // No mark unless the lease was taken: a run it never ended stays unmarked.
+        ->and(runRecordOf($key)[$runId])->not->toHaveKey('ended');
 });
 
 it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {
@@ -514,11 +529,35 @@ it('never reaps a run parked on a person, and its approval still needs a decisio
         ->and(g391Web()->approvalStatus($pending->approvalId))->toBe('pending')
         ->and($this->ran['weather'])->toBe(0);
 
-    // Nothing runs it but a decision.
+    // Its end was never recorded, so it is no parked run to the next run
+    // start: a decision answers its call not run.
     G360::text('Sunny it is.');
     g391Worker()->approve($pending->approvalId);
-    expect($this->ran['weather'])->toBe(1)
-        ->and(g391Web()->approvalStatus($pending->approvalId))->toBe('approved');
+    expect($this->ran['weather'])->toBe(0)
+        ->and(runRecordOf($key)[$runId]['ended'] ?? null)->toBe('failed')
+        ->and(toolResultsInThread())->toBe([['weather', AgentRuntime::FAILED_RUN_APPROVAL]]);
+});
+
+it('reaps a dead run whose approvals were all decided and never acted on: it waits on no person', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $pending = g391Worker()->send('go')->pendingApprovals()[0];
+    // A worker killed after it recorded the decision and before it acted on
+    // it leaves its run `running`.
+    $key = g391Web()->key();
+    $row = DB::table('harness_session_state')->where('key', $key.':ephemeral')->value('payload');
+    $state = json_decode((string) $row, true);
+    $runId = $state['run']['id'];
+    $state['run'] = [...$state['run'], 'status' => 'running'];
+    unset($state['run']['finished_at'], $state['run']['finish_reason']);
+    DB::table('harness_session_state')->where('key', $key.':ephemeral')->update(['payload' => json_encode($state)]);
+    RunIndex::add(app(SessionStoreManager::class)->durable(), $key, $runId, g391Web()->thread()->getKey());
+    g391Web()->thread()->record([new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse($pending->approvalId, true)])], $runId);
+    expect(g391Web()->thread()->pendingApprovalIds())->toBe([]);
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired'])
+        ->and(runRecordOf($key)[$runId]['ended'] ?? null)->toBe('failed')
+        ->and($this->ran['weather'])->toBe(0);
 });
 
 it('keeps a decided approval of a reaped run exactly as it was: interrupted calls never run again', function (): void {
@@ -551,6 +590,963 @@ it('keeps a decided approval of a reaped run exactly as it was: interrupted call
     G360::text('Later turn.');
     g391Worker()->send('');
     expect($this->ran['weather'])->toBe(1);
+});
+
+/** The session's durable run record, by run id. */
+function runRecordOf(string $sessionKey): array
+{
+    $stored = app(SessionStoreManager::class)->durable()->get($sessionKey.':run-trees');
+
+    return is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
+}
+
+/** Every tool result in the thread, as [tool name, result], oldest first. */
+function toolResultsInThread(): array
+{
+    $results = [];
+    foreach (g391Web()->thread()->messages() as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $results[] = [$result->toolName, $result->result];
+            }
+        }
+    }
+
+    return $results;
+}
+
+it('ends the approvals of a stream-continued run it reaps: a later continue runs none of the rest', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $reaped = null;
+    $ran = &$this->ran;
+    // The first approved call is running when its worker's lease lapses and its host dies.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, &$reaped): string {
+                $ran['weather']++;
+                g391ExpireLease(g391Web()->key());
+                $reaped = g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep());
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    // Streamed: the run that asked the approvals is the run that resolves them.
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision($decisions), false))->toThrow(SessionLockLost::class);
+    $run = g391Web()->run();
+    expect($reaped)->toBe(['reaped:host_expired'])
+        ->and([$run['id'], $run['status'], $run['failure']])->toBe([$askedRunId, 'failed', 'reaped'])
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    // A later turn takes the run slot, and continues.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+it('keeps a run it reaped failed in the durable run record once a later run takes the slot', function (): void {
+    $earlier = g391Web();
+    $earlier->beginRun('run_earlier', 'chat', 'openai', 'gpt-4o');
+    $earlier->completeRun('run_earlier', 'stop');
+    $runId = g391Crashed();
+    $before = runRecordOf(g391Web()->key());
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    $after = runRecordOf(g391Web()->key());
+    // Only the reaped run's entry changes, and only by its failed mark.
+    expect($after)->toBe([...$before, $runId => [...$before[$runId], 'ended' => 'failed']]);
+
+    g391Web()->beginRun('run_later', 'chat', 'openai', 'gpt-4o');
+    expect(g391Web()->runEndedFailed($runId))->toBeTrue()
+        ->and(g391Web()->approvalsEndedFailed($runId))->toBeTrue()
+        ->and(g391Web()->approvalsEndedFailed('run_earlier'))->toBeFalse()
+        ->and(g391Web()->approvalsEndedFailed('run_later'))->toBeFalse();
+});
+
+it('marks no run failed that it did not end failed: a held run, or one it ended cancelled', function (): void {
+    $runId = g391Crashed();
+    $release = g391Web()->holdFencedLock(300, 0);
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['held:host_expired'])
+        ->and(runRecordOf(g391Web()->key())[$runId])->not->toHaveKey('ended');
+    $release();
+
+    $cancelled = g391Crashed('Bob');
+    expect(g391Web('Bob')->cancel($cancelled))->toBe(CancelOutcome::Ok)
+        ->and(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired', 'reaped:host_expired'])
+        ->and(g391Web('Bob')->run()['status'])->toBe('cancelled')
+        ->and(runRecordOf(g391Web('Bob')->key())[$cancelled])->not->toHaveKey('ended')
+        ->and(g391Web('Bob')->runEndedFailed($cancelled))->toBeFalse();
+});
+
+/** A durable store whose next `$throws` writes of a session's run record fail. */
+final class MarkFailsStore extends DatabaseSessionStore
+{
+    public int $throws = 0;
+
+    public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+    {
+        if ($this->throws > 0 && str_ends_with($key, ':run-trees')) {
+            $this->throws--;
+            throw new RuntimeException('durable write failed');
+        }
+        parent::put($key, $payload, $ttlSeconds);
+    }
+}
+
+function markFailsStore(int $throws = 1): MarkFailsStore
+{
+    $store = new MarkFailsStore(DB::connection());
+    $store->throws = $throws;
+
+    return $store;
+}
+
+it('writes the failed mark before it ends a run: a mark that cannot be written leaves the run running and indexed', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $reaped = null;
+    $ran = &$this->ran;
+    // The reaper's mark write fails once, while the first approved call runs.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, &$reaped, $key): string {
+                $ran['weather']++;
+                g391ExpireLease($key);
+                $reaper = new RunReaper(new DatabaseSessionStore(DB::connection()), markFailsStore(), new G391Clock(G391_LATE),
+                    g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+                $reaped = g391Verdicts($reaper->sweep());
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    try {
+        iterator_to_array(g391Worker()->streamDecision($decisions), false);
+    } catch (SessionLockLost) {
+        // The reaper took the run's lease before its mark write failed.
+    }
+    $run = g391Web()->run();
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    // The reaper ended nothing: the slot still says running, the run is
+    // still indexed. The worker lost the lease, so it wrote nothing: no
+    // mark and no end (fail-closed), and it announced no end either.
+    expect($reaped)->toBe([])
+        ->and([$run['id'], $run['status']])->toBe([$askedRunId, 'running'])
+        ->and($indexed[$key]['run'] ?? null)->toBe($askedRunId)
+        ->and(runRecordOf($key)[$askedRunId] ?? [])->not->toHaveKey('ended')
+        ->and(g391Names($this->events))->not->toContain('RunFailed')
+        ->and(g391Names($this->events))->not->toContain('RunReaped')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    // The next sweep ends it, marked; a later turn runs none of the rest.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired'])
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed');
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+it('writes a failing run’s mark before its end: the slot never says failed while the record lacks the mark', function (): void {
+    $participant = Participant::query()->firstOrCreate(['name' => 'Ada']);
+    $durable = markFailsStore(0);
+    $seen = [];
+    $ephemeral = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public ?Closure $onPut = null;
+
+        public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+        {
+            if ($this->onPut !== null) {
+                ($this->onPut)($key, $payload);
+            }
+            parent::put($key, $payload, $ttlSeconds);
+        }
+    };
+    $session = new Session($participant, 'chat', $ephemeral, $durable, runtime: app(AgentRuntime::class));
+    $session->beginRun('run_fails', 'chat', 'openai', 'gpt-4o');
+    $key = $session->key();
+    $durable->throws = 1;
+    $ephemeral->onPut = function (string $stored, array $payload) use (&$seen, $key): void {
+        $run = is_array($payload['run'] ?? null) ? $payload['run'] : [];
+        if ($stored === $key.':ephemeral' && ($run['status'] ?? null) === 'failed') {
+            $seen[] = (runRecordOf($key)[$run['id']]['ended'] ?? null) === 'failed';
+        }
+    };
+
+    // The mark cannot be written: nothing ends, the slot still says running.
+    expect(fn () => $session->failRun('run_fails', 'boom'))->toThrow(RuntimeException::class, 'durable write failed');
+    expect(g391Web()->run()['status'])->toBe('running')
+        ->and(runRecordOf($key)['run_fails'])->not->toHaveKey('ended')
+        ->and($seen)->toBe([]);
+
+    // Once it can be, the mark is there before the write that ends the run.
+    $session->failRun('run_fails', 'boom');
+    expect(g391Web()->run()['status'])->toBe('failed')
+        ->and(runRecordOf($key)['run_fails']['ended'] ?? null)->toBe('failed')
+        ->and($seen)->toBe([true]);
+
+    // A run the slot does not hold is never marked.
+    $session->beginRun('run_held', 'chat', 'openai', 'gpt-4o');
+    expect(fn () => $session->failRun('run_other', 'boom'))->toThrow(LogicException::class)
+        ->and(runRecordOf($key))->not->toHaveKey('run_other')
+        ->and(runRecordOf($key)['run_held'])->not->toHaveKey('ended');
+});
+
+it('writes nothing to the run record from a worker that lost its run lease', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    // Another owner holds the run lease now, and its run's entry is stored.
+    RunLeases::take($key, 'another-owner', RunLeases::nowMs() + 300_000);
+    $durable = app(SessionStoreManager::class)->durable();
+    $durable->put($key.':run-trees', ['seq' => 7, 'runs' => ['run_next' => ['tree' => 'tree_next', 'depth' => 1, 'seq' => 7]]]);
+    $before = json_encode($durable->get($key.':run-trees'));
+
+    try {
+        $worker->failRun($runId, 'boom');
+    } catch (Throwable) {
+        // The end itself is refused for the lost lease; the reaper ends it.
+    }
+
+    expect(json_encode($durable->get($key.':run-trees')))->toBe($before)
+        ->and(runRecordOf($key))->not->toHaveKey($runId);
+});
+
+// The run lease's end is set on this process's clock before the session lock
+// is taken, and the lock expires on the store's clock: the lease can lapse
+// while the session lock is still this worker's. Its end, whichever it is, is
+// then refused whole and left to the reaper; a run that cannot end as it
+// meant to is marked failed first, unless a cancel ends it.
+it('refuses every end of a run whose lease lapsed while its session lock is still held', function (string $end): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+    $refused = null;
+    try {
+        match ($end) {
+            'failed' => $worker->failRun($runId, 'boom'),
+            'completed' => $worker->completeRun($runId, 'stop'),
+            'cancelled' => $worker->cancelRun($runId),
+            'awaiting_tool' => $worker->awaitTool($runId, ['search']),
+        };
+    } catch (SessionLockLost $lost) {
+        $refused = $lost->isWriteRejected();
+    }
+
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    expect($refused)->toBeTrue()
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and($indexed[$key]['run'] ?? null)->toBe($runId)
+        ->and(runRecordOf($key)[$runId]['ended'] ?? null)->toBe($end === 'cancelled' ? null : 'failed');
+})->with(['failed', 'completed', 'cancelled', 'awaiting_tool']);
+
+// A waiting run a cancel reached is closed by whoever settles its tools, in
+// one section under the cancel lock that writes its end directly: that end
+// is refused whole for a lapsed lease too, its one RunCancelled unclaimed.
+it('refuses the close of a cancelled waiting run whose lease lapsed: nothing written, nothing claimed', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $worker->awaitTool($runId, ['search']);
+    $key = $worker->key();
+    $durable = app(SessionStoreManager::class)->durable();
+    $durable->put($key.':cancel', ['runs' => [$runId => now()->toIso8601String()]]);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+    expect(fn () => $worker->closeCancelledAwaiting($runId))->toThrow(SessionLockLost::class);
+    expect(g391Web()->runStatus($runId))->toBe('awaiting_tool')
+        ->and($durable->get($key.':cancel-announced'))->toBeNull()
+        ->and(runRecordOf($key)[$runId]['ended'] ?? null)->toBeNull();
+});
+
+// A run waiting on a tool that outlasts its turn is not a dead run: the next
+// run to take the slot never marks it failed, and its record keeps no mark
+// that would refuse what its completion resumes.
+it('never marks a run waiting on its tool failed when the next run takes the slot', function (): void {
+    $worker = g391Worker();
+    $release = $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $worker->awaitTool($runId, ['search']);
+    $release();
+    $key = $worker->key();
+
+    $next = g391Worker();
+    $next->holdFencedLock(300, 0);
+    $next->beginRun('run_'.bin2hex(random_bytes(12)), 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+
+    expect(runRecordOf($key)[$runId]['ended'] ?? null)->toBeNull()
+        ->and(g391Web()->approvalsEndedFailed($runId))->toBeFalse();
+});
+
+// Every write of a run's record made on its behalf is fenced by its run
+// lease, as its run tree is: a worker whose lease another owner took writes
+// no `resolves` mark, and no park mark, into the record.
+it('fences a run record write made on a run’s behalf by its run lease', function (): void {
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    RunLeases::take($key, 'another-owner', RunLeases::nowMs() + 300_000);
+
+    expect(fn () => $worker->rememberResolving($runId, 'run_asked'))->toThrow(SessionLockLost::class);
+    expect(runRecordOf($key)[$runId])->not->toHaveKey('resolves')
+        ->and(runRecordOf($key))->not->toHaveKey('run_asked');
+});
+
+it('keeps the failure a run ended with as the cause of the lease loss that refused its end', function (string $path): void {
+    // The run lease lapses while the provider request is in flight, and the request fails.
+    G360::$onRequest = function (): void {
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+    };
+    G360::$queue[] = G360::FAIL;
+
+    $caught = null;
+    try {
+        $path === 'send' ? g391Worker()->send('go') : iterator_to_array(g391Worker()->stream('go'), false);
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $causes = [];
+    for ($cause = $caught; $cause !== null; $cause = $cause->getPrevious()) {
+        $causes[] = $cause::class.($cause instanceof SessionLockLost ? '' : ': '.$cause->getMessage());
+    }
+    $key = g391Web()->key();
+    expect($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and(implode(' < ', $causes))->toContain('RuntimeException: provider down')
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and(RunIndex::all(app(SessionStoreManager::class)->durable())[$key]['run'] ?? null)->toBe(g391Web()->run()['id'])
+        ->and(runRecordOf($key)[g391Web()->run()['id']]['ended'] ?? null)->toBe('failed')
+        ->and(g391Names($this->events))->not->toContain('RunFailed');
+})->with(['send', 'stream']);
+
+it('leaves a run whose lease lapsed mid-call to the reaper: marked and ended there, its approvals refused later', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $ran = &$this->ran;
+    // The first approved call outlives the run lease; the session lock is still the worker's.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran): string {
+                $ran['weather']++;
+                DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision($decisions), false))->toThrow(SessionLockLost::class);
+    $run = g391Web()->run();
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    // Nothing ended: the slot still says running, the run is still indexed,
+    // and no end was announced; the worker marked it failed.
+    expect([$run['id'], $run['status']])->toBe([$askedRunId, 'running'])
+        ->and($indexed[$key]['run'] ?? null)->toBe($askedRunId)
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and(g391Names($this->events))->not->toContain('RunFailed')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    // The next sweep marks it and ends it.
+    g391ExpireLease($key);
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired'])
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and(g391Web()->run()['status'])->toBe('failed');
+
+    // A later turn takes the slot and runs none of the rest.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+/** The failure and every cause behind it, as "Class: message", outermost first. */
+function causeChain(?Throwable $caught): string
+{
+    $causes = [];
+    for ($cause = $caught; $cause !== null; $cause = $cause->getPrevious()) {
+        $causes[] = $cause::class.($cause instanceof SessionLockLost ? '' : ': '.$cause->getMessage());
+    }
+
+    return implode(' < ', $causes);
+}
+
+it('never ends a streamed run whose lease lapsed after a step finished: no completed end, nothing announced', function (string $path): void {
+    if ($path === 'capped') {
+        config()->set('prism-harness.agent.max_cost_usd', 5.0);
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing.openai.gpt-4o', ['inputPerMTok' => 2.5, 'outputPerMTok' => 10.0, 'toolOverheadTokens' => 300]);
+    }
+    // Step 1 calls search; the run lease lapses during request 2, which fails.
+    $requests = 0;
+    G360::$onRequest = function () use (&$requests): void {
+        if (++$requests === 2) {
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        }
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::$queue[] = G360::FAIL;
+
+    $caught = null;
+    try {
+        iterator_to_array(g391Worker()->stream('go'), false);
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $run = g391Web()->run();
+    $key = g391Web()->key();
+    expect($requests)->toBe(2)
+        ->and($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and(causeChain($caught?->getPrevious()))->toBe('RuntimeException: provider down')
+        ->and([$run['status'], $run['finish_reason'] ?? null, $run['failure'] ?? null])->toBe(['running', null, null])
+        ->and(RunIndex::all(app(SessionStoreManager::class)->durable())[$key]['run'] ?? null)->toBe($run['id'])
+        ->and(g391Names($this->events))->not->toContain('RunFinished')
+        ->and(g391Names($this->events))->not->toContain('RunFailed')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+})->with(['step', 'capped']);
+
+it('refuses the approvals of a run whose lease lapsed mid-call, before any reaper ends it', function (string $registry): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $ran = &$this->ran;
+    // The first approved call outlives the run lease; the session lock is still the worker's.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran): string {
+                $ran['weather']++;
+                DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($decisions)->toHaveCount(3);
+
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision($decisions), false))->toThrow(SessionLockLost::class);
+    // Marked failed, still running and indexed: its end is the reaper's.
+    expect(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and([g391Web()->run()['id'], g391Web()->run()['status']])->toBe([$askedRunId, 'running']);
+
+    // The worker is alive (the reaper only suspects it), or nothing sweeps.
+    $sweep = $registry === 'none' ? [] : g391Verdicts(g391Reaper(G391_LATE, g391Registry($registry))->sweep());
+    expect($sweep)->toBe($registry === 'none' ? [] : ['suspect:host_live']);
+
+    // A later turn takes the slot and runs none of the rest.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+})->with(['none', 'live']);
+
+it('refuses the approvals of a run its worker lost the session to, when the next turn takes the slot unreaped', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $ran = &$this->ran;
+    // The first approved call outlives the run lease AND the session lock:
+    // the worker can prove nothing is still its own, so it writes nothing.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, $key): string {
+                $ran['weather']++;
+                DB::table('harness_run_leases')->update(['lease_until' => 1]);
+                g391ExpireLease($key);
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $decisions = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision($decisions), false))->toThrow(SessionLockLost::class);
+    expect(runRecordOf($key)[$askedRunId] ?? [])->not->toHaveKey('ended')
+        ->and(g391Web()->run()['status'])->toBe('running');
+
+    // No sweep: the next turn takes the session, and the slot.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    $searches = array_values(array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search'));
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and($searches)->toBe([
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+            ['search', AgentRuntime::FAILED_RUN_APPROVAL],
+        ]);
+});
+
+/**
+ * A run parked on three approvals, continued by a stream that decides only
+ * the first `$decide` of them, for `$test`: the first approved call (weather) outlives the
+ * run lease, and with `$lock` 'lost' the session lock too.
+ *
+ * @return array{0: string, 1: string, 2: list<ToolApprovalResponse>} [session key, asked run id, the undecided approvals]
+ */
+function partlyDecidedRun(object $test, string $lock, int $decide): array
+{
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'search']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['search', ['query' => 'tigers']], ['search', ['query' => 'lions']]]);
+    $parked = g391Worker()->send('go');
+    $askedRunId = g391Web()->run()['id'];
+    $key = g391Web()->key();
+    $ran = &$test->ran;
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, $key, $lock): string {
+                $ran['weather']++;
+                DB::table('harness_run_leases')->update(['lease_until' => 1]);
+                if ($lock === 'lost') {
+                    g391ExpireLease($key);
+                }
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+    $all = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $parked->pendingApprovals());
+    expect($all)->toHaveCount(3);
+
+    expect(fn () => iterator_to_array(g391Worker()->streamDecision(array_slice($all, 0, $decide)), false))->toThrow(SessionLockLost::class);
+    expect([g391Web()->run()['id'], g391Web()->run()['status']])->toBe([$askedRunId, 'running'])
+        ->and($test->ran)->toBe(['search' => 0, 'weather' => 1]);
+
+    return [$key, $askedRunId, array_slice($all, $decide)];
+}
+
+/** @return list<string> the result of every search call, oldest first */
+function searchResults(): array
+{
+    return array_values(array_map(fn (array $result): string => $result[1],
+        array_filter(toolResultsInThread(), fn (array $result): bool => $result[0] === 'search')));
+}
+
+// A run that decided ANY of its approvals began acting on a person's
+// decision, so it is never read as parked on a person, however many of its
+// approvals are still pending: the next turn to take its slot marks it failed,
+// and nothing decided into it runs.
+it('refuses the decided approvals of a run that decided some and left others pending, when the next turn takes the slot', function (string $lock): void {
+    [$key, $askedRunId] = partlyDecidedRun($this, $lock, 2);
+    expect(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe($lock === 'held' ? 'failed' : null)
+        ->and(g391Web()->thread()->pendingApprovalIds())->toHaveCount(1);
+
+    // No sweep: the next turn takes the session, and the slot.
+    G360::text('Later turn.');
+    G360::text('Later turn 2.');
+    g391Worker()->send('');
+
+    expect(g391Web()->run()['id'])->not->toBe($askedRunId)
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and(searchResults()[0] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL);
+})->with(['held', 'lost']);
+
+it('refuses a later decision into a run that decided one approval and left the rest pending', function (string $lock): void {
+    [$key, $askedRunId, $rest] = partlyDecidedRun($this, $lock, 1);
+    expect(g391Web()->thread()->pendingApprovalIds())->toHaveCount(2);
+
+    // The person decides another of the run's approvals on a later turn.
+    G360::text('Later turn.');
+    G360::text('Later turn 2.');
+    try {
+        iterator_to_array(g391Worker()->streamDecision([$rest[0]]), false);
+    } catch (Throwable) {
+        // Whether it refuses or runs on, nothing decided into the run runs.
+    }
+
+    expect(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and(searchResults()[0] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL);
+})->with(['held', 'lost']);
+
+it('reaps a dead run that decided some of its approvals: only a run none of whose approvals was decided is parked', function (): void {
+    [$key, $askedRunId] = partlyDecidedRun($this, 'lost', 2);
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired'])
+        ->and(runRecordOf($key)[$askedRunId]['ended'] ?? null)->toBe('failed')
+        ->and(g391Web()->run()['status'])->toBe('failed');
+
+    G360::text('Later turn.');
+    G360::text('Later turn 2.');
+    g391Worker()->send('');
+    expect($this->ran)->toBe(['search' => 0, 'weather' => 1])
+        ->and(searchResults()[0] ?? null)->toBe(AgentRuntime::FAILED_RUN_APPROVAL);
+});
+
+// A run whose completed end is refused for a lapsed lease is marked failed,
+// as the reaper would end it, unless a cancel ends it or it is still parked
+// on a person untouched. A run that took up another run's approvals
+// (`resolves`) acted on a person's decision, so it is never read as parked.
+it('marks a run refused its completed end failed, unless a cancel ends it or it is parked on a person untouched', function (string $case, ?string $mark): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    g391Worker()->send('go');
+    $key = g391Web()->key();
+    $durable = app(SessionStoreManager::class)->durable();
+    // The run parked on the approval, begun again as a stream continues it;
+    // or a run of its own, which no person is parked on.
+    $runId = in_array($case, ['parked', 'resolves'], true) ? g391Web()->run()['id'] : 'run_'.bin2hex(random_bytes(12));
+    if ($case === 'resolves') {
+        $stored = $durable->get($key.':run-trees');
+        $stored['runs'][$runId]['resolves'] = 'run_other';
+        $durable->put($key.':run-trees', $stored);
+    }
+    if ($case === 'cancelled') {
+        $durable->put($key.':cancel', ['runs' => [$runId => now()->toIso8601String()]]);
+    }
+    $worker = g391Worker();
+    $worker->holdFencedLock(300, 0);
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+    expect(fn () => $worker->completeRun($runId, 'stop'))->toThrow(SessionLockLost::class);
+    expect(runRecordOf($key)[$runId]['ended'] ?? null)->toBe($mark)
+        ->and(g391Web()->run()['status'])->toBe('running');
+})->with([
+    'a run no person is parked on' => ['unparked', 'failed'],
+    'a run whose cancel was requested' => ['cancelled', null],
+    'a run parked on a person, untouched' => ['parked', null],
+    'a parked run that took up another run’s approvals' => ['resolves', 'failed'],
+]);
+
+/** A durable store that records whether each write of a run record was made under that record's own lock. */
+final class RecordLockStore extends DatabaseSessionStore
+{
+    /** @var array<string, int> */
+    private array $held = [];
+
+    /** @var list<bool> */
+    public array $locked = [];
+
+    public function withLock(string $key, Closure $callback, int $ttlSeconds = 10, int $waitSeconds = 5): mixed
+    {
+        return parent::withLock($key, function () use ($key, $callback): mixed {
+            $this->held[$key] = ($this->held[$key] ?? 0) + 1;
+            try {
+                return $callback();
+            } finally {
+                $this->held[$key]--;
+            }
+        }, $ttlSeconds, $waitSeconds);
+    }
+
+    public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+    {
+        if (str_ends_with($key, ':run-trees')) {
+            $this->locked[] = ($this->held[$key] ?? 0) > 0;
+        }
+        parent::put($key, $payload, $ttlSeconds);
+    }
+}
+
+// The session lock is the ephemeral store's, so it cannot fence a write of
+// the durable run record: every write of the record is a merge under the
+// record's own lock instead, so a failed mark written just after another
+// worker took the session never writes over that worker's entry.
+it('writes the run record only under its own lock: a run begun, its failed mark, and the reaper’s', function (): void {
+    $durable = new RecordLockStore(DB::connection());
+    $worker = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        new DatabaseSessionStore(DB::connection()), $durable, runtime: app(AgentRuntime::class));
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+    expect(fn () => $worker->failRun($runId, 'boom'))->toThrow(SessionLockLost::class);
+    Session::recordRunEndedFailed($durable, $worker->key(), 'run_reaped');
+
+    $record = $durable->get($worker->key().':run-trees')['runs'] ?? [];
+    expect($durable->locked)->toBe([true, true, true])
+        ->and($record[$runId]['ended'] ?? null)->toBe('failed')
+        ->and($record['run_reaped']['ended'] ?? null)->toBe('failed');
+});
+
+/** A durable store whose run record's lock, once armed, is contended (the 5s wait given up) or meets a store error. */
+final class MarkLockFailsStore extends DatabaseSessionStore
+{
+    public ?string $armed = null;
+
+    public int $refused = 0;
+
+    public function withLock(string $key, Closure $callback, int $ttlSeconds = 10, int $waitSeconds = 5): mixed
+    {
+        if ($this->armed !== null && str_ends_with($key, ':run-trees')) {
+            $this->refused++;
+
+            throw $this->armed === 'contended'
+                ? SessionLocked::forKey($key, $waitSeconds)
+                : new RuntimeException('store down');
+        }
+
+        return parent::withLock($key, $callback, $ttlSeconds, $waitSeconds);
+    }
+}
+
+// The failed mark is a courtesy to the reaper, written under the run
+// record's own lock: when that lock is contended or the store errors, the
+// caller still gets the rejected-write lease loss its end met, never the
+// mark's failure in its place, and the run is left running and indexed.
+it('gives the caller the rejected-write lease loss when the failed mark of a lapsed run cannot be written', function (string $end, string $how): void {
+    $durable = new MarkLockFailsStore(DB::connection());
+    $worker = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        new DatabaseSessionStore(DB::connection()), $durable, runtime: app(AgentRuntime::class));
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('harness_run_leases')->update(['lease_until' => 1]);
+    $durable->armed = $how;
+
+    $caught = null;
+    try {
+        $end === 'failed' ? $worker->failRun($runId, 'boom') : $worker->completeRun($runId, 'stop');
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $indexed = RunIndex::all(app(SessionStoreManager::class)->durable());
+    expect($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught instanceof SessionLockLost && $caught->isWriteRejected())->toBeTrue()
+        ->and($durable->refused)->toBe(1)
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and($indexed[$worker->key()]['run'] ?? null)->toBe($runId)
+        ->and(runRecordOf($worker->key())[$runId]['ended'] ?? null)->toBeNull()
+        ->and(g391Names($this->events))->not->toContain('RunFailed');
+})->with(['failed', 'completed'])->with(['contended', 'store error']);
+
+/** A fence that lets the run lease lapse as the run record's fenced write is about to open, once armed. */
+final class LeaseLapsesAtRecordFence extends DurableFence
+{
+    public bool $armed = false;
+
+    public int $lapsed = 0;
+
+    #[Override]
+    protected function beforeTransaction(array $lease, string $storeKey): void
+    {
+        if ($this->armed && str_ends_with($storeKey, ':run-trees')) {
+            $this->armed = false;
+            $this->lapsed++;
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        }
+    }
+}
+
+// The lease lapses AFTER a failing run's end passed its first lapse check and
+// before its fenced failed mark is written: the fence refuses the mark, and
+// the end is then refused as a lapsed one. The run is still marked failed
+// (the slot still holds it running, its lease is still its own), the slot is
+// left running and indexed for the reaper, and the caller gets the
+// rejected-write lease loss.
+it('marks a failing run failed when its lease lapses between its lapse check and its fenced failed mark', function (): void {
+    $participant = Participant::query()->firstOrCreate(['name' => 'Ada']);
+    $worker = app(PrismHarness::class)->for($participant)->session('chat');
+    $worker->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $worker->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    $key = $worker->key();
+    $fence = new LeaseLapsesAtRecordFence;
+    app()->instance(DurableFence::class, $fence);
+    $fence->armed = true;
+
+    $caught = null;
+    try {
+        $worker->failRun($runId, 'boom');
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    $durable = app(SessionStoreManager::class)->durable();
+    $record = $durable->get($key.':run-trees');
+    $observer = new Session($participant, 'chat', new DatabaseSessionStore(DB::connection()),
+        new DatabaseSessionStore(DB::connection()), runtime: app(AgentRuntime::class));
+    expect($fence->lapsed)->toBe(1)
+        ->and($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught instanceof SessionLockLost && $caught->isWriteRejected())->toBeTrue()
+        ->and($observer->run()['id'] ?? null)->toBe($runId)
+        ->and($observer->run()['status'] ?? null)->toBe('running')
+        ->and(RunIndex::all($durable)[$key]['run'] ?? null)->toBe($runId)
+        ->and($record['runs'][$runId]['ended'] ?? null)->toBe('failed')
+        ->and(array_map(fn (object $event): string => class_basename($event), $this->events))->not->toContain('RunFailed');
+});
+
+/** A durable store whose first read of a run tree's record meets a lease loss: the run lease lapsed, the write refused. */
+final class TreeReadLosesLeaseStore extends DatabaseSessionStore
+{
+    public bool $armed = true;
+
+    public function get(string $key): ?array
+    {
+        if ($this->armed && preg_match('/:run-tree:[^:]+$/', $key) === 1) {
+            $this->armed = false;
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+            throw SessionLockLost::afterRejectedWrite(substr($key, 0, (int) strpos($key, ':run-tree:')));
+        }
+
+        return parent::get($key);
+    }
+}
+
+// A run whose write is refused for a lapsed lease, while its session lock is
+// still its own, is marked failed by whichever path the refusal reached:
+// here as its run tree is opened, before any step, and as its start is
+// announced. Its end is left to the reaper.
+it('marks a run failed when its lease lapses as its run tree is opened, before any step', function (): void {
+    $durable = new TreeReadLosesLeaseStore(DB::connection());
+    $worker = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        new DatabaseSessionStore(DB::connection()), $durable, runtime: app(AgentRuntime::class));
+
+    expect(fn () => $worker->send('go'))->toThrow(SessionLockLost::class);
+    $runId = g391Web()->run()['id'];
+    expect($durable->armed)->toBeFalse()
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and(runRecordOf($worker->key())[$runId]['ended'] ?? null)->toBe('failed')
+        ->and(G360::$queue)->toBe([]);
+});
+
+it('marks a run failed when its lease lapses as its start is announced on the send path', function (): void {
+    Event::listen(RunStarted::class, function (RunStarted $started): void {
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+        throw SessionLockLost::afterRejectedWrite($started->sessionKey);
+    });
+
+    expect(fn () => g391Worker()->send('go'))->toThrow(SessionLockLost::class);
+    expect(g391Web()->run()['status'])->toBe('running')
+        ->and(runRecordOf(g391Web()->key())[g391Web()->run()['id']]['ended'] ?? null)->toBe('failed')
+        ->and(g391Names($this->events))->not->toContain('RunFailed');
+});
+
+it('keeps the failure a start listener threw as the cause of the lease loss that refused the run’s end', function (): void {
+    Event::listen(RunStarted::class, function (): void {
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+
+        throw new RuntimeException('listener down');
+    });
+
+    $caught = null;
+    try {
+        iterator_to_array(g391Worker()->stream('go'), false);
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    expect($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and(causeChain($caught?->getPrevious()))->toBe('RuntimeException: listener down')
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and(g391Names($this->events))->not->toContain('RunFailed');
+});
+
+it('keeps the cancel that stopped a run before its first step as the cause of the lease loss that refused its end', function (): void {
+    $context = RunContext::root('host-cancel', new RunBudget(5));
+    Event::listen(RunStarted::class, function () use ($context): void {
+        DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        $context->ledger->cancel();
+    });
+
+    $caught = null;
+    try {
+        iterator_to_array(g391Worker()->stream('go', context: $context), false);
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    expect($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught?->getPrevious())->toBeInstanceOf(RunNotPermitted::class)
+        ->and($caught?->getPrevious()?->getPrevious())->toBeNull()
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and(g391Names($this->events))->not->toContain('RunCancelled')
+        ->and(G360::$queue)->toBe([]);
+});
+
+it('keeps a plan’s refusal of a begun run as the cause of the lease loss that refused its end', function (): void {
+    config()->set('prism-harness.agent.modes.chat.plans', true);
+    config()->set('prism-harness.plans.enabled', true);
+    config()->set('prism-harness.plans.budget', ['mode' => 'shared', 'max_steps' => 3]);
+    G360::calls([['plan_draft', ['goal' => 'Plan the trip', 'steps' => G360::steps(2)]]]);
+    $pending = G360::session()->send('Plan the trip')->pendingApprovals()[0];
+    G360::text('Plan approved.');
+    G360::session()->approve($pending->approvalId);
+    // The run lease lapses as the run begins: once its run is indexed.
+    $lapsed = false;
+    DB::listen(function ($query) use (&$lapsed): void {
+        if (! $lapsed && in_array(RunIndex::KEY, $query->bindings, true) && ! str_starts_with(strtolower(ltrim($query->sql)), 'select')) {
+            $lapsed = true;
+            DB::table('harness_run_leases')->update(['lease_until' => 1]);
+        }
+    });
+
+    $caught = null;
+    try {
+        G360::session()->plan()->advance(RunContext::root('host', new RunBudget(100)));
+    } catch (Throwable $failure) {
+        $caught = $failure;
+    }
+
+    expect($lapsed)->toBeTrue()
+        ->and($caught)->toBeInstanceOf(SessionLockLost::class)
+        ->and($caught?->getPrevious())->toBeInstanceOf(PlanRefused::class)
+        ->and($caught?->getPrevious()?->getPrevious())->toBeNull()
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and(runRecordOf(g391Web()->key())[g391Web()->run()['id']]['ended'] ?? null)->toBe('failed');
 });
 
 it('ends a dead run whose cancel was requested as cancelled, never as failed', function (): void {
@@ -741,3 +1737,413 @@ it('decides the shared corpus rows exactly', function (array $row, array $expect
     'R14' => [['status' => 'completed', 'registry' => 'expired'], ['gone', null]],
     'R15' => [['indexed' => 'run_'.str_repeat('1', 24), 'registry' => 'expired'], ['gone', null]],
 ]);
+
+it('keeps a run that renews its lease live to the reaper, past the lease it began with', function (): void {
+    config()->set('prism-harness.agent.lock_ttl', 60);
+    Carbon::setTestNow(Carbon::createFromTimestamp(G391_T0));
+    $worker = $this->workerClock;
+    $verdicts = [];
+    // Each search takes 50 seconds: under lock_ttl alone, 100 in all, past
+    // the first lease (60) and its skew margin (30).
+    $this->during['search'] = function () use ($worker, &$verdicts): void {
+        $worker->at += 50;
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        $verdicts[] = g391Verdicts(g391Reaper($worker->at, g391Registry('expired'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'one']]]);
+    G360::calls([['search', ['query' => 'two']]]);
+    G360::text('Done.');
+
+    try {
+        g391Worker()->send('Go');
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($verdicts)->toBe([['live'], ['live']])
+        ->and($this->ran['search'])->toBe(2)
+        ->and(g391Web()->run()['status'])->toBe('completed');
+});
+
+/**
+ * A store whose writes recording a run's end can be made to fail, for the
+ * run start tests below. `$mode`: 'recorded' writes everything; 'throws'
+ * throws on the failed end and its durable mark; 'unkept' reports both as
+ * written and keeps neither; 'slot only' keeps the slot's failed end and
+ * not the durable mark. The first completed end write throws in every mode.
+ */
+final class RunEndStore extends DatabaseSessionStore
+{
+    public string $mode = 'recorded';
+
+    public bool $completedThrown = false;
+
+    /** @param  array<string, mixed>  $payload */
+    private function keepsSlot(array $payload): bool
+    {
+        $status = is_array($payload['run'] ?? null) ? ($payload['run']['status'] ?? null) : null;
+        if ($status === 'completed' && ! $this->completedThrown) {
+            $this->completedThrown = true;
+            throw new RuntimeException('store unavailable');
+        }
+        if ($status === 'failed' && $this->mode === 'throws') {
+            throw new RuntimeException('store unavailable');
+        }
+
+        return ! ($status === 'failed' && $this->mode === 'unkept');
+    }
+
+    /** @param  array<string, mixed>  $payload */
+    private function keepsRecord(string $key, array $payload): bool
+    {
+        if (! str_ends_with($key, ':run-trees') || $this->mode === 'recorded') {
+            return true;
+        }
+        foreach (is_array($payload['runs'] ?? null) ? $payload['runs'] : [] as $entry) {
+            if (is_array($entry) && ($entry['ended'] ?? null) === 'failed') {
+                if ($this->mode === 'throws') {
+                    throw new RuntimeException('store unavailable');
+                }
+
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    #[Override]
+    public function put(string $key, array $payload, ?int $ttlSeconds = null): void
+    {
+        if (str_ends_with($key, ':ephemeral') ? $this->keepsSlot($payload) : $this->keepsRecord($key, $payload)) {
+            parent::put($key, $payload, $ttlSeconds);
+        }
+    }
+
+    #[Override]
+    public function putIfOwned(string $sessionKey, string $token, array $payload, ?int $ttlSeconds = null): bool
+    {
+        if (! $this->keepsSlot($payload)) {
+            return true;
+        }
+
+        return parent::putIfOwned($sessionKey, $token, $payload, $ttlSeconds);
+    }
+}
+
+/** A session of Ada's on `$store` for both halves, as another process sees it. */
+function runEndSession(DatabaseSessionStore $store): Session
+{
+    return new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store, $store,
+        runtime: app(AgentRuntime::class));
+}
+
+/**
+ * A run parked on one gated call (weather) that then failed, on a store in
+ * `$mode`. Returns [the store, the parked run id, the pending approval id].
+ *
+ * @return array{0: RunEndStore, 1: string, 2: string}
+ */
+function parkedRunThatFailed(string $mode): array
+{
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $store = new RunEndStore(DB::connection());
+    $store->mode = $mode;
+    try {
+        runEndSession($store)->send('go');
+    } catch (RuntimeException|LogicException) {
+        // The run ended failed, or its end could not be confirmed.
+    }
+    $runId = g391Web()->run()['id'];
+    $pending = g391Web()->thread()->pendingApprovalIds();
+
+    return [$store, $runId, $pending[0]];
+}
+
+/**
+ * A fence that runs `$hook` once, just before the transaction of the next
+ * fenced write of a run record.
+ */
+final class RunRecordBarrierFence extends DurableFence
+{
+    public ?Closure $hook = null;
+
+    #[Override]
+    protected function beforeTransaction(array $lease, string $storeKey): void
+    {
+        if ($this->hook !== null && str_ends_with($storeKey, ':run-trees')) {
+            $hook = $this->hook;
+            $this->hook = null;
+            $hook();
+        }
+    }
+}
+
+/**
+ * A store that runs `$hook` once, when armed, before its next owned write of
+ * the session state, or just after it when `$afterWrite`.
+ */
+final class SlotWriteBarrierStore extends DatabaseSessionStore
+{
+    public bool $armed = false;
+
+    public bool $afterWrite = false;
+
+    public ?Closure $hook = null;
+
+    #[Override]
+    public function mergeIfOwned(string $sessionKey, string $token, Closure $change, ?int $ttlSeconds = null): ?array
+    {
+        $hook = $this->armed ? $this->hook : null;
+        if ($hook !== null) {
+            $this->armed = false;
+            $this->hook = null;
+        }
+        if ($hook !== null && ! $this->afterWrite) {
+            $hook();
+        }
+        $state = parent::mergeIfOwned($sessionKey, $token, $change, $ttlSeconds);
+        if ($hook !== null && $this->afterWrite) {
+            $hook();
+        }
+
+        return $state;
+    }
+}
+
+/**
+ * Ada's session, deciding through a store that runs `$between` between the
+ * run start's read of the slot and its write of it, or, `$afterWrite`,
+ * between its write of the slot and the decision's: armed when the start
+ * writes its run record, run at its next owned write of the state.
+ */
+function sessionWithSlotBarrier(Closure $between, bool $afterWrite = false): Session
+{
+    $ephemeral = new SlotWriteBarrierStore(DB::connection());
+    $ephemeral->hook = $between;
+    $ephemeral->afterWrite = $afterWrite;
+    $fence = new RunRecordBarrierFence;
+    $fence->hook = function () use ($ephemeral): void {
+        $ephemeral->armed = true;
+    };
+    app()->instance(DurableFence::class, $fence);
+
+    return new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat',
+        $ephemeral, new DatabaseSessionStore(DB::connection()), runtime: app(AgentRuntime::class));
+}
+
+/** A store, holding no session lock, that keeps a run's failed end in the slot and not its durable mark. */
+function slotOnlyStore(): RunEndStore
+{
+    $store = new RunEndStore(DB::connection());
+    $store->mode = 'slot only';
+    $store->completedThrown = true;
+
+    return $store;
+}
+
+/** The approvals decided in the thread. */
+function decidedApprovals(): array
+{
+    return g391Web()->thread()->approvalDecisions();
+}
+
+dataset('run end writes', [
+    'recorded' => ['recorded'],
+    'end not stored' => ['throws'],
+    'end reported but not kept' => ['unkept'],
+    'end in slot only' => ['slot only'],
+]);
+
+it('answers a failed run\'s parked call not run, whichever session decides it', function (string $mode): void {
+    [, $runId, $approvalId] = parkedRunThatFailed($mode);
+
+    G360::text('Later turn.');
+    g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]);
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(runRecordOf(g391Web()->key())[$runId]['ended'] ?? null)->toBe('failed')
+        ->and(toolResultsInThread())->toBe([['weather', AgentRuntime::FAILED_RUN_APPROVAL]]);
+})->with('run end writes');
+
+it('a run start refuses to replace a run that has not ended', function (string $mode): void {
+    [$store, $runId, $approvalId] = parkedRunThatFailed($mode);
+    $before = g391Web()->run();
+
+    G360::text('Later turn.');
+    $refused = null;
+    try {
+        runEndSession($store)->decide([new ToolApprovalResponse($approvalId, true)]);
+    } catch (RunNotPermitted $caught) {
+        $refused = $caught;
+    }
+
+    if ($mode === 'recorded') {
+        expect($refused)->toBeNull()
+            ->and($this->ran['weather'])->toBe(0)
+            ->and(toolResultsInThread())->toBe([['weather', AgentRuntime::FAILED_RUN_APPROVAL]]);
+
+        return;
+    }
+    // Refused before anything is recorded or any provider is called.
+    expect($this->ran['weather'])->toBe(0)
+        ->and($refused?->code())->toBe('prior_run_unconfirmed')
+        ->and($refused?->getMessage())->toBe(RunNotPermitted::PRIOR_RUN_UNCONFIRMED)
+        ->and(g391Web()->run())->toBe($before)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
+        ->and(toolResultsInThread())->toBe([]);
+
+    // A new message is refused the same way.
+    expect(fn () => runEndSession($store)->send('again'))->toThrow(RunNotPermitted::class, RunNotPermitted::PRIOR_RUN_UNCONFIRMED);
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run()['id'])->toBe($runId);
+})->with('run end writes');
+
+it('runs the approved call of a parked run whose end is recorded exactly once', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    expect(g391Web()->run()['status'])->toBe('completed');
+
+    G360::text('Sunny it is.');
+    g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]);
+
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('approved')
+        ->and(toolResultsInThread())->toBe([['weather', 'Sunny']]);
+});
+
+it('a run start refuses to replace a slot that no longer holds the run it read, and records no decision', function (string $writer): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    $runId = g391Web()->run()['id'];
+    // A writer holding no session lock ends a run failed meanwhile.
+    $between = match ($writer) {
+        'host failRun' => function () use ($runId): void {
+            runEndSession(slotOnlyStore())->failRun($runId, 'stopped');
+        },
+        'turn beside the run' => function (): void {
+            $beside = runEndSession(slotOnlyStore());
+            $beside->beginRun('run_beside', 'chat', 'openai', 'gpt-4o');
+            $beside->failRun('run_beside', 'stopped');
+        },
+    };
+    $changed = g391Web()->run();
+
+    G360::text('Never asked for.');
+    $refused = null;
+    try {
+        sessionWithSlotBarrier($between)->decide([new ToolApprovalResponse($approvalId, true)]);
+    } catch (RunNotPermitted $caught) {
+        $refused = $caught;
+    }
+    app()->forgetInstance(DurableFence::class);
+
+    $slot = g391Web()->run();
+    expect($this->ran['weather'])->toBe(0)
+        ->and($refused?->code())->toBe('prior_run_unconfirmed')
+        ->and($slot['id'])->toBe($writer === 'host failRun' ? $runId : 'run_beside')
+        ->and($slot['status'])->toBe('failed')
+        ->and($slot)->not->toBe($changed)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
+        ->and(toolResultsInThread())->toBe([]);
+
+    // Nothing was decided, so the next turn has no approval to run.
+    G360::text('Later turn.');
+    g391Worker()->send('');
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(decidedApprovals())->toBe([]);
+})->with(['host failRun', 'turn beside the run']);
+
+it('records no decision when the slot a run start wrote is replaced before the decision is written', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+
+    G360::text('Never asked for.');
+    expect(fn () => sessionWithSlotBarrier(function (): void {
+        $beside = runEndSession(slotOnlyStore());
+        $beside->beginRun('run_beside', 'chat', 'openai', 'gpt-4o');
+        $beside->failRun('run_beside', 'stopped');
+    }, afterWrite: true)->decide([new ToolApprovalResponse($approvalId, true)]))
+        ->toThrow(RunNotPermitted::class, RunNotPermitted::PRIOR_RUN_UNCONFIRMED);
+    app()->forgetInstance(DurableFence::class);
+
+    // The slot is left as the other writer left it.
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run()['id'])->toBe('run_beside')
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
+        ->and(toolResultsInThread())->toBe([]);
+});
+
+it('puts the slot back when the decision a run start resumes cannot be written', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    $before = g391Web()->run();
+
+    G360::text('Never asked for.');
+    $session = null;
+    $session = sessionWithSlotBarrier(function () use (&$session): void {
+        $lease = $session->runLease();
+        RunLeases::release($lease['key'], $lease['token']);
+    }, afterWrite: true);
+    expect(fn () => $session->decide([new ToolApprovalResponse($approvalId, true)]))->toThrow(SessionLockLost::class);
+    app()->forgetInstance(DurableFence::class);
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run())->toBe($before)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([]);
+
+    // The person's decision can be sent again, and runs the call once.
+    G360::text('Sunny it is.');
+    g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]);
+
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('approved');
+});
+
+it('refuses a decision while another holder has the session: nothing is recorded and nothing runs', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    $release = g391Web()->holdFencedLock(300, 0);
+
+    try {
+        expect(fn () => g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]))->toThrow(SessionLocked::class);
+    } finally {
+        $release();
+    }
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([]);
+});
+
+it('reports a failed end as written only once the slot is read back holding it', function (): void {
+    $store = new RunEndStore(DB::connection());
+    $store->mode = 'unkept';
+    $store->completedThrown = true;
+    $session = runEndSession($store);
+    $session->beginRun('run_unkept', 'chat', 'openai', 'gpt-4o');
+
+    expect(fn () => $session->failRun('run_unkept', 'stopped'))->toThrow(LogicException::class);
+    expect(g391Web()->run()['status'])->toBe('running');
+
+    // Held to what it read back, and no further: a writer holding no
+    // session lock confirms the slot as read, and its durable mark, written
+    // first, outlasts a later replace of the slot.
+    $healthy = runEndSession(new DatabaseSessionStore(DB::connection()));
+    $healthy->beginRun('run_ends', 'chat', 'openai', 'gpt-4o');
+    $healthy->failRun('run_ends', 'stopped');
+    expect(g391Web()->run()['status'])->toBe('failed');
+    $healthy->beginRun('run_next', 'chat', 'openai', 'gpt-4o');
+    expect(g391Web()->run()['id'])->toBe('run_next')
+        ->and(runRecordOf(g391Web()->key())['run_ends']['ended'] ?? null)->toBe('failed');
+});

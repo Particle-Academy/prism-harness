@@ -33,6 +33,9 @@ final class RunLedger
 
     private bool $cancelled = false;
 
+    /** A settled call spent more than it reserved (G-391.1): no further call is admitted. */
+    private bool $overrun = false;
+
     private ?string $cancelReason = null;
 
     /**
@@ -105,7 +108,7 @@ final class RunLedger
     /**
      * @internal The totals a {@see LedgerGuard} stores.
      *
-     * @return array{steps: int, tool_calls: int, cost_usd: float, unmetered: int, cancelled: bool, cancel_reason: ?string, reservations: array<int, float>, reservation_agents: array<int, string>, reservation_sequence: int, agent_costs: array<string, float>, started_at: float}
+     * @return array{steps: int, tool_calls: int, cost_usd: float, unmetered: int, cancelled: bool, cancel_reason: ?string, reservations: array<int, float>, reservation_agents: array<int, string>, reservation_sequence: int, agent_costs: array<string, float>, started_at: float, overrun: bool}
      */
     public function snapshot(): array
     {
@@ -121,6 +124,7 @@ final class RunLedger
             'reservation_sequence' => $this->reservationSequence,
             'agent_costs' => $this->agentCosts,
             'started_at' => $this->startedAt,
+            'overrun' => $this->overrun,
         ];
     }
 
@@ -154,6 +158,7 @@ final class RunLedger
         }
         $this->reservationSequence = self::int($state['reservation_sequence'] ?? 0);
         $this->startedAt = self::float($state['started_at'] ?? $this->startedAt);
+        $this->overrun = ($state['overrun'] ?? false) === true;
     }
 
     private static function int(mixed $value): int
@@ -253,6 +258,9 @@ final class RunLedger
 
     private function reserveCostNow(RunBudget $budget, float $worstCase, ?string $agent, ?float $agentCeilingUsd): int
     {
+        if ($this->overrun) {
+            throw RunNotPermitted::callBudget('budget_overrun');
+        }
         $treeCapped = $budget->maxCostUsd !== null;
         if (! is_finite($worstCase) || $worstCase < 0 || (! $treeCapped && $agentCeilingUsd === null)
             || ($treeCapped && (! is_finite($budget->maxCostUsd) || $budget->maxCostUsd < 0
@@ -400,6 +408,19 @@ final class RunLedger
         $this->recordCost($cost);
 
         return max(0.0, $cost);
+    }
+
+    /** A settled call spent more than its reservation: refuse every further call in this tree. */
+    public function recordOverrun(): void
+    {
+        $this->guarded(function (): void {
+            $this->overrun = true;
+        });
+    }
+
+    public function overrun(): bool
+    {
+        return $this->guarded(fn (): bool => $this->overrun);
     }
 
     /** A host veto happened before any provider request, so nothing was spent. */

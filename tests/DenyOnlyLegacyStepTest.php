@@ -56,10 +56,34 @@ beforeEach(function (): void {
             ]
             : [['id' => 'msg_'.$n, 'type' => 'message', 'status' => 'completed', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => 'Done '.$n.'.', 'annotations' => []]]]];
 
-        return Http::response(['id' => 'resp_'.$n, 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'output' => $output,
-            'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]]);
+        $response = ['id' => 'resp_'.$n, 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'output' => $output,
+            'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]];
+        // A streamed request is answered as a stream, so its text reaches
+        // the run as the provider would send it.
+        if (($request->data()['stream'] ?? false) === true && $n > 1) {
+            return Http::response(denyLegacyTextStream($response), 200, ['Content-Type' => 'text/event-stream']);
+        }
+
+        return Http::response($response);
     });
 });
+
+/** `$response`, a single text message, as the server-sent events of a streamed response. */
+function denyLegacyTextStream(array $response): string
+{
+    $item = $response['output'][0];
+    $text = $item['content'][0]['text'];
+    $events = [
+        ['type' => 'response.created', 'response' => [...$response, 'status' => 'in_progress', 'output' => []]],
+        ['type' => 'response.output_item.added', 'output_index' => 0, 'item' => [...$item, 'status' => 'in_progress', 'content' => []]],
+        ['type' => 'response.output_text.delta', 'output_index' => 0, 'item_id' => $item['id'], 'content_index' => 0, 'delta' => $text],
+        ['type' => 'response.output_text.done', 'output_index' => 0, 'item_id' => $item['id'], 'content_index' => 0, 'text' => $text],
+        ['type' => 'response.output_item.done', 'output_index' => 0, 'item' => $item],
+        ['type' => 'response.completed', 'response' => $response],
+    ];
+
+    return implode('', array_map(fn (array $event): string => 'event: '.$event['type'].chr(10).'data: '.json_encode($event).chr(10).chr(10), $events));
+}
 
 function denyLegacySession(): Session
 {

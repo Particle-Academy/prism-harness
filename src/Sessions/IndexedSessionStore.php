@@ -8,11 +8,12 @@ use Closure;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\Durability;
 
 /** Records logical resources before their first write; reads never allocate an index entry. */
-final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwnedState
+final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
 {
     public function __construct(
         private SessionStore $inner,
@@ -95,6 +96,18 @@ final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwne
     public function releaseFencedLock(string $key, string $token): void
     {
         $this->heldLocks()->releaseFencedLock($key, $token);
+    }
+
+    /** False when the wrapped store cannot renew: its lock keeps the TTL it was taken with. */
+    public function renewFencedLock(string $key, string $token, int $ttlSeconds): bool
+    {
+        return $this->inner instanceof RenewsFencedLock && $this->inner->renewFencedLock($key, $token, $ttlSeconds);
+    }
+
+    /** Whether the wrapped store can extend a lock its holder still holds. */
+    public function supportsLockRenewal(): bool
+    {
+        return $this->inner instanceof RenewsFencedLock;
     }
 
     /** Whether the wrapped store can hold a lock outside a callback. */

@@ -105,7 +105,9 @@ function boundHostWritesAtDecisionWrite(AssistantMessage|Closure $step): Closure
             return;
         }
         $frames = array_column(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), 'function');
-        if (! in_array('recordDecisions', $frames, true) || ! in_array('recordRows', $frames, true)) {
+        // The session's decision write, whether recordDecisions() makes it
+        // or the run start it waits for does.
+        if (! in_array('recordUnderLease', $frames, true) || ! in_array('recordRows', $frames, true)) {
             return;
         }
         $fired = true;

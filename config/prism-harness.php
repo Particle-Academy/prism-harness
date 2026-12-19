@@ -330,6 +330,18 @@ return [
         'max_steps_ceiling' => (int) env('HARNESS_MAX_STEPS_CEILING', 40),
 
         /*
+         * Sequential provider fallback (G-391.6). A step's retries and
+         * fallbacks share this one cap (default 2, so at most three calls per
+         * step), and every attempt counts against the run's step and cost
+         * budgets. `fallback_backoff_ms` is waited between attempts through
+         * the bound FallbackTimer, capped at 5000 ms because it is taken
+         * holding the session lock. A mode falls back only to bindings its
+         * `fallback` list names; see the README.
+         */
+        'step_retries' => (int) env('HARNESS_STEP_RETRIES', 2),
+        'fallback_backoff_ms' => (int) env('HARNESS_FALLBACK_BACKOFF_MS', 0),
+
+        /*
          * The longest one model step may take, in seconds (G-430): one
          * provider request, from sending it to the last byte of its body.
          * A mode's `step_deadline` outranks it, and $session->withStepDeadline()
@@ -356,6 +368,12 @@ return [
                 // ['thinking' => ['type' => 'adaptive'], 'effort' => 'medium']
                 // for Anthropic adaptive thinking. Must be a map of option names.
                 'provider_options' => [],
+
+                // Bindings a run may fall back to, in order, when the
+                // provider is unavailable (429/529/5xx/connection). Empty:
+                // no fallback. Every binding must be priced.
+                // [['provider' => 'openai', 'model' => 'gpt-5.5', 'account' => 'team-b']]
+                'fallback' => [],
 
                 // Agent plans (G-360) are off unless this is true AND
                 // plans.enabled below is true.

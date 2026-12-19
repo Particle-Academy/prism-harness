@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Context;
 
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Sessions\Session;
 use Prism\Prism\Contracts\Message;
 use Throwable;
@@ -47,6 +48,9 @@ final class MemoryHooks
         foreach ($this->providers as $provider) {
             try {
                 $context = $provider->context($session, $prompt);
+            } catch (SessionLockLost $lost) {
+                // The run lost its session: it takes no further step.
+                throw $lost;
             } catch (Throwable $failure) {
                 report($failure);
 

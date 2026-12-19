@@ -152,7 +152,7 @@ function offerBindRecord(Session $session, string $runId): array
     return $row === null ? [] : (json_decode((string) $row->payload, true)['runs'][$runId] ?? []);
 }
 
-it('V0: resumes an untouched park, runs the approved call and never the unsupplied one', function (): void {
+it('resumes an untouched park, runs the approved call and never the unsupplied one', function (): void {
     offerBindPark();
     $step = offerBindStep(offerBindSession());
     $record = offerBindRecord(offerBindSession(), (string) $step['run_id']);
@@ -170,18 +170,18 @@ it('V0: resumes an untouched park, runs the approved call and never the unsuppli
 function offerBindChanges(): array
 {
     return [
-        'V1: unsupplied emptied' => [function (array $p): array {
+        'unsupplied emptied' => [function (array $p): array {
             $p[Thread::UNSUPPLIED_AT_PARK] = [];
 
             return $p;
         }],
-        'V1: unsupplied emptied, names widened' => [function (array $p): array {
+        'unsupplied emptied, names widened' => [function (array $p): array {
             $p[Thread::UNSUPPLIED_AT_PARK] = [];
             $p['harness_tool_names'] = ['alpha', 'later'];
 
             return $p;
         }],
-        'V2: unsupplied removed' => [function (array $p): array {
+        'unsupplied removed' => [function (array $p): array {
             unset($p[Thread::UNSUPPLIED_AT_PARK]);
 
             return $p;
@@ -199,7 +199,7 @@ function offerBindChanges(): array
     ];
 }
 
-it('refuses a resume whose offer record no longer matches the one the run parked with (V1, V2)', function (Closure $edit): void {
+it('refuses a resume whose offer record no longer matches the one the run parked with', function (Closure $edit): void {
     offerBindPark();
     offerBindEdit($edit, offerBindSession());
 
@@ -308,7 +308,7 @@ it('closes the whole step when a denial follows an approval recorded before the 
     Event::assertDispatched(ToolDenied::class, fn (ToolDenied $event): bool => $event->tool === 'alpha' && $event->decidedBy === 'policy' && $event->reason === Session::UNVERIFIABLE_OFFER_REASON);
 });
 
-it('V3: resumes a step stripped of its mark and offer flags within its own recorded names', function (): void {
+it('resumes a step stripped of its mark and offer flags within its own recorded names', function (): void {
     offerBindPark();
     offerBindEdit(function (array $p): array {
         unset($p[Thread::PARK_MARK], $p[Thread::UNSUPPLIED_AT_PARK]);
@@ -320,7 +320,7 @@ it('V3: resumes a step stripped of its mark and offer flags within its own recor
         ->and($GLOBALS['offerBind']['ran'])->toBe(['alpha']);
 });
 
-it('V4: refuses a step with no recorded offer at all, whatever the resuming runtime offers', function (): void {
+it('refuses a step with no recorded offer at all, whatever the resuming runtime offers', function (): void {
     offerBindPark();
     offerBindEdit(function (array $p): array {
         unset($p[Thread::PARK_MARK], $p[Thread::UNSUPPLIED_AT_PARK], $p['harness_tool_names']);
@@ -336,7 +336,7 @@ it('V4: refuses a step with no recorded offer at all, whatever the resuming runt
         ->and($GLOBALS['offerBind']['requests'])->toBe(1);
 });
 
-it('S7: keeps the mark the parking write made, never the one read back from the row', function (): void {
+it('keeps the mark the parking write made, never the one read back from the row', function (): void {
     // Something rewrites the step row's mark inside the parking write.
     ThreadMessage::saved(function (ThreadMessage $row): void {
         if (is_array($row->payload) && array_key_exists(Thread::PARK_MARK, $row->payload)) {
@@ -371,7 +371,7 @@ it('digests the offer record canonically: key order does not matter, content doe
 | mark and the offer digest come only from the write that parked.
 */
 
-it('D9: never lets a caller rewrite the offer digest of a run it continues', function (): void {
+it('never lets a caller rewrite the offer digest of a run it continues', function (): void {
     offerBindPark();
     $step = offerBindStep(offerBindSession());
     $run = (string) $step['run_id'];
@@ -392,7 +392,7 @@ it('D9: never lets a caller rewrite the offer digest of a run it continues', fun
         ->and(offerBindRecord(offerBindSession(), $run)['park_offer'] ?? null)->not->toBe(Thread::offerDigest($edited));
 });
 
-it('S7: never lets a caller restore a lost park record with the row\'s own mark and digest', function (): void {
+it('never lets a caller restore a lost park record with the row\'s own mark and digest', function (): void {
     offerBindPark();
     $step = offerBindStep(offerBindSession());
     $run = (string) $step['run_id'];

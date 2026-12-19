@@ -77,7 +77,10 @@ final class StepRows
         'harness_tool_names',
         // The skills read in the run that parked the step: what releases a
         // tool a skill holds back when the step is resumed.
-        'harness_skills_read'];
+        'harness_skills_read',
+        // A blank end_turn's marks (G-391.3): a host row cannot flag a turn
+        // blank (and have it projected) or present its words as the harness's.
+        BlankTurns::ROW_BLANK, BlankTurns::ROW_ORIGIN, BlankTurns::ROW_REASON];
 
     /**
      * The calls of an assistant row: the OBJECT entries of its `tool_calls`

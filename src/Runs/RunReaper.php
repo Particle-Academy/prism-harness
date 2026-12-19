@@ -12,6 +12,7 @@ use Prism\Harness\Events\RunReaped;
 use Prism\Harness\Events\RunSuspect;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\RunLeases;
 use Throwable;
 
@@ -44,7 +45,12 @@ use Throwable;
  * `cancelled` (failure `cancelled`, ended_as `reaped`, with
  * {@see RunCancelled}); any other ends `failed` with failure `reaped` and
  * {@see RunReaped}. Approvals are never touched: a parked run is not reaped,
- * and an approval in a reaped run keeps exactly the status it had. Spend is
+ * and an approval in a reaped run keeps exactly the status it had. A run
+ * ending `failed` is first marked so in the session's durable run record, as
+ * a run's own failure is ({@see Session::recordRunEndedFailed()}), so a call
+ * approved into it and not yet started never runs on a later turn; the mark
+ * is written before the run's end, so a mark that cannot be written leaves
+ * the run running and indexed for the next sweep. Spend is
  * never settled here: a run tree hold the dead run held stays, and is charged
  * in full when it expires, so a reaped call that may still be billed is
  * counted at its worst case, never as zero.
@@ -171,7 +177,7 @@ final class RunReaper
         $owned = RunOwner::fromRecord($run['owner'] ?? null);
         $parked = $owned !== null && $this->installationId !== null && $owned->installationId === $this->installationId
             && ($run['id'] ?? null) === $runId && ($run['status'] ?? null) === 'running'
-            && $this->parkedOn($entry['thread'], $runId);
+            && $this->parkedOn($entry['thread'], $sessionKey, $runId);
         [$verdict, $reason] = self::decide($run, $runId, $this->installationId, $this->localHost, $this->clock->now(),
             $this->skewMargin, $parked, $this->probe, $this->registry);
         if ($verdict === 'gone') {
@@ -241,6 +247,18 @@ final class RunReaper
                     // refused from now on, and one already in flight finishes
                     // before it changes hands.
                     $leased = RunLeases::takeFrom($sessionKey, $prior, $token, RunLeases::nowMs() + 30 * 1000);
+                    if ($leased && ! $cancelled) {
+                        // BEFORE the write ending it, once the run is proven
+                        // dead (its lease is this lock's): the run's approvals
+                        // end with it in its durable record, as a run's own
+                        // failRun() does, so they never run once a later run
+                        // takes the slot. A mark that cannot be written ends
+                        // nothing: the run stays running and indexed, and the
+                        // next sweep tries again. A mark on a run whose end
+                        // is then refused fails closed: the slot still says
+                        // running, so its id can never begin again.
+                        Session::recordRunEndedFailed($this->durable, $sessionKey, $runId);
+                    }
                     $ended = $leased && $store->putIfOwned($sessionKey, $token, $state, $this->ephemeralTtl)
                         ? ($cancelled ? 'cancelled' : 'failed') : 'held';
                     if ($ended !== 'held') {
@@ -284,20 +302,20 @@ final class RunReaper
         return is_array($state) && is_array($state['run'] ?? null) ? $state['run'] : null;
     }
 
-    /** Whether the run's thread is parked on an approval this run asked for and nobody has decided. */
-    private function parkedOn(?int $threadId, string $runId): bool
+    /**
+     * Whether the run is parked on a person, untouched: it asked an approval
+     * nobody has decided, and none of its decided approvals has been acted
+     * on ({@see Session::untouchedPark()}). Only such a run is never reaped.
+     * A run that acted on any decision is ended, and marked, failed once it
+     * is dead, however many of its approvals are still pending: a decision
+     * into it never runs on a later turn. A run whose approvals are all
+     * decided waits on no person, so it is not parked either.
+     */
+    private function parkedOn(?int $threadId, string $sessionKey, string $runId): bool
     {
         $thread = $threadId === null ? null : Thread::query()->find($threadId);
-        if (! $thread instanceof Thread) {
-            return false;
-        }
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $runId) {
-                return true;
-            }
-        }
 
-        return false;
+        return $thread instanceof Thread && Session::untouchedPark($thread, $this->durable, $sessionKey, $runId, false);
     }
 
     /**
