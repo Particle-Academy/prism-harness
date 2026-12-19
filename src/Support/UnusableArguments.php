@@ -67,19 +67,31 @@ final class UnusableArguments
     /**
      * The calls and additional content of an assistant row as stored.
      *
+     * Which calls are refused is a CLOSURE (fail closed, one rule in every
+     * language): it starts from the calls whose own arguments core refuses
+     * (or that carry the stored marker), and grows until it is stable. Every
+     * item that names a refused call, or carries arguments core refuses in a
+     * field core reads a call from, is sealed, and EVERY call it names is
+     * refused too. An item names a call when its `id` or `call_id` is the
+     * call's id or result id; one item may name several calls. Every call
+     * not refused keeps exactly the arguments it runs with.
+     *
+     * One pass, stored as is: sealing a stored row again changes nothing (a
+     * sealed item carries the marker, which is refused, and names only calls
+     * already refused), and the order of the calls or items does not change
+     * which calls are refused.
+     *
      * @param  list<ToolCall>  $calls
      * @param  array<array-key, mixed>  $content  the encoded additional content
      * @return array{0: list<array<string, mixed>>, 1: array<array-key, mixed>}
      */
     public static function sealed(array $calls, array $content): array
     {
-        // Each call item, the call it belongs to, and whether a field core
-        // reads the call from carries arguments core refuses.
-        $slots = [];
-        $refused = [];
+        // Every item of the replayed lists: where it is, the calls it names,
+        // whether a field core reads a call from carries arguments core
+        // refuses, and (a call item) the call it belongs to.
+        $items = [];
         $claimed = [];
-        // Every item, of any type, sealed whole when it names a refused call.
-        $others = [];
         foreach (self::ITEM_LISTS as $list) {
             if (! is_array($content[$list] ?? null)) {
                 continue;
@@ -88,45 +100,62 @@ final class UnusableArguments
                 if (! is_array($item)) {
                     continue;
                 }
-                $others[] = [$list, $at, $item];
                 $type = $item['type'] ?? null;
-                if (! is_string($type) || ! array_key_exists($type, self::CALL_ITEMS)) {
-                    continue;
-                }
-                $owner = self::owner($item, $type, $calls, $claimed);
-                $fields = [];
-                foreach (self::ARGUMENT_FIELDS as $path) {
-                    $value = self::at($item, $path);
-                    if ($value !== null) {
-                        $fields[] = [$path, $value, in_array($path, self::CALL_ITEMS[$type], true)];
+                $isCall = is_string($type) && array_key_exists($type, self::CALL_ITEMS);
+                $named = [];
+                foreach ($calls as $k => $call) {
+                    if (self::named($item, $call)) {
+                        $named[] = $k;
                     }
                 }
-                foreach ($fields as [$path, $value, $decides]) {
-                    $probe = self::probe($value);
-                    if ($decides && $probe->hasMalformedArguments()) {
-                        if ($owner !== null) {
-                            $refused[$owner] = true;
-                        }
-                        foreach (self::names($item) as $name) {
-                            foreach ($calls as $k => $call) {
-                                if ($call->id === $name || $call->resultId === $name) {
-                                    $refused[$k] = true;
-                                }
-                            }
+                $unusable = false;
+                if ($isCall) {
+                    foreach (self::CALL_ITEMS[$type] as $path) {
+                        $value = self::at($item, $path);
+                        if ($value !== null && self::probe($value)->hasMalformedArguments()) {
+                            $unusable = true;
                         }
                     }
-                    $slots[] = [$list, $at, $path, $owner, $value, $probe];
                 }
+                $items[] = [
+                    'list' => $list, 'at' => $at, 'item' => $item, 'named' => $named, 'unusable' => $unusable,
+                    'owner' => $isCall ? self::owner($item, $type, $calls, $claimed) : null,
+                ];
             }
         }
 
+        // 1. The calls refused on their own.
+        $refused = [];
+        foreach ($calls as $k => $call) {
+            if ($call->hasMalformedArguments() || ($call->toArray()['arguments_malformed'] ?? null) === true) {
+                $refused[$k] = true;
+            }
+        }
+        // 2. Until stable: an item that names a refused call, or carries
+        // refused arguments where core reads a call from, is sealed, and
+        // every call it names is refused.
+        do {
+            $grew = false;
+            foreach ($items as $entry) {
+                if (! $entry['unusable'] && array_filter($entry['named'], static fn (int $k): bool => isset($refused[$k])) === []) {
+                    continue;
+                }
+                foreach ($entry['named'] as $k) {
+                    if (! isset($refused[$k])) {
+                        $refused[$k] = true;
+                        $grew = true;
+                    }
+                }
+            }
+        } while ($grew);
+
+        // 3. Every refused call stored as core stores a malformed call; every
+        // other call as the object it runs with.
         $stored = [];
-        $marked = [];
         foreach ($calls as $k => $call) {
             $row = $call->toArray();
-            if (($row['arguments_malformed'] ?? null) === true || $call->hasMalformedArguments() || isset($refused[$k])) {
+            if (isset($refused[$k])) {
                 $stored[] = self::marked($row);
-                $marked[$k] = true;
 
                 continue;
             }
@@ -134,46 +163,63 @@ final class UnusableArguments
             $stored[] = $row;
         }
 
-        // An item that names a refused call, by its id or call_id matching
-        // the call's id OR result id, whatever its type says (a call type
-        // included, whichever call it was tied to), holds that call's
-        // arguments too (G-503): every field that can carry them gets the
-        // marker. An item that names no refused call keeps its own form: a
-        // call item its call's, any other the provider's own record.
-        foreach ($others as [$list, $at, $item]) {
-            $names = self::names($item);
-            $named = false;
-            foreach ($calls as $k => $call) {
-                if (isset($marked[$k]) && (in_array($call->id, $names, true) || ($call->resultId !== null && in_array($call->resultId, $names, true)))) {
-                    $named = true;
-                }
-            }
-            if (! $named) {
-                continue;
-            }
+        foreach ($items as ['list' => $list, 'at' => $at, 'item' => $item, 'named' => $named, 'owner' => $owner]) {
+            $namesRefused = array_filter($named, static fn (int $k): bool => isset($refused[$k])) !== [];
             foreach (self::ARGUMENT_FIELDS as $path) {
-                if (self::at($item, $path) !== null) {
-                    $slots[] = [$list, $at, $path, null, self::MARKER, self::probe(self::MARKER)];
+                $value = self::at($item, $path);
+                if ($value === null) {
+                    continue;
                 }
-            }
-        }
-
-        foreach ($slots as [$list, $at, $path, $owner, $value, $probe]) {
-            $source = $owner !== null ? $calls[$owner] : $probe;
-            $form = match (true) {
-                $owner !== null && isset($marked[$owner]), $owner === null && $probe->hasMalformedArguments() => self::MARKER,
-                // What ran, in the form the provider carries it.
-                is_string($value) => $source->argumentsAsJson(),
-                default => $source->argumentsAsObject(),
-            };
-            if (count($path) === 1) {
-                $content[$list][$at][$path[0]] = $form;
-            } else {
-                $content[$list][$at][$path[0]][$path[1]] = $form;
+                if ($namesRefused) {
+                    // An item that names a refused call holds that call's
+                    // arguments: every field that can carry them holds the
+                    // marker, whatever its type.
+                    $form = self::MARKER;
+                } elseif ($owner !== null) {
+                    // A call item of a usable call: what ran, in the form the
+                    // provider carries it.
+                    $form = is_string($value) ? $calls[$owner]->argumentsAsJson() : $calls[$owner]->argumentsAsObject();
+                } elseif (! is_string($item['type'] ?? null) || ! array_key_exists($item['type'], self::CALL_ITEMS)) {
+                    // The provider's own record, naming no refused call.
+                    continue;
+                } else {
+                    // A call item that names no call: sealed on its own value.
+                    $form = self::ownForm($value);
+                }
+                if (count($path) === 1) {
+                    $content[$list][$at][$path[0]] = $form;
+                } else {
+                    $content[$list][$at][$path[0]][$path[1]] = $form;
+                }
             }
         }
 
         return [$stored, $content];
+    }
+
+    /** A value no call claims, as core reads it: the marker when core refuses it. */
+    private static function ownForm(mixed $value): mixed
+    {
+        $probe = self::probe($value);
+
+        return match (true) {
+            $probe->hasMalformedArguments() => self::MARKER,
+            is_string($value) => $probe->argumentsAsJson(),
+            default => $probe->argumentsAsObject(),
+        };
+    }
+
+    /**
+     * Whether `$item` names `$call`: its id or call_id is the call's id or
+     * result id.
+     *
+     * @param  array<array-key, mixed>  $item
+     */
+    private static function named(array $item, ToolCall $call): bool
+    {
+        $names = self::names($item);
+
+        return in_array($call->id, $names, true) || ($call->resultId !== null && in_array($call->resultId, $names, true));
     }
 
     /**

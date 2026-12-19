@@ -37,6 +37,9 @@ final readonly class TaskRecord implements AgentTask
         public TaskState $state = TaskState::Todo,
         public ?string $claimedBy = null,
         public ?int $claimedUntil = null,
+        public ?string $heldRun = null,
+        public ?string $heldCall = null,
+        public ?int $heldUntil = null,
     ) {}
 
     #[\Override]
@@ -75,6 +78,15 @@ final readonly class TaskRecord implements AgentTask
     public function heldBy(string $worker, int $until): self
     {
         return new self($this->id, $this->instruction, TaskState::Claimed, $worker, $until);
+    }
+
+    /**
+     * The same claim, held for a tool of run `$run` that outlasts its turn
+     * (G-391.6 A) until `$until`. The worker stays the holder.
+     */
+    public function heldFor(string $run, string $call, int $until): self
+    {
+        return new self($this->id, $this->instruction, TaskState::Held, $this->claimedBy, $this->claimedUntil, $run, $call, $until);
     }
 
     /**
@@ -120,6 +132,9 @@ final readonly class TaskRecord implements AgentTask
         $rawState = $row['state'] ?? null;
         $claimedBy = $row['claimed_by'] ?? null;
         $claimedUntil = $row['claimed_until'] ?? null;
+        $heldRun = $row['held_run'] ?? null;
+        $heldCall = $row['held_call'] ?? null;
+        $heldUntil = $row['held_until'] ?? null;
 
         if (! is_string($id) || $id === '') {
             throw UnmappableTask::corruptRecord($source, 'a record has no [id]');
@@ -134,9 +149,14 @@ final readonly class TaskRecord implements AgentTask
         if (! $state instanceof TaskState) {
             throw UnmappableTask::corruptRecord(
                 $source,
-                sprintf('the record [%s] holds [%s] in [state], which is not one of todo, claimed, done, failed', $id, is_string($rawState) ? $rawState : get_debug_type($rawState)),
+                sprintf('the record [%s] holds [%s] in [state], which is not one of todo, claimed, held, done, failed', $id, is_string($rawState) ? $rawState : get_debug_type($rawState)),
             );
         }
+
+        if ($state === TaskState::Held && (! is_string($heldRun) || ! is_string($heldCall) || ! is_int($heldUntil) || ! is_string($claimedBy))) {
+            throw UnmappableTask::corruptRecord($source, "the record [{$id}] is held without its run, call, deadline or worker");
+        }
+        $held = $state === TaskState::Held;
 
         return new self(
             id: $id,
@@ -144,14 +164,33 @@ final readonly class TaskRecord implements AgentTask
             state: $state,
             claimedBy: is_string($claimedBy) ? $claimedBy : null,
             claimedUntil: is_int($claimedUntil) ? $claimedUntil : null,
+            heldRun: $held ? $heldRun : null,
+            heldCall: $held ? $heldCall : null,
+            heldUntil: $held ? $heldUntil : null,
         );
     }
 
     /**
-     * @return array{claimed_by: string|null, claimed_until: int|null, id: string, instruction: string, state: string}
+     * The `held_*` keys are ABSENT unless the task is held (G-391.6 A), so
+     * every other record keeps its pinned bytes.
+     *
+     * @return array<string, string|int|null>
      */
     public function toArray(): array
     {
+        if ($this->state === TaskState::Held) {
+            return [
+                'claimed_by' => $this->claimedBy,
+                'claimed_until' => $this->claimedUntil,
+                'held_call' => $this->heldCall,
+                'held_run' => $this->heldRun,
+                'held_until' => $this->heldUntil,
+                'id' => $this->id,
+                'instruction' => $this->instruction,
+                'state' => $this->state->value,
+            ];
+        }
+
         // Built in sorted key order, so insertion order and sorted order are
         // the same thing here. Decision 0005 pins insertion order for corpus
         // JSON generally; this record's canonical form is spelled sorted, and

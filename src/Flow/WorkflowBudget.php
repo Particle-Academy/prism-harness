@@ -102,7 +102,7 @@ final class WorkflowBudget implements LedgerGuard
 
                 return [[...$state, ...$ledger->snapshot()], $result];
             } catch (RunNotPermitted $refused) {
-                $reason = $this->exhaustionReason($refused, $state);
+                $reason = $this->exhaustionReason($refused, $state, $ledger);
                 if ($reason === null) {
                     $ledger->restore($state);
                     $this->pendingFailure = $refused;
@@ -193,12 +193,16 @@ final class WorkflowBudget implements LedgerGuard
      *
      * @param  array<string, mixed>  $state
      */
-    private function exhaustionReason(RunNotPermitted $refused, array $state): ?string
+    private function exhaustionReason(RunNotPermitted $refused, array $state, RunLedger $ledger): ?string
     {
         // A person cancelled a run in this workflow (G-285): the whole
         // workflow stops, recorded once, and every later node is refused.
+        // Only a cancel the ledger really reads (R6): the same code thrown
+        // by host code is no cancel, and passes through as it was thrown.
         if ($refused->code() === 'run_cancelled') {
-            return RunLedger::CANCELLED;
+            $snapshot = $ledger->snapshot();
+
+            return $snapshot['cancelled'] && $snapshot['cancel_reason'] === RunLedger::CANCELLED ? RunLedger::CANCELLED : null;
         }
 
         if ($refused->code() === 'workflow_budget_exhausted') {
