@@ -25,6 +25,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
 // G-392 QC: PROPERTY TESTS for approval pairing.
 //
@@ -175,8 +176,16 @@ beforeEach(function (): void {
 
     Http::fake(['*' => function (HttpRequest $request) {
         $sent = json_decode((string) $request->body(), true);
-        PairingPropertyWorld::$requests[] = is_array($sent) ? $sent : [];
+        // Recorded as the earlier release sent it (see ReleasedSteps).
+        PairingPropertyWorld::$requests[] = is_array($sent) ? ReleasedSteps::restore($sent) : [];
         $next = array_shift(PairingPropertyWorld::$queue) ?? ['kind' => 'text'];
+        if ($next['kind'] === 'calls' && count(array_unique(array_column($next['calls'], 'id'))) !== count($next['calls'])) {
+            // A step whose calls repeat an id is refused when the harness
+            // receives it; it is served with distinct ids and renamed in the
+            // stored rows after the turn, as the release that kept such
+            // steps stored them.
+            $next['calls'] = array_map(fn (array $call): array => [...$call, 'id' => ReleasedSteps::sent($call['id'])], $next['calls']);
+        }
         if (PairingPropertyWorld::$provider === 'openai') {
             if ($next['kind'] === 'calls') {
                 PairingPropertyWorld::$served[] = $next['step'];
@@ -542,11 +551,15 @@ function pairingOracle(array $case): array
                 $may[] = $call['token'];
             }
         }
+        // A core that refuses to send back a step whose calls share an id
+        // refuses every request after a parked one: its resume, and every
+        // later step, is never served.
+        $refusedByCore = ! $refused && $repeated && $parks && ReleasedSteps::coreRefusesRepeatedIds();
         $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere,
             'superseded' => $superseded, 'forged' => $forged,
             // Its gated calls' tool is not offered: they never park.
             'unoffered' => $hostScope !== null && $steps !== [] && $hostScope !== 'gated'];
-        $refused = $refused || $refusedHere;
+        $refused = $refused || $refusedHere || $refusedByCore;
     }
     $recorded = null;
     if (($case['mode'] ?? 'normal') === 'replaced') {
@@ -567,7 +580,9 @@ function pairingOracle(array $case): array
         $kind = pairingInsertBefore($case);
         $later = ($case['insert']['segment'] ?? null) === 'later';
         $supersededR = $later && in_array($kind, ['assistant_text', 'assistant_content', 'assistant_call', 'assistant_mismatch', 'assistant_request', 'user'], true);
-        $refusedR = $kind === 'system';
+        // So does a core that refuses to send back the parked step, when its
+        // calls share an id.
+        $refusedR = $kind === 'system' || ($steps[0]['repeated'] && ReleasedSteps::coreRefusesRepeatedIds());
         $forgedK = null;
         if ($later && $kind === 'tool_result') {
             $forgedId = $case['steps'][0]['calls'][$case['insert']['call']]['id'];
@@ -679,6 +694,8 @@ function pairingRun(array $case): array
     } catch (Throwable $e) {
         $observed['errors'][] = 'entry: '.$e::class.': '.$e->getMessage();
     }
+    ReleasedSteps::stored();
+    $pending = pairingRestored($pending);
 
     // Resume each step that parked, as the case says.
     for ($guard = 0; $pending !== [] && $guard < 4; $guard++) {
@@ -737,6 +754,8 @@ function pairingRun(array $case): array
         } catch (Throwable $e) {
             $observed['errors'][] = "resume {$resume}: ".$e::class.': '.$e->getMessage();
         }
+        ReleasedSteps::stored();
+        $pending = pairingRestored($pending);
     }
 
     // Repeat resumes over the history: nothing may run twice.
@@ -788,6 +807,7 @@ function pairingRun(array $case): array
         } catch (Throwable $e) {
             $observed['errors'][] = "repeat {$repeat}: ".$e::class;
         }
+        ReleasedSteps::stored();
     }
 
     $observed['ran'] = PairingPropertyWorld::$ran;
@@ -857,6 +877,18 @@ function pairingReplace(Session $session, array $case, array $requestFor, array 
     } catch (Throwable $e) {
         $observed['errors'][] = 'replace: '.$e::class.': '.$e->getMessage();
     }
+    ReleasedSteps::stored();
+}
+
+/**
+ * Pending requests with the ids the provider gave.
+ *
+ * @param  list<array{approvalId: string, toolCallId: string}>  $pending
+ * @return list<array{approvalId: string, toolCallId: string}>
+ */
+function pairingRestored(array $pending): array
+{
+    return array_map(fn (array $request): array => [...$request, 'toolCallId' => ReleasedSteps::given($request['toolCallId'])], $pending);
 }
 
 /** The kind of row recorded before the first step's decision, or null. */
@@ -1785,3 +1817,32 @@ it('generates every shape the rule distinguishes, in the fixed-seed set', functi
         'a later call with the id and arguments of an earlier call that ran', 'a later step asking under the first step approval id',
     ]);
 });
+
+it('refuses a step whose calls repeat an id when it is received: nothing is stored, no gated call runs, and the next send works', function (string $entry, string $provider): void {
+    PairingPropertyWorld::$queue = [['kind' => 'calls', 'step' => 0, 'calls' => [
+        ['id' => 'b', 'gated' => true, 'token' => 't00'], ['id' => 'b', 'gated' => false, 'token' => 't01'],
+    ]]];
+    PairingPropertyWorld::$served = [];
+    PairingPropertyWorld::$ran = [];
+    PairingPropertyWorld::$provider = $provider;
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    $session = pairingSession('pairing-entry-'.$entry.'-'.$provider);
+
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(fn () => $entry === 'stream'
+        ? iterator_to_array($session->stream('Go.'), false)
+        : $session->send('Go.')));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(array_values(array_diff(PairingPropertyWorld::$ran, ['t01'])))->toBe([]);
+
+    $session->send('Again?');
+    expect($session->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
+})->with([
+    // The faked OpenAI provider answers without streaming, as in the property.
+    'sent, Anthropic' => ['send', 'anthropic'],
+    'sent, OpenAI' => ['send', 'openai'],
+    'streamed, Anthropic' => ['stream', 'anthropic'],
+]);

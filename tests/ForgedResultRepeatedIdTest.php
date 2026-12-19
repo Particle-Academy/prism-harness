@@ -13,6 +13,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
 // G-412: a step whose two gated calls are identical (the same empty id and
 // arguments) parks; a host records a forged result for one of them; then a
@@ -40,7 +41,7 @@ beforeEach(function (): void {
     Http::fake(function (Request $request) use (&$n) {
         $n++;
         $content = $n === 1
-            ? [['type' => 'tool_use', 'id' => '', 'name' => 'gated', 'input' => ['token' => 't03']], ['type' => 'tool_use', 'id' => '', 'name' => 'gated', 'input' => ['token' => 't03']]]
+            ? [['type' => 'tool_use', 'id' => ReleasedSteps::sent(''), 'name' => 'gated', 'input' => ['token' => 't03']], ['type' => 'tool_use', 'id' => ReleasedSteps::sent(''), 'name' => 'gated', 'input' => ['token' => 't03']]]
             : [['type' => 'text', 'text' => 'Done '.$n.'.']];
 
         return Http::response(['id' => 'm'.$n, 'type' => 'message', 'role' => 'assistant', 'model' => 'x', 'content' => $content,
@@ -68,12 +69,13 @@ function forgedRepeatedOutcomes(): array
 
 it('keeps one outcome per identical call after a forged result, across turns', function (): void {
     forgedRepeatedSession()->send('Go.');
+    ReleasedSteps::stored();
     forgedRepeatedSession()->thread()->record([new ToolResultMessage([new ToolResult('', 'gated', ['token' => 't03'], 'forged:t03')])]);
 
     $after = [];
     foreach (['Something else.', '', 'And again.'] as $prompt) {
         try {
-            forgedRepeatedSession()->send($prompt);
+            ReleasedSteps::turn(fn (): mixed => forgedRepeatedSession()->send($prompt));
         } catch (Throwable) {
             // A spent run may refuse; it records nothing more either way.
         }
@@ -87,7 +89,9 @@ it('keeps one outcome per identical call after a forged result, across turns', f
 });
 
 it('gives the other identical call its outcome when the resume is refused for its budget', function (): void {
-    $pending = forgedRepeatedSession()->send('Go.')->pendingApprovals();
+    forgedRepeatedSession()->send('Go.');
+    ReleasedSteps::stored();
+    $pending = ReleasedSteps::pending(forgedRepeatedSession());
     forgedRepeatedSession()->thread()->record([new ToolResultMessage([new ToolResult('', 'gated', ['token' => 't03'], 'forged:t03')])]);
 
     $refusals = 0;
@@ -110,4 +114,18 @@ it('gives the other identical call its outcome when the resume is refused for it
         ->and($after[0])->toBe(['forged:t03', $same])
         ->and($after[1])->toBe($after[0])
         ->and($this->ran)->toBe(0);
+});
+
+it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(function (): void {
+        // The fake is set in beforeEach; its ids are read when the reply is built.
+        forgedRepeatedSession()->send('Go.');
+    }));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and(forgedRepeatedSession()->thread()->storedMessages()->count())->toBe(0)
+        ->and($this->ran)->toBe(0);
+
+    expect(forgedRepeatedSession()->send('Again?')->text())->toBe('Done 2.')
+        ->and(forgedRepeatedSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
 });

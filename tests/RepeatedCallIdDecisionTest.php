@@ -10,6 +10,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
 // Each tool call is decided by its own approval. A decision reaches a call
 // through the call id its request names, and a provider can give two calls in
@@ -47,10 +48,12 @@ beforeEach(function (): void {
  */
 function g392HarnessFake(string $firstId, string $secondId): void
 {
-    $call = fn (string $id, string $city): array => [
-        'id' => $id, 'type' => 'function_call', 'status' => 'completed',
-        'arguments' => json_encode(['city' => $city]), 'call_id' => $id, 'name' => 'weather',
-    ];
+    $call = function (string $id, string $city): array {
+        $sent = ReleasedSteps::sent($id);
+
+        return ['id' => $sent, 'type' => 'function_call', 'status' => 'completed',
+            'arguments' => json_encode(['city' => $city]), 'call_id' => $sent, 'name' => 'weather'];
+    };
     $usage = ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2];
 
     Http::fakeSequence()
@@ -59,6 +62,19 @@ function g392HarnessFake(string $firstId, string $secondId): void
         ->whenEmpty(Http::response(['id' => 'resp_g392_final', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
             'output' => [['id' => 'msg_g392', 'type' => 'message', 'status' => 'completed', 'role' => 'assistant',
                 'content' => [['type' => 'output_text', 'text' => 'Done.', 'annotations' => []]]]], 'usage' => $usage]));
+}
+
+/**
+ * The parked step as a release that kept repeated ids stored it.
+ *
+ * @return list<ToolApprovalRequest>
+ */
+function g392HarnessReleased(): array
+{
+    g392HarnessSession()->send('Weather in Paris and Rome?');
+    ReleasedSteps::stored();
+
+    return ReleasedSteps::pending(g392HarnessSession());
 }
 
 function g392HarnessSession(): Session
@@ -84,7 +100,7 @@ function g392HarnessDecisions(array $pending, array $decisions): array
 function g392HarnessPaths(): array
 {
     return [
-        'decide' => fn (Session $session, array $decisions): mixed => $session->decide($decisions),
+        'decide' => fn (Session $session, array $decisions): mixed => ReleasedSteps::turn(fn (): mixed => $session->decide($decisions)),
         'streamDecision' => fn (Session $session, array $decisions): mixed => iterator_to_array($session->streamDecision($decisions), false),
     ];
 }
@@ -98,12 +114,12 @@ dataset('g392 harness decisions', [
 it('runs no call of a step whose two calls share one id, and reports both denied', function (string $path, array $decisions): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = g392HarnessReleased();
 
     expect($pending)->toHaveCount(2)
         ->and($pending[0]->toolCallId)->toBe($pending[1]->toolCallId);
 
-    g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, $decisions));
+    ReleasedSteps::turn(fn (): mixed => g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, $decisions)));
 
     expect($this->ran)->toBe([]);
 })->with(['decide', 'streamDecision'])->with('g392 harness decisions');
@@ -111,9 +127,9 @@ it('runs no call of a step whose two calls share one id, and reports both denied
 it('runs no call of a repeated-id step when its approvals are answered one at a time', function (bool $first): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = g392HarnessReleased();
 
-    g392HarnessSession()->approve($pending[$first ? 0 : 1]);
+    ReleasedSteps::turn(fn (): mixed => g392HarnessSession()->approve($pending[$first ? 0 : 1]));
 
     expect($this->ran)->toBe([]);
 })->with(['the first' => [true], 'the second' => [false]]);
@@ -121,9 +137,9 @@ it('runs no call of a repeated-id step when its approvals are answered one at a 
 it('records the denial reason for a repeated-id step', function (): void {
     g392HarnessFake('weather', 'weather');
 
-    $pending = g392HarnessSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = g392HarnessReleased();
 
-    g392HarnessSession()->decide(g392HarnessDecisions($pending, [true, true]));
+    ReleasedSteps::turn(fn (): mixed => g392HarnessSession()->decide(g392HarnessDecisions($pending, [true, true])));
 
     $reasons = [];
     foreach (g392HarnessSession()->thread()->storedMessages()->get() as $stored) {
@@ -143,11 +159,25 @@ it('records the denial reason for a repeated-id step', function (): void {
 it('still decides each call by its own approval when the ids are distinct', function (string $path, array $decisions): void {
     g392HarnessFake('call_paris', 'call_rome');
 
-    $pending = g392HarnessSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    $pending = g392HarnessReleased();
 
-    g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, $decisions));
+    ReleasedSteps::turn(fn (): mixed => g392HarnessPaths()[$path](g392HarnessSession(), g392HarnessDecisions($pending, $decisions)));
 
     $expected = array_values(array_filter(['Paris', 'Rome'], fn (string $city, int $i): bool => $decisions[$i], ARRAY_FILTER_USE_BOTH));
 
     expect($this->ran)->toBe($expected);
 })->with(['decide', 'streamDecision'])->with('g392 harness decisions');
+
+it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(function (): void {
+        g392HarnessFake('weather', 'weather');
+        g392HarnessSession()->send('Weather in Paris and Rome?');
+    }));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and(g392HarnessSession()->thread()->storedMessages()->count())->toBe(0)
+        ->and($this->ran)->toBe([]);
+
+    expect(g392HarnessSession()->send('Again?')->text())->toBe('Done.')
+        ->and(g392HarnessSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
+});
