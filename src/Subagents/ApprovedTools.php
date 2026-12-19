@@ -107,6 +107,8 @@ final class ApprovedTools
     {
         $this->announce();
         $request = $generation->toRequest();
+        // Refused before anything resolves when its messages do not line up with the run's own.
+        CallerMessages::check($request);
         $announcement = new ResolutionAnnouncement(
             $request,
             $generation instanceof StructuredPending ? [TelemetryOperation::Structured] : [TelemetryOperation::Text, TelemetryOperation::Stream],

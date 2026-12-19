@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Structured\Step as StructuredStep;
@@ -31,8 +32,11 @@ use ReflectionProperty;
  * the request's order and length, so each position is the message it was
  * read from. A position is taken only when it is that same message, or the
  * same kind of message naming the same calls (or answering the same calls)
- * in the same order; when any position is not, nothing is put back and the
- * read is returned as core gave it.
+ * in the same order. When any position is not, or the request's own
+ * messages cannot be read, which message is the run's could only be guessed:
+ * the request is refused (`unmappable_content`), and nothing of it is kept,
+ * run or sent. Each request is checked before it is sent, so a refusal comes
+ * before anything happens.
  *
  * Only what the run keeps changes. What a provider is sent is read from the
  * request again, by core, at send time.
@@ -49,42 +53,50 @@ final class CallerMessages
      */
     public static function of(TextRequest|StructuredRequest $request): array
     {
-        $read = array_values($request->messages());
         $held = self::held($request);
 
-        return $held === null ? $read : self::restore($read, $held);
+        return self::restore($request->messages(), $held);
     }
 
     /**
-     * The request's messages as it holds them, or null when they cannot be
-     * read.
-     *
-     * @return list<Message>|null
+     * Refuses a request whose messages do not line up with the run's own,
+     * before it is sent.
      */
-    public static function held(TextRequest|StructuredRequest $request): ?array
+    public static function check(TextRequest|StructuredRequest $request): void
+    {
+        self::of($request);
+    }
+
+    /**
+     * The request's messages as it holds them: a list of messages, or the
+     * request is refused.
+     *
+     * @return list<Message>
+     */
+    public static function held(TextRequest|StructuredRequest $request): array
     {
         try {
             $messages = (new ReflectionProperty($request, 'messages'))->getValue($request);
         } catch (ReflectionException) {
-            return null;
+            throw UnmappableContent::unalignedRequest();
         }
-        if (! is_array($messages)) {
-            return null;
+        if (! is_array($messages) || ! array_is_list($messages)) {
+            throw UnmappableContent::unalignedRequest();
         }
-        $held = [];
         foreach ($messages as $message) {
             if (! $message instanceof Message) {
-                return null;
+                throw UnmappableContent::unalignedRequest();
             }
-            $held[] = $message;
         }
 
-        return $held;
+        return $messages;
     }
 
     /**
      * `$read` with each of its first positions put back to the message
-     * `$held` has there; positions after them are left as they are.
+     * `$held` has there; positions after them are left as they are. Refused
+     * when `$read` is not a list, is shorter than `$held`, or any of those
+     * positions is not the message `$held` has there.
      *
      * @param  array<int, Message>  $read
      * @param  list<Message>  $held
@@ -92,13 +104,12 @@ final class CallerMessages
      */
     public static function restore(array $read, array $held): array
     {
-        $read = array_values($read);
-        if (count($read) < count($held)) {
-            return $read;
+        if (! array_is_list($read) || count($read) < count($held)) {
+            throw UnmappableContent::unalignedRequest();
         }
         foreach ($held as $at => $message) {
             if (! self::samePlace($read[$at], $message)) {
-                return $read;
+                throw UnmappableContent::unalignedRequest();
             }
         }
 
@@ -109,11 +120,11 @@ final class CallerMessages
      * A text step whose messages are put back to `$held`; the step itself
      * when nothing changes.
      *
-     * @param  list<Message>|null  $held
+     * @param  list<Message>  $held
      */
-    public static function textStep(TextStep $step, ?array $held): TextStep
+    public static function textStep(TextStep $step, array $held): TextStep
     {
-        $messages = $held === null ? $step->messages : self::restore($step->messages, $held);
+        $messages = self::restore($step->messages, $held);
         if ($messages === array_values($step->messages)) {
             return $step;
         }
@@ -127,11 +138,11 @@ final class CallerMessages
      * A structured step whose messages are put back to `$held`; the step
      * itself when nothing changes.
      *
-     * @param  list<Message>|null  $held
+     * @param  list<Message>  $held
      */
-    public static function structuredStep(StructuredStep $step, ?array $held): StructuredStep
+    public static function structuredStep(StructuredStep $step, array $held): StructuredStep
     {
-        $messages = $held === null ? $step->messages : self::restore($step->messages, $held);
+        $messages = self::restore($step->messages, $held);
         if ($messages === array_values($step->messages)) {
             return $step;
         }

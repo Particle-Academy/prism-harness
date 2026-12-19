@@ -103,6 +103,8 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
+                                // Refused before it is sent when its messages do not line up with the run's own.
+                                CallerMessages::check($request);
                                 $response = $generation->asText();
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
@@ -224,6 +226,8 @@ final readonly class BudgetedCalls
                         $generating = RunHooks::generating($run);
                         try {
                             try {
+                                // Refused before it is sent when its messages do not line up with the run's own.
+                                CallerMessages::check($request);
                                 $response = $generation->asStructured();
                             } catch (Throwable $failure) {
                                 throw $deadline->failure($failure, $run) ?? $failure;
@@ -391,6 +395,8 @@ final readonly class BudgetedCalls
                         $polled = -INF;
                         $stoppable = true;
                         try {
+                            // Refused before it is sent when its messages do not line up with the run's own.
+                            CallerMessages::check($request);
                             foreach ($collector->collect() as $event) {
                                 $approved->announce();
                                 if ($event instanceof TextDeltaEvent) {
