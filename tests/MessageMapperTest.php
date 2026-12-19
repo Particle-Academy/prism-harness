@@ -19,6 +19,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
+use Tests\TestCase;
 
 function roundTrip(Message $message): Message
 {
@@ -205,19 +206,23 @@ describe('media in a stored thread', function (): void {
     });
 
     it('replays a local file from its stored bytes, and stores no path to read', function (): void {
-        $path = tempnam(sys_get_temp_dir(), 'thread');
-        file_put_contents($path, 'PNGBYTES');
+        $path = TestCase::tempPath('thread');
 
-        $message = new UserMessage('Look', [Image::fromLocalPath($path, 'image/png')]);
-        $payload = json_decode((string) json_encode(MessageMapper::toArray($message)), true);
+        try {
+            file_put_contents($path, 'PNGBYTES');
 
-        // Gone before replay: a rebuild that still resolved the path would
-        // fail here, or worse, read whatever file now has that name.
-        unlink($path);
+            $message = new UserMessage('Look', [Image::fromLocalPath($path, 'image/png')]);
+            $payload = json_decode((string) json_encode(MessageMapper::toArray($message)), true);
+        } finally {
+            // Gone before replay: a rebuild that still resolved the path would
+            // fail here, or worse, read whatever file now has that name.
+            @unlink($path);
+        }
 
         $restored = MessageMapper::fromArray('user', $payload);
 
-        expect(json_encode($payload))->not->toContain(basename($path))
+        expect(file_exists($path))->toBeFalse()
+            ->and(json_encode($payload))->not->toContain(basename($path))
             ->and($restored->additionalContent[0]->rawContent())->toBe('PNGBYTES');
     });
 
@@ -266,7 +271,7 @@ describe('media in a stored thread', function (): void {
     });
 
     it('still replays a row written before v0.120.0, which carries a path and no bytes', function (): void {
-        $path = tempnam(sys_get_temp_dir(), 'legacy');
+        $path = TestCase::tempPath('legacy');
         file_put_contents($path, 'LEGACYBYTES');
 
         try {

@@ -35,6 +35,97 @@ abstract class TestCase extends Orchestra
         Http::preventStrayRequests();
     }
 
+    /** This test's own temp directory, created on first use; null until then. */
+    private static ?string $tempDir = null;
+
+    /**
+     * NO TEMP FILE SURVIVES A TEST. Every temp file a test makes comes from
+     * {@see self::tempPath()}, which puts it in a directory owned by that one
+     * test. When the test ends, anything still in it is deleted and the test
+     * fails, naming what was left. A test that cleans up only when it passes
+     * fails here the first time it fails anywhere else.
+     */
+    protected function tearDown(): void
+    {
+        try {
+            parent::tearDown();
+        } finally {
+            self::assertNoTempFileLeft();
+        }
+    }
+
+    /**
+     * Fail when this test left a temp file, naming it; delete the directory
+     * either way. Counts no assertion when nothing was left, so a test that
+     * asserts nothing is still reported as risky.
+     */
+    public static function assertNoTempFileLeft(): void
+    {
+        $left = self::sweepTempDir();
+        if ($left !== []) {
+            self::fail('A temp file survived the test that made it: '.implode(', ', $left).'.');
+        }
+    }
+
+    /**
+     * Delete this test's temp directory and everything in it, and return the
+     * names of the files that were still there.
+     *
+     * @return list<string>
+     */
+    public static function sweepTempDir(): array
+    {
+        $dir = self::$tempDir;
+        self::$tempDir = null;
+
+        if ($dir === null) {
+            return [];
+        }
+
+        $left = array_values(array_diff(scandir($dir) ?: [], ['.', '..']));
+
+        foreach ($left as $name) {
+            @unlink($dir.DIRECTORY_SEPARATOR.$name);
+        }
+        @rmdir($dir);
+
+        return $left;
+    }
+
+    /**
+     * A new, empty file in this test's temp directory. A suffix is added by
+     * renaming the file tempnam() made, so no file without it is left behind.
+     */
+    public static function tempPath(string $prefix, string $suffix = ''): string
+    {
+        if (self::$tempDir === null) {
+            $dir = sys_get_temp_dir().DIRECTORY_SEPARATOR.'prism-harness-test-'.getmypid().'-'.bin2hex(random_bytes(6));
+
+            if (! mkdir($dir, 0700)) {
+                throw new \RuntimeException("Could not create the test temp directory {$dir}.");
+            }
+            self::$tempDir = $dir;
+        }
+
+        $path = tempnam(self::$tempDir, $prefix);
+
+        if ($path === false) {
+            throw new \RuntimeException('tempnam() could not create a file in '.self::$tempDir.'.');
+        }
+
+        if ($suffix === '') {
+            return $path;
+        }
+
+        if (! rename($path, $path.$suffix)) {
+            @unlink($path);
+
+            throw new \RuntimeException("Could not rename {$path} to add {$suffix}.");
+        }
+
+        return $path.$suffix;
+    }
+
     /** Point every proxy variable at {@see self::BLOCKED_PROXY}, with no exemptions. */
     public static function blockRealTransfers(): void
     {

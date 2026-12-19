@@ -7,6 +7,7 @@ use Prism\Harness\Support\TurnAttachments;
 use Prism\Prism\ValueObjects\Media\Document;
 use Prism\Prism\ValueObjects\Media\Image;
 use Prism\Prism\ValueObjects\Media\Text;
+use Tests\TestCase;
 
 /**
  * The cross-language turn-attachments corpus from `prism-parity`.
@@ -45,7 +46,7 @@ function corpusAttachment(array $spec): mixed
         'url' => $class::fromUrl($spec['url']),
         'urlWithBytes' => new $class($spec['url'], $spec['base64']),
         'localPath' => (function () use ($class, $spec) {
-            $file = tempnam(sys_get_temp_dir(), 'att');
+            $file = TestCase::tempPath('att');
             file_put_contents($file, $spec['bytes']);
 
             try {
