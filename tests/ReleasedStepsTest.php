@@ -45,7 +45,7 @@ it('stores, through ReleasedSteps, the rows the released harness stored for a st
             }
         }
 
-return $rows;
+        return $rows;
     };
     expect($strip($rows))->toBe($strip($fixture['rows']));
 })->with([['v0.26.11-openai-gated-parked', true, 'openai'], ['v0.26.11-openai-ungated-finished', false, 'openai'], ['v0.26.11-anthropic-gated-parked', true, 'anthropic']]);
