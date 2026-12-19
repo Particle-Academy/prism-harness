@@ -816,17 +816,16 @@ it('gives a grandchild the tree of its own parent when a host shares one context
 });
 
 it('settles a run whose approval was decided but never acted on, and the approved call never runs', function (): void {
-    // A person approves, the resume that would act on it never runs (a
-    // stream dropped after it recorded the decision), then the person
+    // A person approves, the resume that would act on it never runs (the
+    // decision is recorded with no resume after it), then the person
     // presses Stop. The run is still parked on that decision: the cancel
     // must settle it, or the next empty-prompt turn runs the approved call.
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
     $pending = g285Worker()->send('go')->pendingApprovals()[0];
     $runId = g285RunId();
-    $stream = g285Worker()->streamDecision([new ToolApprovalResponse($pending->approvalId, true)]);
-    expect($stream->current()->type)->toBe('decision_recorded');
-    unset($stream);
+    $worker = g285Worker();
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($pending->approvalId, true)]))->call($worker);
     expect(g285Web()->approvalStatus($pending->approvalId))->toBe('approved');
     $this->events = [];
     $requests = count(Http::recorded());

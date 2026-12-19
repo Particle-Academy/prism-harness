@@ -1356,7 +1356,9 @@ class Session
                 ? $parked['id'] : null;
             $lastSeq = $parkedId !== null && is_int($parked['last_seq'] ?? null) ? $parked['last_seq'] : 0;
 
-            $recorded = $this->recordDecisions($decisions, $context);
+            // Written by the run start that follows, once it has replaced
+            // the slot it read, as decide() is: a refused start records none.
+            $recorded = $this->recordDecisionsAtStart($decisions, $context);
 
             return [$parkedId, $lastSeq, $recorded];
         }, $context);

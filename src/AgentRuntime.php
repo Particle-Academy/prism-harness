@@ -1624,13 +1624,14 @@ final readonly class AgentRuntime
         $context = $this->executionContext($context);
         $runId = $tagger->claimRunId();
         $tagger->bind($session->key(), $runId, $context?->parentRunId, $context?->rootRunId(), $session->agent());
-        foreach ($decisions as $decision) {
-            // From the APP's run context, never from the model or the request.
-            $tagger->decision($decision->approvalId, $decision->approved, $decision->reason, $actor);
-        }
-        foreach ($tagger->drain() as $step) {
-            yield $step;
-        }
+        // Emitted once the run start below has written the decisions, and
+        // before any tool runs: a start that is refused announces none.
+        $tagger->onStart(function () use ($tagger, $decisions, $actor): void {
+            foreach ($decisions as $decision) {
+                // From the APP's run context, never from the model or the request.
+                $tagger->decision($decision->approvalId, $decision->approved, $decision->reason, $actor);
+            }
+        });
 
         // The step path, always. It resolves approvals from the thread before
         // any provider call and records the merge first, and it takes an empty
@@ -1640,6 +1641,11 @@ final readonly class AgentRuntime
             ? $this->streamCapped($session, '', null, $context, [], $tagger)
             : $this->streamStepTree($session, '', null, $context, [], $tagger);
         foreach ($events as $event) {
+            if ($event instanceof RunStep) {
+                yield $event;
+
+                continue;
+            }
             foreach ($tagger->drain() as $step) {
                 yield $step;
             }
@@ -1691,7 +1697,7 @@ final readonly class AgentRuntime
     {
 
         if ($this->takesPricedPath($session, $context, $prompt)) {
-            yield from $this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
+            yield from self::eventsOnly($this->streamCapped($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor));
 
             return;
         }
@@ -1703,13 +1709,28 @@ final readonly class AgentRuntime
         // The step path, always (G-285): it reads the run's cancel flag before
         // every model step and every tool call, which core's own multi-step
         // stream has no point to do.
-        yield from $this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor);
+        yield from self::eventsOnly($this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger, $actor));
+    }
+
+    /**
+     * The core events of a stream that holds no step waiting for its start.
+     *
+     * @param  iterable<array-key, StreamEvent|RunStep>  $events
+     * @return Generator<array-key, StreamEvent>
+     */
+    private static function eventsOnly(iterable $events): Generator
+    {
+        foreach ($events as $key => $event) {
+            if ($event instanceof StreamEvent) {
+                yield $key => $event;
+            }
+        }
     }
 
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
-     * @return Generator<StreamEvent>
+     * @return Generator<int, StreamEvent|RunStep>
      */
     private function streamStepTree(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
@@ -1758,6 +1779,10 @@ final readonly class AgentRuntime
             $this->endReading($runId);
 
             throw $refused;
+        }
+        // What waited for the run to start, now that it has: before any tool runs.
+        foreach ($tagger->started() as $step) {
+            yield $step;
         }
         $recorded = false;
         $finish = FinishReason::Unknown;
@@ -1876,7 +1901,7 @@ final readonly class AgentRuntime
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
-     * @return Generator<int, StreamEvent>
+     * @return Generator<int, StreamEvent|RunStep>
      */
     private function streamCapped(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
@@ -1928,6 +1953,10 @@ final readonly class AgentRuntime
             $this->endReading($runId);
 
             throw $refused;
+        }
+        // What waited for the run to start, now that it has: before any tool runs.
+        foreach ($tagger->started() as $step) {
+            yield $step;
         }
         $recorded = false;
         $finish = FinishReason::Unknown;

@@ -60,6 +60,9 @@ final class RunStepTagger
     /** @var list<RunStep> */
     private array $buffer = [];
 
+    /** @var (Closure(): void)|null what is emitted once the run has started */
+    private ?Closure $onStart = null;
+
     /** @var (Closure(): ?array<string, mixed>)|null reads the session's plan, when plan steps are on (G-360) */
     private ?Closure $planSource = null;
 
@@ -164,6 +167,34 @@ final class RunStepTagger
         $this->buffer = [];
 
         return $steps;
+    }
+
+    /**
+     * Emit `$emit` once the run this stream resumes has started, and not
+     * before: a decision the start writes is announced only once written.
+     *
+     * @param  Closure(): void  $emit
+     */
+    public function onStart(Closure $emit): void
+    {
+        $this->onStart = $emit;
+    }
+
+    /**
+     * The run has started: what waited for it is emitted now.
+     *
+     * @return list<RunStep> the steps that waited, drained, or none
+     */
+    public function started(): array
+    {
+        $emit = $this->onStart;
+        $this->onStart = null;
+        if ($emit === null) {
+            return [];
+        }
+        $emit();
+
+        return $this->drain();
     }
 
     /**
