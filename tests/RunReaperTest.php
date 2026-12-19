@@ -1880,36 +1880,49 @@ final class RunRecordBarrierFence extends DurableFence
     }
 }
 
-/** A store that runs `$hook` once, when armed, before its next owned write of the session state. */
+/**
+ * A store that runs `$hook` once, when armed, before its next owned write of
+ * the session state, or just after it when `$afterWrite`.
+ */
 final class SlotWriteBarrierStore extends DatabaseSessionStore
 {
     public bool $armed = false;
+
+    public bool $afterWrite = false;
 
     public ?Closure $hook = null;
 
     #[Override]
     public function mergeIfOwned(string $sessionKey, string $token, Closure $change, ?int $ttlSeconds = null): ?array
     {
-        if ($this->armed && $this->hook !== null) {
-            $hook = $this->hook;
+        $hook = $this->armed ? $this->hook : null;
+        if ($hook !== null) {
             $this->armed = false;
             $this->hook = null;
+        }
+        if ($hook !== null && ! $this->afterWrite) {
+            $hook();
+        }
+        $state = parent::mergeIfOwned($sessionKey, $token, $change, $ttlSeconds);
+        if ($hook !== null && $this->afterWrite) {
             $hook();
         }
 
-        return parent::mergeIfOwned($sessionKey, $token, $change, $ttlSeconds);
+        return $state;
     }
 }
 
 /**
  * Ada's session, deciding through a store that runs `$between` between the
- * run start's read of the slot and its write of it: armed when the start
+ * run start's read of the slot and its write of it, or, `$afterWrite`,
+ * between its write of the slot and the decision's: armed when the start
  * writes its run record, run at its next owned write of the state.
  */
-function sessionWithSlotBarrier(Closure $between): Session
+function sessionWithSlotBarrier(Closure $between, bool $afterWrite = false): Session
 {
     $ephemeral = new SlotWriteBarrierStore(DB::connection());
     $ephemeral->hook = $between;
+    $ephemeral->afterWrite = $afterWrite;
     $fence = new RunRecordBarrierFence;
     $fence->hook = function () use ($ephemeral): void {
         $ephemeral->armed = true;
@@ -1938,9 +1951,9 @@ function decidedApprovals(): array
 
 dataset('run end writes', [
     'recorded' => ['recorded'],
-    'write fails' => ['throws'],
-    'write not kept' => ['unkept'],
-    'slot only' => ['slot only'],
+    'end not stored' => ['throws'],
+    'end reported but not kept' => ['unkept'],
+    'end in slot only' => ['slot only'],
 ]);
 
 it('answers a failed run\'s parked call not run, whichever session decides it', function (string $mode): void {
@@ -2002,7 +2015,7 @@ it('runs the approved call of a parked run whose end is recorded exactly once', 
         ->and(toolResultsInThread())->toBe([['weather', 'Sunny']]);
 });
 
-it('a run start refuses to replace a slot that no longer holds the run it read', function (string $writer): void {
+it('a run start refuses to replace a slot that no longer holds the run it read, and records no decision', function (string $writer): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     G360::calls([['weather', ['city' => 'Detroit']]]);
     $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
@@ -2027,6 +2040,7 @@ it('a run start refuses to replace a slot that no longer holds the run it read',
     } catch (RunNotPermitted $caught) {
         $refused = $caught;
     }
+    app()->forgetInstance(DurableFence::class);
 
     $slot = g391Web()->run();
     expect($this->ran['weather'])->toBe(0)
@@ -2034,26 +2048,66 @@ it('a run start refuses to replace a slot that no longer holds the run it read',
         ->and($slot['id'])->toBe($writer === 'host failRun' ? $runId : 'run_beside')
         ->and($slot['status'])->toBe('failed')
         ->and($slot)->not->toBe($changed)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
         ->and(toolResultsInThread())->toBe([]);
-})->with(['host failRun', 'turn beside the run']);
 
-it('answers a decided call not run once the run it was asked in ended failed', function (): void {
-    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
-    G360::calls([['weather', ['city' => 'Detroit']]]);
-    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
-    $runId = g391Web()->run()['id'];
-
-    expect(fn () => sessionWithSlotBarrier(function () use ($runId): void {
-        runEndSession(slotOnlyStore())->failRun($runId, 'stopped');
-    })->decide([new ToolApprovalResponse($approvalId, true)]))->toThrow(RunNotPermitted::class);
-    app()->forgetInstance(DurableFence::class);
-
+    // Nothing was decided, so the next turn has no approval to run.
     G360::text('Later turn.');
     g391Worker()->send('');
 
     expect($this->ran['weather'])->toBe(0)
-        ->and(runRecordOf(g391Web()->key())[$runId]['ended'] ?? null)->toBe('failed')
-        ->and(toolResultsInThread())->toBe([['weather', AgentRuntime::FAILED_RUN_APPROVAL]]);
+        ->and(decidedApprovals())->toBe([]);
+})->with(['host failRun', 'turn beside the run']);
+
+it('records no decision when the slot a run start wrote is replaced before the decision is written', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+
+    G360::text('Never asked for.');
+    expect(fn () => sessionWithSlotBarrier(function (): void {
+        $beside = runEndSession(slotOnlyStore());
+        $beside->beginRun('run_beside', 'chat', 'openai', 'gpt-4o');
+        $beside->failRun('run_beside', 'stopped');
+    }, afterWrite: true)->decide([new ToolApprovalResponse($approvalId, true)]))
+        ->toThrow(RunNotPermitted::class, RunNotPermitted::PRIOR_RUN_UNCONFIRMED);
+    app()->forgetInstance(DurableFence::class);
+
+    // The slot is left as the other writer left it.
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run()['id'])->toBe('run_beside')
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([])
+        ->and(toolResultsInThread())->toBe([]);
+});
+
+it('puts the slot back when the decision a run start resumes cannot be written', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    $before = g391Web()->run();
+
+    G360::text('Never asked for.');
+    $session = null;
+    $session = sessionWithSlotBarrier(function () use (&$session): void {
+        $lease = $session->runLease();
+        RunLeases::release($lease['key'], $lease['token']);
+    }, afterWrite: true);
+    expect(fn () => $session->decide([new ToolApprovalResponse($approvalId, true)]))->toThrow(SessionLockLost::class);
+    app()->forgetInstance(DurableFence::class);
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g391Web()->run())->toBe($before)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('pending')
+        ->and(decidedApprovals())->toBe([]);
+
+    // The person's decision can be sent again, and runs the call once.
+    G360::text('Sunny it is.');
+    g391Worker()->decide([new ToolApprovalResponse($approvalId, true)]);
+
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g391Web()->approvalStatus($approvalId))->toBe('approved');
 });
 
 it('refuses a decision while another holder has the session: nothing is recorded and nothing runs', function (): void {
