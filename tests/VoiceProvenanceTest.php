@@ -10,6 +10,7 @@ use Prism\Prism\Audio\TextResponse as TranscriptResponse;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\ValueObjects\Media\Audio;
 use Tests\Fixtures\Participant;
+use Tests\TestCase;
 
 /*
 |--------------------------------------------------------------------------
@@ -82,7 +83,7 @@ it('refuses audio it would have to fetch', function (): void {
 });
 
 it('refuses audio it would have to read off disk', function (): void {
-    $path = tempnam(sys_get_temp_dir(), 'voice').'.wav';
+    $path = TestCase::tempPath('voice', '.wav');
     file_put_contents($path, 'not really audio');
 
     try {
@@ -129,16 +130,21 @@ it('cannot un-read a file, and the refusal does not claim to', function (): void
     // What the refusal stops is the upload and the read-back. If Prism ever
     // makes this lazy, this test fails and the docs get stronger, which is the
     // right direction for a surprise.
-    $path = tempnam(sys_get_temp_dir(), 'voice').'.wav';
-    file_put_contents($path, 'SECRETFILECONTENTS');
+    $path = TestCase::tempPath('voice', '.wav');
 
-    $audio = Audio::fromLocalPath($path, 'audio/wav');
-    unlink($path);
+    try {
+        file_put_contents($path, 'SECRETFILECONTENTS');
+        $audio = Audio::fromLocalPath($path, 'audio/wav');
+    } finally {
+        // Deleted here, and in a finally, so a failure above leaks nothing.
+        @unlink($path);
+    }
 
     $raw = (new ReflectionObject($audio))->getProperty('rawContent');
     $raw->setAccessible(true);
 
-    expect($raw->getValue($audio))->toBe('SECRETFILECONTENTS')
+    expect(file_exists($path))->toBeFalse()
+        ->and($raw->getValue($audio))->toBe('SECRETFILECONTENTS')
         ->and(fn (): string => (new VoiceExchange)->transcribe($audio))
         ->toThrow(UnsafeAudioSource::class);
 });
@@ -155,7 +161,7 @@ it('accepts inline audio, which is what a microphone produces', function (): voi
 it('lets a caller who owns the recording opt back in', function (): void {
     // Transcribing a file the application itself wrote is legitimate. The flag
     // is the assertion that this is that case — which only the caller can make.
-    $path = tempnam(sys_get_temp_dir(), 'voice').'.wav';
+    $path = TestCase::tempPath('voice', '.wav');
     file_put_contents($path, 'not really audio');
     $fake = Prism::fake([new TranscriptResponse(text: 'from disk')]);
 
