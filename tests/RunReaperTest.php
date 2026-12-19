@@ -1,0 +1,771 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Prism\Harness\AgentRuntime;
+use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Events\RunCancelled;
+use Prism\Harness\Events\RunFailed;
+use Prism\Harness\Events\RunFinished;
+use Prism\Harness\Events\RunIndexOverflowed;
+use Prism\Harness\Events\RunReaped;
+use Prism\Harness\Events\RunSuspect;
+use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Runs\Clock;
+use Prism\Harness\Runs\ProcessIdentity;
+use Prism\Harness\Runs\ProcRunProbe;
+use Prism\Harness\Runs\ReapDecision;
+use Prism\Harness\Runs\RunIndex;
+use Prism\Harness\Runs\RunOwner;
+use Prism\Harness\Runs\RunOwners;
+use Prism\Harness\Runs\RunProbe;
+use Prism\Harness\Runs\RunReaper;
+use Prism\Harness\Runs\StoreWorkerRegistry;
+use Prism\Harness\Runs\WorkerRegistry;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Sessions\SessionStoreManager;
+use Prism\Harness\Stores\DatabaseSessionStore;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Tests\Fixtures\Participant;
+use Tests\Support\G360;
+
+// G-391.5: the run reaper. Every clock is injected and nothing sleeps: the
+// worker's clock and the reaper's are separate fakes, and "time passing in
+// the store" is the store's own lease row being moved into the past, which is
+// what the store's clock would do. The worker runs over Prism's real OpenAI
+// handler on faked HTTP. The reaper is another host (host-b) unless a test
+// says otherwise; the worker is host-a. Nothing real is probed or killed.
+
+final class G391Clock implements Clock
+{
+    public function __construct(public int $at) {}
+
+    public function now(): int
+    {
+        return $this->at;
+    }
+}
+
+const G391_T0 = 1_800_000_000;
+const G391_WORKER_START = 'linux:6b0c1f3e-1111-4222-8333-944455556666:pid:[4026531836]:777';
+
+beforeEach(function (): void {
+    G360::reset();
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    config()->set('prism-harness.agent.modes.chat.tools', ['search', 'weather']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', []);
+    config()->set('prism-harness.runs.installation_id', 'inst-a');
+
+    $this->workerClock = new G391Clock(G391_T0);
+    g391WorkerOwners('inst-a');
+
+    $this->ran = ['search' => 0, 'weather' => 0];
+    $this->during = [];
+    $ran = &$this->ran;
+    $during = &$this->during;
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('search')->for('Search.')->withStringParameter('query', 'Query')
+            ->using(function (string $query) use (&$ran, &$during): string {
+                $ran['search']++;
+                if (isset($during['search'])) {
+                    ($during['search'])();
+                }
+
+                return 'Found it';
+            }),
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran): string {
+                $ran['weather']++;
+
+                return 'Sunny';
+            }),
+    ]);
+
+    $this->events = [];
+    $events = &$this->events;
+    Event::listen([RunReaped::class, RunSuspect::class, RunCancelled::class, RunFinished::class, RunFailed::class, RunIndexOverflowed::class],
+        function (object $event) use (&$events): void {
+            $events[] = $event;
+        });
+});
+
+/** The worker process's owner identity: host-a, pid 4242, started at G391_WORKER_START. */
+function g391WorkerOwners(?string $installation): void
+{
+    app()->instance(RunOwners::class, new RunOwners(test()->workerClock, $installation, 'worker-1',
+        new ProcessIdentity('host-a', 4242, G391_WORKER_START)));
+}
+
+function g391Worker(string $name = 'Ada'): Session
+{
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => $name]))->session('chat');
+}
+
+/** Another process's view of the same session: its own store instances. */
+function g391Web(string $name = 'Ada'): Session
+{
+    return new Session(Participant::query()->firstOrCreate(['name' => $name]), 'chat',
+        new DatabaseSessionStore(DB::connection()), new DatabaseSessionStore(DB::connection()),
+        runtime: app(AgentRuntime::class));
+}
+
+/** A probe that answers from a fake process table: pid => start ticks. */
+function g391Probe(array $table, string $identity = G391_WORKER_START): RunProbe
+{
+    return new ProcRunProbe(static fn (int $pid): ?string => $table[$pid] ?? null, static fn (): string => $identity);
+}
+
+/** A registry that always answers $verdict. */
+function g391Registry(string $verdict): WorkerRegistry
+{
+    return new class($verdict) implements WorkerRegistry
+    {
+        public function __construct(private string $verdict) {}
+
+        public function beat(string $installationId, string $host): void {}
+
+        public function verdict(RunOwner $owner): string
+        {
+            return $this->verdict;
+        }
+    };
+}
+
+/** The reaper on another host (host-b) unless $host says otherwise; its own clock. */
+function g391Reaper(int $at, ?WorkerRegistry $registry = null, string $host = 'host-b', ?RunProbe $probe = null, ?string $installation = 'inst-a'): RunReaper
+{
+
+    return new RunReaper(new DatabaseSessionStore(DB::connection()), new DatabaseSessionStore(DB::connection()),
+        new G391Clock($at), $probe ?? g391Probe([]), $registry ?? g391Registry('unknown'), $installation, $host, 30, 86400);
+}
+
+/** What the store's clock does once a lease runs out: the lease row is in the past. */
+function g391ExpireLease(string $sessionKey): void
+{
+    DB::table('harness_session_state')->where('key', 'lock:'.$sessionKey)->update(['expires_at' => '2000-01-01 00:00:00']);
+}
+
+/** @return list<string> */
+function g391Names(array $events): array
+{
+    return array_map(fn (object $event): string => class_basename($event), $events);
+}
+
+/**
+ * A worker that began a run and was killed: beginRun is the real writer of
+ * the run record, under the session's fenced lock; the lock is never
+ * released (a SIGKILL runs no finally), and the store's clock then passes it.
+ */
+function g391Crashed(string $name = 'Ada'): string
+{
+    $session = g391Worker($name);
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    g391ExpireLease($session->key());
+
+    return $runId;
+}
+
+/** @param list<ReapDecision> $decisions */
+function g391Verdicts(array $decisions): array
+{
+    return array_map(fn ($d): string => $d->verdict.($d->reason === null ? '' : ':'.$d->reason), $decisions);
+}
+
+const G391_LATE = G391_T0 + 300 + 31;
+
+it('records the owner of every run it begins, and indexes it only on an installation that reaps', function (): void {
+    $seen = null;
+    $this->during['search'] = function () use (&$seen): void {
+        $seen = [g391Web()->state()['run']['owner'] ?? null, RunIndex::all(app(SessionStoreManager::class)->durable())];
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Done.');
+    g391Worker()->send('go');
+
+    [$owner, $index] = $seen;
+    expect($owner['installation_id'])->toBe('inst-a')
+        ->and($owner['host'])->toBe('host-a')
+        ->and($owner['pid'])->toBe(4242)
+        ->and($owner['process_started_at'])->toBe(G391_WORKER_START)
+        ->and($owner['worker_id'])->toBe('worker-1')
+        ->and($owner['lease_id'])->toMatch('/\A[0-9a-f]{32}\z/')
+        ->and($owner['lease_until'])->toBe(G391_T0 + 300)
+        ->and($index[g391Web()->key()]['run'] ?? null)->toBe(g391Web()->run()['id'])
+        // Finished: no longer a candidate.
+        ->and(RunIndex::all(app(SessionStoreManager::class)->durable()))->toBe([]);
+
+    // No installation id: the owner is still written, nothing is indexed, and
+    // nothing is reaped.
+    config()->set('prism-harness.runs.installation_id', null);
+    g391WorkerOwners(null);
+    $crashed = g391Crashed('Bob');
+    expect(RunIndex::all(app(SessionStoreManager::class)->durable()))->toBe([])
+        ->and(g391Reaper(G391_LATE, g391Registry('expired'), installation: null)->sweep())->toBe([])
+        ->and(g391Web('Bob')->run()['status'])->toBe('running')
+        ->and(g391Web('Bob')->run()['id'])->toBe($crashed);
+});
+
+it('reaps a dead worker’s run on another host only on a positive death signal', function (string $verdict, string $expected): void {
+    $runId = g391Crashed();
+
+    $decisions = g391Reaper(G391_LATE, g391Registry($verdict))->sweep();
+
+    expect(g391Verdicts($decisions))->toBe([$expected]);
+    $run = g391Web()->run();
+    if (str_starts_with($expected, 'reaped')) {
+        expect($run['status'])->toBe('failed')
+            ->and($run['failure'])->toBe('reaped')
+            ->and($run['reaped']['reason'])->toBe(explode(':', $expected)[1])
+            ->and(g391Names($this->events))->toBe(['RunReaped'])
+            ->and($this->events[0]->runId)->toBe($runId)
+            ->and($this->events[0]->reason)->toBe(explode(':', $expected)[1])
+            ->and(RunIndex::all(app(SessionStoreManager::class)->durable()))->toBe([]);
+    } else {
+        // Suspect: reported and announced, never ended.
+        expect($run['status'])->toBe('running')
+            ->and(g391Names($this->events))->toBe(['RunSuspect'])
+            ->and(array_keys(RunIndex::all(app(SessionStoreManager::class)->durable())))->toBe([g391Web()->key()]);
+    }
+})->with([
+    'host heartbeat lapsed' => ['expired', 'reaped:host_expired'],
+    'supervisor says gone' => ['gone', 'reaped:worker_gone'],
+    'host heartbeat live' => ['live', 'suspect:host_live'],
+    'host never seen' => ['unknown', 'suspect:host_unknown'],
+]);
+
+it('reaps a run on its own host only when the recorded pid and process start are gone, never for a reused pid', function (array $table, string $expected): void {
+    g391Crashed();
+
+    $decisions = g391Reaper(G391_LATE, g391Registry('expired'), host: 'host-a', probe: g391Probe($table))->sweep();
+
+    expect(g391Verdicts($decisions))->toBe([$expected])
+        ->and(g391Web()->run()['status'])->toBe(str_starts_with($expected, 'reaped') ? 'failed' : 'running');
+})->with([
+    // The pid now belongs to a process that started at another time: the owner is gone.
+    'pid reused by another process' => [[4242 => '999'], 'reaped:process_gone'],
+    'no such pid' => [[], 'reaped:process_gone'],
+    // The very process that owns the run: alive, so suspect, whatever the registry says.
+    'owner still running' => [[4242 => '777'], 'suspect:process_alive'],
+]);
+
+it('answers the identity questions of the process probe exactly', function (): void {
+    $owner = fn (?string $start): RunOwner => new RunOwner('inst-a', 'host-a', 4242, $start, null, str_repeat('a', 32), G391_T0);
+    $boot = '6b0c1f3e-1111-4222-8333-944455556666';
+
+    expect(g391Probe([4242 => '777'])->status($owner(G391_WORKER_START)))->toBe('alive')
+        ->and(g391Probe([4242 => '778'])->status($owner(G391_WORKER_START)))->toBe('gone')
+        ->and(g391Probe([])->status($owner(G391_WORKER_START)))->toBe('gone')
+        // The machine rebooted: every process of the old boot is gone, even a pid with the same ticks.
+        ->and(g391Probe([4242 => '777'], 'linux:00000000-0000-4000-8000-000000000000:pid:[4026531836]:1')->status($owner(G391_WORKER_START)))->toBe('gone')
+        // Another PID namespace (another container): its pids mean nothing here.
+        ->and(g391Probe([], "linux:$boot:pid:[4026532999]:1")->status($owner(G391_WORKER_START)))->toBe('unknown')
+        // No recorded start identity, or none readable here: never a death signal.
+        ->and(g391Probe([])->status($owner(null)))->toBe('unknown')
+        ->and((new ProcRunProbe(static fn (int $pid): ?string => null, static fn (): ?string => null))->status($owner(G391_WORKER_START)))->toBe('unknown')
+        ->and(g391Probe([])->status($owner('darwin:something')))->toBe('unknown');
+});
+
+it('never reads a pid hidden from it as a dead one: a /proc mounted with hidepid answers unknown', function (): void {
+    $owner = new RunOwner('inst-a', 'host-a', 4242, G391_WORKER_START, null, str_repeat('a', 32), G391_T0);
+    $hidden = new ProcRunProbe(static fn (int $pid): ?string => null, static fn (): string => G391_WORKER_START, static fn (): bool => true);
+
+    // Another user's live worker is invisible under hidepid: that is not a death signal.
+    expect($hidden->status($owner))->toBe('unknown')
+        // A reboot is still read from the boot id, which hidepid does not hide.
+        ->and((new ProcRunProbe(static fn (int $pid): ?string => null, static fn (): string => 'linux:00000000-0000-4000-8000-000000000000:pid:[4026531836]:1', static fn (): bool => true))->status($owner))->toBe('gone');
+
+    $line = static fn (string $point, string $type, string $options): string => "22 26 0:21 / $point rw,nosuid,nodev,noexec,relatime shared:12 - $type $type $options";
+    expect(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=0')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=off')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=2')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=invisible')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw,hidepid=1')))->toBeTrue()
+        // The last mount on /proc is the one a read sees.
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')."\n".$line('/proc', 'proc', 'rw,hidepid=2')))->toBeTrue()
+        // Another file system, or another mount point, never decides it; no /proc mount at all is unknown, so hidden.
+        ->and(ProcessIdentity::hidesPids($line('/proc', 'proc', 'rw')."\n".$line('/proc/sys', 'proc', 'rw,hidepid=2')))->toBeFalse()
+        ->and(ProcessIdentity::hidesPids($line('/srv/proc', 'proc', 'rw')))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids(''))->toBeTrue()
+        ->and(ProcessIdentity::hidesPids("garbage\n- proc proc"))->toBeTrue();
+});
+
+it('never touches another installation’s run, or a run with no owner', function (): void {
+    g391WorkerOwners('inst-other');
+    g391Crashed();
+    // The other installation indexed it in the shared store; the reaper of inst-a sees it there.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['not_ours'])
+        ->and(g391Web()->run()['status'])->toBe('running');
+
+    // An owner a record could not have been written with: the same.
+    $key = g391Web()->key();
+    $state = DB::table('harness_session_state')->where('key', $key.':ephemeral')->value('payload');
+    $state = json_decode((string) $state, true);
+    $state['run']['owner'] = ['installation_id' => 'inst-a', 'host' => 'host-a', 'pid' => '4242', 'lease_id' => 'x', 'lease_until' => 0];
+    DB::table('harness_session_state')->where('key', $key.':ephemeral')->update(['payload' => json_encode($state)]);
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['not_ours'])
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and($this->events)->toBe([]);
+});
+
+it('allows for clock skew: a reaper behind the worker reads live, and one far ahead still cannot take a held lease', function (): void {
+    $seen = [];
+    $this->during['search'] = function () use (&$seen): void {
+        // The reaper's clock an hour BEHIND the worker's: the lease looks fresh.
+        $seen[] = g391Verdicts(g391Reaper(G391_T0 - 3600, g391Registry('expired'))->sweep());
+        // Within the skew margin past the lease: still live.
+        $seen[] = g391Verdicts(g391Reaper(G391_T0 + 300 + 30, g391Registry('expired'))->sweep());
+        // A DAY ahead, and the host registry says expired (a forged or lapsed
+        // heartbeat): the run still holds its lease in the store, by the
+        // store's own clock, so it is never ended.
+        $seen[] = g391Verdicts(g391Reaper(G391_T0 + 86400, g391Registry('expired'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('All done.');
+
+    g391Worker()->send('go');
+
+    expect($seen)->toBe([['live'], ['live'], ['held:host_expired']])
+        ->and(g391Web()->run()['status'])->toBe('completed')
+        ->and(G360::threadText())->toContain('All done.')
+        ->and(g391Names($this->events))->toBe(['RunFinished']);
+});
+
+it('never reaps a slow but live run, and accepts its real result', function (string $path): void {
+    $seen = [];
+    $this->during['search'] = function () use (&$seen): void {
+        // The tool has blocked far past the run's lease on the worker's own
+        // clock, and the reaper on host-b runs every minute; host-a's
+        // heartbeat process is live.
+        foreach ([1, 2, 3] as $minute) {
+            $this->workerClock->at = G391_T0 + 1200 + 60 * $minute;
+            $seen[] = g391Verdicts(g391Reaper($this->workerClock->at, g391Registry('live'))->sweep());
+        }
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('All done.');
+
+    match ($path) {
+        'send' => g391Worker()->send('go'),
+        'streamSteps' => iterator_to_array(g391Worker()->streamSteps('go'), false),
+    };
+
+    expect($seen)->toBe([['suspect:host_live'], ['suspect:host_live'], ['suspect:host_live']])
+        ->and($this->ran['search'])->toBe(1)
+        ->and(g391Web()->run()['status'])->toBe('completed')
+        ->and(G360::threadText())->toContain('Found it')
+        ->and(G360::threadText())->toContain('All done.')
+        ->and(g391Names($this->events))->toBe(['RunSuspect', 'RunSuspect', 'RunSuspect', 'RunFinished']);
+})->with(['send', 'streamSteps']);
+
+it('fences a reaped run: a worker that wakes after it was reaped writes nothing', function (): void {
+    $reaped = null;
+    $requestsAtReap = null;
+    $this->during['search'] = function () use (&$reaped, &$requestsAtReap): void {
+        // The store's clock passes this run's lease while its tool blocks, and
+        // its host's heartbeat lapses: the reaper ends it.
+        g391ExpireLease(g391Web()->key());
+        $reaped = g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep());
+        $requestsAtReap = count(Http::recorded());
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('Never asked for.');
+
+    expect(fn () => g391Worker()->send('go'))->toThrow(SessionLockLost::class);
+
+    $run = g391Web()->run();
+    expect($reaped)->toBe(['reaped:host_expired'])
+        // The reaper's end stands: the woken worker's terminal write was refused.
+        ->and($run['status'])->toBe('failed')
+        ->and($run['failure'])->toBe('reaped')
+        // The woken worker sends nothing more: the lease is checked before
+        // every model step, so its next request is never made.
+        ->and($requestsAtReap)->toBe(1)
+        ->and(Http::recorded())->toHaveCount(1)
+        ->and(g391Names($this->events))->toBe(['RunReaped'])
+        // The turn's thread writes are fenced by the run lease (round 18),
+        // and the reap takes that lease: no row the woken worker writes
+        // lands. Only the call's journal, written before the reap, is there.
+        ->and(g391Web()->thread()->storedMessages()->where('run_id', $run['id'])->whereIn('type', ['user', 'assistant'])->count())->toBe(0)
+        ->and(json_encode(g391Web()->thread()->storedMessages()->pluck('payload')->all()))
+        ->not->toContain('Found it')
+        ->not->toContain('Never asked for.');
+});
+
+it('never takes a lease a new holder took while the reaper stalled, nor deletes it', function (): void {
+    $runId = g391Crashed();
+    $key = g391Web()->key();
+    $holder = null;
+    // The reaper stalls after taking the session lock: its lock lapses, and
+    // a new holder takes the session (and its run lease) before it resumes.
+    $stalling = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public ?Closure $onState = null;
+
+        private bool $locked = false;
+
+        public function acquireFencedLock(string $key, int $ttlSeconds, int $waitSeconds): string
+        {
+            $token = parent::acquireFencedLock($key, $ttlSeconds, $waitSeconds);
+            $this->locked = $this->locked || ! str_ends_with($key, ':cancel-lock');
+
+            return $token;
+        }
+
+        public function get(string $key): ?array
+        {
+            $value = parent::get($key);
+            if ($this->locked && $this->onState !== null && str_ends_with($key, ':ephemeral')) {
+                $stall = $this->onState;
+                $this->onState = null;
+                $stall();
+            }
+
+            return $value;
+        }
+    };
+    $stalling->onState = function () use ($key, &$holder): void {
+        g391ExpireLease($key);
+        $holder = g391Web();
+        $holder->holdFencedLock(300, 0);
+    };
+    $reaper = new RunReaper($stalling, new DatabaseSessionStore(DB::connection()), new G391Clock(G391_LATE),
+        g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+
+    expect(g391Verdicts($reaper->sweep()))->toBe(['held:host_expired']);
+    $lease = $holder->runLease();
+    expect($lease)->not->toBeNull()
+        // The new holder's lease is still the session's, unexpired.
+        ->and(DB::table('harness_run_leases')->where('session_hash', hash('sha256', $key))->value('token'))->toBe($lease['token'])
+        ->and(g391Web()->run()['id'])->toBe($runId)
+        ->and(g391Web()->run()['status'])->toBe('running');
+});
+
+it('races a resume safely: a resume holding the session is never reaped under it, and a reaped run resumes as a new turn', function (): void {
+    $runId = g391Crashed();
+
+    // A resume in another process holds the session lock (it just took it).
+    $release = g391Web()->holdFencedLock(300, 0);
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['held:host_expired'])
+        ->and(g391Web()->run()['status'])->toBe('running');
+    $release();
+
+    // Reaped first, then the session's next turn starts cleanly.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    G360::text('Fresh turn.');
+    g391Worker()->send('again');
+    expect(g391Web()->run()['status'])->toBe('completed')
+        ->and(g391Web()->run()['id'])->not->toBe($runId)
+        // The reaper ends a run once: a second sweep finds nothing.
+        ->and(g391Reaper(G391_LATE, g391Registry('expired'))->sweep())->toBe([]);
+});
+
+it('is not fooled by a host row claiming a heartbeat or a lease', function (): void {
+    $seen = [];
+    $this->during['search'] = function () use (&$seen): void {
+        $session = g391Web();
+        $run = $session->run();
+        // A host writes rows that claim the run's lease ran out long ago and
+        // its heartbeat is stale. A thread row is never read for either.
+        $session->thread()->record([new UserMessage(json_encode([
+            'owner' => [...$run['owner'], 'lease_until' => 0, 'host' => 'host-b'],
+            'heartbeat' => 0, 'status' => 'running', 'reaped' => true,
+        ]))], $run['id']);
+        $seen[] = g391Verdicts(g391Reaper(G391_T0 + 10, g391Registry('expired'))->sweep());
+        $seen[] = g391Verdicts(g391Reaper(G391_LATE, g391Registry('live'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'tigers']]]);
+    G360::text('All done.');
+
+    g391Worker()->send('go');
+
+    expect($seen)->toBe([['live'], ['suspect:host_live']])
+        ->and(g391Web()->run()['status'])->toBe('completed');
+});
+
+it('never reaps a run parked on a person, and its approval still needs a decision', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $pending = g391Worker()->send('go')->pendingApprovals()[0];
+    // A worker killed between writing the parked rows and ending its run
+    // leaves it `running`, as a port's parked run always reads.
+    $key = g391Web()->key();
+    $row = DB::table('harness_session_state')->where('key', $key.':ephemeral')->value('payload');
+    $state = json_decode((string) $row, true);
+    $runId = $state['run']['id'];
+    $state['run'] = [...$state['run'], 'status' => 'running'];
+    unset($state['run']['finished_at'], $state['run']['finish_reason']);
+    DB::table('harness_session_state')->where('key', $key.':ephemeral')->update(['payload' => json_encode($state)]);
+    RunIndex::add(app(SessionStoreManager::class)->durable(), $key, $runId, g391Web()->thread()->getKey());
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['parked'])
+        ->and(g391Web()->approvalStatus($pending->approvalId))->toBe('pending')
+        ->and($this->ran['weather'])->toBe(0);
+
+    // Nothing runs it but a decision.
+    G360::text('Sunny it is.');
+    g391Worker()->approve($pending->approvalId);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g391Web()->approvalStatus($pending->approvalId))->toBe('approved');
+});
+
+it('keeps a decided approval of a reaped run exactly as it was: interrupted calls never run again', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $pending = g391Worker()->send('go')->pendingApprovals()[0];
+    $reaped = null;
+    $ran = &$this->ran;
+    // The approved call is running when its worker's lease lapses and its host dies.
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')
+            ->using(function (string $city) use (&$ran, &$reaped): string {
+                $ran['weather']++;
+                g391ExpireLease(g391Web()->key());
+                $reaped = g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep());
+
+                return 'Sunny';
+            }),
+    ]);
+    G360::text('Never asked for.');
+
+    expect(fn () => g391Worker()->approve($pending->approvalId))->toThrow(SessionLockLost::class);
+    expect($reaped)->toBe(['reaped:host_expired'])
+        ->and($this->ran['weather'])->toBe(1);
+    $status = g391Web()->approvalStatus($pending->approvalId);
+    // Approved and started, never a fresh pending approval: it may have run,
+    // so nothing runs it again.
+    expect($status)->not->toBe('pending');
+
+    G360::text('Later turn.');
+    g391Worker()->send('');
+    expect($this->ran['weather'])->toBe(1);
+});
+
+it('ends a dead run whose cancel was requested as cancelled, never as failed', function (): void {
+    $runId = g391Crashed();
+    expect(g391Web()->cancel($runId))->toBe(CancelOutcome::Ok);
+    $this->events = [];
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    $run = g391Web()->run();
+    expect($run['status'])->toBe('cancelled')
+        ->and($run['failure'])->toBe('cancelled')
+        ->and($run['ended_as'])->toBe('reaped')
+        ->and(g391Names($this->events))->toBe(['RunCancelled']);
+});
+
+it('lists without acting on a dry run, and writes its heartbeat only when it acts', function (): void {
+    g391Crashed();
+    $reaper = g391Reaper(G391_LATE, g391Registry('expired'));
+
+    expect(g391Verdicts($reaper->sweep(dryRun: true)))->toBe(['reapable:host_expired'])
+        ->and(g391Web()->run()['status'])->toBe('running')
+        ->and($this->events)->toBe([])
+        ->and($reaper->heartbeat())->toBeNull();
+
+    $reaper->sweep();
+    expect($reaper->heartbeat())->toBe(['at' => G391_LATE]);
+});
+
+it('reaps a named agent’s run through the same fence and the same rules', function (): void {
+    $session = app(PrismHarness::class)->forAgent('scout')->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    g391ExpireLease($session->key());
+
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('live'))->sweep()))->toBe(['suspect:host_live'])
+        ->and(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe(['reaped:host_expired']);
+    $run = app(PrismHarness::class)->forAgent('scout')->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat')->run();
+    expect([$run['status'], $run['failure']])->toBe(['failed', 'reaped'])
+        ->and(g391Names($this->events))->toBe(['RunSuspect', 'RunReaped'])
+        ->and($this->events[1]->harnessAgent)->toBe('scout');
+});
+
+it('reaps a run on a session built over its own stores, with a reaper over those stores, and the default reaper never drops it', function (): void {
+    Schema::create('g391_other_state', function ($table): void {
+        $table->string('key')->primary();
+        $table->json('payload');
+        $table->timestamp('expires_at')->nullable()->index();
+        $table->timestamps();
+    });
+    $store = static fn (): DatabaseSessionStore => new DatabaseSessionStore(DB::connection(), 'g391_other_state');
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store(), $store(), runtime: app(AgentRuntime::class));
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+    DB::table('g391_other_state')->where('key', 'lock:'.$session->key())->update(['expires_at' => '2000-01-01 00:00:00']);
+
+    // The installation's default reaper does not hold this run's state: it neither ends nor forgets it.
+    expect(g391Verdicts(g391Reaper(G391_LATE, g391Registry('expired'))->sweep()))->toBe([]);
+    $theirs = new RunReaper($store(), $store(), new G391Clock(G391_LATE), g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
+    expect(g391Verdicts($theirs->sweep()))->toBe(['reaped:host_expired'])
+        ->and((new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store(), $store()))->run()['status'])->toBe('failed');
+});
+
+it('never overflows the run index silently: a sweep announces once how many runs were dropped unreaped', function (): void {
+    $durable = app(SessionStoreManager::class)->durable();
+    $full = [];
+    for ($i = 0; $i < RunIndex::MAX; $i++) {
+        $full['filler:'.$i] = ['run' => 'run_filler_'.$i, 'thread' => null, 'agent' => null];
+    }
+    $durable->put(RunIndex::KEY, $full);
+    // One more run crosses the cap: the oldest entry is dropped, and counted.
+    $runId = g391Crashed();
+    $this->events = [];
+
+    $reaper = g391Reaper(G391_LATE, g391Registry('expired'));
+    $decisions = $reaper->sweep(dryRun: true);
+    expect($this->events)->toBe([]);
+
+    $decisions = $reaper->sweep();
+    $overflow = array_values(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed));
+    expect(count($overflow))->toBe(1)
+        ->and($overflow[0]->toArray())->toBe(['session_key' => RunIndex::KEY, 'dropped' => 1, 'max' => RunIndex::MAX])
+        ->and($overflow[0]->dropped)->toBe(1)
+        ->and($overflow[0]->max)->toBe(RunIndex::MAX)
+        // The newest run is the one kept, and it is still reaped.
+        ->and(in_array('reaped:host_expired', g391Verdicts($decisions), true))->toBeTrue()
+        ->and(g391Web()->run()['id'])->toBe($runId)
+        ->and(g391Web()->run()['status'])->toBe('failed');
+
+    // Announced once: the next sweep has nothing new to say.
+    $this->events = [];
+    $reaper->sweep();
+    expect(array_filter($this->events, fn (object $event): bool => $event instanceof RunIndexOverflowed))->toBe([]);
+});
+
+it('logs a run it could not index under one stable key, at warning, with no error text', function (): void {
+    Log::spy();
+    $failing = new class(DB::connection()) extends DatabaseSessionStore
+    {
+        public function withLock(string $key, Closure $callback, int $ttlSeconds = 10, int $waitSeconds = 5): mixed
+        {
+            if ($key === RunIndex::KEY) {
+                throw new RuntimeException('secret-looking detail sk-live-123');
+            }
+
+            return parent::withLock($key, $callback, $ttlSeconds, $waitSeconds);
+        }
+    };
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', new DatabaseSessionStore(DB::connection()), $failing, runtime: app(AgentRuntime::class));
+    $session->holdFencedLock(300, 0);
+    $runId = 'run_'.bin2hex(random_bytes(12));
+    // The run still begins: the index is a candidate list, never the run's state.
+    $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
+
+    expect($session->run()['status'])->toBe('running');
+    Log::shouldHaveReceived('warning')->once()
+        ->with('prism-harness.run_index_write_failed', ['session_key' => $session->key(), 'run_id' => $runId, 'error' => RuntimeException::class]);
+});
+
+it('reads a host as expired only once the store has let its heartbeat lapse', function (): void {
+    $store = app(SessionStoreManager::class)->durable();
+    $registry = new StoreWorkerRegistry($store, 90);
+    $owner = new RunOwner('inst-a', 'host-a', 4242, null, null, str_repeat('a', 32), G391_T0);
+
+    expect($registry->verdict($owner))->toBe('unknown');
+    $registry->beat('inst-a', 'host-a');
+    expect($registry->verdict($owner))->toBe('live')
+        // Another installation's beat for the same host name is not this one's.
+        ->and($registry->verdict(new RunOwner('inst-b', 'host-a', 4242, null, null, str_repeat('a', 32), G391_T0)))->toBe('unknown');
+    DB::table('harness_session_state')->where('key', StoreWorkerRegistry::key('inst-a', 'host-a').':live')
+        ->update(['expires_at' => '2000-01-01 00:00:00']);
+    expect($registry->verdict($owner))->toBe('expired');
+});
+
+it('runs from the console: refuses with no installation id, beats, and reaps', function (): void {
+    g391Crashed();
+    app()->instance(Clock::class, new G391Clock(G391_LATE));
+    app()->instance(WorkerRegistry::class, g391Registry('expired'));
+
+    $this->artisan('harness:runs:reap', ['--dry-run' => true])->assertSuccessful();
+    expect(g391Web()->run()['status'])->toBe('running');
+    $this->artisan('harness:runs:reap')->assertSuccessful();
+    expect(g391Web()->run()['status'])->toBe('failed');
+
+    app()->forgetInstance(WorkerRegistry::class);
+    $this->artisan('harness:workers:beat')->assertSuccessful();
+    expect(app(WorkerRegistry::class)->verdict(new RunOwner('inst-a', ProcessIdentity::hostName(), 1, null, null, str_repeat('a', 32), 0)))->toBe('live');
+
+    config()->set('prism-harness.runs.installation_id', null);
+    app()->forgetInstance(RunOwners::class);
+    app()->forgetInstance(RunReaper::class);
+    $this->artisan('harness:runs:reap')->assertFailed();
+    $this->artisan('harness:workers:beat')->assertFailed();
+});
+
+it('decides the shared corpus rows exactly', function (array $row, array $expected): void {
+    $owner = ['installation_id' => 'inst-a', 'host' => 'host-a', 'pid' => 4242, 'process_started_at' => null,
+        'worker_id' => null, 'lease_id' => str_repeat('ab', 16), 'lease_until' => 1_800_000_300];
+    $run = ['id' => 'run_'.str_repeat('0', 24), 'status' => $row['status'] ?? 'running', 'owner' => [...$owner, ...($row['owner'] ?? [])]];
+    $probe = new class($row['probe'] ?? 'unknown') implements RunProbe
+    {
+        public function __construct(private string $answer) {}
+
+        public function status(RunOwner $owner): string
+        {
+            return $this->answer;
+        }
+    };
+
+    expect(RunReaper::decide($run, $row['indexed'] ?? $run['id'], array_key_exists('installation', $row) ? $row['installation'] : 'inst-a',
+        $row['host'] ?? 'host-b', $row['now'] ?? 1_800_000_331, 30, $row['parked'] ?? false, $probe,
+        g391Registry($row['registry'] ?? 'unknown')))->toBe($expected);
+})->with([
+    'R1' => [['registry' => 'expired'], ['dead', 'host_expired']],
+    'R2' => [['registry' => 'gone'], ['dead', 'worker_gone']],
+    'R3' => [['registry' => 'live'], ['suspect', 'host_live']],
+    'R4' => [['registry' => 'unknown'], ['suspect', 'host_unknown']],
+    'R5' => [['host' => 'host-a', 'probe' => 'gone'], ['dead', 'process_gone']],
+    'R6' => [['host' => 'host-a', 'probe' => 'alive'], ['suspect', 'process_alive']],
+    'R7' => [['host' => 'host-a', 'probe' => 'unknown'], ['suspect', 'process_unknown']],
+    'R8' => [['now' => 1_800_000_330, 'registry' => 'expired'], ['live', null]],
+    'R9' => [['now' => 1_799_996_400, 'registry' => 'expired'], ['live', null]],
+    'R10' => [['owner' => ['installation_id' => 'inst-other'], 'registry' => 'expired'], ['not_ours', null]],
+    'R11' => [['installation' => null, 'registry' => 'expired'], ['not_ours', null]],
+    'R12' => [['owner' => ['pid' => '4242'], 'registry' => 'expired'], ['not_ours', null]],
+    'R13' => [['parked' => true, 'registry' => 'expired'], ['parked', null]],
+    'R14' => [['status' => 'completed', 'registry' => 'expired'], ['gone', null]],
+    'R15' => [['indexed' => 'run_'.str_repeat('1', 24), 'registry' => 'expired'], ['gone', null]],
+]);
+
+it('keeps a run that renews its lease live to the reaper, past the lease it began with', function (): void {
+    config()->set('prism-harness.agent.lock_ttl', 60);
+    Carbon::setTestNow(Carbon::createFromTimestamp(G391_T0));
+    $worker = $this->workerClock;
+    $verdicts = [];
+    // Each search takes 50 seconds: under lock_ttl alone, 100 in all, past
+    // the first lease (60) and its skew margin (30).
+    $this->during['search'] = function () use ($worker, &$verdicts): void {
+        $worker->at += 50;
+        Carbon::setTestNow(Carbon::now()->addSeconds(50));
+        $verdicts[] = g391Verdicts(g391Reaper($worker->at, g391Registry('expired'))->sweep());
+    };
+    G360::calls([['search', ['query' => 'one']]]);
+    G360::calls([['search', ['query' => 'two']]]);
+    G360::text('Done.');
+
+    try {
+        g391Worker()->send('Go');
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    expect($verdicts)->toBe([['live'], ['live']])
+        ->and($this->ran['search'])->toBe(2)
+        ->and(g391Web()->run()['status'])->toBe('completed');
+});

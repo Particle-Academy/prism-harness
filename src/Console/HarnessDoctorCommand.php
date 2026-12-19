@@ -7,6 +7,7 @@ namespace Prism\Harness\Console;
 use Illuminate\Console\Command;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
+use Prism\Harness\Runs\RunReaper;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
@@ -37,6 +38,7 @@ final class HarnessDoctorCommand extends Command
         $problems += $this->checkAuthorizer();
         $problems += $this->checkModes($modes, $tools);
         $problems += $this->checkPlanReaper();
+        $problems += $this->checkRunReaper();
 
         $this->newLine();
 
@@ -170,6 +172,29 @@ final class HarnessDoctorCommand extends Command
             return 1;
         }
         $this->components->twoColumnDetail('plans', 'enabled; the plan reaper is running');
+
+        return 0;
+    }
+
+    /**
+     * G-391.5: with an installation id set, the run reaper must be running,
+     * or a killed worker's run stays `running` until its state expires.
+     */
+    private function checkRunReaper(): int
+    {
+        $reaper = app(RunReaper::class);
+        if (! $reaper->enabled()) {
+            $this->components->twoColumnDetail('runs', 'the run reaper is off (no installation id)');
+
+            return 0;
+        }
+        $beat = $reaper->heartbeat();
+        if ($beat === null || $reaper->now() - $beat['at'] > 900) {
+            $this->components->twoColumnDetail('<fg=red>runs</>', 'an installation id is set, and the run reaper has not run in 15 minutes. Schedule harness:runs:reap.');
+
+            return 1;
+        }
+        $this->components->twoColumnDetail('runs', 'the run reaper is running');
 
         return 0;
     }

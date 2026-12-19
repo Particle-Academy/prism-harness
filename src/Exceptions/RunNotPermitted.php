@@ -164,6 +164,21 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
      * closed, never a fallback to the run id. Its own code,
      * `schema_not_migrated`.
      */
+    /**
+     * The session's turn is waiting on a tool that outlasts it (G-391.6 A):
+     * no new message, decision or turn until each pending call completes or
+     * reaches its deadline. Its own code, `awaiting_tool`. Refused before any
+     * run exists.
+     */
+    public static function awaitingTool(): self
+    {
+        $failure = new self('This session may not start a turn (awaiting_tool): its last turn is waiting on a tool that has not completed.');
+        $failure->errorCode = 'awaiting_tool';
+        $failure->reason = 'awaiting_tool';
+
+        return $failure;
+    }
+
     public static function notMigrated(): self
     {
         $failure = new self('This run may not start (schema_not_migrated): the harness_thread_messages.harness_written column is missing. Run the prism-harness migrations.');
@@ -189,6 +204,8 @@ final class RunNotPermitted extends RuntimeException implements HasErrorCode
             'budget_unpriced' => 'The capped provider/model needs finite, non-negative input and output prices.',
             'budget_unbounded_output' => 'The capped call needs a positive maxOutputTokensPerCall.',
             'budget_input_unbounded' => 'The capped call contains input without a configured token bound.',
+            'media_unsupported' => 'The capped call contains media this provider does not accept.',
+            'budget_overrun' => 'An earlier call in this run spent more than it reserved; no further call is admitted.',
             'budget_compaction_unmetered' => 'Model-based compaction is not metered; disable it before using a hard cost cap.',
             'budget_observer_uncapped' => 'A call cost observer requires a hard cost cap.',
             'agent_spend_ceiling_exceeded' => "The next model call would exceed this agent's spend ceiling.",

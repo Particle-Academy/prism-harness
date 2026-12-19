@@ -336,6 +336,18 @@ return [
         'max_steps_ceiling' => (int) env('HARNESS_MAX_STEPS_CEILING', 40),
 
         /*
+         * Sequential provider fallback (G-391.6). A step's retries and
+         * fallbacks share this one cap (default 2, so at most three calls per
+         * step), and every attempt counts against the run's step and cost
+         * budgets. `fallback_backoff_ms` is waited between attempts through
+         * the bound FallbackTimer, capped at 5000 ms because it is taken
+         * holding the session lock. A mode falls back only to bindings its
+         * `fallback` list names; see the README.
+         */
+        'step_retries' => (int) env('HARNESS_STEP_RETRIES', 2),
+        'fallback_backoff_ms' => (int) env('HARNESS_FALLBACK_BACKOFF_MS', 0),
+
+        /*
          * The longest one model step may take, in seconds (G-430): one
          * provider request, from sending it to the last byte of its body.
          * A mode's `step_deadline` outranks it, and $session->withStepDeadline()
@@ -362,6 +374,12 @@ return [
                 // ['thinking' => ['type' => 'adaptive'], 'effort' => 'medium']
                 // for Anthropic adaptive thinking. Must be a map of option names.
                 'provider_options' => [],
+
+                // Bindings a run may fall back to, in order, when the
+                // provider is unavailable (429/529/5xx/connection). Empty:
+                // no fallback. Every binding must be priced.
+                // [['provider' => 'openai', 'model' => 'gpt-5.5', 'account' => 'team-b']]
+                'fallback' => [],
 
                 // Agent plans (G-360) are off unless this is true AND
                 // plans.enabled below is true.
@@ -399,6 +417,33 @@ return [
     | when it has not run recently.
     |
     */
+
+    /*
+    |--------------------------------------------------------------------------
+    | Run reaper (G-391.5)
+    |--------------------------------------------------------------------------
+    |
+    | A worker killed mid-run (a SIGKILL, an OOM, a lost host) leaves its run
+    | `running`. `harness:runs:reap` ends such runs, but only ones this
+    | installation started, whose lease has expired by more than
+    | `skew_margin` seconds, AND whose worker is provably dead: on the same
+    | host, the {pid, process start} pair the run recorded is gone; on another
+    | host, that host's heartbeat (`harness:workers:beat`) lapsed more than
+    | `host_beat_ttl` seconds ago. Anything else is reported `suspect`, never
+    | ended. It settles records only and never signals a process.
+    |
+    | Off until `installation_id` is set: a stable id for THIS deployment,
+    | different from any other deployment sharing the store. A run started
+    | with no installation id is never reaped by anyone.
+    |
+    */
+
+    'runs' => [
+        'installation_id' => env('HARNESS_INSTALLATION_ID'),
+        'worker_id' => env('HARNESS_WORKER_ID'),
+        'skew_margin' => (int) env('HARNESS_REAPER_SKEW_MARGIN', 30),
+        'host_beat_ttl' => (int) env('HARNESS_HOST_BEAT_TTL', 90),
+    ],
 
     'plans' => [
         'enabled' => (bool) env('HARNESS_PLANS', false),

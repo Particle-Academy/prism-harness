@@ -13,8 +13,10 @@ use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
+use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Enums\InjectOutcome;
 use Prism\Harness\Events\RunCancelled;
 use Prism\Harness\Events\RunCancelRequested;
@@ -31,17 +33,23 @@ use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
+use Prism\Harness\Runs\RunIndex;
+use Prism\Harness\Runs\RunOwners;
 use Prism\Harness\Steps\RunStep;
 use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\ChildBinding;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\DurableFence;
+use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
+use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Tool;
@@ -49,6 +57,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolOutput;
 
 /**
  * One participant's live runtime, reconstructed per request.
@@ -90,6 +99,9 @@ class Session
      * @var array{key: string, token: string}|null
      */
     private ?array $lease = null;
+
+    /** The TTL, in seconds, the held lease was taken with: what a renewal extends it by. */
+    private int $leaseTtl = 0;
 
     private bool $resolutionOnly = false;
 
@@ -444,7 +456,7 @@ class Session
         // Under a key of its own (G-381): the session's durable record holds
         // host state, such as capabilities, that another process may change
         // while a child starts, and must never be rewritten from a stale read.
-        $this->durable->put($this->childKey(), ['child_binding' => $child]);
+        $this->fencedDurable($this->childKey(), fn () => $this->durable->put($this->childKey(), ['child_binding' => $child]));
 
         return $this;
     }
@@ -473,11 +485,13 @@ class Session
     public function restoreChildRecord(?array $record): void
     {
         $this->assertWritableResolution();
-        if ($record === null) {
-            $this->durable->forget($this->childKey());
-        } else {
-            $this->durable->put($this->childKey(), $record);
-        }
+        $this->fencedDurable($this->childKey(), function () use ($record): void {
+            if ($record === null) {
+                $this->durable->forget($this->childKey());
+            } else {
+                $this->durable->put($this->childKey(), $record);
+            }
+        });
     }
 
     /**
@@ -710,6 +724,33 @@ class Session
     }
 
     /**
+     * The blank end_turn continuations this session's runs asked for, if they
+     * asked (G-391.3). Null: the mode's own limit.
+     */
+    public function blankContinuations(): ?int
+    {
+        $limit = $this->state()['blank_continuations'] ?? null;
+
+        return is_int($limit) && $limit >= 0 && $limit <= BlankTurns::MAX ? $limit : null;
+    }
+
+    /**
+     * Ask for fewer blank end_turn continuations than the mode allows (G-391.3).
+     * A LOWER bound only: a run that asks for more than its mode allows is
+     * refused when it starts, never given the larger number.
+     *
+     * @throws \InvalidArgumentException outside 0..BlankTurns::MAX
+     */
+    public function usingBlankContinuations(int $limit): self
+    {
+        if ($limit < 0 || $limit > BlankTurns::MAX) {
+            throw new \InvalidArgumentException(sprintf('blank_continuations must be a whole number from 0 to %d.', BlankTurns::MAX));
+        }
+
+        return $this->write('blank_continuations', $limit);
+    }
+
+    /**
      * Hold every model step of the calls made through THIS object to
      * $seconds (G-430): from 0.001 to 86400, or null to clear it. It outranks
      * the mode's and the app's `step_deadline`, and never the run's remaining
@@ -806,6 +847,12 @@ class Session
     public function newConversation(): Thread
     {
         $this->assertWritableResolution();
+        // Never while a turn waits on a tool that outlasts it (G-391.6 A, F8):
+        // its held step belongs to this thread. Settle it first (complete,
+        // expirePendingTools() past the deadline, or cancel()).
+        if (($this->pendingToolRecord()['held'] ?? []) !== []) {
+            throw RunNotPermitted::awaitingTool();
+        }
         $this->thread()->retire();
 
         return $this->thread();
@@ -833,6 +880,24 @@ class Session
             store: $this->durable instanceof IndexedSessionStore ? $this->durable->forTasks() : $this->durable,
             list: $this->key(),
             leaseSeconds: $this->taskLeaseSeconds,
+        );
+    }
+
+    /**
+     * This session's task list as the run holding its lock writes it: every
+     * write fenced by the run's lease ({@see DurableFence}).
+     *
+     * @internal
+     */
+    public function runTasks(): StoreTaskSource
+    {
+        $this->assertWritableResolution();
+
+        return new StoreTaskSource(
+            store: $this->durable instanceof IndexedSessionStore ? $this->durable->forTasks() : $this->durable,
+            list: $this->key(),
+            leaseSeconds: $this->taskLeaseSeconds,
+            runLease: $this->lease,
         );
     }
 
@@ -907,6 +972,113 @@ class Session
         }
 
         return $this->runtime->send($this, $prompt, $toolNames, $context, $additionalContent);
+    }
+
+    /**
+     * Complete a tool that outlasted its turn (G-391.6 A), with the
+     * capability its `start` was handed and the job's output.
+     *
+     * `unknown` for a malformed, forged, guessed or another session's
+     * capability; `already_done` for one used before; `expired` when the
+     * call's deadline had passed (its result is then the deadline error);
+     * `ok` otherwise. Once every pending call of the step is settled the step
+     * is recorded and the turn resumes as a new run (an empty-prompt send);
+     * a resume that fails is reported, its own events say how it ended, and
+     * the result stays recorded. Waits for the session lock as a send does:
+     * a completion that arrives while the run is still in its step may meet
+     * `SessionLocked`, and is then sent again.
+     *
+     * WHO completed the call (G-489) is the actor `$context` names, and only
+     * that: the host authenticates whoever calls this and says so here. With
+     * none, the completion is the host's (`PendingTools::HOST_ACTOR`), never
+     * the actor of the turn that went pending, and never anything the output,
+     * the job or the stored record asserts. The resumed turn runs as that
+     * actor (no actor when none was named).
+     */
+    public function completeTool(#[\SensitiveParameter] string $capability, ToolOutput|string $output, ?RunContext $context = null): CompleteOutcome
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime) {
+            throw new \LogicException('This Harness session has no agent runtime.');
+        }
+
+        return $this->runtime->completeTool($this, $capability, $output, self::completingActor($context));
+    }
+
+    /**
+     * Settle every pending call whose deadline has passed with the deadline
+     * error (G-391.6 A), and resume the turn once none is left. How many it
+     * settled. The calls it settles are attributed as `completeTool()`'s are
+     * (G-489): to the actor `$context` names, else the host.
+     */
+    public function expirePendingTools(?RunContext $context = null): int
+    {
+        $this->assertWritableResolution();
+        if (! $this->runtime instanceof AgentRuntime) {
+            throw new \LogicException('This Harness session has no agent runtime.');
+        }
+
+        return $this->runtime->expirePendingTools($this, self::completingActor($context));
+    }
+
+    /**
+     * The actor a completing call names (G-489): the host's, from its run
+     * context, and only as a non-empty string. Null when it named none.
+     */
+    private static function completingActor(?RunContext $context): ?string
+    {
+        // Only a metadata context names one, as for send(): a run context
+        // handed back carries the actor of the turn that went pending.
+        $actor = $context?->metadataOnly === true ? $context->actor : null;
+
+        return is_string($actor) && $actor !== '' && $actor !== PendingTools::HOST_ACTOR ? $actor : null;
+    }
+
+    /**
+     * The calls this session's turn is waiting on (G-391.6 A). Never a
+     * capability and never its hash.
+     *
+     * @return list<array{toolCallId: ?string, toolName: string, deadlineAt: int, handle: ?string, status: string}>
+     */
+    public function pendingTools(): array
+    {
+        return PendingTools::view($this->pendingToolRecord());
+    }
+
+    /**
+     * The durable pending-tool record (G-391.6 A), or null.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>|null
+     */
+    public function pendingToolRecord(): ?array
+    {
+        $record = $this->durable->get($this->pendingToolsKey());
+
+        return is_array($record) && $record !== [] ? $record : null;
+    }
+
+    /**
+     * @internal
+     *
+     * @param  array<string, mixed>|null  $record
+     */
+    public function putPendingToolRecord(?array $record): void
+    {
+        $this->assertWritableResolution();
+        $this->fencedDurable($this->pendingToolsKey(), function () use ($record): void {
+            if ($record === null) {
+                $this->durable->forget($this->pendingToolsKey());
+            } else {
+                $this->durable->put($this->pendingToolsKey(), $record);
+            }
+        });
+    }
+
+    private function pendingToolsKey(): string
+    {
+        return $this->key().':pending-tools';
     }
 
     /**
@@ -1063,7 +1235,9 @@ class Session
             throw new \LogicException('This Harness session has no agent runtime.');
         }
 
-        $id = $approval instanceof ToolApprovalRequest ? $approval->approvalId : $approval;
+        // A request is read as the plain value it is stored as; one whose
+        // serialised form differs is refused before anything happens.
+        $id = $approval instanceof ToolApprovalRequest ? HostValues::request($approval)->approvalId : $approval;
 
         return $this->decide([new ToolApprovalResponse($id, $approved, $reason)], $context);
     }
@@ -1100,6 +1274,9 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('decide() needs at least one decision.');
         }
+        // Each decision as the plain value it is stored as, before any check,
+        // event or write: what is checked and announced is what is stored.
+        $decisions = HostValues::decisions($decisions);
 
         // Checked and written INSIDE the session's fenced lock, which the
         // resumed run then keeps: a session another request holds refuses with
@@ -1155,6 +1332,7 @@ class Session
         if ($decisions === []) {
             throw new \InvalidArgumentException('streamDecision() needs at least one decision.');
         }
+        $decisions = HostValues::decisions($decisions);
 
         return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions, $context): array {
             // Inside the held lock: the run state read here is the one the
@@ -1178,6 +1356,8 @@ class Session
      */
     protected function recordDecisions(array $decisions, ?RunContext $context = null): array
     {
+        // A subclass may call this directly: the same plain values.
+        $decisions = HostValues::decisions($decisions);
         // BEFORE anything is written or emitted, and so before any provider
         // call: a decision answers a question the run asked (G-354).
         $this->assertDecisionsPending($decisions);
@@ -1297,8 +1477,15 @@ class Session
     public function run(): ?array
     {
         $run = $this->currentRun($this->storedRun());
+        if ($run === null) {
+            return null;
+        }
+        $run = $this->withCancel($run);
+        if (is_string($run['id'] ?? null) && $this->heldCancelRequestedFor($run['id'])) {
+            $run['held_cancelled'] = true;
+        }
 
-        return $run === null ? null : $this->withCancel($run);
+        return $run;
     }
 
     /**
@@ -1309,7 +1496,9 @@ class Session
     {
         $status = $run['status'] ?? null;
         if ($status !== 'running' && $status !== 'cancelled' && is_string($run['id'] ?? null) && $this->cancelRequestedFor($run['id'])) {
+            // Why it ended, as for a run a cancel stopped while running.
             $run['status'] = 'cancelled';
+            $run['failure'] = 'cancelled';
         }
 
         return $run;
@@ -1361,7 +1550,7 @@ class Session
     /**
      * @param  array{tree: array{session: string, run: string}|'host'|'none', depth: int}|null  $tree  the run tree the run belongs to, as it began (G-381)
      */
-    public function beginRun(string $id, string $mode, string $provider, string $model, ?string $parentRunId = null, ?string $rootRunId = null, ?string $turnId = null, ?array $tree = null, bool $provisional = false): self
+    public function beginRun(string $id, string $mode, string $provider, string $model, ?string $parentRunId = null, ?string $rootRunId = null, ?string $turnId = null, ?array $tree = null, bool $provisional = false, ?int $leaseSeconds = null): self
     {
         // No run starts on a schema without the trust column (G-387 round
         // 17): before it writes, reads or runs anything.
@@ -1376,10 +1565,14 @@ class Session
         // this session remembers.
         $membership = ['tree' => $tree['tree'] ?? 'none', 'depth' => $tree['depth'] ?? 0];
         $this->rememberRunTree($id, $membership);
+        // Who owns the run, and until when (G-391.5): read by the run reaper,
+        // written only here, under the session's fenced lock.
+        $owners = app(RunOwners::class);
+        $owner = $owners->owner($leaseSeconds ?? (int) config('prism-harness.agent.lock_ttl', 300));
 
-        return $this->writeAll([
+        $this->writeAll([
             'run' => [
-                'id' => $id, 'status' => 'running', 'mode' => $mode,
+                'id' => $id, 'status' => 'running', 'mode' => $mode, 'owner' => $owner->toArray(),
                 'provider' => $provider, 'model' => $model, 'started_at' => now()->toIso8601String(),
                 // The run's tags, so a cancel from another process carries them.
                 'parent_run_id' => $parentRunId, 'root_run_id' => $rootRunId, 'turn_id' => $turnId,
@@ -1391,6 +1584,35 @@ class Session
             ],
             'run_history' => $history,
         ]);
+        // A candidate for the reaper, only on an installation that reaps.
+        if ($owners->enabled()) {
+            RunIndex::add($this->runIndexStore(), $this->key(), $id, $this->threadIdForIndex(), $this->agent());
+        }
+
+        return $this;
+    }
+
+    /**
+     * Where this session's runs are indexed for the reaper (G-391.5): its OWN
+     * durable store, beside the state its runs live in, so a reaper over the
+     * same stores reaches every run, whichever stores the session was built
+     * on. Never through the address wrapper: the index belongs to no address.
+     */
+    private function runIndexStore(): SessionStore
+    {
+        return $this->durable instanceof IndexedSessionStore ? $this->durable->inner() : $this->durable;
+    }
+
+    /** The thread's id, for the reaper's parked check; null when it cannot be read. */
+    private function threadIdForIndex(): ?int
+    {
+        try {
+            $id = $this->thread()->getKey();
+
+            return is_int($id) ? $id : (is_numeric($id) ? (int) $id : null);
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     /**
@@ -1440,6 +1662,12 @@ class Session
      * waiting on reads as settled-cancelled ({@see self::approvalStatus()}),
      * and deciding one is refused.
      *
+     * A run that ENDED (failed or completed) while its step was held on
+     * tools that outlast their turn (G-391.6) keeps its status: only its held
+     * tools are cancelled. Cancelling an ended run's held tools takes the
+     * session lock: while another request holds it, cancel() throws
+     * {@see SessionLocked} having written nothing; call it again.
+     *
      * The run id must be this session's run. An id this session never issued
      * is `refused`, whatever session it belongs to.
      *
@@ -1459,7 +1687,9 @@ class Session
 
         /** @var list<RunCancelRequested|RunCancelled> $events */
         $events = [];
-        $outcome = $this->underCancelLock(function () use ($runId, &$events): CancelOutcome {
+        $awaiting = false;
+        $endedHolding = false;
+        $outcome = $this->underCancelLock(function () use ($runId, &$events, &$awaiting, &$endedHolding): CancelOutcome {
             // Read fresh: the run is written by whichever process executes it.
             $this->cachedState = null;
             $state = $this->state();
@@ -1494,6 +1724,35 @@ class Session
 
                 return CancelOutcome::Ok;
             }
+            if ($status === 'awaiting_tool' && ! $requested) {
+                // Waiting on tools that outlast its turn (G-391.6 A): no
+                // process runs it, so it is settled here. Its pending calls
+                // end with a fixed text, and it never resumes.
+                $this->recordCancel($runId);
+                $this->cancelTreeOf($runId);
+                $awaiting = true;
+                $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'), 'awaiting_tool');
+                // Its one RunCancelled is announced here (G-501): the claim
+                // stops the settle that ends it from announcing a second.
+                if ($this->claimCancelAnnouncement($runId)) {
+                    $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                        $this->agent(), $tag('turn_id'));
+                }
+
+                return CancelOutcome::Ok;
+            }
+            $pending = $this->pendingToolRecord();
+            if (! $requested && in_array($status, ['failed', 'completed'], true) && $pending !== null
+                && ($pending['run_id'] ?? null) === $runId && ($pending['held'] ?? []) !== []) {
+                // A run that ENDED after its step was held (G-391.6 review
+                // rounds 2 to 4): decided again under the SESSION lock (see
+                // cancelEndedHolding()), where no completion or new turn can
+                // interleave. Nothing is written here.
+                $endedHolding = true;
+
+                return CancelOutcome::NotRunning;
+            }
             if ($requested || $status === 'cancelled' || ! $this->parkedOn($runId)) {
                 return CancelOutcome::NotRunning;
             }
@@ -1508,6 +1767,36 @@ class Session
 
             return CancelOutcome::Ok;
         });
+        if ($endedHolding) {
+            // Session lock first, then the cancel lock: the order every run's
+            // end already takes. A busy session throws SessionLocked; nothing
+            // was written, so cancel again.
+            return $this->runtime->cancelHeldTools($this, $runId);
+        }
+        if ($awaiting) {
+            // The request is announced first, the cancellation last, and
+            // both whatever a listener of the settled calls does (G-489
+            // delta review). The calls settle under the session lock; when
+            // another request holds it, the flag is durable: the next
+            // completion, expiry or request settles them as cancelled first.
+            $requestedEvent = array_shift($events);
+            try {
+                if ($requestedEvent !== null) {
+                    event($requestedEvent);
+                }
+            } finally {
+                try {
+                    $this->runtime->settleCancelledTools($this, $runId);
+                } catch (SessionLocked) {
+                } finally {
+                    foreach ($events as $event) {
+                        event($event);
+                    }
+                }
+            }
+
+            return $outcome;
+        }
         foreach ($events as $event) {
             event($event);
         }
@@ -1696,6 +1985,13 @@ class Session
                 return 'superseded';
             }
 
+            // Approved, never started, in a run a person then cancelled: it
+            // never ran and now never will (G-285), so it is not `approved`.
+            if ($decided[$approvalId] && $this->cancelRequestedFor($runId)
+                && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)) {
+                return 'cancelled';
+            }
+
             return $decided[$approvalId] ? 'approved' : 'denied';
         }
         if ($this->cancelRequestedFor($runId)) {
@@ -1764,8 +2060,9 @@ class Session
     }
 
     /**
-     * Whether an empty-prompt turn would continue a run parked on approvals
-     * that a person cancelled (G-285). Such a turn is refused: a cancelled
+     * Whether an empty-prompt turn would continue a cancelled run (G-285):
+     * one parked on approvals of a cancelled run, or a current run a person
+     * cancelled while it ran. Such a turn is refused: a cancelled
      * run never resumes.
      *
      * @internal
@@ -1782,8 +2079,13 @@ class Session
                 return true;
             }
         }
+        // ONE rule for every cancelled run (G-285 ruling): an empty prompt
+        // continues the current run, and a run a person cancelled, parked or
+        // stopped while running, is never continued. Refused before anything
+        // begins; a new message is a new turn and runs.
+        $current = $this->run()['id'] ?? null;
 
-        return false;
+        return is_string($current) && $this->cancelRequestedFor($current);
     }
 
     /**
@@ -1810,11 +2112,17 @@ class Session
         return is_array($run) && ($run['id'] ?? null) === $id && ($run['status'] ?? null) === 'cancelled';
     }
 
-    /** Whether this run's thread rows end on approvals nobody has decided yet. */
+    /**
+     * Whether this run's thread rows end on approvals it is still parked on:
+     * ones nobody has decided yet, or decided ones no resume has acted on
+     * (the call has no outcome). Both are a run waiting on a person: a cancel
+     * settles it, or the next empty-prompt turn would run an approved call
+     * of a run the person stopped.
+     */
     private function parkedOn(string $runId): bool
     {
         $thread = $this->thread();
-        foreach ($thread->pendingApprovalIds() as $approvalId) {
+        foreach ([...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()] as $approvalId) {
             if ($thread->approvalRunId($approvalId) === $runId) {
                 return true;
             }
@@ -1873,7 +2181,7 @@ class Session
                 $kept[$runId] = $runs[$runId];
             }
         }
-        $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $kept]);
+        $this->fencedDurable($this->runTreesKey(), fn () => $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $kept]));
     }
 
     private function runTreesKey(): string
@@ -1898,6 +2206,10 @@ class Session
      *
      * Its own key, never the session lock, which the running run holds. The
      * order is always session lock, then cancel lock, so they cannot deadlock.
+     *
+     * NOT re-entrant: work run under it must not call anything that takes it
+     * again. A section that also ends a run calls writeRunEnd(), which
+     * expects the lock already held, never finishRun() (G-501).
      *
      * @template T
      *
@@ -1937,6 +2249,74 @@ class Session
     }
 
     /**
+     * End a run that waited on tools that outlast its turn (G-391.6) and
+     * that a cancel reached (G-501): its own, or its run tree's.
+     *
+     * Under the cancel lock, the STORED status moves from `awaiting_tool`
+     * to `cancelled` here at most once, and the run's one RunCancelled is
+     * claimed with it. Whoever settles it (a completion, an expiry, a new
+     * request) and however they race, exactly one of them is told to
+     * announce it, and none is when its own cancel already did.
+     *
+     * @internal Called by the runtime when it settles a waiting run's tools.
+     * When it returns non-null the caller runs afterCancelledAwaiting()
+     * next, and announces RunCancelled (when told to) whatever that throws.
+     *
+     * @return bool|null null when nothing was ended; otherwise whether the caller announces RunCancelled
+     */
+    public function closeCancelledAwaiting(string $runId): ?bool
+    {
+        // One acquisition: the status check, the end and the claim are one
+        // section, and the run's end is written by writeRunEnd(), which
+        // expects the lock held, so the lock is never taken twice.
+        return $this->underCancelLock(function () use ($runId): ?bool {
+            if ($this->runStatus($runId) !== 'awaiting_tool' || ! $this->cancelRequestedFor($runId)) {
+                return null;
+            }
+            $this->runToFinish($runId);
+            $this->writeRunEnd($runId, 'cancelled', ['failure' => 'cancelled']);
+
+            return $this->claimCancelAnnouncement($runId);
+        });
+    }
+
+    /**
+     * What follows the end closeCancelledAwaiting() wrote, outside the
+     * cancel lock: the plan's reconcile, the run tree's settle and the
+     * reaper's index. Kept apart so a failure here never costs the run the
+     * announcement its claim already took.
+     *
+     * @internal Called by the runtime right after closeCancelledAwaiting().
+     */
+    public function afterCancelledAwaiting(string $runId): void
+    {
+        // Only after an end that was written: the stored run is that run, cancelled.
+        if ($this->runStatus($runId) !== 'cancelled') {
+            return;
+        }
+        $this->afterRunEnd($runId);
+    }
+
+    /**
+     * Claim a cancelled run's one RunCancelled (G-501): true the first time
+     * for a run, false ever after. Durable, beside the cancel flags under
+     * a key of its own, and bounded like them. Called under the cancel lock.
+     */
+    private function claimCancelAnnouncement(string $runId): bool
+    {
+        $key = $this->key().':cancel-announced';
+        $record = $this->durable->get($key) ?? [];
+        $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
+        if (array_key_exists($runId, $runs)) {
+            return false;
+        }
+        $runs[$runId] = now()->toIso8601String();
+        $this->durable->put($key, ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]);
+
+        return true;
+    }
+
+    /**
      * @param  list<string>  $toolCalls  the NAMES of the tools this run invoked, in order
      */
     public function completeRun(string $id, string $finishReason, array $toolCalls = [], ?string $deadlineFailure = null): self
@@ -1954,6 +2334,17 @@ class Session
         ]);
     }
 
+    /**
+     * The run parked on tools that outlast its turn (G-391.6 A): status
+     * `awaiting_tool`. Not `running`, so no reaper takes it for a dead run.
+     *
+     * @param  list<string>  $toolCalls
+     */
+    public function awaitTool(string $id, array $toolCalls = []): self
+    {
+        return $this->finishRun($id, 'awaiting_tool', ['finish_reason' => 'tool-calls', 'tool_calls' => $toolCalls]);
+    }
+
     /** @param  ?string  $deadlineFailure  G-430: the CLASS label of a transport failure a step deadline replaced, never its message */
     public function failRun(string $id, string $failure, ?string $deadlineFailure = null): self
     {
@@ -1961,6 +2352,75 @@ class Session
             'failure' => $failure,
             ...($deadlineFailure === null ? [] : ['deadline_failure' => $deadlineFailure]),
         ]);
+    }
+
+    /**
+     * Whether the held tools of run `$runId`, which had already ended, were
+     * cancelled (G-391.6): the run itself was not, and keeps its status. Its
+     * own durable key, beside the run cancel flags: never a write of the
+     * session's state (review round 4).
+     *
+     * @internal
+     */
+    public function heldCancelRequestedFor(string $runId): bool
+    {
+        $record = $this->durable->get($this->heldCancelKey());
+
+        return is_array($record['runs'] ?? null) && array_key_exists($runId, $record['runs']);
+    }
+
+    /**
+     * Under the session lock (the runtime holds it): whether run `$runId`
+     * ended while its step is still held and its tools were not already
+     * cancelled; if so, its held cancel is recorded, under the cancel lock,
+     * and its tags are returned for the event. Null: nothing to cancel, and
+     * nothing was written (a completion or a new turn came first).
+     *
+     * @internal
+     *
+     * @return array{parent_run_id: ?string, root_run_id: ?string, turn_id: ?string}|null
+     */
+    public function cancelEndedHolding(string $runId): ?array
+    {
+        return $this->underCancelLock(function () use ($runId): ?array {
+            $this->cachedState = null;
+            $run = $this->storedRun();
+            $pending = $this->pendingToolRecord();
+            if (! is_array($run) || ($run['id'] ?? null) !== $runId || ! in_array($run['status'] ?? null, ['failed', 'completed'], true)
+                || $this->cancelRequestedFor($runId) || $this->heldCancelRequestedFor($runId)
+                || $pending === null || ($pending['run_id'] ?? null) !== $runId || ($pending['held'] ?? []) === []) {
+                return null;
+            }
+            $record = $this->durable->get($this->heldCancelKey()) ?? [];
+            $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
+            $runs[$runId] = now()->toIso8601String();
+            $this->fencedDurable($this->heldCancelKey(), fn () => $this->durable->put($this->heldCancelKey(), ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]));
+            $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
+
+            return ['parent_run_id' => $tag('parent_run_id'), 'root_run_id' => $tag('root_run_id'), 'turn_id' => $tag('turn_id')];
+        });
+    }
+
+    private function heldCancelKey(): string
+    {
+        return $this->key().':held-cancel';
+    }
+
+    /**
+     * Mark the run as one that may resume on its own once its pending tools
+     * settle (G-391.6 review round 3, kept by G-489 without an actor): a
+     * resume runs only when its record and its run row both say so.
+     *
+     * @internal
+     */
+    public function markResumable(string $id): self
+    {
+        $run = $this->storedRun();
+        if (! is_array($run) || ($run['id'] ?? null) !== $id) {
+            return $this;
+        }
+
+        return $this->write('run', [...$run, 'resumable' => true]);
     }
 
     /**
@@ -2018,15 +2478,17 @@ class Session
         $previous = $this->writeFence;
         $previousMerge = $this->mergeFence;
         $previousLease = $this->lease;
+        $previousTtl = $this->leaseTtl;
         $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
         $this->mergeFence = $store instanceof MergesOwnedState
             ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
         $this->lease = ['key' => $key, 'token' => $token];
+        $this->leaseTtl = $ttlSeconds;
         $released = false;
         // Read once while held, as fencedLock() does (G-387 round 16).
         $leave = ThreadReads::enter();
 
-        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, &$released, $leave): void {
+        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released, $leave): void {
             if ($released) {
                 return;
             }
@@ -2035,6 +2497,7 @@ class Session
             $this->writeFence = $previous;
             $this->mergeFence = $previousMerge;
             $this->lease = $previousLease;
+            $this->leaseTtl = $previousTtl;
             $this->cachedState = null;
             try {
                 RunLeases::release($key, $token);
@@ -2063,17 +2526,19 @@ class Session
         // Taken BEFORE the store's lock, so the run lease never outlasts it.
         $until = RunLeases::nowMs() + $ttlSeconds * 1000;
 
-        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store, $until): mixed {
+        return $store->withFencedLock($this->key(), function (Closure $owned, string $token) use ($callback, $store, $until, $ttlSeconds): mixed {
             $key = $this->key();
             RunLeases::take($key, $token, $until);
             $this->cachedState = null;
             $previous = $this->writeFence;
             $previousMerge = $this->mergeFence;
             $previousLease = $this->lease;
+            $previousTtl = $this->leaseTtl;
             $this->writeFence = fn (array $state): bool => $store->putIfOwned($key, $token, $state, $this->ttlSeconds);
             $this->mergeFence = $store instanceof MergesOwnedState
                 ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
             $this->lease = ['key' => $key, 'token' => $token];
+            $this->leaseTtl = $ttlSeconds;
             try {
                 $owned();
 
@@ -2084,6 +2549,7 @@ class Session
                 $this->writeFence = $previous;
                 $this->mergeFence = $previousMerge;
                 $this->lease = $previousLease;
+                $this->leaseTtl = $previousTtl;
                 $this->cachedState = null;
                 RunLeases::release($key, $token);
             }
@@ -2104,6 +2570,73 @@ class Session
     public function runLease(): ?array
     {
         return $this->lease;
+    }
+
+    /**
+     * Extend the held run lease, and the store's lock with it, by the TTL it
+     * was taken with: at each model step and tool call of a run, so a turn of
+     * many steps outlasts one TTL while a single call longer than it loses
+     * the session. Only while this lease still holds, unexpired; otherwise
+     * SessionLockLost, with nothing extended. A store that cannot extend its
+     * lock renews neither: the lease is still checked, and the run keeps the
+     * TTL it began with.
+     *
+     * @internal Called by the runtime at a run's step and call boundaries.
+     *
+     * @throws SessionLockLost
+     */
+    public function renewRunLease(): void
+    {
+        $lease = $this->lease;
+        if ($lease === null || $this->leaseTtl < 1) {
+            return;
+        }
+        $store = $this->ephemeral;
+        if (! $store instanceof RenewsFencedLock || ($store instanceof IndexedSessionStore && ! $store->supportsLockRenewal())) {
+            // Checked, never extended: the run keeps lock_ttl from its start,
+            // and the first step or call past it fails closed.
+            if (! RunLeases::held($lease)) {
+                throw SessionLockLost::afterRejectedWrite($lease['key']);
+            }
+
+            return;
+        }
+        RunLeases::renew($lease, $this->leaseTtl);
+        if (! $store->renewFencedLock($lease['key'], $lease['token'], $this->leaseTtl)) {
+            throw SessionLockLost::afterRejectedWrite($lease['key']);
+        }
+        // And the run record's owner lease (G-391.5), which the reaper reads:
+        // a run that keeps renewing never looks expired to it. Written through
+        // the lock's own fence, so a run that lost the session writes nothing;
+        // only a running run's lease moves, and only later.
+        $owners = app(RunOwners::class);
+        if ($owners->enabled()) {
+            $until = $owners->leaseUntil($this->leaseTtl);
+            $this->changeState(static function (array $state) use ($until): array {
+                $run = $state['run'] ?? null;
+                $owner = is_array($run) && ($run['status'] ?? null) === 'running' ? ($run['owner'] ?? null) : null;
+                if (! is_array($owner) || ! is_int($owner['lease_until'] ?? null) || $owner['lease_until'] >= $until) {
+                    return $state;
+                }
+                $state['run']['owner']['lease_until'] = $until;
+
+                return $state;
+            });
+        }
+    }
+
+    /**
+     * A durable write made on the run's behalf, fenced by its lease as the
+     * thread rows are ({@see DurableFence}). Outside a run: the host's own.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $write
+     * @return T
+     */
+    private function fencedDurable(string $storeKey, Closure $write): mixed
+    {
+        return app(DurableFence::class)->write($this->lease, $storeKey, $write);
     }
 
     /**
@@ -2139,16 +2672,22 @@ class Session
 
     /**
      * Drop the ephemeral half. The conversation is untouched.
+     *
+     * Under the session lock, so it never lands between a run's own writes:
+     * while a run holds the session it throws SessionLocked, dropping nothing.
      */
-    public function forget(): self
+    public function forget(int $waitSeconds = 5): self
     {
         $this->assertWritableResolution();
-        $this->ephemeral->forget($this->ephemeralKey());
-        // Pre-runtime releases stored ephemeral state at the unsuffixed key.
-        $this->ephemeral->forget($this->key());
-        $this->cachedState = null;
 
-        return $this;
+        return $this->lock(function (): self {
+            $this->ephemeral->forget($this->ephemeralKey());
+            // Pre-runtime releases stored ephemeral state at the unsuffixed key.
+            $this->ephemeral->forget($this->key());
+            $this->cachedState = null;
+
+            return $this;
+        }, waitSeconds: $waitSeconds);
     }
 
     /**
@@ -2263,26 +2802,68 @@ class Session
     /** @param array<string, mixed> $details */
     protected function finishRun(string $id, string $status, array $details): self
     {
-        // The run as stored: a runner start's provisional run is still this run.
+        $this->runToFinish($id);
+        // Under the cancel lock (G-285): a cancel that set the flag before
+        // this point ends the run cancelled, even when its last step had
+        // already finished, so a cancel that returned `ok` is never followed
+        // by a run that reads `completed`.
+        $this->underCancelLock(fn () => $this->writeRunEnd($id, $status, $details));
+
+        return $this->afterRunEnd($id);
+    }
+
+    /**
+     * The run as stored, the one being finished: a runner start's
+     * provisional run is still this run.
+     *
+     * @return array<string, mixed>
+     */
+    private function runToFinish(string $id): array
+    {
         $stored = $this->storedRun();
         $run = $stored === null ? null : $this->withCancel($stored);
         if (! is_array($run) || ($run['id'] ?? null) !== $id) {
             throw new \LogicException('Harness run state changed while the run was active.');
         }
 
-        // Under the cancel lock (G-285): a cancel that set the flag before
-        // this point ends the run cancelled, even when its last step had
-        // already finished, so a cancel that returned `ok` is never followed
-        // by a run that reads `completed`.
-        $this->underCancelLock(function () use ($id, $run, $status, $details): void {
-            if ($status !== 'cancelled' && $this->cancelRequestedFor($id)) {
-                $details = ['failure' => 'cancelled', 'ended_as' => $status];
-                $status = 'cancelled';
+        return $run;
+    }
+
+    /**
+     * Write a run's end. The CALLER holds the cancel lock: finishRun() takes
+     * it for this alone, closeCancelledAwaiting() for this and its claim
+     * together, so neither takes it twice.
+     *
+     * @param  array<string, mixed>  $details
+     */
+    private function writeRunEnd(string $id, string $status, array $details): void
+    {
+        if ($status !== 'cancelled' && $this->cancelRequestedFor($id)) {
+            $details = ['failure' => 'cancelled', 'ended_as' => $status];
+            $status = 'cancelled';
+        }
+        $finishedAt = now()->toIso8601String();
+        // Built from the run AS STORED at the write, never from a copy read
+        // earlier: a run slot dropped meanwhile stays dropped, and a field
+        // written meanwhile is kept.
+        $this->changeState(function (array $state) use ($id, $details, $status, $finishedAt): array {
+            $stored = $state['run'] ?? null;
+            if (! is_array($stored) || ($stored['id'] ?? null) !== $id) {
+                return $state;
             }
-            $this->write('run', [
-                ...$run, ...$details, 'status' => $status, 'finished_at' => now()->toIso8601String(),
-            ]);
+            $state['run'] = [...$this->withCancel($stored), ...$details, 'status' => $status, 'finished_at' => $finishedAt];
+
+            return $state;
         });
+    }
+
+    /** What follows a run's end, outside the cancel lock. */
+    private function afterRunEnd(string $id): self
+    {
+        // No longer a candidate for the reaper (G-391.5).
+        if (app(RunOwners::class)->enabled()) {
+            RunIndex::remove($this->runIndexStore(), $this->key(), $id);
+        }
 
         // G-360: when the run is over, the plan reads the thread it left:
         // the approvals the run staged, and the ones a new message ended.

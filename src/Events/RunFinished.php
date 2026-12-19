@@ -23,6 +23,18 @@ final readonly class RunFinished extends HarnessEvent
         ?string $parentRunId = null,
         ?string $rootRunId = null,
         ?string $harnessAgent = null,
+        /**
+         * What the host must do with the run (G-391.3): `completed`, `empty`,
+         * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`.
+         * `$finishReason` reads `empty` on an empty run, never `stop`.
+         */
+        public string $outcome = 'completed',
+        /** Normalised provider truth: end_turn, max_tokens, max_turn_requests, refusal. */
+        public ?string $stopReason = null,
+        /** The provider's own stop reason, raw. */
+        public ?string $providerStopReason = null,
+        /** Blank end_turn continuations the run took. */
+        public int $blankContinuations = 0,
         /** Injected messages (G-391.4) still undelivered when the run ended; the next turn opens with them. */
         public int $injectionsCarried = 0,
     ) {
