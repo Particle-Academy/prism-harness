@@ -73,7 +73,7 @@ beforeEach(function (): void {
  *
  * @return list<ToolApprovalRequest>
  */
-function g397Released(): array
+function interleavedReleased(): array
 {
     g397Session()->send('Weather in Paris and Rome?');
     ReleasedSteps::stored();
@@ -142,7 +142,7 @@ function g397Outcomes(): array
 }
 
 it('runs no call of a repeated-id step when rows were recorded between the park and the decision', function (string $row, string $resume): void {
-    $pending = g397Released();
+    $pending = interleavedReleased();
     expect($pending)->toHaveCount(2);
 
     g397Session()->thread()->record([g397Rows()[$row]]);
@@ -159,7 +159,7 @@ it('runs no call of a repeated-id step when rows were recorded between the park 
 })->with(array_keys(g397Rows()))->with(array_keys(g397Resumes()));
 
 it('records every decision for the step as a denial when a row was recorded between', function (string $row): void {
-    $pending = g397Released();
+    $pending = interleavedReleased();
 
     g397Session()->thread()->record([g397Rows()[$row]]);
     ReleasedSteps::turn(fn (): mixed => g397Session()->decide([new ToolApprovalResponse($pending[0]->approvalId, true), new ToolApprovalResponse($pending[1]->approvalId, true)]));
