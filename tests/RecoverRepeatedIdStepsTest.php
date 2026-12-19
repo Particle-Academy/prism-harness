@@ -583,6 +583,13 @@ dataset('stored content not matching its calls', [
     ]], 'tool_approval_requests' => [], 'harness_tool_names' => ['weather']], [
         ['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny', 'tool_call_result_id' => null, 'artifacts' => []],
     ]],
+    'a result answering a call under another call id' => ['openai', fn (): array => ['content' => '', 'tool_calls' => [
+        ['id' => 'fc_1', 'name' => 'weather', 'arguments' => '{"city":"Paris"}', 'result_id' => 'call_1', 'reasoning_id' => null, 'reasoning_summary' => null],
+    ], 'additional_content' => ['output_items' => [
+        ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'call_id' => 'call_1', 'name' => 'weather'],
+    ]], 'tool_approval_requests' => [], 'harness_tool_names' => ['weather']], [
+        ['tool_call_id' => 'fc_1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'Sunny', 'tool_call_result_id' => 'call_9', 'artifacts' => []],
+    ]],
     'an answer with no calls whose content holds a call' => ['anthropic', fn (): array => ['content' => '{"title": "T"}', 'tool_calls' => [],
         'additional_content' => ['content_blocks' => [['type' => 'text', 'text' => '{"title": "T"}'], ['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'weather', 'input' => ['city' => 'Paris']]]],
         'tool_approval_requests' => []], []],
