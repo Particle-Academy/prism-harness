@@ -188,8 +188,13 @@ final class MessageMapper
      */
     private static function toolCall(array $data): ToolCall
     {
+        // A call stored as unusable, or stored with no arguments, is read
+        // back unusable whatever its arguments field holds: it never runs
+        // with {} in their place.
         /** @var string|array<mixed> $arguments */
-        $arguments = $data['arguments'] ?? [];
+        $arguments = ($data['arguments_malformed'] ?? null) === true || ! isset($data['arguments'])
+            ? UnusableArguments::MARKER
+            : $data['arguments'];
 
         return new ToolCall(
             id: (string) ($data['id'] ?? ''),
