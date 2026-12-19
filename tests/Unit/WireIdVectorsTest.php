@@ -178,7 +178,7 @@ const WIRE_ID_THROUGH_CORE = [
 
 it('sends a core vector through the harness view and core\'s map as the vector records', function (array $vector): void {
     try {
-        $wire = WireIds::sent(wireIdMessages($vector['messages']));
+        $wire = WireIds::messages(wireIdMessages($vector['messages']));
         $body = $vector['provider'] === 'anthropic'
             ? ['messages' => AnthropicMessageMap::map($wire)]
             : ['items' => (new OpenAIMessageMap($wire, []))()];

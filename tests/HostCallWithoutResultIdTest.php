@@ -141,14 +141,14 @@ it('sends a host call with no result id on Chat Completions paired by its wire i
         ->and(json_encode(end($requests)))->not->toContain('"call_id"');
 });
 
-it('gives a call with no call id its wire id as one in the messages a provider is sent, and its result the same', function (): void {
-    $sent = WireIds::sent([
+it('hands core a call with no call id, and its result, under its wire id with no call id of its own', function (): void {
+    $messages = WireIds::messages([
         new UserMessage('go'),
         new AssistantMessage('', [new ToolCall('h1', 'lookup', ['q' => 'a']), new ToolCall('h1', 'lookup', ['q' => 'b'])]),
         new ToolResultMessage([new ToolResult('h1', 'lookup', ['q' => 'a'], 'A-OUT'), new ToolResult('h1', 'lookup', ['q' => 'b'], 'B-OUT')]),
     ]);
 
-    expect(array_map(fn (ToolCall $call): array => [$call->id, $call->resultId], $sent[1]->toolCalls))->toBe([['h1', 'h1'], ['h1_1', 'h1_1']])
-        ->and(array_map(fn (ToolResult $result): array => [$result->toolCallId, $result->toolCallResultId], $sent[2]->toolResults))
-        ->toBe([['h1', 'h1'], ['h1_1', 'h1_1']]);
+    expect(array_map(fn (ToolCall $call): array => [$call->id, $call->resultId], $messages[1]->toolCalls))->toBe([['h1', null], ['h1_1', null]])
+        ->and(array_map(fn (ToolResult $result): array => [$result->toolCallId, $result->toolCallResultId], $messages[2]->toolResults))
+        ->toBe([['h1', null], ['h1_1', null]]);
 });

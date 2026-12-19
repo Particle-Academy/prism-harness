@@ -150,16 +150,15 @@ final class WireRequest
             {
                 $messages = $this->thread->messages();
 
-                return WireIds::sent(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
+                return WireIds::messages(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
             }
         };
     }
 
     /**
-     * The request's messages, the same under wire ids with every call id
-     * filled ({@see WireIds::sent()}), and each changed message's original
-     * by the changed object; null when nothing changes, or when a request
-     * that cannot be replaced only lacks call ids.
+     * The request's messages, the same under wire ids ({@see WireIds::messages()}),
+     * and each changed message's original by the changed object; null when
+     * nothing changes.
      *
      * Only a generation whose request is exactly its own messages can be
      * sent under wire ids: a prompt, or a thread ({@see self::hold()}),
@@ -175,19 +174,12 @@ final class WireRequest
     private static function swap(array $messages, ?string $prompt): ?array
     {
         $original = array_values($messages);
-        $renamed = WireIds::messages($original);
-        $wire = WireIds::withCallIds($renamed);
+        $wire = WireIds::messages($original);
         if ($wire === $original) {
             return null;
         }
         if ($prompt !== null && $prompt !== '') {
-            // Only a request that would send an id twice must be refused;
-            // one that only lacks call ids is sent as it was given.
-            if ($renamed !== $original) {
-                throw DuplicateToolCallId::unsendable();
-            }
-
-            return null;
+            throw DuplicateToolCallId::unsendable();
         }
         /** @var SplObjectStorage<Message, Message> $back */
         $back = new SplObjectStorage;
@@ -197,7 +189,7 @@ final class WireRequest
             }
         }
 
-        return [$original, $wire, $back, $renamed !== $original];
+        return [$original, $wire, $back, true];
     }
 
     /**
