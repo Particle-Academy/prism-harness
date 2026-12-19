@@ -40,6 +40,11 @@ beforeEach(function (): void {
         })]);
     Http::fake(function (Request $request) use (&$requests) {
         $requests[] = json_decode((string) $request->body(), true);
+        if (str_contains($request->url(), 'chat/completions')) {
+            return Http::response(['id' => 'c2', 'object' => 'chat.completion', 'model' => 'gpt-4o',
+                'choices' => [['index' => 0, 'message' => ['role' => 'assistant', 'content' => 'Done.'], 'finish_reason' => 'stop']],
+                'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2]]);
+        }
 
         return Http::response(['id' => 'resp_n', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
             'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2],
@@ -57,13 +62,18 @@ dataset('pairing shapes', [
     'a call paired by its call id, its result naming another call id' => ['call_1', 'call_1', 'call_9'],
 ]);
 
-it('refuses a stored step exactly where core will not pair it, and core pairs every step the harness sends', function (?string $resultId, ?string $itemCallId, ?string $answeredAs): void {
+dataset('stored as', [
+    'with its output items' => [true],
+    'without output items' => [false],
+]);
+
+it('refuses a stored step exactly where core will not pair it, and core pairs every step the harness sends', function (?string $resultId, ?string $itemCallId, ?string $answeredAs, bool $withItems): void {
     $call = new ToolCall('fc_1', 'weather', ['city' => 'Paris'], $resultId);
     $item = ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'name' => 'weather'];
     if ($itemCallId !== null) {
         $item['call_id'] = $itemCallId;
     }
-    $step = new AssistantMessage('', [$call], ['output_items' => [$item]]);
+    $step = new AssistantMessage('', [$call], $withItems ? ['output_items' => [$item]] : []);
     $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
     foreach ([['user', ['content' => 'Weather?', 'additional_content' => []]],
         ['assistant', MessageMapper::toArray($step)],
@@ -93,6 +103,33 @@ it('refuses a stored step exactly where core will not pair it, and core pairs ev
     } else {
         expect($outcome)->toBe('sent')
             ->and(count($pairs))->toBe(2)
+            ->and($pairs[0])->not->toBe('function_call:none')
             ->and(substr($pairs[0], strlen('function_call:')))->toBe(substr($pairs[1], strlen('function_call_output:')));
     }
+})->with('pairing shapes', 'stored as');
+
+it('sends on Chat Completions every stored step whose result answers its call, as core pairs it there by the call id', function (?string $resultId, ?string $itemCallId, ?string $answeredAs): void {
+    config()->set('prism.providers.openai.api_format', 'chat_completions');
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    foreach ([['user', ['content' => 'Weather?', 'additional_content' => []]],
+        ['assistant', MessageMapper::toArray(new AssistantMessage('', [new ToolCall('fc_1', 'weather', ['city' => 'Paris'], $resultId)]))],
+        ['tool_result', MessageMapper::toArray(new ToolResultMessage([new ToolResult('fc_1', 'weather', ['city' => 'Paris'], 'Sunny', $answeredAs)]))]] as $i => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $session->thread()->getKey(), 'position' => $i + 1, 'type' => $type,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    }
+    app()->forgetInstance(PrismHarness::class);
+
+    app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('Again?');
+
+    $called = [];
+    $answered = [];
+    foreach ($this->requests[0]['messages'] ?? [] as $wire) {
+        foreach ($wire['tool_calls'] ?? [] as $toolCall) {
+            $called[] = $toolCall['id'];
+        }
+        if (($wire['role'] ?? null) === 'tool') {
+            $answered[] = $wire['tool_call_id'];
+        }
+    }
+    expect($this->ran)->toBe(0)->and($called)->toBe(['fc_1'])->and($answered)->toBe(['fc_1']);
 })->with('pairing shapes');
