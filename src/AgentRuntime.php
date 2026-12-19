@@ -72,6 +72,7 @@ use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\StepCalls;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\CallerMessages;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Support\DurableFence;
@@ -2806,7 +2807,7 @@ final readonly class AgentRuntime
                     'id' => $entry['id'], 'origin' => 'person', 'injected_at' => $entry['injected_at'], 'after_step' => $step,
                 ]];
             }
-            $current = array_values($generation->toRequest()->messages());
+            $current = CallerMessages::of($generation->toRequest());
             $record($current, $person);
             $generation->withMessages([...$current, ...array_column($person, 'message')]);
 

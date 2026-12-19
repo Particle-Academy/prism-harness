@@ -6,6 +6,7 @@ namespace Prism\Harness\Subagents;
 
 use Closure;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\CallerMessages;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\StepRows;
@@ -120,7 +121,7 @@ final class ApprovedTools
         try {
             $this->collect($request, $announcement, $events, $answered);
         } catch (Throwable $failure) {
-            $partial = self::merged($request->messages(), $events);
+            $partial = self::merged(CallerMessages::of($request), $events);
             if ($partial !== null) {
                 try {
                     $record($partial);
@@ -139,7 +140,8 @@ final class ApprovedTools
         // Known from what was done, never from comparing the message list
         // (core rebuilds some messages on every read).
         if ($events !== [] || $answered) {
-            $messages = $request->messages();
+            // As the run holds them, never as core's copies of them.
+            $messages = CallerMessages::of($request);
             $record($messages);
             $generation->withMessages($messages);
         }
@@ -252,7 +254,8 @@ final class ApprovedTools
      */
     private static function answerUngated(TextRequest|StructuredRequest $request, int $paused): bool
     {
-        $messages = $request->messages();
+        // Put back as the run holds them, never as core's copies of them.
+        $messages = CallerMessages::of($request);
         $step = $messages[$paused] ?? null;
         if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
             return false;
@@ -286,7 +289,7 @@ final class ApprovedTools
         } else {
             $messages[] = new ToolResultMessage($missing, []);
         }
-        $request->setMessages(array_values($messages));
+        $request->setMessages($messages);
 
         return true;
     }
@@ -302,7 +305,8 @@ final class ApprovedTools
      */
     private static function answerInPlace(TextRequest|StructuredRequest $request, int $paused): void
     {
-        $messages = $request->messages();
+        // Put back as the run holds them, never as core's copies of them.
+        $messages = CallerMessages::of($request);
         $last = array_key_last($messages);
         if ($last === null || $last <= $paused + 1 || ! $messages[$last] instanceof ToolResultMessage) {
             return;
@@ -317,7 +321,7 @@ final class ApprovedTools
         $answer = $messages[$last];
         array_splice($messages, $last, 1);
         array_splice($messages, $paused + 1, 0, [$answer]);
-        $request->setMessages(array_values($messages));
+        $request->setMessages($messages);
     }
 
     /**
@@ -433,7 +437,8 @@ final class ApprovedTools
         }
         [$assistant, $at] = $step;
         $tools = collect($request->tools())->keyBy(fn (Tool $tool): string => $tool->name());
-        $messages = $request->messages();
+        // Put back as the run holds them, never as core's copies of them.
+        $messages = CallerMessages::of($request);
         $indexes = [];
         $rows = [];
         $results = [];

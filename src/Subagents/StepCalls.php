@@ -10,6 +10,7 @@ use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\CallerMessages;
 use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
@@ -114,13 +115,15 @@ final readonly class StepCalls
                     $response = $fallback->tagText($response, $binding);
                     $fallback->answered($binding, $response->meta->rateLimits);
                 }
+                // Each step keeps the messages the run gave it, not core's copies of them.
+                $held = CallerMessages::held($request);
                 if ($response->steps->isEmpty()) {
                     $builder->addStep(new Step($response->text, $response->finishReason, $response->toolCalls,
-                        $response->toolResults, [], $response->usage, $response->meta, $request->messages(),
+                        $response->toolResults, [], $response->usage, $response->meta, CallerMessages::of($request),
                         $request->systemPrompts(), $response->additionalContent, $response->raw));
                 } else {
                     foreach ($response->steps as $step) {
-                        $builder->addStep($step);
+                        $builder->addStep(CallerMessages::textStep($step, $held));
                     }
                 }
                 $combined = $builder->toResponse();
@@ -221,8 +224,10 @@ final readonly class StepCalls
                     $fallback->answered($binding, $response->meta->rateLimits);
                 }
                 $single = $builder->steps->isEmpty() && $response->steps->isEmpty() ? $response : null;
+                // Each step keeps the messages the run gave it, not core's copies of them.
+                $held = CallerMessages::held($request);
                 if ($response->steps->isEmpty()) {
-                    $messages = [...$request->messages(), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
+                    $messages = [...CallerMessages::of($request), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
                     if ($response->toolResults !== []) {
                         $messages[] = new ToolResultMessage($response->toolResults);
                     }
@@ -232,7 +237,7 @@ final readonly class StepCalls
                         additionalContent: $response->additionalContent, raw: $response->raw));
                 } else {
                     foreach ($response->steps as $step) {
-                        $builder->addStep($step);
+                        $builder->addStep(CallerMessages::structuredStep($step, $held));
                     }
                 }
                 $last = $builder->steps->last();
@@ -421,8 +426,8 @@ final readonly class StepCalls
                     $messages[] = new AssistantMessage($response->text, [], $response->additionalContent);
                 }
                 $continuation = $blank->after($isBlank, $isBlank ? BlankTurns::lastAssistant($messages) : null, $run);
-                $sent = $continuation === null ? [...$request->messages(), ...$messages]
-                    : $blank->continueWith([...$request->messages(), ...$messages], $continuation);
+                $sent = $continuation === null ? [...CallerMessages::of($request), ...$messages]
+                    : $blank->continueWith([...CallerMessages::of($request), ...$messages], $continuation);
                 $record($continuation === null ? $messages : [...$messages, $continuation], $response);
                 $generation->withMessages($sent);
             } while ($continuation !== null || $final && ! $failed && $approvals === []
