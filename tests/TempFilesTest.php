@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+use PHPUnit\Framework\Assert;
+use PHPUnit\Framework\AssertionFailedError;
 use Tests\TestCase;
 
 /*
@@ -59,4 +61,20 @@ it('makes every temp file in tests through TestCase::tempPath()', function (): v
     }
 
     expect($found)->toBe([]);
+});
+
+it('counts no assertion when nothing is left, so a test that asserts nothing is still reported', function (): void {
+    $before = Assert::getCount();
+    TestCase::assertNoTempFileLeft();
+    $after = Assert::getCount();
+
+    expect($after)->toBe($before);
+});
+
+it('fails, naming the file, when a temp file is left', function (): void {
+    $path = TestCase::tempPath('left');
+
+    expect(fn () => TestCase::assertNoTempFileLeft())
+        ->toThrow(AssertionFailedError::class, basename($path))
+        ->and(file_exists($path))->toBeFalse();
 });
