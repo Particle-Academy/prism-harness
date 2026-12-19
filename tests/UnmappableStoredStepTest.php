@@ -10,8 +10,9 @@ use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Tests\Fixtures\Participant;
 
-// A stored step core cannot write into a Responses request at all (its
-// arguments are not JSON) is refused with a code and is one recovery clears.
+// A stored step whose arguments are not JSON is read back with empty
+// arguments, so core writes it into a Responses request paired with its
+// result, and recovery leaves it alone.
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -30,7 +31,7 @@ beforeEach(function (): void {
     });
 });
 
-it('refuses with a code a stored step whose arguments core cannot send, and sends the thread once it is recovered', function (): void {
+it('sends a stored step whose arguments are not JSON with empty arguments, paired with its result, and recovery leaves it alone', function (): void {
     $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
     $rows = [
         ['user', ['content' => 'Weather?', 'additional_content' => [], 'additional_attributes' => []]],
@@ -42,24 +43,19 @@ it('refuses with a code a stored step whose arguments core cannot send, and send
         DB::table('harness_thread_messages')->insert(['thread_id' => $session->thread()->getKey(), 'position' => $i + 1, 'type' => $type,
             'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
     }
-    $send = function (): string {
-        app()->forgetInstance(PrismHarness::class);
-        try {
-            app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('Again?');
-        } catch (Throwable $failure) {
-            return $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
-        }
+    app()->forgetInstance(PrismHarness::class);
 
-        return 'sent';
-    };
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps(Thread::query()->firstOrFail(), dryRun: true))->toBe([]);
 
-    expect($send())->toBe('unreplayable_stored_content')
-        ->and($this->requests)->toBe([]);
+    $outcome = 'sent';
+    try {
+        app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('Again?');
+    } catch (Throwable $failure) {
+        $outcome = $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
+    }
+    $wire = array_values(array_filter($this->requests[0]['input'] ?? [], fn (array $item): bool => in_array($item['type'] ?? null, ['function_call', 'function_call_output'], true)));
 
-    $marked = app(PrismHarness::class)->recoverRepeatedIdSteps(Thread::query()->firstOrFail());
-
-    expect($marked)->toHaveCount(1)
-        ->and($marked[0]['position'])->toBe(2)
-        ->and($send())->toBe('sent')
-        ->and(array_column($this->requests[0]['input'], 'type'))->not->toContain('function_call');
+    expect($outcome)->toBe('sent')
+        ->and(array_map(fn (array $item): string => $item['type'].':'.$item['call_id'].':'.($item['arguments'] ?? $item['output']), $wire))
+        ->toBe(['function_call:call_1:{}', 'function_call_output:call_1:Sunny']);
 });
