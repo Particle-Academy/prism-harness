@@ -1280,6 +1280,12 @@ class Session
      * the runtime refuses it (offer_probe_required) before anything is
      * recorded.
      *
+     * A step whose offer record changed since it parked is handled the same
+     * way, but only for a batch of denials: each approval recorded earlier
+     * whose call never started is denied in the same write. A batch with an
+     * approval in it is returned unchanged, and the runtime refuses the whole
+     * batch before anything is recorded.
+     *
      * @param  list<ToolApprovalResponse>  $decisions
      * @param  list<string>|null  $policy
      *
@@ -1295,7 +1301,11 @@ class Session
             return $decisions;
         }
         $scope = $this->thread()->approvalToolScope();
-        if ($scope === null || $scope['trusted']) {
+        if ($scope === null) {
+            return $decisions;
+        }
+        if ($scope['trusted'] && (! $this->pausedOfferChanged()
+            || array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => $decision->approved) !== [])) {
             return $decisions;
         }
         foreach ($decisions as $decision) {
@@ -2283,6 +2293,21 @@ class Session
         }
 
         return ! is_string($entry['park_offer'] ?? null) || ! hash_equals($entry['park_offer'], $park['offer']);
+    }
+
+    /**
+     * Whether the paused step is open and its offer record changed since its
+     * run parked ({@see self::parkOfferChanged()}). Such a step is treated as
+     * one with no offer record the harness can verify: it can only be
+     * denied, and a resume of it runs none of its calls.
+     *
+     * @internal Read by the runtime and by the decision path.
+     */
+    public function pausedOfferChanged(): bool
+    {
+        $thread = $this->thread();
+
+        return $thread->supersedes() && $this->parkOfferChanged($thread->pausedPark());
     }
 
     private function rememberRunFailed(string $id): void

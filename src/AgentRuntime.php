@@ -144,6 +144,15 @@ final readonly class AgentRuntime
     private \ArrayObject $unservedEvents;
 
     /**
+     * Per run: whether the step it resolves had an offer record that changed
+     * since its run parked, read once when the run read its history, before
+     * any answer it writes settles the step.
+     *
+     * @var \ArrayObject<string, bool>
+     */
+    private \ArrayObject $offerChanged;
+
+    /**
      * Per run: the skills it read, and those read in the parking chain of
      * the step it resumes that still release here, each with the digest of
      * its declaration; recorded on the step it parks on.
@@ -231,6 +240,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, list<ToolResultEvent>> $unservedEvents */
         $unservedEvents = new \ArrayObject;
         $this->unservedEvents = $unservedEvents;
+        /** @var \ArrayObject<string, bool> $offerChanged */
+        $offerChanged = new \ArrayObject;
+        $this->offerChanged = $offerChanged;
         /** @var \ArrayObject<string, array<string, string>> $skillsRead */
         $skillsRead = new \ArrayObject;
         $this->skillsRead = $skillsRead;
@@ -848,7 +860,6 @@ final readonly class AgentRuntime
                 if ($context->ledger->cancelRequested()) {
                     throw RunNotPermitted::cancelled();
                 }
-                $this->assertOfferUnchanged($session);
 
                 return;
             }
@@ -859,22 +870,22 @@ final readonly class AgentRuntime
         }
         if (! $onlyDenials) {
             $this->assertApprovable($session);
+            $this->assertOfferUnchanged($session);
         }
-        $this->assertOfferUnchanged($session);
     }
 
     /**
-     * Refuse a decision of a step whose offer record changed since it
-     * parked, a denial included, before anything is written: its resume is
-     * refused ({@see self::assertVerifiableOffer()}), and a decision written
-     * first would leave the step half-closed.
+     * Refuse a batch with an approval in it, of a step whose offer record
+     * changed since it parked, before anything is written: such a step can
+     * only be denied. A batch of denials is recorded, and its resume answers
+     * every open call of the step and runs none
+     * ({@see self::assertVerifiableOffer()}).
      *
      * @throws RunNotPermitted
      */
     private function assertOfferUnchanged(Session $session): void
     {
-        $thread = $session->thread();
-        if ($thread->supersedes() && $session->parkOfferChanged($thread->pausedPark())) {
+        if ($session->pausedOfferChanged()) {
             throw RunNotPermitted::offerProbeRequired();
         }
     }
@@ -2836,8 +2847,9 @@ final readonly class AgentRuntime
         // the runtime stored with its own step, and, where the step carries
         // the parking run's mark, the same record that run parked with. The
         // resuming runtime's own offer never stands in for it.
-        if (! $scope['trusted']) {
-            // A step with no offer the harness recorded: a run reaches here
+        if (! $scope['trusted'] || ($this->offerChanged[$runId] ?? $session->pausedOfferChanged())) {
+            // A step with no offer the harness recorded, or one whose offer
+            // record changed since it parked: a run reaches here
             // only once a person denied it, and every one of its calls is
             // answered before the model is asked
             // ({@see self::assertVerifiableOffer()},
@@ -2870,7 +2882,7 @@ final readonly class AgentRuntime
      *    runs none, and goes on, offered only the tools the step asked
      *    about, each needing a person;
      *  - a step whose offer record no longer matches the digest its parking
-     *    run kept, with any call still open.
+     *    run kept, on the same terms: it too can only be denied.
      *
      * A settled step (every call has its outcome) is never refused, so a
      * session never stays blocked on one; a new message replaces an open
@@ -2885,11 +2897,8 @@ final readonly class AgentRuntime
         }
         // Nothing approved stands, and a denial does: the step is settled
         // by its denial, and the resume answers each of its open calls.
-        if (! $scope['trusted'] && ($thread->approvedIdsAwaitingRun() !== []
+        if ((! $scope['trusted'] || $session->pausedOfferChanged()) && ($thread->approvedIdsAwaitingRun() !== []
             || ($thread->decidedApprovalIdsAwaitingResult() === [] && $thread->unansweredApprovals() !== []))) {
-            throw RunNotPermitted::offerProbeRequired();
-        }
-        if ($thread->supersedes() && $session->parkOfferChanged($thread->pausedPark())) {
             throw RunNotPermitted::offerProbeRequired();
         }
     }
@@ -2923,6 +2932,7 @@ final readonly class AgentRuntime
     {
         $thread = $session->thread();
         $this->assertVerifiableOffer($session);
+        $this->offerChanged[$runId] = $session->pausedOfferChanged();
         $this->answering[$runId] = $thread->pausedStepPosition();
         $this->answerUnservedCalls($session, $runId);
         $readAt = $thread->lastPosition();
@@ -2979,12 +2989,12 @@ final readonly class AgentRuntime
         // left to the resolution and none runs. A run reaches this only once a person
         // denied it and nothing of it stands approved
         // ({@see self::assertVerifiableOffer()}).
-        $unverified = ($thread->approvalToolScope(quiet: true)['trusted'] ?? true) === false;
+        $unverified = ($thread->approvalToolScope(quiet: true)['trusted'] ?? true) === false || ($this->offerChanged[$runId] ?? false);
         // Such a step whose call ids repeat: each call is answered as every
         // decision for it was recorded, the repeated-id denial.
         $repeats = $unverified && $thread->pausedStepRepeatsCallIds();
         $answers = [];
-        $resolves = $thread->approvalToolScope(quiet: true)['names'] ?? [];
+        $resolves = $unverified ? [] : ($thread->approvalToolScope(quiet: true)['names'] ?? []);
         foreach ($thread->pausedOpenCalls() as ['call' => $call, 'asked' => $asked, 'unsupplied' => $unsupplied, 'denial' => $denial, 'repeated' => $repeated]) {
             // A call whose tool no source supplied when its step parked never
             // runs (G-493), whatever was decided or registered since.
@@ -3113,7 +3123,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->unservedEvents[$runId], $this->skillsRead[$runId]);
+        unset($this->answering[$runId], $this->journal[$runId], $this->resolving[$runId], $this->unservedEvents[$runId], $this->skillsRead[$runId], $this->offerChanged[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
     }
