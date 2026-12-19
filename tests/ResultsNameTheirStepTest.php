@@ -81,7 +81,7 @@ function namesStepSession(): Session
 /** A later tool-call step as a host records it, with its own approval request. */
 function namesStepLater(string $id): AssistantMessage
 {
-    return new AssistantMessage('', [new ToolCall($id, 'weather', ['city' => 'Rome'])], [],
+    return new AssistantMessage('', [new ToolCall($id, 'weather', ['city' => 'Rome'], $id)], [],
         [new ToolApprovalRequest('apr_later', $id, ToolApprovalRequest::ARGUMENTS_AS_SENT)]);
 }
 

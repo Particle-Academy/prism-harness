@@ -427,6 +427,7 @@ class Thread extends Model implements ThreadContract
     private function replayed(): Generator
     {
         $omit = $this->unreplayableRows(report: true)['omit'];
+        $this->refuseMisPairedAnswers($omit);
         $messages = [];
         $positions = [];
         $marks = [];
@@ -1644,6 +1645,57 @@ class Thread extends Model implements ThreadContract
         return StepCallIds::unreplayable($step, $this->replayProvider());
     }
 
+    /**
+     * Why the stored step at `$position` cannot be replayed with the rows
+     * answering it (before `$next`): its own reason, else a result row
+     * answering one of its calls under another key than core pairs that
+     * call's result by (`stored_content_mismatch`). Null when it can be.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     */
+    private function stepReason(AssistantMessage $step, int $position, int $next, array $rows): ?string
+    {
+        return $this->unreplayableReason($step)
+            ?? ($this->answersMisPaired($step, $position, $next, $rows) ? 'stored_content_mismatch' : null);
+    }
+
+    /**
+     * Whether a result row answering a call of the step would be sent under
+     * another call id than the call itself is sent with, on OpenAI's
+     * Responses format. There a call is sent with its call id (with stored
+     * output items, the item's call id, which core requires to be the call's
+     * call id, else its id) and its result with the result's call id, so the
+     * two pair only when those are the same and not null. Chat Completions
+     * and other providers pair a result by the call's id, as the rows
+     * answering the step already do.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     */
+    private function answersMisPaired(AssistantMessage $step, int $position, int $next, array $rows): bool
+    {
+        if ($step->toolCalls === [] || $this->replayProvider() !== 'openai'
+            || (config('prism.providers.openai.api_format') ?? 'responses') !== 'responses') {
+            return false;
+        }
+        $items = $step->additionalContent['output_items'] ?? null;
+        $sentAsItems = is_array($items) && $items !== [];
+        $keys = [];
+        foreach ($step->toolCalls as $call) {
+            $keys[$call->id."\0".$call->name] = $sentAsItems ? ($call->resultId ?? $call->id) : $call->resultId;
+        }
+        foreach ($this->rowsAnswering($step, $position, $next, $rows) as $at) {
+            $message = self::storedMessage($rows[$at]);
+            foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
+                $name = $result->toolCallId."\0".$result->toolName;
+                if (array_key_exists($name, $keys) && ($keys[$name] === null || $result->toolCallResultId !== $keys[$name])) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     /** Whether a stored assistant row carries provider content (Anthropic content blocks or OpenAI output items). */
     private static function carriesProviderContent(AssistantMessage $message): bool
     {
@@ -1730,7 +1782,9 @@ class Thread extends Model implements ThreadContract
                 && $claimed < $at
                 && (isset($steps[$claimed]) || isset($answers[$claimed]))
                 && ! isset($honoured[$claimed])
-                && $this->unreplayableReason($steps[$claimed] ?? $answers[$claimed]) !== null;
+                && (isset($steps[$claimed])
+                    ? $this->stepReason($steps[$claimed], $claimed, self::nextStep(array_keys($steps), $claimed), $rows)
+                    : $this->unreplayableReason($answers[$claimed])) !== null;
             if ($valid) {
                 $honoured[$claimed] = true;
                 $recovery[$at] = true;
@@ -1745,20 +1799,63 @@ class Thread extends Model implements ThreadContract
                 // A row with no calls has no rows answering it.
                 continue;
             }
-            $next = PHP_INT_MAX;
-            foreach ($positions as $candidate) {
-                if ($candidate > $position) {
-                    $next = $candidate;
-
-                    break;
-                }
-            }
-            foreach ($this->rowsAnswering($steps[$position], $position, $next, $rows) as $at) {
+            foreach ($this->rowsAnswering($steps[$position], $position, self::nextStep($positions, $position), $rows) as $at) {
                 $omit[$at] = true;
             }
         }
 
         return ['omit' => $omit, 'recovery' => $recovery];
+    }
+
+    /**
+     * Refuse to send the thread while a stored step has a result row
+     * answering one of its calls under another key than core pairs it by
+     * (see answersMisPaired()), until the thread is recovered.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     *
+     * @throws UnreplayableStoredContent
+     */
+    private function refuseMisPairedAnswers(array $omit): void
+    {
+        if ($this->replayProvider() !== 'openai') {
+            return;
+        }
+        $rows = [];
+        $steps = [];
+        foreach ($this->storedMessages()->reorder('position')->cursor() as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[$position] = $message;
+            }
+        }
+        $positions = array_keys($steps);
+        foreach ($steps as $position => $step) {
+            if ($this->answersMisPaired($step, $position, self::nextStep($positions, $position), $rows)) {
+                throw UnreplayableStoredContent::stored();
+            }
+        }
+    }
+
+    /**
+     * The first of `$positions` after `$position`, or PHP_INT_MAX.
+     *
+     * @param  list<int>  $positions  ascending
+     */
+    private static function nextStep(array $positions, int $position): int
+    {
+        foreach ($positions as $candidate) {
+            if ($candidate > $position) {
+                return $candidate;
+            }
+        }
+
+        return PHP_INT_MAX;
     }
 
     /**
@@ -1886,7 +1983,7 @@ class Thread extends Model implements ThreadContract
         $marked = [];
         $kept = null;
         foreach ($steps as $index => [$position, $step]) {
-            $reason = $this->unreplayableReason($step);
+            $reason = $this->stepReason($step, $position, $steps[$index + 1][0] ?? PHP_INT_MAX, $rows);
             if ($reason === null) {
                 $kept = [$position, $step, $steps[$index + 1][0] ?? PHP_INT_MAX];
 
