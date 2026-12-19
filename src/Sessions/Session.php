@@ -43,6 +43,7 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
@@ -1421,16 +1422,20 @@ class Session
             // the pending check above writes no decision. Written by a run
             // start, it is written only while the slot still holds the run
             // that start wrote, checked in the same transaction.
-            if ($lease === null) {
-                $this->thread()->record($row, $runId);
-            } else {
-                $this->thread()->recordUnderLease($row, $runId, $lease, $begun === null ? null : function () use ($begun): void {
+            $thread = $this->thread();
+            $record = $lease === null
+                ? static fn () => $thread->record($row, $runId)
+                : fn () => $thread->recordUnderLease($row, $runId, $lease, $begun === null ? null : function () use ($begun): void {
                     $this->cachedState = null;
                     if (self::slotVersion($this->storedRun()) !== self::slotVersion($begun)) {
                         throw RunNotPermitted::priorRunUnconfirmed();
                     }
                 });
-            }
+            // Stored as the harness's own decision row: only decisions
+            // recorded here authorize a call to run, on every step.
+            /** @var Closure(): mixed $during */
+            $during = Closure::bind(static fn (): mixed => DecisionRecording::during(Thread::decisionKey($thread), $record), null, DecisionRecording::class);
+            $during();
             if ($announce !== null) {
                 $announce();
             }

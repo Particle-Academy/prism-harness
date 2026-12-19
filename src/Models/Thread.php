@@ -27,6 +27,7 @@ use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\DecisionRecording;
 use Prism\Harness\Support\HostValues;
 use Prism\Harness\Support\InjectedInput;
 use Prism\Harness\Support\InRunRecording;
@@ -564,6 +565,15 @@ class Thread extends Model implements ThreadContract
     public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // The runtime's OWN record call, and only that one: claimed
+        // on entry, before any host value is read, so a record() a host
+        // makes while this write runs (from a model event, or a value it
+        // passed, say) is outside, whatever run id it names.
+        $context = $runId === null ? null : InRunRecording::take($runId);
+        $inRun = $context === null ? null : $runId;
+        // The session's own recording of a person's decisions, and only that
+        // one: claimed on entry, as the run's token is.
+        $decisions = $inRun === null && DecisionRecording::claim(self::decisionKey($this));
         // Each call, request, result and decision as the plain value it is
         // stored as, before anything reads it: what is checked is what is
         // stored. The runtime's ended rows keep pointing at their messages.
@@ -576,11 +586,6 @@ class Thread extends Model implements ThreadContract
             }
         }
         $messages = $plain;
-        // The runtime's OWN record call, and only that one (G-406): claimed
-        // on entry, so a record() a host makes while this write runs (from a
-        // model event, say) is outside, whatever run id it names.
-        $context = $runId === null ? null : InRunRecording::take($runId);
-        $inRun = $context === null ? null : $runId;
         if ($inRun === null && ($parked !== null || $endedByStart !== [])) {
             throw new InvalidArgumentException('Only the harness runtime records a parked count or the rows a runner start ended calls with.');
         }
@@ -616,7 +621,7 @@ class Thread extends Model implements ThreadContract
             }
         }
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person, $marked);
+        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person, $decisions, $marked);
     }
 
     /**
@@ -636,10 +641,23 @@ class Thread extends Model implements ThreadContract
      */
     public function recordUnderLease(array $messages, ?string $runId, array $lease, ?Closure $guard = null): self
     {
+        // Claimed on entry, before any host value is read: a record() made
+        // while this write converts the messages is outside.
+        $decisions = DecisionRecording::claim(self::decisionKey($this));
         $messages = HostValues::messages($messages);
         HostValues::assertSerialisable($messages);
 
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), guard: $guard);
+        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]), [], $decisions, guard: $guard);
+    }
+
+    /**
+     * The key the session's decision window names this thread by.
+     *
+     * @internal
+     */
+    public static function decisionKey(self $thread): string
+    {
+        return 'thread:'.(string) $thread->getKey();
     }
 
     /**
@@ -654,7 +672,7 @@ class Thread extends Model implements ThreadContract
      * @param  \WeakMap<Message, array<string, mixed>>|null  $marks  the run's blank-turn marks (G-391.3), by stored message, runtime-only
      * @param  (Closure(): void)|null  $guard  run inside the transaction, after the lease check: it throws to refuse the write
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null, ?Closure $guard = null): self
+    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], bool $decisions = false, ?\WeakMap $marks = null, ?Closure $guard = null): self
     {
         // Which calls of each step this write parks no source supplies now
         // (G-493), decided before the write and stored with it, so the flag
@@ -678,7 +696,7 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks, $guard): self {
+        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $decisions, $marks, $guard): self {
             self::assertLease($lease);
             if ($guard !== null) {
                 $guard();
@@ -782,7 +800,10 @@ class Thread extends Model implements ThreadContract
                 }
                 // The harness's own row: the runtime's write, or a denial the
                 // harness itself gave a superseded step (round 16).
-                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $injected === null && ($inRun !== null || $denials));
+                // A person's decisions the session recorded through decide():
+                // a row of decisions and nothing else is the harness's own.
+                $decided = $decisions && $message instanceof ToolResultMessage && $message->toolResults === [] && $message->toolApprovalResponses !== [];
+                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $injected === null && ($inRun !== null || $denials || $decided));
                 if ($inRun !== null && $message instanceof AssistantMessage && $message->toolCalls !== []) {
                     $target = $position;
                 }
@@ -1615,17 +1636,18 @@ class Thread extends Model implements ThreadContract
      *
      * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
-    private function pausedStep(?string $exceptStartedBy = null): ?array
+    private function pausedStep(?string $exceptStartedBy = null, bool $authorizing = false): ?array
     {
-        return self::pausedOf($this->view(), $exceptStartedBy);
+        return self::pausedOf($this->view(), $exceptStartedBy, $authorizing);
     }
 
     /**
-     * {@see self::pausedStep()} over a view.
+     * {@see self::pausedStep()} over a view. `$authorizing`: its results as
+     * the run decides on them ({@see ThreadView::$authorizing}).
      *
      * @return array{position: int, run_id: ?string, harness: bool, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
      */
-    private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null): ?array
+    private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null, bool $authorizing = false): ?array
     {
         if ($view->paused === null) {
             return null;
@@ -1646,7 +1668,7 @@ class Thread extends Model implements ThreadContract
             'run_id' => ($step['harness'] ?? false) === true && is_string($step['run_id'] ?? null) && $step['run_id'] !== '' ? $step['run_id'] : null,
             'harness' => ($step['harness'] ?? false) === true,
             'assistant' => $view->step($index),
-            'results' => $view->ownedPayloads($index, $exceptStartedBy),
+            'results' => $view->ownedPayloads($index, $exceptStartedBy, $authorizing),
             'result_runs' => array_values(array_unique($runs)),
         ];
     }
@@ -1851,6 +1873,13 @@ class Thread extends Model implements ThreadContract
      * earlier build) is read as E2 reads it: by the offer at the resume.
      */
     public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
+
+    /**
+     * What a call reads when its approval was written into the thread other
+     * than through decide(), on any step (one an earlier build stored
+     * included): kept as history, it authorizes nothing.
+     */
+    public const HISTORY_APPROVAL_RESULT = 'Not run: this call\'s approval was recorded as history, not decided through the harness.';
 
     /**
      * A park the runtime wrote carries a fresh random mark under this key, and
@@ -2448,13 +2477,38 @@ class Thread extends Model implements ThreadContract
      * {@see self::approvalDecisions()} and in the history a provider is sent:
      * a later approval never overrides a denial.
      *
+     * Only an approval the session recorded through decide() counts: one
+     * written into the thread any other way is history, and authorizes
+     * nothing ({@see self::historyApprovedCallsAwaitingResult()}).
+     *
      * @internal The evidence a gated tool requires before it runs. `$runId`: the run asking.
      */
     public function approvedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
     {
+        return $this->approvedAwaiting($name, $argumentsDigest, $runId, true);
+    }
+
+    /**
+     * Of the calls {@see self::approvedCallsAwaitingResult()} counts as the
+     * thread RECORDS them, how many stand approved only by an approval
+     * written into the thread other than through decide(): kept as history,
+     * so the call is never run and its outcome reads
+     * {@see self::HISTORY_APPROVAL_RESULT}.
+     *
+     * @internal Read where the run decides whether a call runs.
+     */
+    public function historyApprovedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
+    {
+        return max(0, $this->approvedAwaiting($name, $argumentsDigest, $runId, false)
+            - $this->approvedAwaiting($name, $argumentsDigest, $runId, true));
+    }
+
+    /** `$authorizing`: only decisions recorded through decide() count. */
+    private function approvedAwaiting(string $name, string $argumentsDigest, ?string $runId, bool $authorizing): int
+    {
         // The run that started a call (round 15) still finds it awaiting:
         // its own started rows are left out, every other run's count.
-        $paused = $this->pausedStep($runId);
+        $paused = $this->pausedStep($runId, $authorizing);
         if ($paused === null) {
             return 0;
         }

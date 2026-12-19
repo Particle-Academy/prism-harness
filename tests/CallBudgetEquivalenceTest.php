@@ -166,10 +166,10 @@ it('bounds approved tool results before the resumed model call and never execute
         new UserMessage('Read it'),
         new AssistantMessage('', [new ToolCall('approved-call', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved-call')]),
-        new ToolResultMessage(toolApprovalResponses: [
-            new ToolApprovalResponse('approval', true),
-        ]),
     ]);
+    recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [
+        new ToolApprovalResponse('approval', true),
+    ])]);
     $run = RunContext::root('resume', new RunBudget(10, 0.01, maxOutputTokensPerCall: 10), [
         'anthropic' => ['budget-model' => ['inputPerMTok' => 1, 'outputPerMTok' => 0, 'toolOverheadTokens' => 286]],
     ]);
@@ -213,10 +213,10 @@ it('writes approved stream results before yielding resolution events and survive
     $session->thread()->record([
         new AssistantMessage('', [new ToolCall('approved', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved')]),
-        new ToolResultMessage(toolApprovalResponses: [
-            new ToolApprovalResponse('approval', true),
-        ]),
     ]);
+    recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [
+        new ToolApprovalResponse('approval', true),
+    ])]);
     Http::fakeSequence()->push(budgetSseReply(2, true));
     Http::preventStrayRequests();
     $run = callBudgetContext();

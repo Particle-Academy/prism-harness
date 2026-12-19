@@ -48,6 +48,16 @@ final class ThreadView
     /** @var list<array<array-key, mixed>> each row's payload as every reader sees it ({@see StepRows::honouredPayload()}) */
     public readonly array $honoured;
 
+    /**
+     * Each row's payload as the RUN decides on it: {@see self::$honoured},
+     * with every approval on a result row of a step that the harness did not
+     * write read as history ({@see Thread::HISTORY_APPROVAL_RESULT}). Read
+     * only where the harness decides whether a call runs.
+     *
+     * @var list<array<array-key, mixed>>
+     */
+    public readonly array $authorizing;
+
     /** @var array<int, int> by stored position, the row's index */
     public readonly array $at;
 
@@ -85,11 +95,23 @@ final class ThreadView
                 }
             }
         }
-        $this->honoured = $honoured;
         $this->at = $at;
         $this->steps = $steps;
         $this->firstAsker = $firstAsker;
         $this->owners = StepRows::owners($rows);
+        $this->honoured = $honoured;
+        // What the run decides on, and nothing else: only decisions the
+        // session recorded through decide() authorize a call, so an approval
+        // on any other row of a step is history there, read as a denial with
+        // its own fixed text, on every step, including one an earlier build
+        // stored. Every reader, and the replay, keep the rows as recorded.
+        $authorizing = $honoured;
+        foreach ($this->owners as $index => $owner) {
+            if ($owner !== null && $owner >= 0 && ! StepRows::isHarnessRow($rows[$index])) {
+                $authorizing[$index] = self::approvalsAsHistory($authorizing[$index]);
+            }
+        }
+        $this->authorizing = $authorizing;
         $owned = [];
         foreach ($this->owners as $index => $owner) {
             if ($owner !== null && $owner >= 0 && ! self::isJournal($honoured[$index])) {
@@ -100,6 +122,28 @@ final class ThreadView
         $found = PausedStep::find(array_reverse(array_keys($rows)),
             static fn (int $i): string => PausedStep::kindOfRow($rows[$i]['type'], $rows[$i]['payload']));
         $this->paused = $found['step'] ?? null;
+    }
+
+    /**
+     * A result payload's approvals, each read as a denial carrying
+     * {@see Thread::HISTORY_APPROVAL_RESULT}: kept as history, never an
+     * authorization. A denial stays as it is.
+     *
+     * @param  array<array-key, mixed>  $payload
+     * @return array<array-key, mixed>
+     */
+    private static function approvalsAsHistory(array $payload): array
+    {
+        if (! is_array($payload['tool_approval_responses'] ?? null)) {
+            return $payload;
+        }
+        foreach ($payload['tool_approval_responses'] as $k => $response) {
+            if (is_array($response) && ($response['approved'] ?? false) === true) {
+                $payload['tool_approval_responses'][$k] = [...$response, 'approved' => false, 'reason' => Thread::HISTORY_APPROVAL_RESULT];
+            }
+        }
+
+        return $payload;
     }
 
     /**
@@ -135,17 +179,18 @@ final class ThreadView
     /**
      * The result payloads that belong to the step at `$index`, oldest first.
      * `$exceptStartedBy`: that run's started rows are left out.
+     * `$authorizing`: as the run decides on them ({@see self::$authorizing}).
      *
      * @return list<array<array-key, mixed>>
      */
-    public function ownedPayloads(int $index, ?string $exceptStartedBy = null): array
+    public function ownedPayloads(int $index, ?string $exceptStartedBy = null, bool $authorizing = false): array
     {
         $out = [];
         foreach ($this->owned[$index] ?? [] as $i) {
             if ($exceptStartedBy !== null && StepRows::isStarted($this->honoured[$i]) && ($this->rows[$i]['run_id'] ?? null) === $exceptStartedBy) {
                 continue;
             }
-            $out[] = $this->honoured[$i];
+            $out[] = $authorizing ? $this->authorizing[$i] : $this->honoured[$i];
         }
 
         return $out;

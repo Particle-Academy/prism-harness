@@ -2736,8 +2736,11 @@ final readonly class AgentRuntime
             $resolved = [];
             foreach ($detailed as $name => $entry) {
                 // Plan tools gate themselves (G-360); the mode's gate never wraps them.
-                $resolved[$name] = $mode->needsApproval($name) && ! in_array($name, PlanMachine::TOOLS, true)
-                    ? $this->gated($view, $entry['tool'], $runId) : $entry['tool'];
+                $resolved[$name] = match (true) {
+                    in_array($name, PlanMachine::TOOLS, true) => $entry['tool'],
+                    $mode->needsApproval($name) => $this->gated($view, $entry['tool'], $runId),
+                    default => $this->decidedOnly($view, $entry['tool'], $runId),
+                };
             }
             if ($view->agent() !== null && isset($resolved['complete_task'])) {
                 $authorizer = $this->authorizer->forSession($view);
@@ -2783,9 +2786,7 @@ final readonly class AgentRuntime
         // then removes never reaches the model at all — rather than being
         // offered and stopping the run on a request nobody can grant.
         foreach ($resolved as $name => $tool) {
-            if ($mode->needsApproval($name)) {
-                $resolved[$name] = $this->gated($session, $tool, $runId);
-            }
+            $resolved[$name] = $mode->needsApproval($name) ? $this->gated($session, $tool, $runId) : $this->decidedOnly($session, $tool, $runId);
         }
 
         // G-360: the plan tools, when the host and this mode turned plans on.
@@ -4634,7 +4635,11 @@ final readonly class AgentRuntime
                 if ($used >= $session->thread()->approvedCallsAwaitingResult($tool->name(), $digest, $runId)) {
                     $this->emitToolDecision(ToolDenied::class, $session, $runId, $tool, $tool->name(), $args, 'policy');
 
-                    return 'Not run: this call needs approval, and none is recorded.';
+                    // An approval written into the thread other than through
+                    // decide() is history: the call never runs, and says so.
+                    return $session->thread()->historyApprovedCallsAwaitingResult($tool->name(), $digest, $runId) > 0
+                        ? Thread::HISTORY_APPROVAL_RESULT
+                        : 'Not run: this call needs approval, and none is recorded.';
                 }
                 $approvedRuns[$digest] = $used + 1;
 
@@ -4648,6 +4653,40 @@ final readonly class AgentRuntime
                 return 'Not run: this call needs approval, and the tool policy no longer allows it.';
             }
             $this->emitToolDecision(ToolAutoAllowed::class, $session, $runId, $tool, $tool->name(), $args, 'policy');
+
+            return $tool->handle(...$args);
+        });
+    }
+
+    /**
+     * A tool the mode does not gate that asks for approval itself: core runs
+     * its call on an approval in the history it is handed, so the run decides
+     * here, as the mode's gate does ({@see self::gated()}), that an approval
+     * written into the thread other than through decide() authorizes
+     * nothing. Such a call is not run and its outcome reads
+     * {@see Thread::HISTORY_APPROVAL_RESULT}. Any other call runs as before.
+     * A tool that asks for no approval is returned as it is.
+     */
+    private function decidedOnly(Session $session, Tool $tool, string $runId): Tool
+    {
+        if (! $tool->hasApprovalConfigured()) {
+            return $tool;
+        }
+        /** @var array<string, int> $decidedRuns */
+        $decidedRuns = [];
+
+        return (clone $tool)->using(function (...$args) use ($session, $tool, $runId, &$decidedRuns) {
+            $digest = CanonicalJson::digest($args);
+            $thread = $session->thread();
+            if ($thread->historyApprovedCallsAwaitingResult($tool->name(), $digest, $runId) > 0) {
+                $used = $decidedRuns[$digest] ?? 0;
+                if ($used >= $thread->approvedCallsAwaitingResult($tool->name(), $digest, $runId)) {
+                    $this->emitToolDecision(ToolDenied::class, $session, $runId, $tool, $tool->name(), $args, 'policy');
+
+                    return Thread::HISTORY_APPROVAL_RESULT;
+                }
+                $decidedRuns[$digest] = $used + 1;
+            }
 
             return $tool->handle(...$args);
         });

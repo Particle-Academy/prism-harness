@@ -61,8 +61,8 @@ it('rechecks cancellation after resolving and persisting an approved side effect
     $session->thread()->record([
         new AssistantMessage('', [new ToolCall('approved-call', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved-call')]),
-        new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('approval', true)]),
     ]);
+    recordAsDecided($session->thread(), [new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('approval', true)])]);
     // A resume: a new message would supersede the parked step (DECISION B).
     expect(fn () => callBudgetRun($shape, $session, $run, prompt: ''))->toThrow(RunNotPermitted::class);
     Http::assertNothingSent();

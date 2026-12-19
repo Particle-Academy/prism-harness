@@ -393,6 +393,10 @@ it('never runs again a call v0.26.11 started before the upgrade (F1)', function 
     // approval, then (just before the call ran) its write-ahead started row,
     // byte for byte what v0.26.11's Thread::startedPayload() returns. The
     // worker then died before the result was stored.
+    $stepRow = DB::table('harness_thread_messages')->where('type', 'assistant')->where('position', $step)->first();
+    $stepPayload = json_decode((string) $stepRow->payload, true);
+    unset($stepPayload[Thread::UNSUPPLIED_AT_PARK], $stepPayload[Thread::PARK_MARK]);
+    DB::table('harness_thread_messages')->where('id', $stepRow->id)->update(['payload' => json_encode($stepPayload)]);
     $trust = '0001_01_01_000008_add_harness_written_to_thread_messages.php';
     r18Migration($trust)->down();
     ThreadMessage::forgetSchema();
@@ -418,8 +422,11 @@ it('never runs again a call v0.26.11 started before the upgrade (F1)', function 
         expect($this->ran)->toBe([])
             ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']]);
     } else {
-        // Approved and never started: the resume runs it, once.
-        expect($this->ran)->toBe(['Paris']);
+        // Approved and never started: the approval row carries no mark of
+        // the harness, so it is history like any approval a host wrote, and
+        // the call never runs.
+        expect($this->ran)->toBe([])
+            ->and(r18SentOutputs())->toBe(['call_paris' => [Thread::HISTORY_APPROVAL_RESULT]]);
     }
 })->with(['with its started row' => true, 'approved, never started' => false]);
 
@@ -481,7 +488,7 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
             $thread = r18Session()->thread();
             $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
                 [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
-            $thread->record([new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+            recordAsDecided($thread, [new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
         }
     });
 
@@ -525,7 +532,7 @@ it('takes no further model step over a newer step whose approval was decided mea
         $thread = r18Session()->thread();
         $thread->record([new AssistantMessage('', [new ToolCall('call_newer', 'weather', ['city' => 'Rome'], 'call_newer')], [],
             [new ToolApprovalRequest('apr_newer', 'call_newer')])]);
-        $thread->record([new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
+        recordAsDecided($thread, [new ToolResultMessage([], [new ToolApprovalResponse('apr_newer', $approved)])]);
     };
     G360::text('Outer done.');
 
@@ -1253,10 +1260,11 @@ function r18DecisionRows(string $approval): array
 {
     $out = [];
     foreach (DB::table('harness_thread_messages')->orderBy('position')->get() as $row) {
-        if ((bool) $row->harness_written) {
+        $payload = json_decode((string) $row->payload, true);
+        if (($payload['tool_results'] ?? []) !== []) {
             continue;
         }
-        foreach ((json_decode((string) $row->payload, true)['tool_approval_responses'] ?? []) as $decision) {
+        foreach (($payload['tool_approval_responses'] ?? []) as $decision) {
             if (($decision['approval_id'] ?? null) === $approval) {
                 $out[] = ['approved' => (bool) ($decision['approved'] ?? false)];
             }
