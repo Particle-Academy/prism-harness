@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\Plans;
@@ -79,6 +80,21 @@ const PP_PATHS = ['send', 'structured', 'streamSteps'];
 
 /** The seeds that broke the rule on prism-harness-ts main 63ccf38 (BRIEF-R13). */
 const PP_REGRESSION_SEEDS = [2034523272, 232174035, 2060958372];
+
+/**
+ * Seeds whose host-recorded result lands on a call whose id another call of
+ * the request shares (in its step or another) and contradicts the call it is
+ * paired with: the request is refused, nothing is sent.
+ */
+const PP_REFUSED_SEEDS = [
+    // Two calls of the step it lands in share its id.
+    2368401857,
+    // A later step's one call reuses an earlier step's id, and the result
+    // recorded after it states the earlier call's arguments.
+    2389856091,
+    // The same, where the later step's call is approved before the refusal.
+    4176949837,
+];
 
 /** The fixed-seed set normal CI runs; the coverage check is asserted on exactly these seeds. */
 const PP_DEFAULT_EXAMPLES = 300;
@@ -1599,10 +1615,49 @@ function ppFailure(array $c): ?string
 
         return null;
     } catch (Throwable $error) {
+        // A result a HOST recorded (a forged result, a cross-step result, an
+        // inserted result) sits where the harness would not have written it.
+        // Where it can be paired with a call whose arguments it contradicts
+        // ({@see ppRefusalAllowed()}), the request is refused before
+        // anything is sent: arguments never place a result. Anywhere else a
+        // refusal is an OVER-refusal, a failure. Read from the input only.
+        if ($error instanceof DuplicateToolCallId) {
+            return ppRefusalAllowed($c) ? null : 'over-refusal: '.$error::class.': '.$error->getMessage();
+        }
+
         return $error::class.': '.$error->getMessage();
     } finally {
         DB::rollBack();
     }
+}
+
+/**
+ * Whether a host-recorded result can be paired with a call it contradicts,
+ * read from the input only. A result a host records for a call carries
+ * that call's own id, tool and arguments: it can be paired with another
+ * call only where another call of the step it lands in shares its id (every
+ * call has a token of its own, so that call's arguments differ). A
+ * cross-step result carries an EARLIER call's arguments into a later step:
+ * it never states its own call's arguments, so it may always be refused.
+ * A later step merely reusing the id makes no refusal here: each such
+ * result is still its own call's.
+ */
+function ppRefusalAllowed(array $c): bool
+{
+    $later = $c['later']['calls'] ?? null;
+    $sharesInStep = fn (array $calls, int $at): bool => count(array_filter($calls, fn (array $call): bool => $call['id'] === $calls[$at]['id'])) > 1;
+    if (($c['insert']['kind'] ?? null) === 'tool_result' && $sharesInStep($c['calls'], $c['insert']['call'])) {
+        return true;
+    }
+    $forge = $c['forge'] ?? null;
+    if (($forge['segment'] ?? null) === 'earlier' && $sharesInStep($c['calls'], $forge['call'])) {
+        return true;
+    }
+    if (($forge['segment'] ?? null) === 'later' && $later !== null && $sharesInStep($later, $forge['call'])) {
+        return true;
+    }
+
+    return ($c['cross'] ?? null) !== null && $later !== null;
 }
 
 function ppInvariant(string $reason): string
@@ -1713,6 +1768,23 @@ it('holds for the seeds that broke the rule on TS main', function (int $seed): v
     ppHolds([$seed]);
     expect(true)->toBeTrue();
 })->with(PP_REGRESSION_SEEDS);
+
+it('refuses the seeds whose host-recorded result contradicts a call whose id repeats in the request', function (int $seed): void {
+    $c = ppGenerate($seed);
+    $refused = null;
+    DB::beginTransaction();
+    try {
+        ppRunCase($c);
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e->code();
+    } finally {
+        DB::rollBack();
+    }
+
+    expect(ppRefusalAllowed($c))->toBeTrue()
+        ->and($refused)->toBe('duplicate_tool_call_id');
+    expect(ppFailure($c))->toBeNull();
+})->with(PP_REFUSED_SEEDS);
 
 // Round 17: seeds a wider run (400 from base 9000) found the ORACLE wrong
 // at (a later step's decisions read in the parked step's order), kept as

@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\ValueObjects\ToolCall;
 use stdClass;
 
 /**
- * A step's call arguments as every write stores them: WHAT RAN (G-472).
+ * A step's call arguments as every write stores them: WHAT RAN.
  *
  * A model's arguments arrive as provider text (OpenAI's `arguments` string),
  * a provider value (Anthropic's `input`), or anything a compatible endpoint
@@ -22,22 +23,24 @@ use stdClass;
  *   - A call core REFUSES is stored as core stores a malformed call: `"]"`
  *     with `arguments_malformed: true`.
  *
- * The provider's own record of a call is sealed by item TYPE and IDENTITY,
- * never by matching values (G-494): only the items that carry a call the
- * harness runs are read (OpenAI `function_call`, Anthropic `tool_use`, a Chat
- * Completions `function` entry), each is tied to its call the way the
- * provider ties them (a Responses item by `call_id`, then `id`; a block or a
- * Chat entry by `id`), and every arguments field it carries, a nested
- * `function.arguments` included, is replaced by its call's stored form. An
- * item no call claims is sealed on its own value. Every other item is the
+ * The provider's own record of a call is sealed by item TYPE: only the items
+ * that carry a call the harness runs are read (OpenAI `function_call`,
+ * Anthropic `tool_use`, a Chat Completions `function` entry), each is tied
+ * to its OWN call by identity (a Responses item by `call_id` or `id`; a
+ * block or a Chat entry by `id`), tool name and arguments as core reads
+ * them, never by position ({@see self::owner()}), and every arguments field
+ * it carries, a nested `function.arguments` included, is replaced by its
+ * call's stored form. An item no call claims is sealed on its own value. Every other item is the
  * provider's own record and is kept exactly as written.
  *
  * Every assistant row passes through here, the runtime's and a host's, so the
  * stored form equals what ran for every call, and the readers key every call
- * by one form. A call whose item carries arguments core refuses, in the field
- * core reads the call from, is refused, whatever the call itself says (a
- * runtime step's calls have already been through core's
- * `withoutMalformedArguments()`, which reads as no arguments).
+ * by one form. Calls are sealed one by one, never by an id they share: a
+ * runtime step's unusable call reaches here as core's copy without its
+ * arguments, which {@see UnusableCalls} knows for what it is, so its item is
+ * its own and the usable call beside it under the same id keeps its
+ * arguments. An item carrying arguments core refuses that belongs to no call
+ * refuses each call it names that no item of the row holds.
  *
  * @internal
  */
@@ -50,7 +53,7 @@ final class UnusableArguments
      * The item types that carry a call the harness runs, and the fields core
      * reads that call's arguments from: the only fields that can refuse it.
      * Every field in {@see self::ARGUMENT_FIELDS} of such an item carries the
-     * call's stored form (G-503), whichever its type implies.
+     * call's stored form, whichever its type implies.
      */
     private const CALL_ITEMS = [
         'function_call' => [['arguments']],
@@ -67,14 +70,17 @@ final class UnusableArguments
     /**
      * The calls and additional content of an assistant row as stored.
      *
-     * Which calls are refused is a CLOSURE (fail closed, one rule in every
-     * language): it starts from the calls whose own arguments core refuses
-     * (or that carry the stored marker), and grows until it is stable. Every
-     * item that names a refused call, or carries arguments core refuses in a
-     * field core reads a call from, is sealed, and EVERY call it names is
-     * refused too. An item names a call when its `id` or `call_id` is the
-     * call's id or result id; one item may name several calls. Every call
-     * not refused keeps exactly the arguments it runs with.
+     * Which calls are refused is decided PER CALL (fail closed): the calls
+     * whose own arguments core refuses (or that carry the stored marker, or
+     * are core's copy of such a call); each call no item holds that an item
+     * belonging to no call names while carrying arguments core refuses; and
+     * the call of an item that names a refused call by an identity its own
+     * call does not carry (its id one call's, its call_id another's): such
+     * an item refuses its call too, fail closed. An item names a call when its `id` or `call_id` is the
+     * call's id or result id. A call item belonging to a call carries that
+     * call's stored form; any other item naming a refused call carries the
+     * marker. Every call not refused keeps exactly the arguments it runs
+     * with, whatever id it shares.
      *
      * One pass, stored as is: sealing a stored row again changes nothing (a
      * sealed item carries the marker, which is refused, and names only calls
@@ -124,32 +130,56 @@ final class UnusableArguments
             }
         }
 
-        // 1. The calls refused on their own.
+        // 1. The calls refused on their own: core refuses their arguments,
+        // or they are core's copy of such a call (UnusableCalls).
         $refused = [];
         foreach ($calls as $k => $call) {
-            if ($call->hasMalformedArguments() || ($call->toArray()['arguments_malformed'] ?? null) === true) {
+            if (UnusableCalls::unusable($call)) {
                 $refused[$k] = true;
             }
         }
-        // 2. Until stable: an item that names a refused call, or carries
-        // refused arguments where core reads a call from, is sealed, and
-        // every call it names is refused.
+        // 2. Per call, never by a shared id: a call item whose arguments core
+        // refuses belongs to its own call, which step 1 has refused. One
+        // that belongs to no call refuses each call it names that no item of
+        // the row holds (fail closed), and never a call that has its own.
+        $owned = array_flip(array_filter(array_column($items, 'owner'), static fn (?int $owner): bool => $owner !== null));
+        foreach ($items as $entry) {
+            if ($entry['unusable'] && $entry['owner'] === null) {
+                foreach ($entry['named'] as $k) {
+                    if (! isset($owned[$k])) {
+                        $refused[$k] = true;
+                    }
+                }
+            }
+        }
+        // 3. An item naming a refused call by an identity its own call does
+        // not carry (its id one call's, its call_id another's) refuses its
+        // call too, fail closed, also where that call is refused here.
         do {
             $grew = false;
             foreach ($items as $entry) {
-                if (! $entry['unusable'] && array_filter($entry['named'], static fn (int $k): bool => isset($refused[$k])) === []) {
+                $owner = $entry['owner'];
+                if ($owner === null || isset($refused[$owner])) {
                     continue;
                 }
-                foreach ($entry['named'] as $k) {
-                    if (! isset($refused[$k])) {
-                        $refused[$k] = true;
-                        $grew = true;
+                $own = [$calls[$owner]->id, $calls[$owner]->resultId];
+                foreach (self::names($entry['item']) as $name) {
+                    if (in_array($name, $own, true)) {
+                        continue;
+                    }
+                    foreach ($calls as $k => $call) {
+                        if (isset($refused[$k]) && in_array($name, [$call->id, $call->resultId], true)) {
+                            $refused[$owner] = true;
+                            $grew = true;
+
+                            continue 3;
+                        }
                     }
                 }
             }
         } while ($grew);
 
-        // 3. Every refused call stored as core stores a malformed call; every
+        // 4. Every refused call stored as core stores a malformed call; every
         // other call as the object it runs with.
         $stored = [];
         foreach ($calls as $k => $call) {
@@ -164,7 +194,10 @@ final class UnusableArguments
         }
 
         foreach ($items as ['list' => $list, 'at' => $at, 'item' => $item, 'named' => $named, 'owner' => $owner]) {
-            $namesRefused = array_filter($named, static fn (int $k): bool => isset($refused[$k])) !== [];
+            // A call item is its own call's; any other item holds the
+            // arguments of every call it names.
+            $namesRefused = $owner !== null ? isset($refused[$owner])
+                : array_filter($named, static fn (int $k): bool => isset($refused[$k])) !== [];
             foreach (self::ARGUMENT_FIELDS as $path) {
                 $value = self::at($item, $path);
                 if ($value === null) {
@@ -223,10 +256,13 @@ final class UnusableArguments
     }
 
     /**
-     * The call an item belongs to, tied the way its provider ties them: a
-     * Responses item by `call_id` (the call's result id), then by `id`; an
-     * Anthropic block or a Chat Completions entry by `id`. When calls repeat
-     * an identity, each item takes the first such call no earlier item took.
+     * The call an item belongs to: a call no earlier item took with the
+     * item's identity (a Responses item by `call_id` as the call's result id,
+     * or by `id`; an Anthropic block or a Chat Completions entry by `id`),
+     * its tool name and its arguments as core reads them (unusable arguments
+     * equal only unusable arguments). Calls equal in all three are taken in
+     * their order. An item that matches no call belongs to none, and is
+     * sealed on its own value: never the next call with its id by position.
      *
      * @param  array<array-key, mixed>  $item
      * @param  list<ToolCall>  $calls
@@ -234,28 +270,29 @@ final class UnusableArguments
      */
     private static function owner(array $item, string $type, array $calls, array &$claimed): ?int
     {
-        $keys = $type === 'function_call'
+        $ids = $type === 'function_call'
             ? [['call_id', fn (ToolCall $call): ?string => $call->resultId], ['id', fn (ToolCall $call): string => $call->id]]
             : [['id', fn (ToolCall $call): string => $call->id]];
-        foreach ($keys as [$field, $of]) {
-            $name = $item[$field] ?? null;
-            if (! is_string($name) || $name === '') {
+        $name = $type === 'function' ? self::at($item, ['function', 'name']) : ($item['name'] ?? null);
+        $value = null;
+        foreach (self::CALL_ITEMS[$type] as $path) {
+            $value ??= self::at($item, $path);
+        }
+        $probe = self::probe($value ?? []);
+        $args = $probe->hasMalformedArguments() ? null : CanonicalJson::digest($probe->arguments());
+        foreach ($calls as $k => $call) {
+            if (isset($claimed[$k]) || $call->name !== $name) {
                 continue;
             }
-            $first = null;
-            foreach ($calls as $k => $call) {
-                if ($of($call) !== $name) {
-                    continue;
-                }
-                $first ??= $k;
-                if (! isset($claimed[$k])) {
-                    $claimed[$k] = true;
-
-                    return $k;
-                }
+            $named = false;
+            foreach ($ids as [$field, $of]) {
+                $named = $named || (is_string($item[$field] ?? null) && $item[$field] !== '' && $of($call) === $item[$field]);
             }
-            if ($first !== null) {
-                return $first;
+            $own = UnusableCalls::unusable($call) ? null : CanonicalJson::digest($call->arguments());
+            if ($named && $own === $args) {
+                $claimed[$k] = true;
+
+                return $k;
             }
         }
 

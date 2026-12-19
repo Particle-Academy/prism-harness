@@ -88,6 +88,7 @@ use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnMessages;
+use Prism\Harness\Support\UnusableCalls;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Harness\Tools\PendingTools;
@@ -2806,7 +2807,7 @@ final readonly class AgentRuntime
                     'id' => $entry['id'], 'origin' => 'person', 'injected_at' => $entry['injected_at'], 'after_step' => $step,
                 ]];
             }
-            $current = array_values($generation->toRequest()->messages());
+            $current = array_values(UnusableCalls::messages($generation->toRequest()));
             $record($current, $person);
             $generation->withMessages([...$current, ...array_column($person, 'message')]);
 

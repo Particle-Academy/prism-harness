@@ -235,8 +235,8 @@ final class ProviderItems
      * whose item id was already sent (G-418: a copied text row's message
      * id, say). Its calls were settled by {@see self::withoutCopiedCalls()}.
      *
-     * @param  list<array{type: string, payload: array<array-key, mixed>, harness: bool}>  $rows  in the order they are sent
-     * @return list<array{type: string, payload: array<array-key, mixed>, harness: bool}>
+     * @param  list<array{type: string, payload: array<array-key, mixed>, harness: bool, position?: int}>  $rows  in the order they are sent
+     * @return list<array{type: string, payload: array<array-key, mixed>, harness: bool, position?: int}>
      */
     public static function ofHostRows(array $rows): array
     {
@@ -294,11 +294,11 @@ final class ProviderItems
             }
             $payload['tool_calls'] = array_map(static fn (array $call): array => [...$call, 'reasoning_id' => null, 'reasoning_summary' => null], $calls);
         }
-        $multiset = self::callMultiset($calls);
-        if (is_array($content['output_items'] ?? null) && ! self::outputItemsAreOwn(array_values($content['output_items']), $multiset, $text)) {
+        $sequence = self::callSequence($calls);
+        if (is_array($content['output_items'] ?? null) && ! self::outputItemsAreOwn(array_values($content['output_items']), $sequence, $text)) {
             unset($content['output_items']);
         }
-        if (is_array($content['content_blocks'] ?? null) && ! self::contentBlocksAreOwn(array_values($content['content_blocks']), $multiset, $text)) {
+        if (is_array($content['content_blocks'] ?? null) && ! self::contentBlocksAreOwn(array_values($content['content_blocks']), $sequence, $text)) {
             unset($content['content_blocks']);
         }
         $payload['additional_content'] = $content;
@@ -416,27 +416,28 @@ final class ProviderItems
 
     /**
      * @param  list<array<array-key, mixed>>  $calls
-     * @return list<string> each call's id and name, length-prefixed, sorted
+     * @return list<string> each call's id, name and arguments as core reads them, in call order
      */
-    private static function callMultiset(array $calls): array
+    private static function callSequence(array $calls): array
     {
-        $out = array_map(static fn (array $call): string => self::key($call['id'] ?? '', $call['name'] ?? ''), $calls);
-        sort($out);
-
-        return $out;
+        return array_map(static fn (array $call): string => self::key($call['id'] ?? '', $call['name'] ?? '', $call['arguments'] ?? null), $calls);
     }
 
-    private static function key(mixed $id, mixed $name): string
+    /** An item's or a call's id, tool name and arguments as core reads them (unusable arguments read as one value). */
+    private static function key(mixed $id, mixed $name, mixed $arguments): string
     {
         $id = is_scalar($id) ? (string) $id : '';
         $name = is_scalar($name) ? (string) $name : '';
+        $probe = new ToolCall('', '', is_array($arguments) || is_string($arguments) ? $arguments : (string) json_encode($arguments));
+        $args = $probe->hasMalformedArguments() ? 'unusable' : CanonicalJson::digest($probe->arguments());
 
-        return strlen($id).':'.$id.'|'.$name;
+        return strlen($id).':'.$id.'|'.strlen($name).':'.$name.'|'.$args;
     }
 
     /**
      * OpenAI output items are the row's own: their function calls are the
-     * row's calls, no item answers a call, and their text is the row's text
+     * row's calls, in the row's order, each with its own call's id, name and
+     * arguments, no item answers a call, and their text is the row's text
      * as core reads it (every message, the final answer, or the last message).
      *
      * @param  list<mixed>  $items
@@ -457,7 +458,7 @@ final class ProviderItems
                 return false;
             }
             if ($type !== null && str_ends_with($type, '_call')) {
-                $tools[] = self::key($item['id'] ?? '', $item['name'] ?? '');
+                $tools[] = self::key($item['id'] ?? '', $item['name'] ?? '', $item['arguments'] ?? null);
             }
             if (($item['type'] ?? null) === 'message') {
                 $part = '';
@@ -469,7 +470,6 @@ final class ProviderItems
                 $texts[] = $part;
             }
         }
-        sort($tools);
         if ($tools !== $calls) {
             return false;
         }
@@ -480,7 +480,8 @@ final class ProviderItems
 
     /**
      * Anthropic content blocks are the row's own: the tool_use blocks of the
-     * model that served the response are the row's calls, no block answers a
+     * model that served the response are the row's calls, in the row's
+     * order, each with its own call's id, name and arguments, no block answers a
      * call, and the text blocks are the row's text.
      *
      * @param  list<mixed>  $blocks
@@ -504,10 +505,9 @@ final class ProviderItems
         foreach (ContentBlocks::servingBlocks($serving) as $block) {
             // Every *tool_use block (tool_use, server_tool_use, mcp_tool_use).
             if (is_string($block['type'] ?? null) && str_ends_with($block['type'], 'tool_use')) {
-                $tools[] = self::key($block['id'] ?? '', $block['name'] ?? '');
+                $tools[] = self::key($block['id'] ?? '', $block['name'] ?? '', $block['input'] ?? null);
             }
         }
-        sort($tools);
 
         return $tools === $calls && $texts === $text;
     }

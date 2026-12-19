@@ -22,6 +22,7 @@ use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\EvictionSink;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\SessionAddress;
@@ -35,10 +36,12 @@ use Prism\Harness\Support\PausedStep;
 use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepRows;
+use Prism\Harness\Support\StoredRows;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Support\UnsuppliedAtPark;
+use Prism\Harness\Support\WireIds;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
@@ -488,7 +491,23 @@ class Thread extends Model implements ThreadContract
      */
     private function replayRows(): array
     {
-        return array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']), $this->view()->placed());
+        return array_map(self::readRow(...), $this->view()->placed());
+    }
+
+    /**
+     * A placed row as a Prism message, known to come from its stored row
+     * ({@see StoredRows}) when it was read from exactly one.
+     *
+     * @param  array{type: string, payload: array<array-key, mixed>, position?: int}  $row
+     */
+    private static function readRow(array $row): Message
+    {
+        $message = MessageMapper::fromArray($row['type'], $row['payload']);
+        if (isset($row['position'])) {
+            StoredRows::read($message, $row['position']);
+        }
+
+        return $message;
     }
 
     /**
@@ -503,6 +522,27 @@ class Thread extends Model implements ThreadContract
     public static function placedRows(array $rows): array
     {
         return ThreadView::of($rows)->placed();
+    }
+
+    /**
+     * The rows as a request sends them: placed ({@see self::placedRows()}),
+     * folded, and every call under its wire id ({@see WireIds}). Pure: the
+     * thread-rows corpus reads it. Unlike {@see self::messages()}, which a
+     * run reads to know each call by its stored id, this is what the
+     * provider is sent.
+     *
+     * @internal
+     *
+     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows  oldest first
+     * @return list<Message>
+     *
+     * @throws DuplicateToolCallId
+     */
+    public static function requestView(array $rows): array
+    {
+        $placed = array_map(self::readRow(...), self::placedRows($rows));
+
+        return WireIds::messages(iterator_to_array(ToolResultRuns::fold($placed), false));
     }
 
     /**
@@ -575,6 +615,7 @@ class Thread extends Model implements ThreadContract
                 $endedByStart[$k]['message'] = $plain[$at];
             }
         }
+        $given = $messages;
         $messages = $plain;
         // The runtime's OWN record call, and only that one (G-406): claimed
         // on entry, so a record() a host makes while this write runs (from a
@@ -609,10 +650,16 @@ class Thread extends Model implements ThreadContract
         }
         // A person's injected messages in this write (G-391.4): handed by the
         // runtime's own call only, never by a public one.
+        // Each is bound to the message this write stores at its place in the
+        // batch, whatever value the host values check passed on for it.
         $person = [];
         foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
             if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
-                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
+                $at = array_search($entry['message'], $given, true);
+                $stored = $at === false ? null : $messages[$at];
+                if ($stored instanceof UserMessage) {
+                    $person[] = ['message' => $stored, 'meta' => $entry['meta']];
+                }
             }
         }
 

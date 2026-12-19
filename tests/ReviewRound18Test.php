@@ -13,6 +13,7 @@ use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
@@ -134,6 +135,20 @@ function r18SentOutputs(): array
     foreach (G360::lastRequest()['input'] ?? [] as $item) {
         if (($item['type'] ?? null) === 'function_call_output') {
             $out[$item['call_id']][] = (string) $item['output'];
+        }
+    }
+
+    return $out;
+}
+
+/** The outputs the last request sent each of its calls, in call order: each call by its own wire id. */
+function r18SentOutputsByCall(): array
+{
+    $outputs = r18SentOutputs();
+    $out = [];
+    foreach (G360::lastRequest()['input'] ?? [] as $item) {
+        if (($item['type'] ?? null) === 'function_call') {
+            $out[] = $outputs[$item['call_id']] ?? [];
         }
     }
 
@@ -327,12 +342,20 @@ it('sends only the first result the readers assign to each call (A3)', function 
     $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'nine'], 'r9', 'x')])]);
     $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]);
     G360::text('Done.');
-    r18Session()->send('Next?');
+    $refused = null;
+    try {
+        r18Session()->send('Next?');
+    } catch (DuplicateToolCallId $e) {
+        $refused = $e->code();
+    }
 
-    // The readers: row 1 answers A, row 2 is A's again, B has no outcome
-    // (the new message gives it its replaced denial). The model is sent
-    // exactly that: never row 2's result as B's.
-    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was not run because a later step replaced it']])
+    // The readers: row 1 answers A, row 2 is A's again, B has no outcome.
+    // Row 1's result was computed for other arguments than A's: paired in
+    // order it would tell A another call's result, and arguments never place
+    // a result, so the request is refused and nothing is sent (never row 2's
+    // result as B's, never one id twice).
+    expect($refused)->toBe('duplicate_tool_call_id')
+        ->and(Http::recorded())->toHaveCount(0)
         ->and($this->ran)->toBe([]);
 });
 
@@ -360,7 +383,8 @@ it('gives a kept host call the result computed for its own arguments, never its 
     G360::text('Done.');
     r18Session()->send('Next?');
 
-    expect(r18SentOutputs())->toBe(['h1' => ['Tool call was not run because a later step replaced it', 'r2']])
+    expect(SentRequests::duplicateIds(G360::lastRequest()))->toBe([])
+        ->and(r18SentOutputsByCall())->toBe([['Tool call was not run because a later step replaced it'], ['r2']])
         ->and($this->ran)->toBe([]);
 });
 

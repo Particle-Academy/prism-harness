@@ -11,6 +11,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolResult;
+use WeakMap;
 
 /**
  * Consecutive tool result rows, replayed as ONE message.
@@ -53,12 +54,30 @@ use Prism\Prism\ValueObjects\ToolResult;
 class ToolResultRuns
 {
     /**
+     * The tool name each result the fold renamed was STORED with, by the
+     * result it sent: the request check ({@see WireIds}) judges a result by
+     * that name once it sees the whole request, where a call later in the
+     * run may repeat its id.
+     *
+     * @var WeakMap<ToolResult, string>|null
+     */
+    private static ?WeakMap $storedNames = null;
+
+    /** The tool name `$result` was stored with: its own, unless the fold renamed it. */
+    public static function storedName(ToolResult $result): string
+    {
+        return self::$storedNames[$result] ?? $result->toolName;
+    }
+
+    /**
      * @param  iterable<int, Message>  $messages
      * @return Generator<int, Message>
      */
     public static function fold(iterable $messages): Generator
     {
         $messages = static::withStandingDecisions(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
+        // Which ids repeat anywhere in the messages, as the request check counts them.
+        $counts = WireIds::counts($messages);
         /** @var list<ToolResultMessage> $run */
         $run = [];
         /** @var array<string, int> $replayed by result key, how many this segment replayed */
@@ -80,7 +99,7 @@ class ToolResultRuns
             }
 
             if ($run !== []) {
-                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
+                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent, $counts);
                 if ($merged !== null) {
                     yield $merged;
                 }
@@ -100,7 +119,7 @@ class ToolResultRuns
         }
 
         if ($run !== []) {
-            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
+            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent, $counts);
             if ($merged !== null) {
                 yield $merged;
             }
@@ -121,8 +140,9 @@ class ToolResultRuns
      * @param  array<string, true>  $decided
      * @param  array<int, bool>  $answered
      * @param  array<int, true>  $sent
+     * @param  array{ids: array<string, int>, callIds: array<string, int>}  $counts  {@see WireIds::counts()} over all the messages
      */
-    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent): ?ToolResultMessage
+    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent, array $counts = ['ids' => [], 'callIds' => []]): ?ToolResultMessage
     {
         if ($step === null) {
             return static::unreplayed(static::merge($run), $replayed, $decided);
@@ -146,10 +166,22 @@ class ToolResultRuns
                 // and its tool name (round 18, A11): the readers count it as
                 // that call's outcome (the id-only last resort included), so
                 // it is sent as that call's, and a provider that pairs by name
-                // pairs it right.
+                // pairs it right. Except where another call or stored item
+                // shares the call's id, in its step or in any other: there the result keeps the
+                // tool name it was stored with, since what is sent is placed
+                // and checked by that name ({@see WireIds}), never by one this
+                // assignment chose.
                 $call = $calls[$at];
-                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $call->name) {
-                    $result = new ToolResult($call->id, $call->name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                $name = WireIds::repeats($counts, $call) ? $result->toolName : $call->name;
+                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $name) {
+                    $stored = self::storedName($result);
+                    $original = $result;
+                    $result = new ToolResult($call->id, $name, $result->args, $result->result, $call->resultId, $result->artifacts);
+                    StoredRows::follow($original, $result);
+                    if ($stored !== $name) {
+                        self::$storedNames ??= new WeakMap;
+                        self::$storedNames[$result] = $stored;
+                    }
                 }
                 $results[] = $result;
             }

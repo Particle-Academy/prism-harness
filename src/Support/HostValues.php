@@ -53,19 +53,47 @@ final class HostValues
         if ($message instanceof AssistantMessage) {
             return new AssistantMessage(
                 $message->content,
-                array_map(self::call(...), $message->toolCalls),
+                array_map(self::call(...), self::entries($message->toolCalls, ToolCall::class, 'tool call')),
                 $message->additionalContent,
-                array_map(self::request(...), $message->toolApprovalRequests),
+                array_map(self::request(...), self::entries($message->toolApprovalRequests, ToolApprovalRequest::class, 'approval request')),
             );
         }
         if ($message instanceof ToolResultMessage) {
             return new ToolResultMessage(
-                array_map(self::result(...), $message->toolResults),
+                array_map(self::result(...), self::entries($message->toolResults, ToolResult::class, 'tool result')),
                 self::decisions($message->toolApprovalResponses),
             );
         }
 
         return $message;
+    }
+
+    /**
+     * `$values` when every entry is an instance of `$class`: a list a host
+     * passes may hold anything at run time, whatever its declared type, and
+     * an entry that is not the core value it stands for is refused, coded,
+     * before anything reads it.
+     *
+     * @template T of object
+     *
+     * @param  array<array-key, mixed>  $values
+     * @param  class-string<T>  $class
+     * @param  'tool call'|'approval request'|'tool result'|'decision'  $kind
+     * @return list<T>
+     *
+     * @throws InconsistentHostValue
+     */
+    private static function entries(array $values, string $class, string $kind): array
+    {
+        $out = [];
+        foreach ($values as $value) {
+            if (! $value instanceof $class) {
+                throw InconsistentHostValue::of($kind);
+            }
+            $out[] = $value;
+        }
+
+        return $out;
     }
 
     /**
@@ -104,7 +132,7 @@ final class HostValues
         $plain = [];
         foreach ($decisions as $decision) {
             if (! $decision instanceof ToolApprovalResponse) {
-                throw new \InvalidArgumentException('A decision must be a '.ToolApprovalResponse::class.'.');
+                throw InconsistentHostValue::of('decision');
             }
             $plain[] = self::same('decision', $decision, new ToolApprovalResponse($decision->approvalId, $decision->approved, $decision->reason));
         }

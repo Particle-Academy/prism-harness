@@ -1,0 +1,85 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Prism\Harness\Support;
+
+use Closure;
+use Prism\Prism\Contracts\Message;
+use Prism\Prism\Structured\Request as StructuredRequest;
+use Prism\Prism\Support\ReplayableMessages;
+use Prism\Prism\Text\Request as TextRequest;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\ToolCall;
+use WeakMap;
+
+/**
+ * Which calls of a run are core's copies of a model call whose arguments
+ * core refused, as core sends them back once a result answers them
+ * ({@see ReplayableMessages}). It keeps each such copy, read from the
+ * request's own messages beside the ones core sends, so each is paired with
+ * its own provider item and stored as a refused call. A call made with no
+ * arguments is never among them.
+ *
+ * @internal
+ */
+final class UnusableCalls
+{
+    /** @var WeakMap<ToolCall, true>|null */
+    private static ?WeakMap $copies = null;
+
+    /** Whether core refuses `$call`'s arguments, or `$call` is core's copy of such a call. */
+    public static function unusable(ToolCall $call): bool
+    {
+        return $call->hasMalformedArguments()
+            || ($call->toArray()['arguments_malformed'] ?? null) === true
+            || self::$copies?->offsetExists($call) === true;
+    }
+
+    /**
+     * The messages `$request` sends, as core replays them, each call core
+     * stripped of its unusable arguments kept as such.
+     *
+     * @return Message[]
+     */
+    public static function messages(TextRequest|StructuredRequest $request): array
+    {
+        $class = $request::class;
+        /** @var array<int, Message> $own */
+        $own = Closure::bind(static fn (TextRequest|StructuredRequest $request): array => $request->messages, null, $class)($request);
+        $sent = $request->messages();
+        foreach ($sent as $at => $message) {
+            $before = $own[$at] ?? null;
+            if ($message instanceof AssistantMessage && $before instanceof AssistantMessage && $before !== $message) {
+                self::keep(array_values($before->toolCalls), $message);
+            }
+        }
+
+        return $sent;
+    }
+
+    /**
+     * Keeps each call of `$message` that is core's copy of the call at its
+     * place in `$calls`, the same list as the model made it.
+     *
+     * @param  list<ToolCall>  $calls
+     */
+    public static function keep(array $calls, AssistantMessage $message): void
+    {
+        $copies = array_values($message->toolCalls);
+        if (count($copies) !== count($calls)) {
+            return;
+        }
+        foreach ($calls as $k => $call) {
+            $copy = $copies[$k];
+            if ($copy !== $call && $call->hasMalformedArguments() && ! $copy->hasMalformedArguments()
+                && $copy->id === $call->id && $copy->name === $call->name && $copy->resultId === $call->resultId
+                && $copy->arguments === []) {
+                /** @var WeakMap<ToolCall, true> $map */
+                $map = self::$copies ?? new WeakMap;
+                $map[$copy] = true;
+                self::$copies = $map;
+            }
+        }
+    }
+}

@@ -14,6 +14,8 @@ use Prism\Harness\Support\CallPairing;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\UnusableCalls;
+use Prism\Harness\Support\WireRequest;
 use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -92,7 +94,7 @@ final readonly class StepCalls
                     $generating = RunHooks::generating($run);
                     try {
                         try {
-                            $response = $generation->asText();
+                            $response = WireRequest::text($generation, $generation->asText(...));
                         } catch (Throwable $failure) {
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
@@ -116,7 +118,7 @@ final readonly class StepCalls
                 }
                 if ($response->steps->isEmpty()) {
                     $builder->addStep(new Step($response->text, $response->finishReason, $response->toolCalls,
-                        $response->toolResults, [], $response->usage, $response->meta, $request->messages(),
+                        $response->toolResults, [], $response->usage, $response->meta, UnusableCalls::messages($request),
                         $request->systemPrompts(), $response->additionalContent, $response->raw));
                 } else {
                     foreach ($response->steps as $step) {
@@ -198,7 +200,7 @@ final readonly class StepCalls
                     $generating = RunHooks::generating($run);
                     try {
                         try {
-                            $response = $generation->asStructured();
+                            $response = WireRequest::structured($generation, $generation->asStructured(...));
                         } catch (Throwable $failure) {
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
@@ -222,7 +224,7 @@ final readonly class StepCalls
                 }
                 $single = $builder->steps->isEmpty() && $response->steps->isEmpty() ? $response : null;
                 if ($response->steps->isEmpty()) {
-                    $messages = [...$request->messages(), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
+                    $messages = [...UnusableCalls::messages($request), new AssistantMessage($response->text, $response->toolCalls, $response->additionalContent)];
                     if ($response->toolResults !== []) {
                         $messages[] = new ToolResultMessage($response->toolResults);
                     }
@@ -329,7 +331,7 @@ final readonly class StepCalls
                     // Only an attempt that gave the host NOTHING may be tried
                     // again on another binding (G-391.6).
                     $yielded = false;
-                    $collector = new StreamCollector($generation->asStream(), null,
+                    $collector = new StreamCollector(WireRequest::stream($generation, $generation->asStream(...)), null,
                         function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                             $collected = ['messages' => $messages->all(), 'response' => $response];
                         });
@@ -421,8 +423,8 @@ final readonly class StepCalls
                     $messages[] = new AssistantMessage($response->text, [], $response->additionalContent);
                 }
                 $continuation = $blank->after($isBlank, $isBlank ? BlankTurns::lastAssistant($messages) : null, $run);
-                $sent = $continuation === null ? [...$request->messages(), ...$messages]
-                    : $blank->continueWith([...$request->messages(), ...$messages], $continuation);
+                $sent = $continuation === null ? [...UnusableCalls::messages($request), ...$messages]
+                    : $blank->continueWith([...UnusableCalls::messages($request), ...$messages], $continuation);
                 $record($continuation === null ? $messages : [...$messages, $continuation], $response);
                 $generation->withMessages($sent);
             } while ($continuation !== null || $final && ! $failed && $approvals === []
