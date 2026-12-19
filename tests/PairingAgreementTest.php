@@ -12,6 +12,7 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -133,3 +134,62 @@ it('sends on Chat Completions every stored step whose result answers its call, a
     }
     expect($this->ran)->toBe(0)->and($called)->toBe(['fc_1'])->and($answered)->toBe(['fc_1']);
 })->with('pairing shapes');
+
+dataset('host rows', [
+    'its own items, the call with no call id' => ['own', null, 'fc_1'],
+    'its own items, the call with a call id' => ['own', 'call_1', 'call_1'],
+    'items with text not its own, the call with no call id' => ['text', null, 'fc_1'],
+    'items with text not its own, the call with a call id' => ['text', 'call_1', 'call_1'],
+    'items carrying reasoning, the call with no call id' => ['reasoning', null, 'fc_1'],
+    'items carrying reasoning, the call with a call id' => ['reasoning', 'call_1', 'call_1'],
+    'items naming another call, the call with a call id' => ['other', 'call_1', 'call_1'],
+    'no items and text, the call with no call id, answered' => ['none', null, 'fc_1'],
+    'no items and text, the call with no call id, unanswered' => ['none', null, false],
+    'no items and text, the call with a call id, answered' => ['none', 'call_1', 'call_1'],
+    'no items and text, the call with a call id, answered under another' => ['none', 'call_1', 'call_9'],
+]);
+
+it('refuses a step a host recorded exactly where core will not pair it as replay sends it, and sends every other paired', function (string $items, ?string $resultId, string|false|null $answeredAs): void {
+    $call = new ToolCall('fc_1', 'weather', ['city' => 'Paris'], $resultId);
+    $own = ['id' => 'fc_1', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Paris"}', 'name' => 'weather', 'call_id' => $resultId ?? 'fc_1'];
+    $content = match ($items) {
+        'own' => ['output_items' => [$own]],
+        'text' => ['output_items' => [['type' => 'message', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => 'Not the row.']]], $own]],
+        'reasoning' => ['output_items' => [['type' => 'reasoning', 'id' => 'rs_1', 'summary' => []], $own]],
+        'other' => ['output_items' => [['id' => 'fc_9', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Rome"}', 'name' => 'weather', 'call_id' => 'call_9']]],
+        default => [],
+    };
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $session->thread()->record(array_values(array_filter([
+        new UserMessage('Weather?'),
+        new AssistantMessage($items === 'none' ? 'Let me check.' : '', [$call], $content),
+        $answeredAs === false ? null : new ToolResultMessage([new ToolResult('fc_1', 'weather', ['city' => 'Paris'], 'Sunny', $answeredAs)]),
+    ], static fn (?object $message): bool => $message !== null)));
+    app()->forgetInstance(PrismHarness::class);
+
+    $harnessRefuses = app(PrismHarness::class)->recoverRepeatedIdSteps(Thread::query()->firstOrFail(), dryRun: true) !== [];
+    $outcome = 'sent';
+    try {
+        app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('Again?');
+    } catch (Throwable $failure) {
+        $outcome = $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
+    }
+    $calls = [];
+    $outputs = [];
+    foreach ($this->requests[0]['input'] ?? [] as $wire) {
+        if (($wire['type'] ?? null) === 'function_call') {
+            $calls[] = $wire['call_id'] ?? null;
+        } elseif (($wire['type'] ?? null) === 'function_call_output') {
+            $outputs[] = $wire['call_id'] ?? null;
+        }
+    }
+    expect($this->ran)->toBe(0);
+    if ($harnessRefuses) {
+        expect($outcome)->toBe('unreplayable_stored_content')->and($this->requests)->toBe([]);
+    } else {
+        // Sent, and every call is sent with a call id its one result names.
+        expect($outcome)->toBe('sent')
+            ->and($calls)->not->toContain(null)
+            ->and($outputs)->toBe($calls);
+    }
+})->with('host rows');
