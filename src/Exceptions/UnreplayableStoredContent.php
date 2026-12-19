@@ -12,7 +12,9 @@ use Throwable;
 /**
  * Core refused to send part of the conversation back to the provider: a
  * stored step whose content does not match its calls, or a step whose calls
- * share an id. The run ends; nothing of the turn is stored and the session's
+ * share an id. A provider step whose content names calls other than its own
+ * is refused with this code when the harness receives it, before anything of
+ * the turn is stored. The run ends; nothing of the turn is stored and the session's
  * next send works. A sent or structured step reaches core's refusal after
  * core has run its ungated calls, so those may have run. A stored step core
  * refuses is set aside by
@@ -21,6 +23,11 @@ use Throwable;
  */
 final class UnreplayableStoredContent extends RuntimeException implements HasErrorCode
 {
+    public static function atReceipt(): self
+    {
+        return new self('A provider step held content naming calls other than its own, so the step was refused and nothing of the turn was stored.');
+    }
+
     public static function from(Throwable $refused): self
     {
         return new self('Core refused to send a step of the conversation back to the provider, so the run ended and nothing of the turn was stored.', 0, $refused);

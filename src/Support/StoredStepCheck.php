@@ -21,12 +21,16 @@ use Throwable;
  */
 final class StoredStepCheck
 {
-    public static function refused(AssistantMessage $step): bool
+    /**
+     * With `$provider`, only that provider's map is asked (a provider without
+     * one refuses nothing); without, both are.
+     */
+    public static function refused(AssistantMessage $step, ?string $provider = null): bool
     {
-        $maps = [
-            static fn (): array => AnthropicMessageMap::map([$step]),
-            static fn (): array => (new OpenAIMessageMap([$step], []))(),
-        ];
+        $maps = array_filter([
+            'anthropic' => static fn (): array => AnthropicMessageMap::map([$step]),
+            'openai' => static fn (): array => (new OpenAIMessageMap([$step], []))(),
+        ], static fn (string $name): bool => $provider === null || $provider === $name, ARRAY_FILTER_USE_KEY);
         foreach ($maps as $map) {
             try {
                 $map();

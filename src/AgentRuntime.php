@@ -968,7 +968,7 @@ final readonly class AgentRuntime
 
                 try {
                     $this->recordTurn($session, $messages, $runId, $tools);
-                } catch (DuplicateToolCallId $refused) {
+                } catch (DuplicateToolCallId|UnreplayableStoredContent $refused) {
                     // Nothing of the turn was written; the run ends here.
                     $session->failRun($runId, $refused::class);
                     event(new RunFailed(sessionKey: $session->key(), runId: $runId, exception: $refused::class));
@@ -1689,6 +1689,7 @@ final readonly class AgentRuntime
             static fn (Tool $tool): string => $tool->name(),
             array_filter($tools, static fn (Tool $tool): bool => $tool->hasApprovalConfigured()),
         )) : null);
+        StepCallIds::assertReplayable($messages, $session->provider() ?? $this->stringConfig('provider', $session));
         $session->thread()->recordForRun($messages, $runId, array_map(static fn (Tool $tool): string => $tool->name(), $tools), Session::answering($session->key()));
         // AFTER the durable record, so an observer can never lose a turn the
         // thread kept, and its failure (isolated in MemoryHooks) cannot undo one.

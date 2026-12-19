@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StepStartEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
@@ -96,6 +97,24 @@ final class StepCallIds
             }
 
             throw DuplicateToolCallId::inStep();
+        }
+    }
+
+    /**
+     * Refuse messages a provider step produced when core would refuse to
+     * send one of them back as it is: its provider content names calls
+     * other than its own (see StoredStepCheck), before any of them is stored.
+     *
+     * @param  iterable<mixed>  $messages
+     *
+     * @throws UnreplayableStoredContent
+     */
+    public static function assertReplayable(iterable $messages, string $provider): void
+    {
+        foreach ($messages as $message) {
+            if ($message instanceof AssistantMessage && StoredStepCheck::refused($message, $provider)) {
+                throw UnreplayableStoredContent::atReceipt();
+            }
         }
     }
 
