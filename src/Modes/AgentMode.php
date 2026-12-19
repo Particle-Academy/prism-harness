@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Modes;
 
+use Prism\Harness\Fallback\FallbackBinding;
 use Prism\Harness\Subagents\Subagent;
 use Prism\Harness\Support\BlankTurns;
 
@@ -33,6 +34,14 @@ final readonly class AgentMode
         public array $agents = [],
         /** Whether runs in this mode may keep an agent plan (G-360). Off unless set. */
         public bool $plans = false,
+        /**
+         * The bindings a run in this mode may fall back to, in order, when
+         * its provider is unavailable (G-391.6). Empty by default: nothing
+         * falls back unless the host lists it here.
+         *
+         * @var list<FallbackBinding>
+         */
+        public array $fallback = [],
         /**
          * The longest one model step in this mode may take, in seconds (G-430);
          * null leaves it to the agent or app `step_deadline`. Never longer than

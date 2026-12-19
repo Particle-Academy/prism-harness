@@ -7,6 +7,7 @@ namespace Prism\Harness\Modes;
 use InvalidArgumentException;
 use Prism\Harness\Console\HarnessDoctorCommand;
 use Prism\Harness\Exceptions\RegistrationCollision;
+use Prism\Harness\Fallback\FallbackChain;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\Subagent;
 use Prism\Harness\Support\BlankTurns;
@@ -173,6 +174,7 @@ final class ModeRegistry
             self::bindingValue($mode, 'model', sprintf('Harness mode [%s] declares a malformed provider/model: expected a nonempty string or null.', $name)),
             $agents,
             $plans,
+            FallbackChain::parse($mode['fallback'] ?? [], sprintf('Harness mode [%s]', $name)),
             StepDeadline::parse($mode['step_deadline'] ?? null, sprintf('harness mode [%s]', $name)),
             ...self::blankContinuationsFor($name, $mode),
         );

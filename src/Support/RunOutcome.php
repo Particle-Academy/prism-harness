@@ -16,7 +16,9 @@ use Prism\Prism\Enums\FinishReason;
  *
  * `outcome` says what the host must do with it: `completed`, `empty` (a blank
  * end_turn the bounded continuations did not recover; the person got nothing),
- * `awaiting_approval`, `max_steps`, `max_tokens`, `refusal` or `failed`.
+ * `awaiting_approval`, `awaiting_tool` (the turn holds a call to a tool that
+ * outlasts it, G-391.6 A: the run resumes when that call completes),
+ * `max_steps`, `max_tokens`, `refusal` or `failed`.
  *
  * Pure: the three harnesses map the same inputs to the same strings.
  */
@@ -27,6 +29,8 @@ final class RunOutcome
     public const EMPTY = 'empty';
 
     public const AWAITING_APPROVAL = 'awaiting_approval';
+
+    public const AWAITING_TOOL = 'awaiting_tool';
 
     public const MAX_STEPS = 'max_steps';
 
@@ -41,9 +45,14 @@ final class RunOutcome
         return in_array($finish, [FinishReason::Error, FinishReason::Unknown], true);
     }
 
-    public static function stopReason(FinishReason $finish, bool $awaitingApproval, bool $empty): ?string
+    public static function stopReason(FinishReason $finish, bool $awaitingApproval, bool $empty, bool $awaitingTool = false): ?string
     {
         if ($empty) {
+            return 'end_turn';
+        }
+        // The turn ended on a call that outlasts it (G-391.6 A): a held step,
+        // never a step limit reached with work left.
+        if ($awaitingTool && ! self::isError($finish)) {
             return 'end_turn';
         }
 
@@ -58,10 +67,16 @@ final class RunOutcome
         };
     }
 
-    public static function outcome(FinishReason $finish, bool $awaitingApproval, bool $empty): string
+    public static function outcome(FinishReason $finish, bool $awaitingApproval, bool $empty, bool $awaitingTool = false): string
     {
         if ($empty) {
             return self::EMPTY;
+        }
+        // Before approval, as the run reports it (G-391.6 A): a turn holding a
+        // pending call is not yet waiting on anyone's approval. Never `completed`
+        // and never `max_steps`: the run resumes when the call completes.
+        if ($awaitingTool && ! self::isError($finish)) {
+            return self::AWAITING_TOOL;
         }
         if ($awaitingApproval) {
             return self::AWAITING_APPROVAL;

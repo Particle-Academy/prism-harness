@@ -5,14 +5,21 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Illuminate\Contracts\Support\Arrayable;
+use Prism\Harness\Contracts\InputTokenCounter;
+use Prism\Harness\Contracts\MediaInspector;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\JsonCarried;
 use Prism\Prism\Exceptions\PrismUnprojectableRequestException;
 use Prism\Prism\Providers\Provider;
 use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Text\Request as TextRequest;
+use Prism\Prism\ValueObjects\Artifact;
+use Prism\Prism\ValueObjects\Media\Audio;
+use Prism\Prism\ValueObjects\Media\Document;
 use Prism\Prism\ValueObjects\Media\Image;
+use Prism\Prism\ValueObjects\Media\Media;
 use Prism\Prism\ValueObjects\Media\Text;
+use Prism\Prism\ValueObjects\Media\Video;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\Usage;
@@ -24,10 +31,53 @@ final readonly class CallBudget
     public const MESSAGE_OVERHEAD = 64;
 
     /** @param array<string, mixed> $price */
-    private function __construct(private array $price, public int $maxOutputTokens, public bool $requiresCompleteBilling) {}
+    private function __construct(
+        private array $price,
+        public int $maxOutputTokens,
+        public bool $requiresCompleteBilling,
+        private string $provider = '',
+        private string $model = '',
+        private ?MediaInspector $inspector = null,
+        private ?InputTokenCounter $counter = null,
+        private InputTokenCounts $counts = new InputTokenCounts,
+    ) {}
 
     /** @param array<string, mixed> $configured */
     public static function forRun(RunContext $run, string $provider, string $model, array $configured): self
+    {
+        [$price, $billing] = self::priced($run, $provider, $model, $configured);
+        $maxOutput = $run->budget->maxOutputTokensPerCall;
+        if ($maxOutput === null || $maxOutput < 1) {
+            throw RunNotPermitted::callBudget('budget_unbounded_output');
+        }
+
+        $container = function_exists('app') ? app() : null;
+        $inspector = $container !== null && $container->bound(MediaInspector::class) ? $container->make(MediaInspector::class) : null;
+        $counter = $container !== null && $container->bound(InputTokenCounter::class) ? $container->make(InputTokenCounter::class) : null;
+
+        return new self($price, $maxOutput, $billing === 'reported-complete', $provider, $model,
+            $inspector instanceof MediaInspector ? $inspector : null, $counter instanceof InputTokenCounter ? $counter : null);
+    }
+
+    /**
+     * Refuse a binding with no valid price (G-391.6): every binding a run
+     * may fall back to is priced before the run's first call, capped or not,
+     * so an unpriced one refuses the run at start, never at failover.
+     *
+     * @param  array<string, mixed>  $configured
+     *
+     * @throws RunNotPermitted budget_unpriced
+     */
+    public static function assertPriced(RunContext $run, string $provider, string $model, array $configured): void
+    {
+        self::priced($run, $provider, $model, $configured);
+    }
+
+    /**
+     * @param  array<string, mixed>  $configured
+     * @return array{array<string, mixed>, string}
+     */
+    private static function priced(RunContext $run, string $provider, string $model, array $configured): array
     {
         $price = $run->pricing[$provider][$model] ?? $configured[$provider][$model] ?? null;
         if (! is_array($price)) {
@@ -55,12 +105,15 @@ final readonly class CallBudget
             self::validateRates($tier);
             $previous = $tier['aboveInputTokens'];
         }
-        $maxOutput = $run->budget->maxOutputTokensPerCall;
-        if ($maxOutput === null || $maxOutput < 1) {
-            throw RunNotPermitted::callBudget('budget_unbounded_output');
-        }
 
-        return new self($price, $maxOutput, $billing === 'reported-complete');
+        /** @var array<string, mixed> $price */
+        return [$price, $billing];
+    }
+
+    /** The price multiplier, applied to unit-billed media USD as to token cost. */
+    public function multiplier(): float
+    {
+        return (float) ($this->price['multiplier'] ?? 1);
     }
 
     /** @param 'text'|'structured'|'stream'|null $mode */
@@ -77,10 +130,11 @@ final readonly class CallBudget
         $rates = $this->ratesAt($input, conservative: true);
         $inputPrice = max($rates['inputPerMTok'], $rates['cacheWritePerMTok'] ?? 0, $rates['cacheReadPerMTok'] ?? 0);
 
+        $mediaUsd = $estimate['media']->mediaUsd * $this->multiplier();
         $cost = ($input * $inputPrice + $this->maxOutputTokens * $rates['outputPerMTok'])
-            * ($this->price['multiplier'] ?? 1) / 1_000_000;
+            * ($this->price['multiplier'] ?? 1) / 1_000_000 + $mediaUsd;
 
-        return new CallBudgetEstimate($input, $cost, $estimate['diagnostics']);
+        return new CallBudgetEstimate($input, $cost, $estimate['diagnostics'], $estimate['media']->parts, $mediaUsd);
     }
 
     /**
@@ -99,10 +153,152 @@ final readonly class CallBudget
     }
 
     /**
+     * The byte bound over everything but media, then the media bound
+     * (G-391.1) over the media parts, capped by the context window.
+     *
      * @param  'text'|'structured'|'stream'|null  $mode
-     * @return array{tokens: int, diagnostics: list<CallBudgetDiagnostic>}
+     * @return array{tokens: int, diagnostics: list<CallBudgetDiagnostic>, media: MediaBound}
      */
     private function inputEstimate(TextRequest|StructuredRequest $request, ?Provider $provider, ?string $mode): array
+    {
+        [$parts, $inline] = $this->mediaParts($request);
+        // Before projection, so before any request: a provider mapper must not
+        // be the one to report unsupported media as a budget problem.
+        MediaInputBound::assertSupported($parts, $this->provider);
+        $base = $this->baseEstimate($request, $provider, $mode, $inline);
+        $serverTools = $request->providerTools() !== []
+            || ($request->providerOptions('mcp_servers') !== null && $request->providerOptions('mcp_servers') !== []);
+        $inspector = $this->inspector;
+        $media = MediaInputBound::compute(
+            $parts,
+            $this->price,
+            $this->provider,
+            $base['tokens'],
+            $serverTools,
+            $inspector === null ? null : fn (MediaPart $part): ?MediaUnits => $part->media === null ? null : $inspector->units($part->media),
+            $this->counter === null ? null : fn (MediaPart $part): mixed => $this->countPart($part),
+        );
+
+        return ['tokens' => $media->inputTokens, 'diagnostics' => [...$base['diagnostics'], ...$media->diagnostics], 'media' => $media];
+    }
+
+    /**
+     * Ask the host counter for a request holding only this part. Cached for
+     * this run by digest, never globally (G-391.1 threat model).
+     */
+    private function countPart(MediaPart $part): mixed
+    {
+        $counter = $this->counter;
+        if ($counter === null || $part->media === null || $part->identity === null) {
+            return null;
+        }
+        $key = hash('sha256', $this->provider."\0".$this->model."\0".$part->kind."\0".$part->identity);
+
+        return $this->counts->remember($key, fn (): ?int => $counter->count(new TextRequest(
+            model: $this->model, providerKey: $this->provider, messages: [new UserMessage('', [$part->media])],
+        )));
+    }
+
+    /**
+     * Every document, audio and video part in the request, in order, and the
+     * base64 of the inline user parts whose bytes the media bound replaces.
+     * Media of any other class, and a non-image tool artifact the bound has no
+     * kind for, stays refused.
+     *
+     * @return array{list<MediaPart>, list<string>}
+     */
+    private function mediaParts(TextRequest|StructuredRequest $request): array
+    {
+        $parts = [];
+        $inline = [];
+        foreach ($request->messages() as $message) {
+            if ($message instanceof UserMessage) {
+                foreach ($message->additionalContent as $part) {
+                    if ($part instanceof Image || $part instanceof Text) {
+                        continue;
+                    }
+                    $described = $this->describe($part);
+                    $parts[] = $described;
+                    if ($described->transport === 'inline' && ($data = $part->base64()) !== null && $data !== '') {
+                        $inline[] = $data;
+                    }
+                }
+            }
+            if ($message instanceof ToolResultMessage) {
+                foreach ($message->toolResults as $result) {
+                    foreach ($result->artifacts as $artifact) {
+                        if (! str_starts_with($artifact->mimeType, 'image/')) {
+                            $parts[] = $this->describeArtifact($artifact);
+                        }
+                    }
+                }
+            }
+        }
+
+        return [$parts, $inline];
+    }
+
+    private function describe(Media $part): MediaPart
+    {
+        $kind = match (true) {
+            $part instanceof Document => 'document',
+            $part instanceof Audio => 'audio',
+            $part instanceof Video => 'video',
+            default => throw RunNotPermitted::callBudget('budget_input_unbounded'),
+        };
+        if ($part instanceof Document && $part->isChunks()) {
+            $chunks = $part->chunks() ?? [];
+            $bytes = 0;
+            foreach ($chunks as $chunk) {
+                $bytes += strlen(is_string($chunk) ? $chunk : (string) json_encode($chunk));
+            }
+
+            return new MediaPart($kind, 'text', $bytes, $part, 'chunks:'.hash('sha256', (string) json_encode($chunks)));
+        }
+        if ($part->isFileId()) {
+            return new MediaPart($kind, 'file_id', null, $part, 'file_id:'.hash('sha256', (string) $part->fileId()));
+        }
+        if ($part->isUrl()) {
+            // Never fetched: a URL's local size is meaningless to its bill.
+            return new MediaPart($kind, 'url', null, $part, 'url:'.hash('sha256', (string) $part->url()));
+        }
+        $raw = $part->rawContent();
+        if ($raw === null) {
+            throw RunNotPermitted::callBudget('budget_input_unbounded');
+        }
+        // Only a DECLARED plain-text document (Document::fromText), never a
+        // sniffed one, and only where the projection is known to send it as a
+        // text source (Anthropic). Elsewhere a caller-declared mime type is no
+        // proof the provider will not read the bytes as pages.
+        $transport = $part instanceof Document && $part->mimeType === 'text/plain'
+            && strtolower($this->provider) === 'anthropic' ? 'text' : 'inline';
+
+        return new MediaPart($kind, $transport, strlen($raw), $part, $transport.':'.hash('sha256', $raw));
+    }
+
+    private function describeArtifact(Artifact $artifact): MediaPart
+    {
+        $mime = strtolower($artifact->mimeType);
+        [$kind, $media] = match (true) {
+            $mime === 'application/pdf' => ['document', Document::fromBase64($artifact->data, $artifact->mimeType)],
+            str_starts_with($mime, 'audio/') => ['audio', Audio::fromBase64($artifact->data, $artifact->mimeType)],
+            str_starts_with($mime, 'video/') => ['video', Video::fromBase64($artifact->data, $artifact->mimeType)],
+            default => throw RunNotPermitted::callBudget('budget_input_unbounded'),
+        };
+        $raw = base64_decode($artifact->data, true);
+        if ($raw === false) {
+            throw RunNotPermitted::callBudget('budget_input_unbounded');
+        }
+
+        return new MediaPart($kind, 'inline', strlen($raw), $media, 'inline:'.hash('sha256', $raw));
+    }
+
+    /**
+     * @param  'text'|'structured'|'stream'|null  $mode
+     * @param  list<string>  $inline
+     * @return array{tokens: int, diagnostics: list<CallBudgetDiagnostic>}
+     */
+    private function baseEstimate(TextRequest|StructuredRequest $request, ?Provider $provider, ?string $mode, array $inline): array
     {
         if ($provider === null) {
             return ['tokens' => $this->storedInputTokenBound($request), 'diagnostics' => []];
@@ -129,7 +325,7 @@ final readonly class CallBudget
 
         try {
             $images = ProjectedImageBytes::analyse($payload, $request, $provider);
-            $bytes = $this->bytes($payload) - $images['excludedBytes'];
+            $bytes = $this->bytes($payload) - $images['excludedBytes'] - ProjectedMediaBytes::excluded($payload, $inline);
         } catch (Throwable) {
             throw RunNotPermitted::callBudget('budget_input_unbounded');
         }
@@ -160,19 +356,17 @@ final readonly class CallBudget
                         $parts[] = $part->toArray();
                     } elseif ($part instanceof Image) {
                         $total += $this->imageBound();
-                    } else {
-                        throw RunNotPermitted::callBudget('budget_input_unbounded');
                     }
+                    // Other media is charged by the media bound (G-391.1), not by its bytes.
                 }
                 $data['additional_content'] = $parts;
             }
             if ($message instanceof ToolResultMessage) {
                 foreach ($message->toolResults as $index => $result) {
                     foreach ($result->artifacts as $artifact) {
-                        if (! str_starts_with($artifact->mimeType, 'image/')) {
-                            throw RunNotPermitted::callBudget('budget_input_unbounded');
+                        if (str_starts_with($artifact->mimeType, 'image/')) {
+                            $total += $this->imageBound();
                         }
-                        $total += $this->imageBound();
                     }
                     // The metadata's plain copy, resolved once ({@see JsonCarried}):
                     // counting it asks no JsonSerializable in it again.
@@ -226,20 +420,18 @@ final readonly class CallBudget
             }
             if ($message instanceof UserMessage) {
                 foreach ($message->additionalContent as $part) {
+                    // Other media is charged by the media bound (G-391.1).
                     if ($part instanceof Image) {
                         $total += $this->imageBound();
-                    } elseif (! $part instanceof Text) {
-                        throw RunNotPermitted::callBudget('budget_input_unbounded');
                     }
                 }
             }
             if ($message instanceof ToolResultMessage) {
                 foreach ($message->toolResults as $result) {
                     foreach ($result->artifacts as $artifact) {
-                        if (! str_starts_with($artifact->mimeType, 'image/')) {
-                            throw RunNotPermitted::callBudget('budget_input_unbounded');
+                        if (str_starts_with($artifact->mimeType, 'image/')) {
+                            $total += $this->imageBound();
                         }
-                        $total += $this->imageBound();
                     }
                 }
             }

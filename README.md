@@ -656,7 +656,7 @@ attempt, max, and no text) fires before each continuation.
 
 | field | values |
 |---|---|
-| `outcome` | `completed`, `empty`, `awaiting_approval`, `max_steps`, `max_tokens`, `refusal`, `failed` |
+| `outcome` | `completed`, `empty`, `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`, `refusal`, `failed` |
 | `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure |
 | `providerStopReason` | the provider's own stop reason, raw |
 | `blankContinuations` | continuations the run took |
@@ -869,6 +869,171 @@ implemented.
 
 `SummarisingCompaction` and `VoiceExchange` take a provider name as well as the `Provider`
 enum, so a custom provider works there too.
+
+## Provider fallback
+
+A mode can name other bindings to try when its own provider is unavailable. Nothing falls back
+unless the mode lists it:
+
+```php
+'modes' => [
+    'chat' => [
+        'provider' => 'anthropic', 'model' => 'claude-sonnet-5-5',
+        'fallback' => [
+            ['provider' => 'openai', 'model' => 'gpt-5.2'],
+            ['provider' => 'mistral', 'model' => 'mistral-large-latest', 'account' => 'eu'],
+        ],
+    ],
+],
+```
+
+- **Only the list.** A run never goes to a provider or model the mode did not name. A run
+  context can narrow the list with `RunContext::withFallback([...])`. It cannot widen it: a
+  binding that is not in the mode's list is dropped. The narrowing applies to that run only: a
+  subagent it starts uses its own mode's list. To keep a subagent's data with one provider,
+  narrow that mode's list. Entries are checked exactly: up to 8, no
+  duplicates, the keys `provider`, `model` and optional `account` only, each matching
+  `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`. A trailing space, a zero-width character or an extra
+  key fails the mode when it loads.
+- **Availability only.** A step falls back on 429, 529, 5xx or a connection failure. It does
+  not fall back on a refusal, any other 4xx, a stopped run, a lost lock, or a deadline or
+  transport timeout. The per-step stream deadline (`step_deadline_exceeded`) ends the step, as
+  it does without a list.
+- **Before anything ran.** A step falls back only when none of its tool calls has started and
+  the run was not cancelled. A stream falls back only before its first event reached you. A
+  call that already ran is never sent again.
+- **One budget.** Every attempt is reserved and settled on the run's own ledger and counts as a
+  step. `agent.step_retries` (default 2) caps the fallbacks per step, and
+  `agent.fallback_backoff_ms` (default 0) waits between them. Every binding in the list needs a
+  `pricing` entry, and so does the primary. A list with an unpriced binding is refused before
+  the first call with `budget_unpriced`.
+- **Own content stays home.** Content only one provider can read back (reasoning items,
+  signatures, provider file ids) is sent only to the binding that produced it. The thread
+  records which binding answered each step (`harness_answered_by`). A step whose history holds
+  provider file ids skips bindings on another provider or account (`RunFallbackSkipped`,
+  `non_portable_content`).
+- **Credentials stay with their provider.** Each binding is resolved with its own provider
+  config. The `account` key labels a rate-limit window and selects nothing else. A fallback
+  binding on another provider is sent no provider options: options your mode sets (for example
+  OpenAI `store`) do not follow it there. List only bindings whose defaults you accept.
+- **Rate-limit windows.** A binding whose last response said it has no requests or tokens left
+  is skipped until its window resets (`limit_exhausted`). A window read empty with no reset holds
+  for 60 seconds. Windows are kept per process, keyed by `account`, provider and the provider's
+  configured base URL. A multi-tenant host whose tenants share one endpoint must set `account`
+  per tenant, or one tenant's exhausted window skips the binding for all of them.
+- **Sticky.** Once a run has fallen back, its later steps stay on that binding. A later turn on
+  any binding, with or without a fallback list, never receives another binding's own content.
+- **Tools the harness cannot count.** A tool it cannot wrap may run without the harness seeing
+  it: a `Tool` subclass with its own state, or one that overrides any of `Tool`'s methods other
+  than `handle()`; an MCP tool; and a concurrent tool, which runs in a child process. While one is offered, no
+  failure of the step falls back, a rate limit or overload included: the tool may have raised
+  it itself. This lifts once core 0.157's `beforeToolDispatch` hook counts every dispatch.
+- `fallback_backoff_ms` is capped at 5000, because the wait holds the session lock.
+
+`RunFellBack {from, to, reason, primaryMayStillBill, cacheLost}` is emitted on every switch. A
+switch always loses the provider's prompt cache, so `cacheLost` is always true.
+
+## Tools that outlast their turn
+
+A tool whose work takes longer than a turn (a report writer, a build, a human sign-off in
+another system) can return a pending result instead of blocking the run:
+
+```php
+use Prism\Harness\Tools\PendingTool;
+
+$tool->using(fn (string $topic): PendingTool => PendingTool::start(
+    function (#[\SensitiveParameter] string $capability) use ($topic): void {
+        WriteReport::dispatch($topic, $capability); // your job keeps the capability
+    },
+    deadlineSeconds: 900,
+    handle: 'report-q3',
+));
+
+// Later, from the job:
+$session->completeTool($capability, $reportText); // CompleteOutcome::Ok
+```
+
+- **The harness calls `start` once, after the pending record is durable.** Start nothing
+  before. If the run was cancelled by then, `start` is not called and the result reads `Not run:
+  the run was cancelled.` If `start` throws, the call is dropped and its result reads `Tool call
+  was interrupted, it may have run`, because it may have dispatched the job before it threw. The
+  error's text is never used.
+- **The capability is a bearer secret.** It is `phc_` plus 64 hex characters. It is passed only
+  to `start`, and the store keeps only its SHA-256, compared in constant time. It is never put
+  in an event, a log, the thread or a tool result. It completes one call in one session, once.
+  A wrong, malformed or other-session capability returns `unknown`.
+- **Only inside a model step.** A pending result from an approved call resolved on resume, a
+  flow tool or anything outside a run is refused, and `start` is never called.
+  `deadlineSeconds` must be 1 to 86400. `handle`, if given, is up to 128 characters from
+  `[A-Za-z0-9._:/@+-]`.
+- **The step is held.** The run takes no further model step. The step's other calls run as
+  usual, and the step is recorded once every pending call has settled. The run ends with status
+  `awaiting_tool` and `RunAwaitingTool` (not `RunFinished`), and
+  `AgentResponse::awaitingTool()` lists the calls. Its `outcome()` is `awaiting_tool` and its
+  `stopReason()` is `end_turn`: never `completed`, `empty` or `max_steps`. In a stream, the pending call's
+  `ToolResultEvent` reads `Pending: this tool is still running; its result will follow when it
+  completes.`
+- **The session waits.** Until every pending call settles, every send, stream, structured turn
+  and decision is refused with `RunNotPermitted` code `awaiting_tool`, before any run row is
+  written. A new message never replaces a running job.
+- **Completion.** `completeTool()` returns `ok`, `unknown`, `already_done` or `expired`. After
+  the deadline the result is `Error: the tool did not complete before its deadline.`. A
+  structured turn waits the same way: `StructuredAgentResponse::awaitingTool()` lists the
+  calls, the turn has no document yet, and nothing is checked against the schema. When the
+  last call settles, the held step is recorded under the run that went pending. The turn then
+  resumes as a new run with the same tool offer and what its step and cost budget had left.
+  It does not resume when the step also asked for approval, when the run was cancelled, or
+  when the run had a host `RunContext` (a cap, a tree, a subagent, a fallback narrowing). The
+  host then resumes with `send('', context: ...)`. `expirePendingTools()` settles every call past its
+  deadline, so schedule it. A request that arrives after every deadline has passed settles them
+  first and goes ahead.
+- **The resume runs in the process that completes.** It is a model turn under that process's
+  configuration. A host that sets provider configuration per request must give the job that
+  completes the same configuration, or resume the turn itself.
+- **Completion takes the session lock.** A job that finishes while its run is still in the
+  model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
+- **Who completed it is yours to say.** `completeTool($capability, $output, $context)` and
+  `expirePendingTools($context)` take an optional `RunContext`, and the call is attributed to its
+  `actor`: authenticate the caller and pass `RunContext::metadata(null, $worker)`. With no actor
+  the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). Only a metadata
+  context names one: handing back the run's own context names nobody, and so does naming `host`
+  itself. A completion that arrives after the deadline completed nothing (its output is dropped),
+  so the expired call is the host's and the turn resumes as nobody. It is never the actor of
+  the turn that went pending, and never anything the output or the job says. The harness stamps
+  it on the call in the session store when the call settles, beside the call's result, so the
+  store is trusted for it as for the result. Calls settled by a cancel, or by a request that found them past their deadline,
+  are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
+  status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
+  `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call
+  (nobody, when the completing call also found another call expired),
+  holding only that actor's claims. With no actor it holds none. The events fire after the step,
+  the cancel and the resume decision are durable; a listener that throws reaches the completing
+  caller, and the turn then does not resume on its own, so resume it with `send('')`.
+- **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
+  was interrupted, it may have run`: its job had started, so the model is never told it did
+  not run. It records the step and never resumes. `RunCancelRequested` comes first and
+  `RunCancelled` last, whatever a listener throws. When another request holds the session lock,
+  the calls are settled by the next completion, expiry or request, so their `PendingToolSettled`
+  events follow `RunCancelled`. A waiting run cancelled through its run tree (a cancel of
+  another run in that tree) is settled by its next completion, expiry or request, which ends it
+  `cancelled` and fires its `RunCancelled` then. Either way a waiting run announces
+  `RunCancelled` exactly once: a later completion, expiry or cancel never fires another. A
+  later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
+  step was held still blocks the session (for example, a listener of its end event threw).
+  Cancel it the same way: its pending calls are settled with the same text. What is cancelled
+  is the held tools, not the run: it keeps the status it ended with, and `$session->run()`
+  adds `held_cancelled: true`. `RunCancelRequested` (state `ended_holding`) is emitted, then
+  `HeldToolsCancelled {toolCallIds}` once the calls are settled. `RunCancelled` is not, because
+  that event replaces a run's end, and this run's end was already announced. Cancelling an
+  ended run's held tools takes the session lock: while another request holds it, `cancel()`
+  throws `SessionLocked` having written nothing; call it again. While a call is pending, workflow model calls and
+  tools, and `newConversation()`, are refused with `awaiting_tool` too.
+- **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
+  `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the
+  step's last deadline. A run that names no worker holds nothing. A held task is not claimed,
+  does not expire on its worker's lease, and cannot be released or extended. Once its calls settle it goes back to its worker with a fresh lease.
+  Past the deadline it reads as that claim again. `held` exists only on the harness's own task
+  list: a host model using `IsAgentTask` that stores `held` is refused.
 
 ## Voice
 
@@ -1789,8 +1954,8 @@ inline image base64 matched once, in order, to an image part is excluded from th
 text byte count. JSON framing and data-URI prefixes remain counted, as does identical
 base64 appearing as text. URL/file-id images, unmatched inline data and unknown
 projectors retain their complete byte count plus the image charge.
-Documents, audio and video are refused
-under a cap. Tools require `toolOverheadTokens` because their hidden provider system
+Documents, audio and video are bounded by structural units, never by their bytes
+(see [Documents, audio and video under a cap](#documents-audio-and-video-under-a-cap)). Tools require `toolOverheadTokens` because their hidden provider system
 prompt is absent from the request text. Provider toolsets require
 `serverToolOverheadTokens` keyed by their exact type; hosted MCP input is refused.
 These are trusted upper-bound assertions; prices and bounds must cover the selected
@@ -1848,7 +2013,9 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 | `call_budget_exceeded` | the next call's worst case cannot fit |
 | `budget_unpriced` | missing or invalid provider/model pricing |
 | `budget_unbounded_output` | no positive per-call output ceiling |
-| `budget_input_unbounded` | unsupported media or missing image/tool overhead bound |
+| `budget_input_unbounded` | media with no justified bound, an invalid media key, or a missing image/tool overhead bound |
+| `media_unsupported` | media the provider does not accept at all (Anthropic audio and video), before any request |
+| `budget_overrun` | an earlier call in the run spent more than it reserved; every further call is refused |
 | `budget_compaction_unmetered` | model-based summarising compaction is configured |
 | `budget_observer_uncapped` | a cost observer was supplied without a hard cap |
 | `call_refused_by_host` | an observer's admission callback threw without a valid host refusal code |
@@ -1857,6 +2024,69 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 reading the history. Free compaction remains supported; uncapped compaction is unchanged.
 Application-supplied compaction and tool callbacks are trusted extensions. Their own
 model calls or external billing outside the harness are not metered by this ledger.
+
+### Documents, audio and video under a cap
+
+Every provider bills a document by the page and audio or video by the second, never
+by the bytes it was sent as. Base64 over-counts wildly, and a file id or URL is a few
+local bytes the provider expands into a whole document. So each document, audio or
+video part (in the prompt, or as a PDF/audio/video tool artifact) is reserved at the
+**smallest upper bound the harness can justify**, and the call is then capped by the
+model's context window:
+
+```
+units(part)  = min(inspector units, ceil(bytes / minBytesPerSecond), provider cap)
+tokens(part) = units x per-unit tokens, else contextWindowTokens, else REFUSED
+input        = min(other input + sum(tokens), contextWindowTokens)
+```
+
+Every input to `min()` is an upper bound, never an estimate. The harness ships **no
+media parser**: page and duration truth comes from your inspector or from provider caps.
+These keys sit in the same trusted price entry as the rates; no defaults are shipped:
+
+```php
+$prices = ['anthropic' => [$model => [
+    // ...rates as above...
+    'documentPageTokenBound' => 4568,     // tokens per PDF page (text + page image)
+    'maxDocumentPagesPerRequest' => 100,  // the provider's page limit for this model
+    'contextWindowTokens' => 200000,      // a request over the window is rejected unbilled
+]]];
+```
+
+| key | meaning |
+|---|---|
+| `documentPageTokenBound`, `audioSecondTokenBound`, `videoSecondTokenBound` | tokens per page / second |
+| `maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`, `maxVideoSecondsPerRequest` | the provider's per-request limit |
+| `audioMinBytesPerSecond`, `videoMinBytesPerSecond` | opt-in: inline bytes bound the duration (no default; a hostile file can sit below any rate) |
+| `contextWindowTokens` | the backstop; not used when the request carries server tools, which loop inside one request |
+| `documentPerPageUsd`, `audioInputPerMinuteUsd` | unit-billed USD (per page, per started minute), reserved and charged in full |
+| `countPolicy`, `countMargin` | `'provider'` asks your `InputTokenCounter`; default `'structural'`, margin `0.25` |
+
+A part with no structural bound and no usable window is refused with
+`budget_input_unbounded`, as is any media key that is present but invalid (zero,
+negative, fractional, a string). A plain-text or chunked document is text, and is
+bounded by its bytes like any text. Inline media base64 is matched once, in order, in
+a user message's non-text block and charged by its units instead of its bytes.
+
+Two optional contracts tighten the bound. Bind them in the container:
+
+- `Prism\Harness\Contracts\MediaInspector::units(Media $part): ?MediaUnits` returns
+  pages or seconds. One that throws, or reports zero, a negative or a non-finite count,
+  is ignored (`media_inspector_failed`).
+- `Prism\Harness\Contracts\InputTokenCounter::count(Request $r): ?int` counts a request
+  holding one media part. Its count only ever **lowers** a safe bound:
+  `min(structural, ceil(count x (1 + countMargin)))`. A failure falls back to the
+  structural bound (`input_counter_failed`). Counts are cached per run by digest, never
+  globally, so a count cannot tell one tenant what another sent.
+
+Settlement still uses actual usage. When actual input exceeds the reservation, an
+inspector lied or a configured rate is wrong: the call is charged in full, its
+`CallSettlement` carries `budget_overrun`, and the run's further calls are refused.
+`CallReservation` reports `inputTokenBound`, `mediaUsd` and one `MediaPartBound` per part,
+whose `source` is `inspector`, `bytes`, `provider_cap`, `context_window` or `counted`.
+
+The same bound ships as a pure function in prism-harness-ts (`mediaInputBound`) and
+prism-harness-py (`media_input_bound`), pinned by the `harness-media-bound` corpus.
 
 ### Projected image formats and diagnostics
 
@@ -2052,6 +2282,7 @@ per column.
 | `claimed` is written **before** the work begins | So "started and died" is distinguishable from "never started". |
 | An expired claim returns to `todo`, **never** `failed` | A worker dying is not the task failing; conflating them burns a retry that never ran. |
 | `done` and `failed` are terminal | Re-releasing one is an error, not a silent no-op. |
+| `held` waits for a tool that outlasts its turn | The harness holds a live claim until the tool settles; see [Tools that outlast their turn](#tools-that-outlast-their-turn). |
 | Order is **insertion order** | Nothing errors when ordering changes — the agent just does the work in a different sequence. |
 
 ### The agent cannot mark its own task complete
@@ -2367,7 +2598,9 @@ must move to the UUID-based fenced capability; those old helpers are removed.
 
 Set the lease duration above the longest supported synchronous callback. A
 rejected terminal write discards the stale result; it cannot cancel external
-side effects that the callback already performed. Fencing does not renew leases.
+side effects that the callback already performed. A fenced write checks the lease and never
+extends it; a run renews its lease only before each model step and each tool call (see
+[How long a run holds the session](#how-long-a-run-holds-the-session)).
 
 Custom stores must supply `withFencedLock()` and atomic `putIfOwned()`: the latter
 writes this session's ephemeral state only while its UUID owns an unexpired lease.
@@ -2389,8 +2622,41 @@ streaming, so two requests could run one session at once. The lock is taken on t
 iteration, before any run state or provider call, using `lock_ttl` and `lock_wait`. A session
 that another request holds throws `SessionLocked` and makes no provider call. The lock is
 released when the stream ends, fails or is abandoned. If the lease lapses mid-stream, the next
-state write throws `SessionLockLost`; nothing is written without the lock. Set `lock_ttl` above
-your longest streamed turn.
+state write throws `SessionLockLost`; nothing is written without the lock. See
+[How long a run holds the session](#how-long-a-run-holds-the-session) for how `lock_ttl` bounds a
+turn.
+
+### How long a run holds the session
+
+A run renews its session lease, and the store's lock with it, before each model step and each
+tool call, by `lock_ttl`. On an installation that reaps runs, the renewal also extends the lease in
+the run's owner record, so the reaper never reads a run that keeps renewing as expired. A turn of many steps can therefore run for longer than `lock_ttl` in
+total. A renewal succeeds only while the run still holds an unexpired lease; once the lease has
+lapsed, or another request has taken the session, the run throws `SessionLockLost`, makes no
+further provider call and writes nothing more. A subagent's run writes only while every run above
+it still holds its own session, and its renewals renew those runs' leases on the same terms.
+Budgets are the one asymmetry: a run that has lost its lease can still be charged for a step it started, never credited.
+
+The runtime's durable writes made on a run's behalf (its held tools, run tree, child binding,
+tasks, plan, and a settle or refund of a shared budget) check the run lease in a transaction on
+the thread tables' connection, once before the write and once after it, and hold the lease row
+locked until that transaction commits, so a worker taking the session waits for the write. Such a
+write is all-or-nothing only when its store writes on that same connection (the bundled database
+store on the thread tables' connection). On any other store (Redis, or a database on another
+connection) the write is outside that transaction: a write racing the lease's expiry by time can
+land, and the run still gets `SessionLockLost`. A takeover is still ordered after the write,
+because taking the session blocks on the locked lease row.
+
+There is no renewal during a call. **A single model call or tool call that takes longer than
+`lock_ttl` loses the session**, so set `lock_ttl` above your longest single call, and use
+[tools that outlast their turn](#tools-that-outlast-their-turn) for longer work.
+
+A custom store renews its lock by implementing `Prism\Harness\Contracts\RenewsFencedLock`:
+`renewFencedLock($key, $token, $ttlSeconds)` extends the lock only while that token holds it
+unexpired, and returns false otherwise. The built-in database and Redis stores and the
+address-index wrapper implement it. With a store that does not, the lease is checked at each step
+and call but never extended: a turn is bounded by `lock_ttl` from its start, and the first step or
+call past it fails closed with `SessionLockLost` (`session_lock_lost`).
 
 Holding a lock across yields needs `Prism\Harness\Contracts\HeldSessionLocks` on the ephemeral
 store: `acquireFencedLock($key, $ttlSeconds, $waitSeconds)` returns the fence token or throws

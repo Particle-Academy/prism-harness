@@ -11,6 +11,7 @@ use Prism\Harness\Events\PlanUpdated;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\PlansDisabled;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
@@ -18,6 +19,7 @@ use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Support\ClassLabel;
+use Prism\Harness\Support\DurableFence;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Schema\ArraySchema;
 use Prism\Prism\Schema\EnumSchema;
@@ -163,13 +165,19 @@ final class Plans
      * Write a plan, compare-and-set on its revision. Refused with
      * `plan.conflict` when the stored revision is not the one read.
      *
+     * A run's write is fenced by its session lease, the record and the index
+     * alike: a run that lost the session writes neither, and gets
+     * SessionLockLost. A host's write, made outside a run, is its own.
+     *
      * @param  array<string, mixed>  $plan
+     *
+     * @throws SessionLockLost
      */
     public function write(Session $session, array $plan, ?int $expectedRevision): void
     {
         $store = $session->planStore();
         $key = self::key($session->key());
-        $store->withLock($key, function () use ($store, $key, $plan, $expectedRevision): void {
+        self::fenced($session, $key, static fn () => $store->withLock($key, function () use ($store, $key, $plan, $expectedRevision): void {
             $current = $store->get($key)['plan'] ?? null;
             $current = is_array($current) ? $current : null;
             $revision = $current['revision'] ?? null;
@@ -179,10 +187,24 @@ final class Plans
                 throw PlanRefused::because('plan.conflict');
             }
             $store->put($key, ['plan' => $plan]);
-        }, 10, 5);
+        }, 10, 5));
 
-        $this->indexed($session->key(), $plan);
+        $this->indexed($session, $plan);
         $this->announce($session, $plan);
+    }
+
+    /**
+     * A durable write made for `$session`: fenced by the lease of the run
+     * holding it, unfenced outside a run ({@see DurableFence}).
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $write
+     * @return T
+     */
+    private static function fenced(Session $session, string $storeKey, Closure $write): mixed
+    {
+        return app(DurableFence::class)->write($session->runLease(), $storeKey, $write);
     }
 
     /**
@@ -229,13 +251,14 @@ final class Plans
     }
 
     /** @param array<string, mixed> $plan */
-    private function indexed(string $sessionKey, array $plan): void
+    private function indexed(Session $session, array $plan): void
     {
         $store = $this->indexStore();
         if ($store === null) {
             return;
         }
-        $store->withLock(self::INDEX_KEY, function () use ($store, $sessionKey, $plan): void {
+        $sessionKey = $session->key();
+        self::fenced($session, self::INDEX_KEY, static fn () => $store->withLock(self::INDEX_KEY, function () use ($store, $sessionKey, $plan): void {
             $index = $store->get(self::INDEX_KEY) ?? [];
             if (PlanMachine::isLive($plan)) {
                 $index[$sessionKey] = $plan['id'];
@@ -243,7 +266,7 @@ final class Plans
                 unset($index[$sessionKey]);
             }
             $store->put(self::INDEX_KEY, $index);
-        }, 10, 5);
+        }, 10, 5));
     }
 
     private function indexStore(): ?SessionStore
@@ -313,6 +336,8 @@ final class Plans
         }
         try {
             $this->reconciled($session);
+        } catch (SessionLockLost $lost) {
+            throw $lost;
         } catch (Throwable $failure) {
             // The run is over either way; the next advance reconciles again.
             self::reportQuietly($failure);
@@ -327,6 +352,8 @@ final class Plans
         }
         try {
             $this->reconciled($session);
+        } catch (SessionLockLost $lost) {
+            throw $lost;
         } catch (Throwable $failure) {
             // The decision is recorded; the plan reads it again at the end of
             // the run and on the next advance.
@@ -346,6 +373,8 @@ final class Plans
         }
         try {
             $plan = $this->reconciled($session, superseding: $prompt !== '');
+        } catch (SessionLockLost $lost) {
+            throw $lost;
         } catch (Throwable $failure) {
             self::reportQuietly($failure);
 
@@ -776,8 +805,12 @@ final class Plans
         $steps = $ledger->steps() - $turn['steps'];
         $cost = $ledger->unmeteredRuns() > $turn['unmetered'] ? null : PlanBudget::micros(max(0.0, $ledger->costUsd() - $turn['cost']));
         try {
-            $this->budgetWriteAt($session->planStore(), $turn['ledger'], $turn['plan'], $this->budgetSettings(),
-                static fn (array $state): array => [PlanBudget::settle($state, $runId, $steps, $cost), null]);
+            // Fenced as a refund is: a stale run settles nothing, and its hold
+            // is charged in full once it expires, which fails safe.
+            self::fenced($session, self::budgetKey($turn['ledger']), fn (): array => $this->budgetWriteAt($session->planStore(), $turn['ledger'], $turn['plan'], $this->budgetSettings(),
+                static fn (array $state): array => [PlanBudget::settle($state, $runId, $steps, $cost), null]));
+        } catch (SessionLockLost $lost) {
+            throw $lost;
         } catch (Throwable $failure) {
             // The hold stays and is charged in full once it expires.
             self::reportQuietly($failure);

@@ -580,3 +580,17 @@ it('never lets a continuation replace a step another writer parked during the bl
         ->and(g3913Session()->thread()->pendingApprovalIds())->toBe(['apr_inner'])
         ->and(json_encode(array_column(g3913Rows(), 'payload')))->not->toContain('Please continue.');
 })->with(['send', 'stream']);
+
+it('reads a turn holding a call that outlasts it as awaiting_tool, never max_steps or completed', function (FinishReason $finish, bool $approval): void {
+    expect(RunOutcome::outcome($finish, $approval, false, true))->toBe(RunOutcome::AWAITING_TOOL)
+        ->and(RunOutcome::stopReason($finish, $approval, false, true))->toBe('end_turn')
+        // A failed run stays failed whatever it held.
+        ->and(RunOutcome::outcome(FinishReason::Error, false, false, true))->toBe(RunOutcome::FAILED)
+        ->and(RunOutcome::stopReason(FinishReason::Error, false, false, true))->toBeNull()
+        // Without a held call the old answers stand.
+        ->and(RunOutcome::outcome($finish, false, false))->not->toBe(RunOutcome::AWAITING_TOOL);
+})->with([
+    'tool calls' => [FinishReason::ToolCalls, false],
+    'stop' => [FinishReason::Stop, false],
+    'with an approval asked' => [FinishReason::ToolCalls, true],
+]);
