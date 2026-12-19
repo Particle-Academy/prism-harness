@@ -8,11 +8,17 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Streaming\Events\TextDeltaEvent;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 
 // A provider step whose tool calls repeat an id within the step cannot say
@@ -455,3 +461,61 @@ it('refuses a streamed xAI step that shares an id with a gated call, stores noth
     'an ungated and a gated call' => [[['translate', ['text' => 'Hello']], ['weather', ['city' => 'Paris']]]],
     'two gated calls' => [[['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
 ]);
+
+it('leaves a kept xAI step alone when recovering, and the next request still carries its calls and results', function (): void {
+    config()->set('prism-harness.agent.provider', 'xai');
+    config()->set('prism-harness.agent.model', 'grok-test');
+    $this->replies = receiptXaiReplies([['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]);
+    receiptSession()->send('Weather?');
+    $before = receiptRows();
+
+    expect(app(PrismHarness::class)->recoverRepeatedIdSteps(receiptSession()->thread(), dryRun: true))->toBe([])
+        ->and(app(PrismHarness::class)->recoverRepeatedIdSteps(receiptSession()->thread()))->toBe([])
+        ->and(receiptRows())->toBe($before);
+
+    $this->replies = [receiptXaiReplies([])[1]];
+    receiptSession()->send('Again?');
+    $messages = end($this->requests)['messages'];
+    expect(array_map(fn (array $m): string => $m['role'].':'.implode(',', array_column($m['tool_calls'] ?? [], 'id')).':'.($m['tool_call_id'] ?? ''), $messages))
+        ->toBe(['user::', 'assistant:0,0:', 'tool::0', 'tool::0', 'assistant::', 'user::'])
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome']);
+});
+
+dataset('exemption rows', [
+    'xAI, ungated calls sharing an id' => ['xai', [['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]],
+    'xAI, a gated and an ungated call sharing an id' => ['xai', [['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
+    'xAI, gated calls sharing an id' => ['xai', [['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
+    'OpenAI, ungated calls sharing an id' => ['openai', [['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]],
+]);
+
+it('keeps at receipt exactly the steps recovery leaves alone', function (string $provider, array $calls): void {
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'xai' ? 'grok-test' : 'gpt-4o');
+    // At receipt.
+    $this->replies = $provider === 'xai' ? receiptXaiReplies($calls)
+        : [receiptStep(array_map(fn (array $call, int $i): array => ['fc_'.$i, 'call_1', $call[0], $call[1]], $calls, array_keys($calls)))];
+    $kept = receiptFailure(fn () => receiptSession()->send('Weather?')) === null;
+    DB::table('harness_thread_messages')->delete();
+
+    // The same step as a release before the receipt check stored it: each
+    // gated call asked approval, each ungated call has its result.
+    $toolCalls = array_map(fn (array $call, int $i): ToolCall => new ToolCall($provider === 'xai' ? '0' : 'fc_'.$i, $call[0], $call[1], $provider === 'xai' ? null : 'call_1'), $calls, array_keys($calls));
+    $requests = [];
+    $results = [];
+    foreach ($toolCalls as $i => $call) {
+        if ($call->name === 'translate') {
+            $requests[] = new ToolApprovalRequest('apr_'.$i, $call->id, ToolApprovalRequest::ARGUMENTS_AS_SENT);
+        } else {
+            $results[] = new ToolResult($call->id, $call->name, $call->arguments(), 'Sunny', $call->resultId);
+        }
+    }
+    $session = receiptSession();
+    $session->thread()->storedMessages()->create(['position' => 1, 'type' => 'user', 'payload' => ['content' => 'Weather?', 'additional_content' => []]]);
+    $session->thread()->storedMessages()->create(['position' => 2, 'type' => MessageMapper::TYPE_ASSISTANT, 'payload' => MessageMapper::toArray(new AssistantMessage('', $toolCalls, [], $requests))]);
+    if ($results !== []) {
+        $session->thread()->storedMessages()->create(['position' => 3, 'type' => MessageMapper::TYPE_TOOL_RESULT, 'payload' => MessageMapper::toArray(new ToolResultMessage($results))]);
+    }
+    $left = app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread(), dryRun: true) === [];
+
+    expect($left)->toBe($kept);
+})->with('exemption rows');
