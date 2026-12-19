@@ -16,6 +16,7 @@ use Prism\Harness\Support\StepRows;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
@@ -198,3 +199,42 @@ it('takes no model step past a spent allowance when the step is denied, and move
         ->and($this->ran)->toBe(['Paris'])
         ->and(denyOnlyOutcomes()['rows'])->toBe([['h1', 'h2', 'h3']]);
 })->with(['spent' => [2, 0], 'one step left' => [8, 1]]);
+
+it('carries its coded reason for an approval a mixed batch denies, in the stored decision, on the wire and in the returned result', function (): void {
+    denyOnlyHostStep();
+    $before = count(Http::recorded());
+
+    $response = denyOnlySession()->decide([new ToolApprovalResponse('apr_1', false, 'No.'), new ToolApprovalResponse('apr_2', true)]);
+
+    // Stored: the approval is recorded denied, with the coded reason.
+    $decisions = [];
+    foreach (denyOnlySession()->thread()->storedMessages()->where('type', 'tool_result')->reorder('position')->get() as $row) {
+        foreach ($row->payload['tool_approval_responses'] ?? [] as $stored) {
+            $decisions[$stored['approval_id']] = [$stored['approved'], $stored['reason'] ?? null];
+        }
+    }
+    expect($decisions)->toMatchArray(['apr_1' => [false, 'No.'], 'apr_2' => [false, Session::UNVERIFIABLE_OFFER_REASON]]);
+
+    // On the wire: the request after the decision answers h2 with it.
+    $sent = array_slice(Http::recorded()->all(), $before);
+    expect($sent)->not->toBeEmpty();
+    $outputs = [];
+    foreach ($sent[0][0]->data()['input'] ?? [] as $item) {
+        if (($item['type'] ?? null) === 'function_call_output') {
+            $outputs[$item['call_id']] = $item['output'];
+        }
+    }
+    expect($outputs['h2'] ?? null)->toBe(Session::UNVERIFIABLE_OFFER_REASON)
+        ->and($outputs['h1'] ?? null)->toBe('No.');
+
+    // Returned: the result the call is answered with names it too.
+    $returned = [];
+    foreach ($response->response->messages as $message) {
+        if ($message instanceof ToolResultMessage) {
+            foreach ($message->toolResults as $result) {
+                $returned[$result->toolCallId] = $result->result;
+            }
+        }
+    }
+    expect($returned['h2'] ?? null)->toBe(Session::UNVERIFIABLE_OFFER_REASON);
+});
