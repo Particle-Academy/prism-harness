@@ -1655,17 +1655,6 @@ final readonly class AgentRuntime
     }
 
     /**
-     * Whether a step of ungated calls that share an id is kept rather than
-     * refused: only on xAI, which gives parallel calls one id and whose
-     * requests pair results by position. Keyed on the provider alone, never
-     * on the id. A step with a gated call is refused there as everywhere.
-     */
-    private function exemptUngatedRepeats(Session $session): bool
-    {
-        return ($session->provider() ?? $this->stringConfig('provider', $session)) === Provider::XAI->value;
-    }
-
-    /**
      * A failure as the caller receives it: core's refusal to send stored
      * content back carries the harness's code.
      */
@@ -1686,11 +1675,10 @@ final readonly class AgentRuntime
         // anything of the turn is written: its results could not say which
         // call each answers, and a provider can refuse every later request
         // that replays it.
-        StepCallIds::assertDistinct($messages, $this->exemptUngatedRepeats($session) ? array_values(array_map(
+        StepCallIds::assertReceivable($messages, $session->provider() ?? $this->stringConfig('provider', $session), array_values(array_map(
             static fn (Tool $tool): string => $tool->name(),
             array_filter($tools, static fn (Tool $tool): bool => $tool->hasApprovalConfigured()),
-        )) : null);
-        StepCallIds::assertReplayable($messages, $session->provider() ?? $this->stringConfig('provider', $session));
+        )));
         $session->thread()->recordForRun($messages, $runId, array_map(static fn (Tool $tool): string => $tool->name(), $tools), Session::answering($session->key()));
         // AFTER the durable record, so an observer can never lose a turn the
         // thread kept, and its failure (isolated in MemoryHooks) cannot undo one.

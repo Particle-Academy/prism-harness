@@ -53,7 +53,7 @@ final class StepCallIds
      * here leaves every call of the step unrun. `$seen` is the step's ids so
      * far; a step boundary clears it.
      *
-     * With `$gatedTools` (see assertDistinct()), calls that only share their
+     * With `$gatedTools` (see unreplayable()), calls that only share their
      * ids are kept while none of the step's calls names a gated tool or
      * carries a result id; the step is refused at the first call that does.
      *
@@ -115,47 +115,54 @@ final class StepCallIds
     }
 
     /**
-     * Refuse messages a provider step produced when one of their steps
-     * repeats an id, before any of them is stored.
+     * Why a step cannot be replayed, asked the same way of a step when it is
+     * received and of a stored step when a thread is recovered: its calls
+     * repeat an id (`repeated_call_id`), or its stored content does not match
+     * its calls (`stored_content_mismatch`, see StoredStepCheck). Null when it
+     * can be.
      *
-     * With `$gatedTools` (a provider that gives parallel calls one id), a
-     * step whose calls only share their ids, none of them naming a gated
-     * tool and the step asking no approval, is kept.
+     * On xAI, which gives parallel calls one id, a step whose calls only
+     * share their ids, none of them naming one of `$gatedTools` or carrying a
+     * result id and the step asking no approval, does not repeat. A stored
+     * step is asked with no gated tools: a gated call it holds asked approval.
      *
-     * @param  iterable<mixed>  $messages
-     * @param  list<string>|null  $gatedTools
-     *
-     * @throws DuplicateToolCallId
+     * @param  list<string>  $gatedTools
      */
-    public static function assertDistinct(iterable $messages, ?array $gatedTools = null): void
+    public static function unreplayable(AssistantMessage $step, ?string $provider, array $gatedTools = []): ?string
     {
-        foreach ($messages as $message) {
-            if (! $message instanceof AssistantMessage || $message->toolCalls === [] || ! self::repeat($message)) {
-                continue;
-            }
-            if ($gatedTools !== null && self::sharedIdsOnly($message, $gatedTools)) {
-                continue;
-            }
-
-            throw DuplicateToolCallId::inStep();
+        if ($step->toolCalls !== [] && self::repeat($step)
+            && ! ($provider === Provider::XAI->value && self::sharedIdsOnly($step, $gatedTools))) {
+            return 'repeated_call_id';
         }
+
+        return StoredStepCheck::refused($step, $provider) ? 'stored_content_mismatch' : null;
     }
 
     /**
-     * Refuse messages a provider step produced when core would refuse to
-     * send one of them back as it is: its provider content names calls
-     * other than its own (see StoredStepCheck), before any of them is stored.
+     * Refuse messages a provider step produced, before any of them is
+     * stored, when one of their steps cannot be replayed (see
+     * unreplayable()): with `duplicate_tool_call_id` when its calls repeat
+     * an id, otherwise with `unreplayable_stored_content`.
      *
      * @param  iterable<mixed>  $messages
+     * @param  list<string>  $gatedTools
      *
+     * @throws DuplicateToolCallId
      * @throws UnreplayableStoredContent
      */
-    public static function assertReplayable(iterable $messages, string $provider): void
+    public static function assertReceivable(iterable $messages, ?string $provider, array $gatedTools): void
     {
+        $reasons = [];
         foreach ($messages as $message) {
-            if ($message instanceof AssistantMessage && StoredStepCheck::refused($message, $provider)) {
-                throw UnreplayableStoredContent::atReceipt();
+            if ($message instanceof AssistantMessage) {
+                $reasons[] = self::unreplayable($message, $provider, $gatedTools);
             }
+        }
+        if (in_array('repeated_call_id', $reasons, true)) {
+            throw DuplicateToolCallId::inStep();
+        }
+        if (in_array('stored_content_mismatch', $reasons, true)) {
+            throw UnreplayableStoredContent::atReceipt();
         }
     }
 

@@ -31,7 +31,6 @@ use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\StepCallIds;
-use Prism\Harness\Support\StoredStepCheck;
 use Prism\Harness\Support\ToolResultRuns;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
@@ -1626,17 +1625,35 @@ class Thread extends Model implements ThreadContract
     ];
 
     /**
-     * Why a stored step cannot be replayed: its calls repeat an id
-     * (`repeated_call_id`), or core refuses its stored content
-     * (`stored_content_mismatch`). Null when it can.
+     * Why a stored step cannot be replayed, asked as a received step is
+     * ({@see StepCallIds::unreplayable()}), for the provider this thread's
+     * session sends to. Null when it can be.
      */
-    private static function unreplayableReason(AssistantMessage $step): ?string
+    private function unreplayableReason(AssistantMessage $step): ?string
     {
-        if (self::stepRepeatsCallIds($step)) {
-            return 'repeated_call_id';
-        }
+        return StepCallIds::unreplayable($step, $this->replayProvider());
+    }
 
-        return StoredStepCheck::refused($step) ? 'stored_content_mismatch' : null;
+    /**
+     * The provider this thread's session sends to: the one the session was
+     * set to use, else its agent's, else the harness's. Null when none is
+     * configured.
+     */
+    private function replayProvider(): ?string
+    {
+        $key = $this->sessionKeyOrNull();
+        if ($key !== null) {
+            $store = app(SessionStoreManager::class)->ephemeral();
+            $state = $store->get($key.':ephemeral') ?? $store->get($key);
+            if (is_array($state) && is_string($state['provider'] ?? null) && $state['provider'] !== '') {
+                return $state['provider'];
+            }
+        }
+        $agents = config('prism-harness.agents', []);
+        $agent = is_string($this->agent_id) && is_array($agents) ? ($agents[$this->agent_id] ?? null) : null;
+        $provider = is_array($agent) && array_key_exists('provider', $agent) ? $agent['provider'] : config('prism-harness.agent.provider');
+
+        return is_string($provider) && $provider !== '' ? $provider : null;
     }
 
     /**
@@ -1694,7 +1711,7 @@ class Thread extends Model implements ThreadContract
                 && $claimed < $at
                 && isset($steps[$claimed])
                 && ! isset($honoured[$claimed])
-                && self::unreplayableReason($steps[$claimed]) !== null;
+                && $this->unreplayableReason($steps[$claimed]) !== null;
             if ($valid) {
                 $honoured[$claimed] = true;
                 $recovery[$at] = true;
@@ -1846,7 +1863,7 @@ class Thread extends Model implements ThreadContract
         $marked = [];
         $kept = null;
         foreach ($steps as $index => [$position, $step]) {
-            $reason = self::unreplayableReason($step);
+            $reason = $this->unreplayableReason($step);
             if ($reason === null) {
                 $kept = [$position, $step, $steps[$index + 1][0] ?? PHP_INT_MAX];
 

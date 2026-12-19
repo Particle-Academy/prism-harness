@@ -477,7 +477,7 @@ it('leaves a kept xAI step alone when recovering, and the next request still car
     receiptSession()->send('Again?');
     $messages = end($this->requests)['messages'];
     expect(array_map(fn (array $m): string => $m['role'].':'.implode(',', array_column($m['tool_calls'] ?? [], 'id')).':'.($m['tool_call_id'] ?? ''), $messages))
-        ->toBe(['user::', 'assistant:0,0:', 'tool::0', 'tool::0', 'assistant::', 'user::'])
+        ->toBe(['system::', 'user::', 'assistant:0,0:', 'tool::0', 'tool::0', 'assistant::', 'user::'])
         ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome']);
 });
 
