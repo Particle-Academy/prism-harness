@@ -2207,3 +2207,23 @@ it('keeps the failure a run ended with as the cause when its failed end cannot b
         ->and($caught?->getPrevious())->toBeInstanceOf(DomainException::class)
         ->and($caught?->getPrevious()?->getMessage())->toBe('the tool broke');
 });
+
+it('keeps no durable record of a run whose start was put back because its decision could not be written', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $approvalId = g391Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    $record = runRecordOf(g391Web()->key());
+
+    G360::text('Never asked for.');
+    $session = null;
+    $session = sessionWithSlotBarrier(function () use (&$session): void {
+        $lease = $session->runLease();
+        RunLeases::release($lease['key'], $lease['token']);
+    }, afterWrite: true);
+    expect(fn () => $session->decide([new ToolApprovalResponse($approvalId, true)]))->toThrow(SessionLockLost::class);
+    app()->forgetInstance(DurableFence::class);
+
+    // The run that never started is in no record: the record is as it was.
+    expect(array_keys(runRecordOf(g391Web()->key())))->toBe(array_keys($record))
+        ->and(runRecordOf(g391Web()->key()))->toBe($record);
+});
