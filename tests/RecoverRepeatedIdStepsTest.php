@@ -509,3 +509,39 @@ it('marks a stored step whose content gives a call another item id as not matchi
         ->and($body)->not->toContain('"fc_2"')
         ->and($body)->not->toContain('"call_2"');
 });
+
+it('ends a call of the earlier step that a run started as unconfirmed, never as replaced, and runs it no more', function (bool $approved): void {
+    // As above, with the earlier step's call approved and started, and its
+    // result never recorded.
+    ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
+    $earlier = $fixture['rows'][1]['payload'];
+    $earlier['tool_calls'] = [['id' => 'fc_0', 'name' => 'weather', 'arguments' => '{"city":"Oslo"}', 'result_id' => 'call_0', 'reasoning_id' => null, 'reasoning_summary' => null]];
+    $earlier['additional_content']['output_items'] = [['id' => 'fc_0', 'type' => 'function_call', 'status' => 'completed', 'arguments' => '{"city":"Oslo"}', 'call_id' => 'call_0', 'name' => 'weather']];
+    $earlier['tool_approval_requests'] = [['approval_id' => 'apr_earlier', 'tool_call_id' => 'fc_0', 'arguments_format' => 1]];
+    DB::table('harness_thread_messages')->where('position', 2)->update(['position' => 4]);
+    recoverInsertRow($session, 2, 'assistant', $earlier);
+    recoverInsertRow($session, 3, 'tool_result', Thread::startedPayload('fc_0', 'weather', 'apr_earlier', 2));
+    app()->forgetInstance(PrismHarness::class);
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat');
+
+    expect(array_column(app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread()), 'position'))->toBe([4]);
+
+    $replaced = array_values(array_filter(recoverRows(), fn (array $row): bool => isset($row[2]['harness_replaced'])));
+    expect($replaced)->toHaveCount(1)
+        ->and($replaced[0][2]['tool_results'])->toBe([
+            ['tool_call_id' => 'fc_0', 'tool_name' => 'weather', 'args' => ['city' => 'Oslo'], 'result' => 'Tool call was interrupted, it may have run',
+                'tool_call_result_id' => 'call_0', 'artifacts' => [], 'code' => 'prior_run_unconfirmed'],
+        ]);
+
+    try {
+        $session->decide([new ToolApprovalResponse('apr_earlier', $approved)]);
+    } catch (Throwable) {
+        // Refused or answered: either way nothing may run.
+    }
+    $session->send('Again?');
+
+    $body = json_encode(end($this->requests));
+    expect($this->ran)->toBe([])
+        ->and($body)->toContain('Tool call was interrupted, it may have run')
+        ->and($body)->not->toContain('a later step replaced it');
+})->with(['approved' => [true], 'denied' => [false]]);
