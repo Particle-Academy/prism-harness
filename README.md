@@ -370,6 +370,37 @@ reject the whole request, intermittently, several messages after the compaction 
 so it is enforced centrally on every strategy's output rather than documented as a rule to
 remember.
 
+**The model is told when its history was cut.** Without it, a model asked about "the first
+message" quotes the oldest one it can see. Whenever a compaction evicted anything, from any
+strategy (yours, or one wrapping a built-in), the request carries one more system prompt after
+the run's own:
+
+- with `recall_context` among the tools that request offers: *"Earlier messages in this
+  conversation are out of view. Use recall_context to look them up rather than relying on what
+  remains in view."*
+- without it: *"Earlier messages in this conversation are out of view and are not available."*
+
+The first wording needs the offered `recall_context` to be the harness's own recall tool (the one
+it builds for a bound `ContextRecall`). A host tool with that name, including one that replaces the
+harness's, gets the second wording. The
+wording is chosen when the run builds its request; a tool a skill activates later in the same
+turn does not change it.
+
+It never says how much was cut and never quotes it. It is never stored in the thread, is never a
+user message, and cannot come between a tool call and its result. Because it comes after the
+run's own system prompt and its text is fixed, the tools and the run's own system prompt (and any
+cache mark on them) are sent byte for byte as without a cut. Where each provider puts it:
+
+| provider | where the notice goes |
+|---|---|
+| Anthropic | a `system` block after the run's own blocks |
+| OpenAI (Responses and Chat Completions), Azure, DeepSeek, Groq, Mistral, Ollama, OpenRouter, Qwen, Requesty, xAI, Z | a `system` message after the run's own, directly before the first kept message |
+| Perplexity | the last paragraph of `instructions` (Prism joins system prompts) |
+| Replicate | text: the last paragraph of `input.system_prompt` (Prism joins system prompts). Structured and stream: Prism before 0.157 sends no system prompt there at all, the run's own included, so the notice is not sent either; 0.157 sends them |
+| Gemini, Vertex | the last part of `system_instruction`; needs `particle-academy/prism` 0.157 or later, as earlier releases refuse a second system prompt there |
+
+Turn it off with `prism-harness.context.cut_notice` set to `false` (env `HARNESS_CUT_NOTICE`).
+
 **It does not protect your safety constraints, and you should know why.** Compaction erases them:
 ["Governance Decay"](https://arxiv.org/pdf/2606.22528) measures summarisation-based compaction
 producing safety violations above 40%, token truncation 25–30%, semantic compression 15–20%,

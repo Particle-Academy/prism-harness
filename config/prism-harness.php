@@ -123,6 +123,12 @@ return [
         // worse than none.
         'recall_budget' => (int) env('HARNESS_RECALL_BUDGET', 1000),
 
+        // Tell the model when compaction cut its history: one fixed system
+        // prompt after the run's own, pointing at `recall_context` when that
+        // tool is offered. Never stored, and never a message in the thread.
+        // Off only for a value that reads as false (false, 0, "off", "no").
+        'cut_notice' => env('HARNESS_CUT_NOTICE', true),
+
         /*
         | A SUMMARISING strategy, off unless you name a model.
         |

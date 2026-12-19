@@ -75,7 +75,7 @@ final class CancelGuardedTool extends Tool
         $guarded->cancelled = $cancelled;
         $guarded->runId = $runId;
 
-        return $guarded;
+        return ContextRecallTool::carry($tool, $guarded);
     }
 
     public function handle(...$args): string|ToolOutput|ToolError
