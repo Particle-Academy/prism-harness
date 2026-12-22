@@ -117,7 +117,7 @@ final readonly class BudgetedCalls
                             $retry = true;
                         }
                         if (! $retry) {
-                            if ($fallback !== null && $binding !== null) {
+                            if ($fallback !== null) {
                                 $response = $fallback->tagText($response, $binding);
                                 $fallback->answered($binding, $response->meta->rateLimits);
                             }
@@ -236,7 +236,7 @@ final readonly class BudgetedCalls
                             $retry = true;
                         }
                         if (! $retry) {
-                            if ($fallback !== null && $binding !== null) {
+                            if ($fallback !== null) {
                                 $response = $fallback->tagStructured($response, $binding);
                                 $fallback->answered($binding, $response->meta->rateLimits);
                             }
@@ -449,7 +449,7 @@ final readonly class BudgetedCalls
                         }
                         $messages = $collected['messages'];
                         $response = $collected['response'];
-                        if ($fallback !== null && $binding !== null) {
+                        if ($fallback !== null) {
                             $messages = $fallback->tagMessages(array_values($messages), $binding);
                             $fallback->answered($binding, $response->meta->rateLimits);
                         }
