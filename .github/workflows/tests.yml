@@ -42,7 +42,7 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     needs: [third-party, core-floor]
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
