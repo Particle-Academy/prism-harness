@@ -382,7 +382,7 @@ class Thread extends Model implements ThreadContract
             }
             $fits = static fn (mixed $result): bool => is_array($result) && array_filter($calls, static fn (array $call): bool => isset($result['tool_call_id'], $result['tool_name'])
                 && $result['tool_call_id'] === ($call['id'] ?? null) && $result['tool_name'] === ($call['name'] ?? null)
-                && (($result['tool_call_result_id'] ?? null) === ($call['result_id'] ?? $call['id'] ?? null)
+                && (($result['tool_call_result_id'] ?? null) === ($call['result_id'] ?? $call['id'])
                     || (! isset($result['tool_call_result_id']) && ! in_array($result['tool_call_id'], array_column($calls, 'result_id'), true)))) !== [];
             if (array_filter($results, static fn (mixed $result): bool => ! $fits($result)) !== []) {
                 $upTo = $this->storedMessages()->where('position', '<=', (int) $held[0]->position)->cursor();

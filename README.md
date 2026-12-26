@@ -562,7 +562,8 @@ is recorded. The exception's `denied` lists the approval ids of the denials. Sen
 list again once the session is free.
 
 A decision can come too late: its call has started or has a result, or the conversation went
-on without it. `ApprovalNotPending` is then thrown, whichever method took the decision. No
+on without it. `ApprovalNotPending` is then thrown, whichever session method took the decision;
+`record()` stores a denial of an earlier question without an error. No
 approval of that list is recorded, and every denial given in time is. `notRecorded` holds the
 reason for each decision that was not recorded, `denied` the approval ids of the denials that
 are. A denial already recorded, and an approval sent again after its call ran, are not refused.
@@ -580,7 +581,8 @@ run. A turn that is refused at its start, because it is cancelled, out of time o
 leaves such an approval open. Several such approvals are given again as any others are answered, in
 one call (see [Approvals](#approvals)). When a run is going on while the message is stored, and when
 an approval was not given again, the harness dispatches `ApprovalNotCarriedOut` for each call it does
-not run. Once the call is closed, a decision is refused with `ApprovalNotPending`; to run it, let the
+not run; the event can also name a call that then runs (see [Known limits](#known-limits)). Once the
+call is closed, a decision is refused with `ApprovalNotPending`; to run it, let the
 model ask for it again.
 
 A message recorded after a call has started does not stop that call. To stop a call that has
@@ -890,7 +892,8 @@ Recovering a thread dispatches `StepMarkedUnreplayable` for each step it marks, 
 `RecoveryRowIgnored` reports a recovery-shaped row the harness does not honour (see
 [Steps that cannot be replayed](docs/recovering-threads.md)). When a call that ends this way was
 approved and had no result, `ApprovalNotCarriedOut` names its approval: the approval no longer
-runs the call, and `result` says whether the call may already have run. An approved call can also end
+runs the call, and `result` says whether the call may already have run. The event can also name a call
+that then runs (see [Known limits](#known-limits)). An approved call can also end
 without a run and without this event, for example when its tool is no longer offered or no longer asks
 for approval, when a permission check refuses it, or when your application stores a user message, an
 assistant message or a step with `record()` while no run is going on. What became of such a call is
@@ -1376,6 +1379,33 @@ A task source backed by a volatile store **refuses to start**, the same way the 
 session slot does. A half-finished task list that vanishes on a deploy is indistinguishable
 from a finished one: the next run resolves the same session, finds nothing to do, and
 reports success having dropped the rest of its work.
+
+## Known limits
+
+- A denial of an earlier question may not stop a later call that was approved on its own, even one
+  with the same id, tool and arguments. `deny()`, `decide()` and `streamDecision()` refuse such a
+  denial with `ApprovalNotPending`; `record()` stores it without an error. Deny the later call under
+  its own approval id.
+- An approval that an earlier version stored, for a step that an earlier version or your application
+  stored, whose call has no stored result and no stored start, cannot be given again once a turn has
+  started, also when that turn failed. It is refused with `ApprovalNotPending`, and the call does not
+  run. Check whether the tool has already run; if the call is still wanted, let the model ask for it
+  again. The new call needs a new approval.
+- A denial of such a call is refused with `ApprovalNotPending` too once a turn has started, and it is
+  not stored. The call does not run. The model reads that the call may have run, but not the reason of
+  the denial. Check whether the tool has already run. When the model asks for the call again, deny the
+  new call.
+- Two processes that work on one session at the same moment can still get in each other's way: of two
+  runs, only the record of the later one is kept, and what one of them reads can be out of date when
+  it writes. A change of the mode, the model, the provider or a capability is kept. Do other such work
+  inside `$session->lock()`.
+- If a provider reports more usage than the harness reserved for a call, the full cost is charged, but
+  the run goes on while the rest of the cap covers another call. The total can then pass the cap.
+- A result that your application stores in a `system` row does not stop the call. Store results in a
+  `tool_result` row.
+- When an approval that has to be given again is given at the same moment as another turn starts,
+  `ApprovalNotCarriedOut` can name it although its call then runs. Read the call's result in the
+  thread before you act on the event.
 
 ## What it is for
 
