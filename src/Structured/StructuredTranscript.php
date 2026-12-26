@@ -4,12 +4,18 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Structured;
 
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Support\RunningStep;
+use Prism\Harness\Support\StepCallIds;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Structured\Response;
 use Prism\Prism\Structured\Step;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolCall;
+use Prism\Prism\ValueObjects\ToolResult;
 
 /**
  * What a structured turn adds to the thread.
@@ -33,10 +39,23 @@ use Prism\Prism\ValueObjects\Messages\UserMessage;
 final class StructuredTranscript
 {
     /**
+     * @param  bool  $ran  whether the run started any call
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt): array
+    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false): array
     {
+        // A step whose calls repeat an id is refused before anything of the
+        // turn is stored, including a step whose calls are not written below
+        // (a step left waiting on approvals).
+        foreach ($response->steps as $step) {
+            if (StepCallIds::repeatCalls($step->toolCalls)) {
+                throw DuplicateToolCallId::inStep();
+            }
+        }
+        if (StepCallIds::repeatCalls($response->toolCalls)) {
+            throw DuplicateToolCallId::inStep();
+        }
+
         $messages = [];
 
         if ($prompt instanceof UserMessage) {
@@ -57,21 +76,64 @@ final class StructuredTranscript
         $last = $response->steps->last();
 
         // A last step that still holds tool results is a run that ended on its
-        // step ceiling rather than on an answer. Its results belong in the
-        // thread too, before the text the model managed to produce.
-        if ($last instanceof Step && $last->toolResults !== []) {
+        // step ceiling rather than on an answer, or while another call of the
+        // step waits. Its results belong in the thread too, before the text the
+        // model managed to produce. A call that waits did not run, and nobody
+        // can answer it later: a structured turn stores no question. A step in
+        // which every call waits is left out only when the run started none.
+        if ($last instanceof Step && ($last->toolResults !== []
+            || ($ran && $last->finishReason === FinishReason::ToolCalls && self::unanswered($last) !== []))) {
             $messages[] = new AssistantMessage('', $last->toolCalls, $last->additionalContent);
-            $messages[] = new ToolResultMessage($last->toolResults);
+            $messages[] = new ToolResultMessage([...$last->toolResults, ...array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
+                $call->id, $call->name, $call->argumentsForResult(), RunningStep::NOT_STARTED, $call->resultId), self::unanswered($last))]);
         }
 
+        // The answer holds no calls, so it keeps no provider content that
+        // holds one: the last step's tool blocks or items are its calls, and
+        // were written with that step above, or never ran.
+        $content = self::withoutCalls($response->additionalContent);
         $messages[] = new AssistantMessage(
             $response->text,
             [],
-            $response->structured === null
-                ? $response->additionalContent
-                : [...$response->additionalContent, 'structured' => $response->structured],
+            $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
         );
 
         return $messages;
+    }
+
+    /**
+     * The calls of the step that have no result.
+     *
+     * @return list<ToolCall>
+     */
+    public static function unanswered(Step|Response $step): array
+    {
+        $answered = array_map(static fn (ToolResult $result): string => $result->toolCallId, $step->toolResults);
+
+        return array_values(array_filter($step->toolCalls, static fn (ToolCall $call): bool => ! in_array($call->id, $answered, true)));
+    }
+
+    /**
+     * Provider content without the Anthropic content blocks or OpenAI output
+     * items that hold a tool call or a tool result. A message is sent from
+     * its own text when its provider content is gone.
+     *
+     * @param  array<string, mixed>  $content
+     * @return array<string, mixed>
+     */
+    private static function withoutCalls(array $content): array
+    {
+        $blocks = $content['content_blocks'] ?? null;
+        if (is_array($blocks) && array_filter($blocks, static fn (mixed $block): bool => is_array($block)
+            && in_array($block['type'] ?? null, ['tool_use', 'tool_result'], true)) !== []) {
+            unset($content['content_blocks']);
+        }
+        $items = $content['output_items'] ?? null;
+        if (is_array($items) && array_filter($items, static fn (mixed $item): bool => is_array($item)
+            && in_array($item['type'] ?? null, ['function_call', 'function_call_output'], true)) !== []) {
+            unset($content['output_items']);
+        }
+
+        return $content;
     }
 }

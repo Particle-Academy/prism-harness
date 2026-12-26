@@ -15,7 +15,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-401: a denial recorded for an approval is final. Its call never runs,
+// A denial recorded for an approval is final. Its call never runs,
 // whatever decision is recorded before or after it, on the write path and
 // when the thread is read back: an approval followed by a denial runs
 // nothing (the denial revokes it), and a denial followed by an approval runs

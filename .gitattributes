@@ -1,4 +1,11 @@
 * text=auto eol=lf
+# Pinned or compared byte for byte across languages: never converted.
+/resources/stored-item-kinds.json -text
+/tests/Fixtures/harness-agent-addresses.json -text
+/tests/Fixtures/harness-session-key.json -text
+/tests/Fixtures/harness-thread-rows.json -text
+/tests/Fixtures/harness-turn-attachments.json -text
+/tests/Fixtures/started-calls.json -text
 
 /tests              export-ignore
 /.github            export-ignore

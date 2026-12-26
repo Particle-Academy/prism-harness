@@ -67,6 +67,9 @@ final class RunStepTagger
 
     private readonly bool $resuming;
 
+    /** The sentence that names the calls the run started, once the run is over. */
+    public ?string $startedCalls = null;
+
     public function __construct(
         private readonly ?string $turnId,
         private readonly bool $buffered,

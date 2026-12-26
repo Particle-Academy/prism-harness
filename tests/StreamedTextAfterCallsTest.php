@@ -11,7 +11,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-392/G-397: a streamed step whose text arrives AFTER its tool calls is the
+// A streamed step whose text arrives AFTER its tool calls is the
 // harness's own row, written inside the run, so it never supersedes the step
 // it parked on: the approved call runs. Every row a harness turn writes
 // carries that turn's run id.

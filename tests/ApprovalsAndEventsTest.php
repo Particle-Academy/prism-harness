@@ -88,6 +88,8 @@ it('records an approval decision in the thread so another worker can read it', f
     ]);
     $session = harness()->for(Participant::create(['name' => 'Ada']))->session('chat');
 
+    // A decision is recorded for an approval a step is waiting on.
+    $session->thread()->record([new AssistantMessage('', [new ToolCall('call_apr_1', 'gated', [])], [], [new ToolApprovalRequest('apr_1', 'call_apr_1')])], null);
     $session->approve('apr_1', true, 'looks fine');
 
     $stored = $session->thread()->storedMessages()->get()
@@ -106,6 +108,8 @@ it('records a denial as a decision rather than as an absence', function (): void
     Prism::fake([TextResponseFake::make()->withText('ok')]);
     $session = harness()->for(Participant::create(['name' => 'Ada']))->session('chat');
 
+    // A decision is recorded for an approval a step is waiting on.
+    $session->thread()->record([new AssistantMessage('', [new ToolCall('call_apr_2', 'gated', [])], [], [new ToolApprovalRequest('apr_2', 'call_apr_2')])], null);
     $session->deny('apr_2', 'not on production');
 
     $stored = $session->thread()->storedMessages()->get()

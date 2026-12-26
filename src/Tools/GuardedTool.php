@@ -19,29 +19,31 @@ use Prism\Prism\ValueObjects\ToolOutput;
  */
 final class GuardedTool extends DelegatingTool
 {
-    /** @var Closure(array<string, mixed>): (string|null) */
-    private Closure $refusal;
+    private CallCheck $check;
 
     /**
-     * @param  Closure(array<string, mixed>): (string|null)  $refusal  the refusal to return in place of the call, or null to allow it
+     * @param  (Closure(array<string, mixed>): (string|null))|CallCheck  $check  asked for each call before it reaches the tool
      */
-    public static function of(Tool $tool, Closure $refusal): ?Tool
+    public static function of(Tool $tool, Closure|CallCheck $check): ?Tool
     {
         if (! self::canWrap($tool)) {
             return null;
         }
         $guarded = new self;
         $guarded->adopt($tool);
-        $guarded->refusal = $refusal;
+        $guarded->check = $check instanceof CallCheck ? $check : new CallCheck($check);
 
         return $guarded;
     }
 
+    /** The policies in front of the tool's calls. */
+    public function check(): CallCheck
+    {
+        return $this->check;
+    }
+
     public function handle(...$args): string|ToolOutput|ToolError
     {
-        /** @var array<string, mixed> $arguments */
-        $arguments = $args;
-
-        return ($this->refusal)($arguments) ?? $this->inner->handle(...$args);
+        return $this->check->answer($args) ?? $this->check->whileAllowed($this->inner, $args, fn (): string|ToolOutput|ToolError => $this->inner->handle(...$args));
     }
 }

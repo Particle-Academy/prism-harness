@@ -1,0 +1,68 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": "run_09ddcd119df92ad69c492fe5",
+        "payload": "{\"content\":\"one\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": "run_09ddcd119df92ad69c492fe5",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"transfer\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"transfer\",\"input\":[]}],\"stop_reason\":\"tool_use\"},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": "run_09ddcd119df92ad69c492fe5",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"transfer\",\"args\":{},\"result\":\"Tool call arguments for tool transfer are not valid JSON\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+    },
+    {
+        "position": 4,
+        "type": "assistant",
+        "run_id": "run_09ddcd119df92ad69c492fe5",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"content_blocks\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"stop_reason\":\"end_turn\"},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 5,
+        "type": "assistant",
+        "run_id": "run_1786785947896d2aac7ffe3d",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"transfer\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"transfer\",\"input\":[]}],\"stop_reason\":\"tool_use\"},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 6,
+        "type": "user",
+        "run_id": "run_1786785947896d2aac7ffe3d",
+        "payload": "{\"content\":\"two\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 7,
+        "type": "assistant",
+        "run_id": "run_1786785947896d2aac7ffe3d",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"content_blocks\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"stop_reason\":\"end_turn\"},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 8,
+        "type": "tool_result",
+        "run_id": "run_3fab99593febc9c70a510ebe",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"transfer\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_new_outcomes\":true,\"harness_answers_step\":{\"position\":5}}"
+    },
+    {
+        "position": 9,
+        "type": "assistant",
+        "run_id": "run_3fab99593febc9c70a510ebe",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"transfer\",\"arguments\":{},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"content_blocks\":[{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"transfer\",\"input\":[]}],\"stop_reason\":\"tool_use\"},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 10,
+        "type": "user",
+        "run_id": "run_3fab99593febc9c70a510ebe",
+        "payload": "{\"content\":\"three\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 11,
+        "type": "assistant",
+        "run_id": "run_3fab99593febc9c70a510ebe",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"content_blocks\":[{\"type\":\"text\",\"text\":\"{\\\"ok\\\":true}\"}],\"stop_reason\":\"end_turn\"},\"tool_approval_requests\":[]}"
+    }
+]

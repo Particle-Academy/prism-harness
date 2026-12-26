@@ -10,6 +10,9 @@ namespace Prism\Harness\Events;
  * Only the exception CLASS travels, for the reason SubagentRunner gives: a
  * provider message can carry a request URL or a key embedded in one, and an
  * event is broadcast to listeners that may put it on a screen.
+ *
+ * `$startedToolCalls` names the tool calls the run had started, in one
+ * sentence, or is null when it started none (see StartedToolCalls).
  */
 final readonly class RunFailed extends HarnessEvent
 {
@@ -19,6 +22,7 @@ final readonly class RunFailed extends HarnessEvent
         public string $exception,
         ?string $parentRunId = null,
         ?string $rootRunId = null,
+        public ?string $startedToolCalls = null,
     ) {
         parent::__construct($sessionKey, $runId, $parentRunId, $rootRunId);
     }

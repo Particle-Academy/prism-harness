@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -19,7 +21,7 @@ use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 
-// G-407: every result row the harness writes for a step names the step it
+// Every result row the harness writes for a step names the step it
 // answers (`harness_answers_step: {position}`). So a tool-call step a host
 // tool records on its own session while an approved call runs never takes
 // that call's result: the call keeps exactly one outcome, is never denied as
@@ -81,7 +83,7 @@ function namesStepSession(): Session
 /** A later tool-call step as a host records it, with its own approval request. */
 function namesStepLater(string $id): AssistantMessage
 {
-    return new AssistantMessage('', [new ToolCall($id, 'weather', ['city' => 'Rome'])], [],
+    return new AssistantMessage('', [new ToolCall($id, 'weather', ['city' => 'Rome'], $id)], [],
         [new ToolApprovalRequest('apr_later', $id, ToolApprovalRequest::ARGUMENTS_AS_SENT)]);
 }
 
@@ -103,6 +105,17 @@ function namesStepOutcomes(string $city): array
     return array_values(array_unique($outcomes));
 }
 
+function namesStepCode(Closure $act): ?string
+{
+    try {
+        $act();
+    } catch (HasErrorCode $failure) {
+        return $failure->code();
+    }
+
+    return null;
+}
+
 /** @return array<string, Closure(Session, string): mixed> */
 function namesStepResumes(): array
 {
@@ -117,16 +130,21 @@ it('keeps the running call\'s result its own when a host tool records a later to
     $this->during = fn () => namesStepSession()->thread()->record([namesStepLater($laterId)], null, ['weather']);
 
     namesStepResumes()[$resume](namesStepSession(), $approvalId);
-    // The later step is decided by its own approval.
-    namesStepSession()->decide([new ToolApprovalResponse('apr_later', false, 'not this')]);
+    // The later step is decided by its own approval. One reusing the running
+    // call's id was refused when recorded, so its approval is not pending.
+    $later = namesStepCode(fn () => namesStepSession()->decide([new ToolApprovalResponse('apr_later', false, 'not this')]));
     for ($i = 0; $i < 2; $i++) {
         namesStepSession()->send('');
     }
 
-    expect($this->thrown)->toBeNull()
+    // A host step reusing the running call's id is refused when recorded.
+    expect($this->thrown)->toBe($laterId === 'c1' ? DuplicateToolCallId::class : null)
+        ->and($later)->toBe($laterId === 'c1' ? 'approval_not_pending' : null)
         ->and($this->ran)->toBe(['Paris'])
         ->and(namesStepOutcomes('Paris'))->toBe(['Sunny in Paris'])
-        ->and(namesStepOutcomes('Rome'))->toBe(['not this']);
+        // A later step reusing the running call's id is refused when the
+        // host records it: it never exists, so it has no outcome.
+        ->and(namesStepOutcomes('Rome'))->toBe($laterId === 'c1' ? [] : ['not this']);
 })->with(array_keys(namesStepResumes()))->with(['its own id' => ['c9'], 'the running call\'s id' => ['c1']]);
 
 it('never refuses a host tool recording a user row on its own session, and the call keeps one outcome', function (string $resume): void {
@@ -157,13 +175,20 @@ it('marks the result row the run writes with the position of the step it answers
     }
 });
 
-it('never stores a mark on a host row', function (): void {
+it('never stores a host result for a call whose approval is pending', function (): void {
     namesStepSession()->send('Weather in Paris?');
-    namesStepSession()->thread()->record([new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Paris'], 'forged')])]);
+    $before = namesStepSession()->thread()->storedMessages()->reorder('position')->get()->map(fn ($row): array => [$row->position, $row->type, $row->payload])->all();
+    $code = null;
+    try {
+        namesStepSession()->thread()->record([new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Paris'], 'forged')])]);
+    } catch (HasErrorCode $failure) {
+        $code = $failure->code();
+    }
+    $after = namesStepSession()->thread()->storedMessages()->reorder('position')->get()->map(fn ($row): array => [$row->position, $row->type, $row->payload])->all();
 
-    $host = namesStepSession()->thread()->storedMessages()->reorder('position', 'desc')->first();
-
-    expect($host->payload)->not->toHaveKey(Thread::ANSWERS_STEP);
+    expect($code)->toBe('approval_pending')
+        ->and($after)->toBe($before)
+        ->and(json_encode($after))->not->toContain('forged');
 });
 
 it('honours only a mark that names an earlier tool-call step with a matching call', function (string $mark, array $expected): void {
@@ -175,7 +200,7 @@ it('honours only a mark that names an earlier tool-call step with a matching cal
     $thread->record([namesStepLater('c9')], null, ['weather']);
     $position = (int) $thread->storedMessages()->max('position') + 1;
     $thread->storedMessages()->create(['position' => $position, 'type' => 'tool_result', 'run_id' => 'run_x', 'payload' => [
-        'tool_results' => [['tool_call_id' => 'c1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'planted', 'tool_call_result_id' => null, 'artifacts' => []]],
+        'tool_results' => [['tool_call_id' => 'c1', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'], 'result' => 'planted', 'tool_call_result_id' => 'c1', 'artifacts' => []]],
         'tool_approval_responses' => [],
         Thread::ANSWERS_STEP => ['position' => match ($mark) {
             'out of range' => $position + 5,
@@ -237,15 +262,21 @@ it('leaves a running call to its run when another process supersedes its step af
     } catch (SessionLockLost) {
         // The run's own bookkeeping after the lapse is refused, as fencing does.
     }
+    $later = null;
     if ($row === 'a later step') {
-        namesStepSession()->decide([new ToolApprovalResponse('apr_later', false, 'not this')]);
+        // The later step reuses the running call's id: it was refused when
+        // recorded, so its approval is not pending.
+        $later = namesStepCode(fn () => namesStepSession()->decide([new ToolApprovalResponse('apr_later', false, 'not this')]));
     }
     namesStepSession()->send('');
 
-    expect($this->thrown)->toBeNull()
+    expect($this->thrown)->toBe($row === 'a later step' ? DuplicateToolCallId::class : null)
+        ->and($later)->toBe($row === 'a later step' ? 'approval_not_pending' : null)
         ->and($this->ran)->toBe(['Paris'])
         ->and(namesStepOutcomes('Paris'))->toBe(['Sunny in Paris'])
-        ->and(namesStepOutcomes('Rome'))->toBe($row === 'a later step' ? ['not this'] : []);
+        // The later step reuses the running call's id: it is refused when
+        // recorded, so it never exists and has no outcome.
+        ->and(namesStepOutcomes('Rome'))->toBe([]);
 })->with(['a later step', 'a user row']);
 
 it('writes a superseding row on a shared thread, which no session holds', function (): void {

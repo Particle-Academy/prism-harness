@@ -10,7 +10,7 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
-// G-412: a gated tool built by a factory or a provider (an MCP server, say)
+// A gated tool built by a factory or a provider (an MCP server, say)
 // fails to build when its approved call is resumed. The harness never builds
 // a tool the mode gates before the run's own resolution, so the approved
 // call is not given an outcome it did not have: the turn fails with the

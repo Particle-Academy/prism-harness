@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -15,7 +16,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
-// G-392: an approval belongs to the step that FIRST asked for it. A later
+// An approval belongs to the step that FIRST asked for it. A later
 // row repeating that approval id asks for nothing, so a decision made for the
 // first step never decides a call of a later step: a host copy of the parked
 // step with a new call (new arguments, possibly the same id) under the old
@@ -72,6 +73,17 @@ function belongsCopy(string $approvalId, string $id): AssistantMessage
         [new ToolApprovalRequest($approvalId, $id, ToolApprovalRequest::ARGUMENTS_AS_SENT)]);
 }
 
+function belongsCode(Closure $act): ?string
+{
+    try {
+        $act();
+    } catch (HasErrorCode $failure) {
+        return $failure->code();
+    }
+
+    return null;
+}
+
 function belongsResume(): void
 {
     for ($i = 0; $i < 3; $i++) {
@@ -95,7 +107,8 @@ it('never runs a later copy\'s call on the approval the first step asked for', f
     } catch (Throwable) {
         // Refused (no step left) or the model failed after the resolution.
     }
-    belongsSession()->thread()->record([belongsCopy($approvalId, $id)], null, ['weather']);
+    // A copy reusing the first step's call id is refused when recorded.
+    $refused = belongsCode(fn () => belongsSession()->thread()->record([belongsCopy($approvalId, $id)], null, ['weather']));
     if ($when === 'after a refused resume') {
         config()->set('prism-harness.agent.modes.chat.max_steps', 8);
         foreach ([ModeRegistry::class, AgentRuntime::class, PrismHarness::class] as $class) {
@@ -111,7 +124,8 @@ it('never runs a later copy\'s call on the approval the first step asked for', f
     }
     belongsResume();
 
-    expect($this->ran)->not->toContain('Rome');
+    expect($refused)->toBe($id === 'c1' ? 'duplicate_tool_call_id' : null)
+        ->and($this->ran)->not->toContain('Rome');
 })->with(['after the result', 'after a refused resume', 'after the model failed'])->with(['a new id' => ['c2'], 'the same id' => ['c1']])
     ->with(['no decision sent again' => [false], 'the approval sent again' => [true]]);
 
@@ -126,13 +140,16 @@ it('never runs a copy recorded before the decision on the decision for the first
         default => new AssistantMessage('', [new ToolCall('c1', 'weather', ['city' => 'Paris']), new ToolCall('c1', 'weather', ['city' => 'Rome'])], [],
             [new ToolApprovalRequest($approvalId, 'c1', ToolApprovalRequest::ARGUMENTS_AS_SENT)]),
     };
-    belongsSession()->thread()->record([$copy], null, ['weather']);
+    // A copy reusing the first step's call id, or repeating an id within
+    // itself, is refused when recorded.
+    $refused = belongsCode(fn () => belongsSession()->thread()->record([$copy], null, ['weather']));
     try {
         belongsSession()->decide([new ToolApprovalResponse($approvalId, true)]);
     } catch (Throwable) {
     }
     belongsResume();
 
-    expect($this->ran)->not->toContain('Rome')
+    expect($refused)->toBe($shape === 'a new id' ? null : 'duplicate_tool_call_id')
+        ->and($this->ran)->not->toContain('Rome')
         ->and(count(array_keys($this->ran, 'Paris', true)))->toBeLessThanOrEqual(1);
 })->with(['a new id', 'the same id, new arguments', 'the old and the new call under that id']);

@@ -11,17 +11,24 @@ use Prism\Harness\Context\MemoryHooks;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CallCostObserver;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Events\FlowToolRefused;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunResumed;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Events\RunStepped;
+use Prism\Harness\Events\StepMarkedUnreplayable;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\InvalidToolCallId;
+use Prism\Harness\Exceptions\PolicyCheckFailed;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Exceptions\ToolNotAvailable;
+use Prism\Harness\Exceptions\UnavailableToolCall;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
@@ -41,8 +48,20 @@ use Prism\Harness\Subagents\ResolvedApprovals;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\StepCalls;
+use Prism\Harness\Subagents\StepSpend;
 use Prism\Harness\Subagents\SubagentRunner;
+use Prism\Harness\Support\FallbackCalls;
+use Prism\Harness\Support\GatedStepTool;
+use Prism\Harness\Support\LeftOutContent;
+use Prism\Harness\Support\PairingFormat;
+use Prism\Harness\Support\RunningStep;
+use Prism\Harness\Support\SentHistory;
+use Prism\Harness\Support\StepCallIds;
+use Prism\Harness\Support\StepGate;
+use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Support\TurnAttachments;
+use Prism\Harness\Support\TurnCallIds;
+use Prism\Harness\Tools\CurrentModeTool;
 use Prism\Harness\Tools\DelegatingTool;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRefusals;
@@ -50,7 +69,11 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Enums\FinishReason;
+use Prism\Prism\Enums\Provider;
+use Prism\Prism\Exceptions\PrismException;
+use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Facades\Prism;
+use Prism\Prism\Streaming\EventID;
 use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
@@ -58,14 +81,17 @@ use Prism\Prism\Streaming\Events\StreamStartEvent;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\Streaming\StreamCollector;
 use Prism\Prism\Structured\PendingRequest as StructuredPendingRequest;
+use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Structured\Step as StructuredStep;
 use Prism\Prism\Text\PendingRequest as TextPendingRequest;
+use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\StepContext;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -138,9 +164,14 @@ final readonly class AgentRuntime
 
         try {
             return $this->sendLocked($session, $prompt, $toolNames, $context, $attachments, $runId);
+        } catch (Throwable $failure) {
+            StartedToolCalls::note($failure, $runId === null ? null : RunningStep::startedCalls($runId));
+
+            throw $failure;
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);
+                RunningStep::forget($runId);
             }
         }
     }
@@ -166,6 +197,15 @@ final readonly class AgentRuntime
                 $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
                 $provider = $session->provider() ?? $this->stringConfig('provider', $session);
                 $model = $session->model() ?? $this->stringConfig('model', $session);
+                // A root run opens the tree's account; a child inherits it. Either
+                // way there is exactly one ledger per tree from here down.
+                $run = $context ?? RunContext::root($runId, new RunBudget(
+                    maxSteps: $this->ceilingFor($session, $mode),
+                    maxCostUsd: $this->floatConfig('max_cost_usd'),
+                    maxSeconds: $this->nullableIntConfig('max_seconds'),
+                    maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
+                ));
+                $run = $this->boundedAgentRun($session, $run);
             } catch (Throwable $failure) {
                 // NO `failRun` HERE. `beginRun` has not run yet, and finishing a
                 // run the session never started trips its own state guard —
@@ -182,20 +222,11 @@ final readonly class AgentRuntime
                     rootRunId: $context?->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
 
             $session->beginRun($runId, $mode->name, $provider, $model);
 
-            // A root run opens the tree's account; a child inherits it. Either
-            // way there is exactly one ledger per tree from here down.
-            $run = $context ?? RunContext::root($runId, new RunBudget(
-                maxSteps: $this->ceilingFor($session, $mode),
-                maxCostUsd: $this->floatConfig('max_cost_usd'),
-                maxSeconds: $this->nullableIntConfig('max_seconds'),
-                maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-            ));
-            $run = $this->boundedAgentRun($session, $run);
             $this->continuePausedSteps($session, $prompt, $context, $run);
             $budget = $run->budget;
 
@@ -216,7 +247,7 @@ final readonly class AgentRuntime
             $stop = $run->ledger->exhaustion($budget);
             if ($budget->maxCostUsd === null && $stop !== null) {
                 $this->endSettledCalls($session, $runId);
-                $session->failRun($runId, 'budget');
+                $this->markFailed($session, $runId, 'budget');
 
                 throw RunNotPermitted::exhausted($stop);
             }
@@ -225,10 +256,11 @@ final readonly class AgentRuntime
                 $run = $this->observedRun($run);
                 $this->assertMeteredCompaction($budget);
                 $this->endRepeatedIdStep($session, $runId);
+                $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId), $mode, $runId, run: $run);
                 // The history is read HERE, once, and handed to Prism as
                 // messages rather than as a Thread. See newMessages() for why
                 // this run has to know exactly which message objects it sent.
-                $history = iterator_to_array($session->thread()->messages(), false);
+                $history = SentHistory::of($session->thread()->historyToSend());
 
                 $generation = Prism::text()
                     ->using($provider, $model)
@@ -244,11 +276,13 @@ final readonly class AgentRuntime
                     $generation->withSystemPrompt($systemPrompt);
                 }
 
-                $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
-                $stepOnly = $context !== null || $mode->subagents !== [];
+                // Time is asked before each model call, so a run with a time
+                // limit makes one core call per step, as a run tree does.
+                $stepOnly = $context !== null || $mode->subagents !== [] || $budget->maxSeconds !== null;
+                $spend = new StepSpend($run->ledger);
                 $recorder = $budget->maxCostUsd === null && ! $stepOnly ? ResolutionRecorder::for($history) : null;
                 // Core would put the resolution after a later row: it is
-                // resolved here first, its results after their step (G-412).
+                // resolved here first, its results after their step.
                 $trailing = $budget->maxCostUsd === null && ! $stepOnly && $session->thread()->resolutionWouldTrail($prompt !== '');
                 $watched = $trailing ? null : $recorder?->watch($tools);
                 if ($tools !== []) {
@@ -257,6 +291,8 @@ final readonly class AgentRuntime
                 if ($budget->maxOutputTokensPerCall !== null) {
                     $generation->withMaxTokens($budget->maxOutputTokensPerCall);
                 }
+                RunningStep::follow($runId, $prompt === '' ? null : new UserMessage($prompt, $attachments), $run);
+                $this->rememberingRunningCalls($generation, $session, $spend, $run, $runId);
                 $response = $budget->maxCostUsd === null
                     ? ($stepOnly ? (new StepCalls)->text($generation, $run,
                         function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
@@ -264,17 +300,17 @@ final readonly class AgentRuntime
                         }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
-                        }, $this->starter($session, $runId)) : $this->recordingResolution($recorder, $watched !== null, $generation, function (array $messages) use ($session, &$history, $runId, $tools): void {
+                        }, $this->starter($session, $runId, $run), $spend) : $this->recordingResolution($recorder, $watched !== null, $generation, function (array $messages) use ($session, &$history, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
-                        }, $session, $history, $runId, $tools, fn (): TextResponse => $generation->asText(), $this->starter($session, $runId), $trailing))
+                        }, $session, $history, $runId, $tools, fn (): TextResponse => $generation->asText(), $this->starter($session, $runId, $run), $trailing))
                     : $this->budgetedCalls($run, $provider, $model)->text($generation, $run,
                         function (TextResponse $response) use ($session, &$history, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                         }, function (array $messages) use ($session, &$history, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
-                        }, $this->starter($session, $runId));
+                        }, $this->starter($session, $runId, $run));
                 if ($budget->maxCostUsd === null && ! $stepOnly) {
                     $this->recordTurn($session, $this->newMessages($response, $history), $runId, $tools);
                 }
@@ -285,13 +321,11 @@ final readonly class AgentRuntime
                     $session->completeRun($runId, $response->finishReason->value, $this->toolCallNames($response));
                 }
 
-                // Shared trees charge each step before its provider call.
-                // Ordinary runs retain their aggregate accounting here; an
-                // uncapped run's reported cost is recorded once after the run.
-                if ($budget->maxCostUsd === null) {
-                    if (! $stepOnly) {
-                        $run->ledger->recordSteps(count($response->steps));
-                    }
+                // Shared trees charge each step before its provider call, and
+                // StepCalls records what they cost. Ordinary runs retain
+                // their aggregate accounting here.
+                if ($budget->maxCostUsd === null && ! $stepOnly) {
+                    $run->ledger->recordSteps(count($response->steps));
                     $run->ledger->recordCost($this->costOf($response));
                 }
 
@@ -304,7 +338,7 @@ final readonly class AgentRuntime
 
                 if ($failed) {
                     event(new RunFailed($session->key(), $runId, $response->finishReason->value,
-                        $run->parentRunId, $run->rootRunId()));
+                        $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
                 } else {
                     event(new RunFinished(
                         sessionKey: $session->key(),
@@ -324,9 +358,11 @@ final readonly class AgentRuntime
                 return $agentResponse;
             } catch (Throwable $failure) {
                 if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
-                    throw $failure;
+                    throw self::surfaced($failure);
                 }
-                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
+                $policy = $failure instanceof PolicyCheckFailed;
+                $failure = $this->ended($failure, $session, $runId, $tools ?? []);
+                $this->markFailed($session, $runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class, $failure);
 
                 event(new RunFailed(
                     sessionKey: $session->key(),
@@ -334,9 +370,10 @@ final readonly class AgentRuntime
                     exception: $failure::class,
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
+                    startedToolCalls: RunningStep::startedCalls($runId),
                 ));
 
-                throw $failure;
+                throw $policy ? $failure : self::surfaced($failure);
             }
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
@@ -376,9 +413,14 @@ final readonly class AgentRuntime
 
         try {
             return $this->sendStructuredLocked($session, $prompt, $schema, $toolNames, $context, $attachments, $runId);
+        } catch (Throwable $failure) {
+            StartedToolCalls::note($failure, $runId === null ? null : RunningStep::startedCalls($runId));
+
+            throw $failure;
         } finally {
             if ($runId !== null) {
                 ToolRefusals::forget($runId);
+                RunningStep::forget($runId);
             }
         }
     }
@@ -396,6 +438,13 @@ final readonly class AgentRuntime
                 $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
                 $provider = $session->provider() ?? $this->stringConfig('provider', $session);
                 $model = $session->model() ?? $this->stringConfig('model', $session);
+                $run = $context ?? RunContext::root($runId, new RunBudget(
+                    maxSteps: $this->ceilingFor($session, $mode),
+                    maxCostUsd: $this->floatConfig('max_cost_usd'),
+                    maxSeconds: $this->nullableIntConfig('max_seconds'),
+                    maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
+                ));
+                $run = $this->boundedAgentRun($session, $run);
             } catch (Throwable $failure) {
                 // As in send(): no run exists yet, so there is no run state to
                 // fail — only an event to fire.
@@ -407,18 +456,11 @@ final readonly class AgentRuntime
                     rootRunId: $context?->rootRunId(),
                 ));
 
-                throw $failure;
+                throw self::surfaced($failure);
             }
 
             $session->beginRun($runId, $mode->name, $provider, $model);
 
-            $run = $context ?? RunContext::root($runId, new RunBudget(
-                maxSteps: $this->ceilingFor($session, $mode),
-                maxCostUsd: $this->floatConfig('max_cost_usd'),
-                maxSeconds: $this->nullableIntConfig('max_seconds'),
-                maxOutputTokensPerCall: $this->nullableIntConfig('max_output_tokens_per_call', $session),
-            ));
-            $run = $this->boundedAgentRun($session, $run);
             $this->continuePausedSteps($session, $prompt, $context, $run);
             $budget = $run->budget;
 
@@ -435,7 +477,7 @@ final readonly class AgentRuntime
             $stop = $run->ledger->exhaustion($budget);
             if ($budget->maxCostUsd === null && $stop !== null) {
                 $this->endSettledCalls($session, $runId);
-                $session->failRun($runId, 'budget');
+                $this->markFailed($session, $runId, 'budget');
 
                 throw RunNotPermitted::exhausted($stop);
             }
@@ -444,7 +486,8 @@ final readonly class AgentRuntime
                 $run = $this->observedRun($run);
                 $this->assertMeteredCompaction($budget);
                 $this->endRepeatedIdStep($session, $runId);
-                $history = iterator_to_array($session->thread()->messages(), false);
+                $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId), $mode, $runId, run: $run);
+                $history = SentHistory::of($session->thread()->historyToSend());
                 $userMessage = $prompt === '' ? null : new UserMessage($prompt, $attachments);
 
                 $generation = Prism::structured()
@@ -462,11 +505,13 @@ final readonly class AgentRuntime
                     $generation->withSystemPrompt($systemPrompt);
                 }
 
-                $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
-                $stepOnly = $context !== null || $mode->subagents !== [];
+                // Time is asked before each model call, so a run with a time
+                // limit makes one core call per step, as a run tree does.
+                $stepOnly = $context !== null || $mode->subagents !== [] || $budget->maxSeconds !== null;
+                $spend = new StepSpend($run->ledger);
                 $recorder = $budget->maxCostUsd === null && ! $stepOnly ? ResolutionRecorder::for($history) : null;
                 // Core would put the resolution after a later row: it is
-                // resolved here first, its results after their step (G-412).
+                // resolved here first, its results after their step.
                 $trailing = $budget->maxCostUsd === null && ! $stepOnly && $session->thread()->resolutionWouldTrail($prompt !== '');
                 $watched = $trailing ? null : $recorder?->watch($tools);
                 if ($tools !== []) {
@@ -475,30 +520,35 @@ final readonly class AgentRuntime
                 if ($budget->maxOutputTokensPerCall !== null) {
                     $generation->withMaxTokens($budget->maxOutputTokensPerCall);
                 }
+                RunningStep::follow($runId, $prompt === '' ? null : new UserMessage($prompt, $attachments), $run);
+                $this->rememberingRunningCalls($generation, $session, $spend, $run, $runId);
                 $response = $budget->maxCostUsd === null
                     ? ($stepOnly ? (new StepCalls)->structured($generation, $run,
                         function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
+                            $this->refuseReusedCallIds($session, $response);
+                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId)), $runId, $tools);
                         }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
                             $userMessage = null;
-                        }, $this->starter($session, $runId)) : $this->recordingResolution($recorder, $watched !== null, $generation, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
+                        }, $this->starter($session, $runId, $run), $spend) : $this->recordingResolution($recorder, $watched !== null, $generation, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
                             $userMessage = null;
-                        }, $session, $history, $runId, $tools, fn (): StructuredResponse => $generation->asStructured(), $this->starter($session, $runId), $trailing))
+                        }, $session, $history, $runId, $tools, fn (): StructuredResponse => $generation->asStructured(), $this->starter($session, $runId, $run), $trailing))
                     : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
                         function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
-                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage), $runId, $tools);
+                            $this->refuseReusedCallIds($session, $response);
+                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId)), $runId, $tools);
                         }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
                             $userMessage = null;
-                        }, $this->starter($session, $runId));
+                        }, $this->starter($session, $runId, $run));
 
                 if ($budget->maxCostUsd === null && ! $stepOnly) {
-                    $this->recordTurn($session, $this->resolvedFirstInTranscript($response, $userMessage, $history), $runId, $tools);
+                    $this->refuseReusedCallIds($session, $response);
+                    $this->recordTurn($session, $this->resolvedFirstInTranscript($response, $userMessage, $history, RunningStep::ran($runId)), $runId, $tools);
                 }
 
                 $violation = $this->violationIn($schema, $response);
@@ -514,16 +564,14 @@ final readonly class AgentRuntime
                     $session->completeRun($runId, $response->finishReason->value, $this->structuredToolCallNames($response));
                 }
 
-                if ($budget->maxCostUsd === null) {
-                    if (! $stepOnly) {
-                        $run->ledger->recordSteps(count($response->steps));
-                    }
+                if ($budget->maxCostUsd === null && ! $stepOnly) {
+                    $run->ledger->recordSteps(count($response->steps));
                     $run->ledger->recordCost($response->usage->cost);
                 }
 
                 if ($failed) {
                     event(new RunFailed($session->key(), $runId, $response->finishReason->value,
-                        $run->parentRunId, $run->rootRunId()));
+                        $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
                 } else {
                     event(new RunFinished(
                         sessionKey: $session->key(),
@@ -546,9 +594,11 @@ final readonly class AgentRuntime
                 );
             } catch (Throwable $failure) {
                 if ($failure instanceof SessionLockLost && $failure->isWriteRejected()) {
-                    throw $failure;
+                    throw self::surfaced($failure);
                 }
-                $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
+                $policy = $failure instanceof PolicyCheckFailed;
+                $failure = $this->ended($failure, $session, $runId, $tools ?? []);
+                $this->markFailed($session, $runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class, $failure);
 
                 event(new RunFailed(
                     sessionKey: $session->key(),
@@ -556,9 +606,10 @@ final readonly class AgentRuntime
                     exception: $failure::class,
                     parentRunId: $run->parentRunId,
                     rootRunId: $run->rootRunId(),
+                    startedToolCalls: RunningStep::startedCalls($runId),
                 ));
 
-                throw $failure;
+                throw $policy ? $failure : self::surfaced($failure);
             }
         }, ttlSeconds: $this->integerConfig('lock_ttl', 300, $session), waitSeconds: $this->integerConfig('lock_wait', 0, $session));
     }
@@ -569,9 +620,15 @@ final readonly class AgentRuntime
      * Prism leaves `structured` null when the text held no readable document,
      * so the two failures are told apart here rather than collapsed into one
      * message a caller has to read prose out of.
+     *
+     * A reply can hold a document and a call that waits, for a person or for
+     * the client. The turn has not ended with an answer then.
      */
     private function violationIn(Schema $schema, StructuredResponse $response): ?StructuredSchemaViolation
     {
+        if ($response->finishReason === FinishReason::ToolCalls && StructuredTranscript::unanswered($response->steps->last() ?? $response) !== []) {
+            return StructuredSchemaViolation::waits($response->text);
+        }
         if ($response->structured === null) {
             return StructuredSchemaViolation::unreadable($response->text);
         }
@@ -645,7 +702,7 @@ final readonly class AgentRuntime
     }
 
     /**
-     * Continue a run parked for approval, as tagged steps (G-284).
+     * Continue a run parked for approval, as tagged steps.
      *
      * The session lock is taken first; then `$record` writes the decisions,
      * through the same code as decide(), and reports where the parked run's
@@ -662,13 +719,27 @@ final readonly class AgentRuntime
      *
      * @param  list<ToolApprovalResponse>  $decisions
      * @param  Closure(): array{0: ?string, 1: int, 2?: list<ToolApprovalResponse>}  $record  runs inside the lock
+     * @param  Closure(): list<string>  $deny  records the denials of a held session, and returns their approval ids
      * @return Generator<int, RunStep>
      */
-    public function streamDecisionSteps(Session $session, array $decisions, Closure $record, ?RunContext $context): Generator
+    public function streamDecisionSteps(Session $session, array $decisions, Closure $record, ?RunContext $context, Closure $deny): Generator
     {
-        // The lock FIRST, before the decisions are written or any provider is
-        // called. A held session refuses here, having changed nothing.
-        $release = $session->holdFencedLock($this->integerConfig('lock_ttl', 300, $session), $this->integerConfig('lock_wait', 0, $session));
+        // The lock FIRST, before an approval is written or any provider is
+        // called. While another request holds the session only the denials
+        // are written, before waiting for it: its run reads them right
+        // before it starts a call.
+        $ttl = $this->integerConfig('lock_ttl', 300, $session);
+        $wait = $this->integerConfig('lock_wait', 0, $session);
+        try {
+            $release = $session->holdFencedLock($ttl, 0);
+        } catch (SessionLocked $held) {
+            $denied = $deny();
+            try {
+                $release = $wait > 0 ? $session->holdFencedLock($ttl, $wait) : throw $held;
+            } catch (SessionLocked $held) {
+                throw $held->withDenied($denied);
+            }
+        }
         try {
             // Iterated rather than delegated with `yield from`, so an abandoned
             // stream destroys the run (closing it out under the fence) BEFORE
@@ -691,7 +762,7 @@ final readonly class AgentRuntime
         $written = $record();
         [$parkedRunId, $lastSeq] = $written;
         // Report what was RECORDED, which is what the run acts on: a step
-        // whose call ids repeat records every decision as a denial (G-392).
+        // whose call ids repeat stores a reason of its own for a denial.
         $decisions = $written[2] ?? $decisions;
         $tagger = new RunStepTagger($context?->turnId, buffered: true, seq: $lastSeq, resumeRunId: $parkedRunId);
         $actor = $context?->actor;
@@ -713,14 +784,35 @@ final readonly class AgentRuntime
         $events = $capped
             ? $this->streamCapped($session, '', null, $context, [], $tagger)
             : $this->streamStepTree($session, '', null, $context, [], $tagger);
-        foreach ($events as $event) {
-            foreach ($tagger->drain() as $step) {
-                yield $step;
+        try {
+            foreach ($events as $event) {
+                foreach ($tagger->drain() as $step) {
+                    yield $step;
+                }
             }
+        } catch (Throwable $failure) {
+            throw $this->named($failure, $tagger);
         }
         foreach ($tagger->drain() as $step) {
             yield $step;
         }
+    }
+
+    /** A streamed run is over: what is kept of it by its id is dropped. */
+    private function leave(string $runId, RunStepTagger $tagger): void
+    {
+        $tagger->startedCalls ??= RunningStep::startedCalls($runId);
+        ToolRefusals::forget($runId);
+        RunningStep::forget($runId);
+    }
+
+    /** The error a stream ends with, with the calls the run started named beside it. */
+    private function named(Throwable $failure, RunStepTagger $tagger): Throwable
+    {
+        $this->leave($tagger->claimRunId(), $tagger);
+        StartedToolCalls::note($failure, $tagger->startedCalls);
+
+        return $failure;
     }
 
     /**
@@ -749,6 +841,8 @@ final readonly class AgentRuntime
             foreach ($this->lockedStream($session, $prompt, $toolNames, $context, $attachments, $tagger) as $key => $event) {
                 yield $key => $event;
             }
+        } catch (Throwable $failure) {
+            throw $this->named($failure, $tagger);
         } finally {
             $release();
         }
@@ -773,7 +867,7 @@ final readonly class AgentRuntime
         }
 
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
-        if ($context !== null || $mode->subagents !== [] || $this->resumesUnwatchedTool($session, $mode, $toolNames) || $session->thread()->resolutionWouldTrail($prompt !== '')) {
+        if ($context !== null || $mode->subagents !== [] || $this->nullableIntConfig('max_seconds') !== null || $this->resumesUnwatchedTool($session, $mode, $toolNames) || $session->thread()->resolutionWouldTrail($prompt !== '')) {
             yield from $this->streamStepTree($session, $prompt, $toolNames, $context, $attachments, $tagger);
 
             return;
@@ -820,13 +914,13 @@ final readonly class AgentRuntime
         /** @var list<ToolResult> $resolvedFirst */
         $resolvedFirst = [];
 
+        $ended = false;
+        $cause = null;
         try {
             $this->endRepeatedIdStep($session, $runId);
             $generation = Prism::text()
                 ->using($provider, $model)
-                ->withThread($session->thread())
-                ->withTelemetryMetadata(sessionId: $session->key())
-                ->withPrompt($prompt, $attachments);
+                ->withTelemetryMetadata(sessionId: $session->key());
 
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
@@ -850,22 +944,35 @@ final readonly class AgentRuntime
                         $resolved[$name] = (clone $tool)->requiresApproval(true);
                     }
                 }
-                $tools = $this->authorizer->allowed($session, $resolved);
+                $tools = $this->offered($session, $resolved);
             }
-            $tools = $this->approvalScopedOffer($session, $tools);
+            $tools = $this->settled($session, $this->approvalScopedOffer($session, $tools), $mode, $runId, $closed);
             $tagger->offered($this->toolNames($tools));
+            yield from $this->closedCalls($tagger, $closed);
+            // Read once the paused step is settled, as send() reads it: a
+            // call that may have run already is sent answered, never open.
+            $history = SentHistory::of($session->thread()->historyToSend());
+            $generation->withMessages($prompt === '' ? $history : [...$history, new UserMessage($prompt, $attachments)]);
+            $this->followingSteps($generation, $runId, $prompt, $attachments, $namedRun);
             // Core resolves a resumed run's approved calls inside the stream:
-            // each one's started row is written right before it runs (G-410).
+            // each one's started row is written right before it runs.
             // A tool that cannot be watched never reaches here on a resume
             // (see resumesUnwatchedTool()).
-            $recorder = $session->thread()->approvalToolNames() === null ? null : ResolutionRecorder::for(iterator_to_array($session->thread()->messages(), false));
-            $recorder?->startWith($this->starter($session, $runId));
+            $recorder = $session->thread()->approvalToolNames() === null ? null : ResolutionRecorder::for($history);
+            $recorder?->startWith($this->starter($session, $runId, $namedRun));
             $watched = $recorder?->watch($tools);
             if ($recorder !== null && $watched === null) {
                 throw new \LogicException('A resumed stream reached a tool it cannot watch.');
             }
+            // A step naming a tool the turn does not offer runs none of its
+            // calls (see StepCallIds::observe()).
+            $gate = new StepGate($runId);
+            $offer = GatedStepTool::all($watched ?? $tools, $gate);
+            if ($offer === null) {
+                $gate = null;
+            }
             if ($tools !== []) {
-                $generation->withTools($watched ?? $tools)->withMaxSteps($namedRun === null ? $mode->maxSteps - $pausedSteps : $this->requestSteps($session, $namedRun));
+                $generation->withTools($offer ?? $watched ?? $tools)->withMaxSteps($namedRun === null ? $mode->maxSteps - $pausedSteps : $this->requestSteps($session, $namedRun));
             }
             $maxOutput = $namedRun === null
                 ? $this->nullableIntConfig('max_output_tokens_per_call', $session)
@@ -897,7 +1004,17 @@ final readonly class AgentRuntime
                 },
             );
 
+            $stepIds = [];
+            $turnIds = new TurnCallIds($session);
+            $offered = StepCallIds::offeredBy($generation);
+            $byName = PairingFormat::byName($generation->providerKey());
             foreach ($collector->collect() as $event) {
+                // Stops the stream at a call whose id the step, or an earlier
+                // step of the conversation, already used, before core runs any call of the step.
+                StepCallIds::observe($event, $stepIds, $offered, $gate, $byName);
+                if ($turnIds->observe($event, $byName, $gate)) {
+                    continue;
+                }
                 // Core resolves a resumed run's approvals first, and yields
                 // each resolved call's result before the provider's stream
                 // starts. Kept, in case the turn ends before core's own
@@ -912,22 +1029,27 @@ final readonly class AgentRuntime
                 } elseif ($event instanceof StreamEndEvent && $finishReason !== FinishReason::Error) {
                     $finishReason = $event->finishReason === FinishReason::Error
                         ? FinishReason::Error
-                        : ($event->usage === null ? FinishReason::Unknown : $event->finishReason);
+                        : ($event->usage === null && $event->finishReason !== FinishReason::ToolCalls ? FinishReason::Unknown : $event->finishReason);
                 }
 
                 $tagger->observe($event);
                 yield $event;
             }
+            $turnIds->finish();
         } catch (Throwable $failure) {
-            $session->failRun($runId, $failure::class);
+            $cause = $failure;
+            $failure = PolicyCheckFailed::unwrapped($failure);
+            $ended = true;
+            $this->markFailed($session, $runId, $failure::class, $failure);
 
             event(new RunFailed(
                 sessionKey: $session->key(),
                 runId: $runId,
                 exception: $failure::class,
+                startedToolCalls: RunningStep::startedCalls($runId),
             ));
 
-            throw $failure;
+            throw $cause instanceof PolicyCheckFailed ? $failure : self::surfaced($failure);
         } finally {
             if ($namedRun !== null && $collected !== null) {
                 $namedRun->ledger->recordSteps(count($collected['response']->steps));
@@ -947,7 +1069,7 @@ final readonly class AgentRuntime
             // generator is destroyed. Recording whatever arrived beats losing a
             // partial turn: a conversation missing the half the user already
             // watched stream past is the worse outcome.
-            if ($session->run()['status'] === 'running') {
+            if (! $ended && $session->run()['status'] === 'running') {
                 // The user's own turn, then whatever core assembled. A stream
                 // abandoned before StreamEnd never fires the collector's
                 // callback, so `$collected` is null and only the prompt is
@@ -957,11 +1079,24 @@ final readonly class AgentRuntime
                 // user row, so the turn keeps its step count.
                 $messages = [...($prompt === '' ? [] : [new UserMessage($prompt, $attachments)]), ...$resolution, ...($collected['messages'] ?? [])];
 
-                $this->recordTurn($session, $messages, $runId, $tools);
+                try {
+                    $this->recordTurn($session, $messages, $runId, $tools);
+                } catch (DuplicateToolCallId|InvalidToolCallId|UnavailableToolCall|UnreplayableStoredContent $refused) {
+                    // What can be sent back of the turn is written when one
+                    // of its tools was started; the run ends here.
+                    $this->markFailed($session, $runId, $refused::class, $refused);
+                    event(new RunFailed(sessionKey: $session->key(), runId: $runId, exception: $refused::class, startedToolCalls: RunningStep::startedCalls($runId)));
+                    $this->leave($runId, $tagger);
+
+                    throw $refused;
+                }
                 $resolution = [];
                 if (in_array($finishReason, [FinishReason::Error, FinishReason::Unknown], true)) {
-                    $session->failRun($runId, $finishReason->value);
-                    event(new RunFailed($session->key(), $runId, $finishReason->value));
+                    $unstored = $this->markFailed($session, $runId, $finishReason->value);
+                    event(new RunFailed($session->key(), $runId, $finishReason->value, startedToolCalls: RunningStep::startedCalls($runId)));
+                    if ($unstored instanceof SessionLocked) {
+                        throw $unstored;
+                    }
                 } else {
                     $session->completeRun($runId, $finishReason->value);
                     event(new RunFinished(
@@ -978,8 +1113,11 @@ final readonly class AgentRuntime
                 // was recorded above; the resolved calls' results still are.
                 $this->recordTurn($session, $resolution, $runId, $tools);
             }
+            if ($cause !== null) {
+                $this->ended($cause, $session, $runId, $tools);
+            }
             $this->rememberSeq($session, $runId, $tagger);
-            ToolRefusals::forget($runId);
+            $this->leave($runId, $tagger);
         }
     }
 
@@ -1013,15 +1151,16 @@ final readonly class AgentRuntime
         $finish = FinishReason::Unknown;
         $steps = 0;
         $awaitingApproval = false;
-        $reportedCost = null;
-        $completedCall = false;
+        $ended = false;
         try {
             $run = $this->observedRun($run);
             $this->endRepeatedIdStep($session, $runId);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId), $mode, $runId, $closed, $run);
+            $history = SentHistory::of($session->thread()->historyToSend());
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' ? $history : [...$history, new UserMessage($prompt, $attachments)])
                 ->withTelemetryMetadata(sessionId: $session->key());
+            $this->followingSteps($generation, $runId, $prompt, $attachments, $run);
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
             }
@@ -1029,24 +1168,25 @@ final readonly class AgentRuntime
             if ($systemPrompt !== '') {
                 $generation->withSystemPrompt($systemPrompt);
             }
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
+            yield from $this->closedCalls($tagger, $closed);
+            $gate = new StepGate($runId);
+            $offer = GatedStepTool::all($tools, $gate);
+            if ($offer === null) {
+                $gate = null;
+            }
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($offer ?? $tools);
             }
             if ($run->budget->maxOutputTokensPerCall !== null) {
                 $generation->withMaxTokens($run->budget->maxOutputTokensPerCall);
             }
             yield from $this->observed($tagger, (new StepCalls)->stream($generation, $run,
-                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval, &$reportedCost, &$completedCall): void {
+                function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
                     $this->recordTurn($session, [
                         ...(! $recorded && $prompt !== '' ? [new UserMessage($prompt, $attachments)] : []), ...$messages,
                     ], $runId, $tools);
                     $recorded = true;
-                    $completedCall = true;
-                    if (($cost = $this->costOf($response)) !== null) {
-                        $reportedCost = ($reportedCost ?? 0.0) + $cost;
-                    }
                     $finish = $response->finishReason;
                     $steps++;
                     foreach ($messages as $message) {
@@ -1058,23 +1198,26 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId, $run), $gate, new TurnCallIds($session)));
         } catch (Throwable $failure) {
-            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
-            event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId()));
+            $policy = $failure instanceof PolicyCheckFailed;
+            $failure = $this->ended($failure, $session, $runId, $tools ?? []);
+            $ended = true;
+            $this->markFailed($session, $runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class, $failure);
+            event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
 
-            throw $failure;
+            throw $policy ? $failure : self::surfaced($failure);
         } finally {
-            if ($completedCall) {
-                $run->ledger->recordCost($reportedCost);
-            }
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $ended && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $session->thread()->recordForRun([new UserMessage($prompt, $attachments)], $runId);
                 }
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
-                    $session->failRun($runId, $finish->value);
-                    event(new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId()));
+                    $unstored = $this->markFailed($session, $runId, $finish->value);
+                    event(new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
+                    if ($unstored instanceof SessionLocked) {
+                        throw $unstored;
+                    }
                 } else {
                     $session->completeRun($runId, $finish->value);
                     event(new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
@@ -1082,7 +1225,7 @@ final readonly class AgentRuntime
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
-            ToolRefusals::forget($runId);
+            $this->leave($runId, $tagger);
         }
     }
 
@@ -1117,14 +1260,17 @@ final readonly class AgentRuntime
         $finish = FinishReason::Unknown;
         $steps = 0;
         $awaitingApproval = false;
+        $ended = false;
         try {
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run->budget);
             $this->endRepeatedIdStep($session, $runId);
-            $history = iterator_to_array($session->thread()->messages(), false);
+            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId), $mode, $runId, $closed, $run);
+            $history = SentHistory::of($session->thread()->historyToSend());
             $generation = Prism::text()->using($provider, $model)
                 ->withMessages($prompt === '' ? $history : [...$history, new UserMessage($prompt, $attachments)])
                 ->withTelemetryMetadata(sessionId: $session->key());
+            $this->followingSteps($generation, $runId, $prompt, $attachments, $run);
             if ($mode->providerOptions !== []) {
                 $generation->withProviderOptions($mode->providerOptions);
             }
@@ -1132,10 +1278,15 @@ final readonly class AgentRuntime
             if ($systemPrompt !== '') {
                 $generation->withSystemPrompt($systemPrompt);
             }
-            $tools = $this->authorizedTools($mode, $session, $toolNames, $run, $runId);
             $tagger->offered($this->toolNames($tools));
+            yield from $this->closedCalls($tagger, $closed);
+            $gate = new StepGate($runId);
+            $offer = GatedStepTool::all($tools, $gate);
+            if ($offer === null) {
+                $gate = null;
+            }
             if ($tools !== []) {
-                $generation->withTools($tools);
+                $generation->withTools($offer ?? $tools);
             }
             yield from $this->observed($tagger, $this->budgetedCalls($run, $provider, $model)->stream($generation, $run,
                 function (array $messages, TextResponse $response) use ($session, $prompt, $attachments, $runId, $tools, &$recorded, &$finish, &$steps, &$awaitingApproval): void {
@@ -1154,20 +1305,26 @@ final readonly class AgentRuntime
                     $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                     $history = $messages;
                     $recorded = true;
-                }, $this->starter($session, $runId)));
+                }, $this->starter($session, $runId, $run), $gate, new TurnCallIds($session)));
         } catch (Throwable $failure) {
-            $session->failRun($runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class);
-            event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId()));
+            $policy = $failure instanceof PolicyCheckFailed;
+            $failure = $this->ended($failure, $session, $runId, $tools ?? []);
+            $ended = true;
+            $this->markFailed($session, $runId, $failure instanceof RunNotPermitted ? 'budget' : $failure::class, $failure);
+            event(new RunFailed($session->key(), $runId, $failure::class, $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
 
-            throw $failure;
+            throw $policy ? $failure : self::surfaced($failure);
         } finally {
-            if (($session->run()['status'] ?? null) === 'running') {
+            if (! $ended && ($session->run()['status'] ?? null) === 'running') {
                 if (! $recorded && $prompt !== '') {
                     $session->thread()->recordForRun([new UserMessage($prompt, $attachments)], $runId);
                 }
                 if (in_array($finish, [FinishReason::Error, FinishReason::Unknown], true)) {
-                    $session->failRun($runId, $finish->value);
-                    event(new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId()));
+                    $unstored = $this->markFailed($session, $runId, $finish->value);
+                    event(new RunFailed($session->key(), $runId, $finish->value, $run->parentRunId, $run->rootRunId(), RunningStep::startedCalls($runId)));
+                    if ($unstored instanceof SessionLocked) {
+                        throw $unstored;
+                    }
                 } else {
                     $session->completeRun($runId, $finish->value);
                     event(new RunFinished($session->key(), $runId, $finish->value, $steps, $awaitingApproval,
@@ -1175,7 +1332,7 @@ final readonly class AgentRuntime
                 }
             }
             $this->rememberSeq($session, $runId, $tagger);
-            ToolRefusals::forget($runId);
+            $this->leave($runId, $tagger);
         }
     }
 
@@ -1189,6 +1346,23 @@ final readonly class AgentRuntime
     private function executionContext(?RunContext $context): ?RunContext
     {
         return $context?->metadataOnly === true ? null : $context;
+    }
+
+    /**
+     * The event of each call this run closed because nobody decided it. Keys
+     * below zero, so none is one of core's (see observed()).
+     *
+     * @param  list<ToolResult>  $closed
+     * @return Generator<int, StreamEvent>
+     */
+    private function closedCalls(RunStepTagger $tagger, array $closed): Generator
+    {
+        $messageId = EventID::generate();
+        foreach ($closed as $index => $result) {
+            $event = new ToolResultEvent(EventID::generate(), time(), $result, $messageId, false, Thread::NO_ANSWER_RESULT);
+            $tagger->observe($event);
+            yield $index - count($closed) => $event;
+        }
     }
 
     /**
@@ -1230,6 +1404,33 @@ final readonly class AgentRuntime
         } catch (Throwable $failure) {
             report($failure);
         }
+    }
+
+    /**
+     * Stores that the run failed. When the lock for that cannot be had, its
+     * record stays "running" until the next turn: that failure is reported and
+     * returned, so it never takes the place of the error that ended the run.
+     * Nor does the refusal to close a run the session no longer holds. A lost
+     * session lock is thrown, and has the run's own error as its previous one.
+     */
+    private function markFailed(Session $session, string $runId, string $failure, ?Throwable $own = null): ?SessionLocked
+    {
+        try {
+            $session->failRun($runId, $failure);
+        } catch (SessionLocked $unstored) {
+            report($unstored);
+
+            return $unstored;
+        } catch (SessionLockLost $lost) {
+            throw $own instanceof Throwable ? $lost->after($own) : $lost;
+        } catch (\LogicException $refused) {
+            if (! $own instanceof Throwable) {
+                throw $refused;
+            }
+            report($refused);
+        }
+
+        return null;
     }
 
     private function budgetedCalls(RunContext $run, string $provider, string $model): BudgetedCalls
@@ -1579,7 +1780,7 @@ final readonly class AgentRuntime
                     throw new \LogicException('Named task completion requires enabled authorization and an explicit call policy.');
                 }
             }
-            $offered = $this->authorizer->allowed($view, $resolved);
+            $offered = $inspection ? $this->authorizer->allowed($view, $resolved) : $this->offered($view, $resolved);
             $descriptors = [];
             foreach ($offered as $tool) {
                 $descriptors[] = ['name' => $tool->name(), 'owner' => $detailed[$tool->name()]['owner'], 'source' => $detailed[$tool->name()]['source']];
@@ -1619,7 +1820,23 @@ final readonly class AgentRuntime
             }
         }
 
-        return $this->approvalScopedOffer($session, $this->authorizer->allowed($session, $resolved));
+        return $this->approvalScopedOffer($session, $this->offered($session, $resolved));
+    }
+
+    /**
+     * The tools the application lets this run offer. A policy that cannot
+     * answer ends the run with its own error, as before a call.
+     *
+     * @param  array<string, Tool>  $tools
+     * @return list<Tool>
+     */
+    private function offered(Session $session, array $tools): array
+    {
+        try {
+            return $this->authorizer->allowed($session, $tools);
+        } catch (Throwable $failure) {
+            throw new PolicyCheckFailed($failure);
+        }
     }
 
     /**
@@ -1636,6 +1853,173 @@ final readonly class AgentRuntime
             static fn (Tool $tool): bool => in_array($tool->name(), $scope, true)));
     }
 
+    /** The codes with which core refuses to send a request built from the stored conversation. */
+    private const CORE_REFUSALS = ['unreplayable_stored_content', 'unresolved_tool_result', 'duplicate_tool_call_id'];
+
+    /**
+     * A failure as the caller receives it: core's refusal to send a request
+     * built from the stored conversation is the harness's refusal, carrying
+     * the code core refused with, and core's refusal of an empty id is the
+     * harness's invalid_tool_call_id. A core
+     * refusal is known by its code, so one a newer core adds under that code
+     * is mapped too; any other failure is left as raised.
+     */
+    private static function surfaced(Throwable $failure): Throwable
+    {
+        if ($failure instanceof PrismStoredContentRefused) {
+            return UnreplayableStoredContent::from($failure);
+        }
+        if ($failure instanceof PrismException && method_exists($failure, 'code')) {
+            $code = $failure->code();
+            if ($code === 'invalid_tool_call_id') {
+                return InvalidToolCallId::from($failure);
+            }
+            if (is_string($code) && in_array($code, self::CORE_REFUSALS, true)) {
+                return UnreplayableStoredContent::from($failure);
+            }
+        }
+
+        return $failure;
+    }
+
+    /**
+     * Refuse a structured turn, before anything of it is stored, when a call
+     * of one of its steps reuses the call id of an earlier step's call. Asked
+     * of the steps, since a step left waiting on an approval is not written
+     * (see StructuredTranscript).
+     */
+    private function refuseReusedCallIds(Session $session, StructuredResponse $response): void
+    {
+        $steps = [];
+        foreach ($response->steps->isEmpty() ? [$response] : $response->steps as $step) {
+            if (StepCallIds::repeatCalls($step->toolCalls)) {
+                // Refused as a repeat within the step (see StructuredTranscript).
+                return;
+            }
+            $steps[] = new AssistantMessage('', $step->toolCalls);
+        }
+        $session->thread()->refuseReusedCallIds($steps);
+    }
+
+    /**
+     * The core hands a sent step over before it runs any of its calls. They
+     * are remembered as running, so a host step recorded from inside one
+     * cannot take its id (see Thread::record()). The model has answered then. A
+     * step reusing the id of an earlier step's call, or giving two of its calls
+     * one id, is refused here, so none of its calls runs.
+     *
+     * @template TGeneration of TextPendingRequest|StructuredPendingRequest
+     *
+     * @param  TGeneration  $generation
+     * @return TGeneration
+     */
+    private function rememberingRunningCalls(TextPendingRequest|StructuredPendingRequest $generation, Session $session, StepSpend $spend, RunContext $run, string $runId): TextPendingRequest|StructuredPendingRequest
+    {
+        $earlier = [];
+        $byName = PairingFormat::byName($generation->providerKey());
+        $generation->withStepAdmission(static function (array $calls, TextRequest|StructuredRequest $request, StepContext $context) use ($session, $spend, $run, $runId, $byName, &$earlier): null {
+            $spend->replied();
+            RunningStep::reached($runId, $calls, $request->messages(), $context->stepIndex);
+            $keys = [];
+            foreach ($calls as $call) {
+                if ($call instanceof ToolCall) {
+                    $keys[$session->thread()->pairingKey($call)] = true;
+                }
+            }
+            if (! $byName && array_intersect_key($keys, $earlier + $session->thread()->sentCallKeys()) !== []) {
+                throw DuplicateToolCallId::reusedByProviderStep();
+            }
+            // Two calls can share an item id and have call ids of their own.
+            if (! $byName && StepCallIds::repeatCalls($calls)) {
+                throw DuplicateToolCallId::inStep();
+            }
+            $earlier += $keys;
+            $run->ledger->startCalls(count($calls));
+            Session::rememberRunningCalls($session->key(), $keys);
+            RunningStep::admitted($runId);
+
+            return null;
+        });
+
+        return $generation;
+    }
+
+    /**
+     * Follows what a streamed run does (see RunningStep).
+     *
+     * @param  array<array-key, mixed>  $attachments
+     */
+    private function followingSteps(TextPendingRequest $generation, string $runId, string $prompt, array $attachments, ?RunContext $run): void
+    {
+        RunningStep::follow($runId, $prompt === '' ? null : new UserMessage($prompt, $attachments), $run);
+        $generation->withStepAdmission(static function (array $calls, TextRequest $request, StepContext $context) use ($runId): null {
+            RunningStep::reached($runId, $calls, $request->messages(), $context->stepIndex);
+            RunningStep::admitted($runId);
+
+            return null;
+        });
+    }
+
+    /**
+     * The error the application receives; a policy's own when one could not be
+     * asked. When the run started a call, what it did and has not stored yet
+     * is stored first: the model is told of it later.
+     * A run that lost the session's lock stores nothing more: another one can
+     * hold the session by then.
+     *
+     * @param  list<Tool>  $tools
+     */
+    private function ended(Throwable $failure, Session $session, string $runId, array $tools): Throwable
+    {
+        $rows = $failure instanceof SessionLockLost ? [] : RunningStep::rows($runId);
+        if ($rows === [] && ! $failure instanceof SessionLockLost) {
+            $rows = $this->ranAlone($session, $runId);
+        }
+        if ($rows !== []) {
+            $this->storeWhatRan($session, $rows, $runId, $tools);
+        }
+
+        return PolicyCheckFailed::unwrapped($failure);
+    }
+
+    /**
+     * What a provider class of the application ran itself (see
+     * RunningStep::alone()). A failure to read it is reported, never put in
+     * place of the turn's own error.
+     *
+     * @param  list<Message>|null  $turn
+     * @return list<Message>
+     */
+    private function ranAlone(Session $session, string $runId, ?array $turn = null): array
+    {
+        try {
+            return RunningStep::alone($runId, $session->thread()->heldCallIds(), $turn);
+        } catch (Throwable $unread) {
+            report($unread);
+
+            return [];
+        }
+    }
+
+    /**
+     * Store the messages of a turn that ends with an error after one of its
+     * tools was started, without the provider content that cannot be sent back
+     * (see LeftOutContent). A failure to store is reported, never put in place
+     * of the turn's own error.
+     *
+     * @param  list<Message>  $messages
+     * @param  list<Tool>  $tools
+     */
+    private function storeWhatRan(Session $session, array $messages, string $runId, array $tools): void
+    {
+        try {
+            $this->storeTurn($session, LeftOutContent::sendable($messages, $session->provider() ?? $this->stringConfig('provider', $session)), $runId, $tools);
+        } catch (Throwable $unrecorded) {
+            report($unrecorded);
+        }
+        RunningStep::stored($runId, $messages);
+    }
+
     /**
      * @param  iterable<Message>  $messages
      * @param  list<Tool>  $tools
@@ -1644,7 +2028,56 @@ final readonly class AgentRuntime
     {
         // Materialised once: the thread and the observers both read it.
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        try {
+            $received = $this->received($session, $messages);
+        } catch (DuplicateToolCallId|InvalidToolCallId|UnavailableToolCall|UnreplayableStoredContent $refused) {
+            // The turn is refused. A tool of it that was started is never
+            // dropped with it.
+            if (RunningStep::ran($runId)) {
+                $alone = $refused instanceof UnreplayableStoredContent ? [] : $this->ranAlone($session, $runId, $messages);
+                $this->storeWhatRan($session, $alone === [] ? $messages : $alone, $runId, $tools);
+            }
+
+            throw $refused;
+        }
+        $this->storeTurn($session, $received, $runId, $tools);
+    }
+
+    /**
+     * The messages of a turn as they are stored, or the refusal of a step
+     * that cannot be sent back as it is.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     */
+    private function received(Session $session, array $messages): array
+    {
+        // A step holds only the calls its raw blocks give it (see
+        // FallbackCalls): one made before a fallback is dropped.
+        foreach ($messages as $index => $message) {
+            if ($message instanceof AssistantMessage) {
+                $messages[$index] = FallbackCalls::served($message) ?? throw UnreplayableStoredContent::atReceipt();
+            }
+        }
+        // A provider step whose calls repeat an id is refused here, before
+        // anything of the turn is written: its results could not say which
+        // call each answers, and a provider can refuse every later request
+        // that replays it.
+        StepCallIds::assertReceivable($messages, $session->provider() ?? $this->stringConfig('provider', $session));
+        // So is one reusing the call id of an earlier step's call.
+        $session->thread()->refuseReusedCallIds($messages);
+
+        return $messages;
+    }
+
+    /**
+     * @param  list<Message>  $messages
+     * @param  list<Tool>  $tools
+     */
+    private function storeTurn(Session $session, array $messages, string $runId, array $tools): void
+    {
         $session->thread()->recordForRun($messages, $runId, array_map(static fn (Tool $tool): string => $tool->name(), $tools), Session::answering($session->key()));
+        RunningStep::stored($runId, $messages);
         // AFTER the durable record, so an observer can never lose a turn the
         // thread kept, and its failure (isolated in MemoryHooks) cannot undo one.
         app(MemoryHooks::class)->recorded($session, $runId, $messages);
@@ -1792,9 +2225,9 @@ final readonly class AgentRuntime
      * @param  list<Message>  $history
      * @return list<Message>
      */
-    private function resolvedFirstInTranscript(StructuredResponse $response, ?UserMessage $prompt, array $history): array
+    private function resolvedFirstInTranscript(StructuredResponse $response, ?UserMessage $prompt, array $history, bool $ran): array
     {
-        $transcript = StructuredTranscript::of($response, $prompt);
+        $transcript = StructuredTranscript::of($response, $prompt, $ran);
         $first = $response->steps->first();
         if (! $first instanceof StructuredStep) {
             return $transcript;
@@ -1836,7 +2269,7 @@ final readonly class AgentRuntime
      * @param  list<Message>  $history
      * @param  list<Tool>  $tools
      * @param  Closure(): T  $generate
-     * @param  (Closure(ToolCall): bool)|null  $started  asked right before an approved call runs (G-410)
+     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs
      * @return T
      */
     private function recordingResolution(?ResolutionRecorder $recorder, bool $watching, TextPendingRequest|StructuredPendingRequest $generation, Closure $resolved, Session $session, array $history, string $runId, array $tools, Closure $generate, ?Closure $started = null, bool $trailing = false): mixed
@@ -1846,7 +2279,7 @@ final readonly class AgentRuntime
             $recorder = null;
         }
         // Core resolves the approved calls inside the generation: each one's
-        // started row is written right before it runs (G-410).
+        // started row is written right before it runs.
         $recorder?->startWith($started);
         try {
             return $generate();
@@ -1860,7 +2293,7 @@ final readonly class AgentRuntime
                 }
             }
 
-            throw $failure;
+            throw self::surfaced($failure);
         }
     }
 
@@ -1902,16 +2335,18 @@ final readonly class AgentRuntime
 
     private function floatConfig(string $key): ?float
     {
-        $value = $this->config[$key] ?? null;
-
-        return is_numeric($value) ? (float) $value : null;
+        return RunBudget::usd($this->config[$key] ?? null);
     }
 
     private function nullableIntConfig(string $key, ?Session $session = null): ?int
     {
         $value = $session === null ? ($this->config[$key] ?? null) : $this->agentValue($session, $key);
 
-        return is_numeric($value) ? (int) $value : null;
+        return match ($key) {
+            'max_seconds' => RunBudget::seconds($value),
+            'max_output_tokens_per_call' => RunBudget::outputTokens($value),
+            default => RunBudget::steps($value),
+        };
     }
 
     /**
@@ -1971,41 +2406,123 @@ final readonly class AgentRuntime
 
     /**
      * Before a turn reads the conversation: a paused step whose call ids
-     * repeat gives each of its calls still without a result the G-392 denial
+     * repeat gives each of its calls still without a result the denial
      * as its result, matched by position, so none of them runs and each has
      * exactly one outcome (see {@see Thread::endRepeatedIdStep()}).
      */
     private function endRepeatedIdStep(Session $session, string $runId): void
     {
-        // The step this run answers: its result rows name it (G-407), and a
+        // The step this run answers: its result rows name it, and a
         // host row written from inside this run leaves it to the run.
-        Session::rememberAnswering($session->key(), $session->thread()->pausedStepPosition());
-        $this->endSettledCalls($session, $runId);
+        $session->thread()->readOnce(function () use ($session, $runId): void {
+            Session::rememberAnswering($session->key(), $session->thread()->pausedStepPosition());
+            $this->endSettledCalls($session, $runId);
+        });
         // What the run reads: a denial recorded after this refuses a call it
-        // has not started (G-410).
+        // has not started.
         Session::rememberReadUpTo($session->key(), (int) $session->thread()->storedMessages()->max('position'), $runId);
     }
 
     /**
      * Give each call of the paused step whose outcome is settled already its
-     * one stored outcome (G-412): every call of a step whose ids repeat, a
-     * call no request names, and a requested call whose tool this session's
-     * mode does not offer or that takes no approval. No resolution answers
+     * one stored outcome: every call of a step whose ids repeat, and
+     * a requested call whose tool this session's mode does not offer or that
+     * takes no approval. No resolution answers
      * any of them. Done before a run reads the conversation, and also when
      * a resume is refused for its budget, so a refused turn leaves no call
      * of the step without its outcome.
      */
     private function endSettledCalls(Session $session, string $runId): void
     {
-        $session->thread()->endRepeatedIdStep(Session::REPEATED_CALL_ID_REASON, $runId);
-        $session->thread()->endUnrequestedOpenCalls(Thread::INTERRUPTED_RESULT, $runId);
+        $this->endSettledCallsOfPausedStep($session, $runId);
+        // A stored step whose calls share an id is no longer sent: it is
+        // marked recovered, and the conversation continues without it.
+        $recovered = $session->thread()->recoverRepeatedIdStepsInRun($approved);
+        foreach ($recovered as $step) {
+            event(new StepMarkedUnreplayable($session->key(), $step['position'], $step['call_ids']));
+        }
+        $this->tellNotCarriedOut($session, $runId, $approved);
+        if ($recovered !== []) {
+            // The step now paused may be an earlier one: settle its calls too.
+            Session::rememberAnswering($session->key(), $session->thread()->pausedStepPosition());
+            $this->endSettledCallsOfPausedStep($session, $runId);
+        }
+    }
+
+    private function endSettledCallsOfPausedStep(Session $session, string $runId): void
+    {
+        $this->tellNotCarriedOut($session, $runId, $session->thread()->endRepeatedIdStep(Session::REPEATED_CALL_ID_REASON, $runId));
+        foreach ($session->thread()->endCallsAMessageFollowed($runId) as $call) {
+            event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
+        }
+        // An approval that was not given again before this turn does not run its
+        // call: the application is told once, and settled() closes the call.
+        $told = $session->capability(self::TOLD_ONCE) ?? [];
+        $untold = array_diff_key($session->thread()->approvalsToGiveAgain(), $told);
+        foreach ($untold as $approvalId => $callId) {
+            event(new ApprovalNotCarriedOut($session->key(), $runId, (string) $approvalId, $callId, Thread::INTERRUPTED_RESULT));
+        }
+        if ($untold !== []) {
+            $session->usingCapability(self::TOLD_ONCE, $told + array_fill_keys(array_keys($untold), true));
+        }
         $session->thread()->endRequestedCallsNotOffered($this->requestedCallOutcome($session), $runId);
+    }
+
+    /**
+     * Tells the application of the approved calls that ended with a step no
+     * longer sent, except those an earlier turn told it of.
+     *
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
+     */
+    private function tellNotCarriedOut(Session $session, string $runId, array $approved): void
+    {
+        $told = $approved === [] ? [] : ($session->capability(self::TOLD_ONCE) ?? []);
+        foreach ($approved as $call) {
+            if (! isset($told[$call['approval_id']])) {
+                event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
+            }
+        }
+    }
+
+    /** The durable session entry naming the approvals an event was sent for. */
+    private const TOLD_ONCE = 'harness_approvals_told';
+
+    /**
+     * The tools this run offers, once every requested call of the paused step
+     * whose tool is not one of them has its one stored outcome. The turn's own
+     * list can leave the tool out, nothing may register it any more, or the
+     * authorizer may refuse it. Such a call could not run in this run, and an
+     * approval is for this resume: it does not wait until the tool is back.
+     * Done before the run reads the conversation, so no request holds a call
+     * without a result. Then each call nobody decided gets its result, and
+     * `$closed` holds those.
+     *
+     * @param  list<Tool>  $tools
+     * @param  list<ToolResult>|null  $closed
+     *
+     * @param-out list<ToolResult>  $closed
+     *
+     * @return list<Tool>
+     */
+    private function settled(Session $session, array $tools, AgentMode $mode, string $runId, ?array &$closed = null, ?RunContext $run = null): array
+    {
+        // Before any question is closed: a run refused here leaves each one open.
+        $run?->ledger->assertCallAvailable($run->budget);
+        $offered = [];
+        foreach ($tools as $tool) {
+            $offered[$tool->name()] = $tool->hasApprovalConfigured();
+        }
+        $closed = $session->thread()->endUnansweredCalls(static fn (string $name): bool => $offered[$name] ?? false,
+            static fn (string $name): ?string => isset($offered[$name]) ? null : Thread::NOT_OFFERED_RESULT, $runId);
+
+        // Asked again before each call: the mode can be switched during the run.
+        return CurrentModeTool::all($tools, $session->key(), $session->agent(), $mode->name, $runId, array_keys($mode->subagents));
     }
 
     /**
      * The outcome a requested, open call of the paused step gets before the
      * run reads the conversation, by tool name, or null to leave it to the
-     * resolution (G-412):
+     * resolution:
      *  - not offered: a tool the mode does not list (under a `*` mode, any
      *    name), or a listed one the registry does not resolve;
      *  - offered but taking no approval: neither the mode nor the tool asks
@@ -2055,10 +2572,29 @@ final readonly class AgentRuntime
     }
 
     /**
+     * Whether `$name` is offered by `$mode` and takes no approval there: the
+     * mode does not gate it, and the tool asks for none. A tool whose own
+     * setting is not known without building it counts as taking none: a call
+     * of it is then read as possibly run, never as held back. The skill
+     * builtin and subagents are not such tools.
+     */
+    public static function takesNoApproval(AgentMode $mode, ToolRegistry $registry, string $name): bool
+    {
+        if (($name === 'skill_read' && $mode->skills !== []) || array_key_exists($name, $mode->subagents)) {
+            return false;
+        }
+        if (! in_array('*', $mode->tools, true) && ! in_array($name, $mode->tools, true)) {
+            return false;
+        }
+
+        return ! $mode->needsApproval($name) && $registry->approvalConfigured($name) !== true;
+    }
+
+    /**
      * Whether a plain stream would resume an approval whose tool cannot be
      * watched (see ObservedTool): then no started row could be written
      * right before core runs it, so the stream takes the step path, which
-     * resolves approvals itself (G-410).
+     * resolves approvals itself.
      *
      * @param  list<string>|null  $toolNames
      */
@@ -2079,20 +2615,56 @@ final readonly class AgentRuntime
     }
 
     /**
-     * What a resolver asks right before it runs an approved call (G-410):
-     * record the call's write-ahead STARTED row. True: recorded, run it.
-     * False: it must not run (the step this run resolves is unknown, or the
-     * call is no longer open, or its approval was denied after the run read
-     * the conversation).
+     * What a resolver asks right before it runs an approved call:
+     * record the call's write-ahead STARTED row. Null: recorded, run it.
+     * Otherwise it must not run, and this is what it reads: NO_RESULT, which
+     * is never stored, when another worker started or answered it, and
+     * NOT_OPEN when the step this run resolves is unknown, or the call is no
+     * longer open. When its approval was denied after the run read the
+     * conversation, it reads that denial. When a message was stored behind the step meanwhile, it
+     * is the result stored for the call, and the application is told.
+     * A run that is cancelled or out of time starts none: it throws, nothing
+     * is stored for the call, and a later run starts it.
      *
-     * @return Closure(ToolCall): bool
+     * Its second argument is asked in the step that stores the start. When it
+     * answers no, the mode or a policy refuses the call: no row is written
+     * then, and null lets the call read that refusal.
+     *
+     * @return Closure(ToolCall, (Closure(): bool)=): ?string
      */
-    private function starter(Session $session, string $runId): Closure
+    private function starter(Session $session, string $runId, ?RunContext $run): Closure
     {
-        return static function (ToolCall $call) use ($session, $runId): bool {
+        return static function (ToolCall $call, ?Closure $starts = null) use ($session, $runId, $run): ?string {
+            // An approved call before this one may have cancelled the run, or taken its time.
+            $stop = $run?->stopped();
+            if ($stop !== null) {
+                throw RunNotPermitted::exhausted($stop);
+            }
             $position = Session::answering($session->key());
 
-            return $position !== null && $session->thread()->recordStarted($runId, $position, $call, Session::readUpTo($session->key()));
+            $starting = true;
+            $started = $position === null ? false : $session->thread()->recordStarted($runId, $position, $call, Session::readUpTo($session->key()),
+                static function () use ($starts, &$starting): bool {
+                    return $starting = $starts === null || $starts();
+                });
+            if ($started instanceof ApprovalNotCarriedOut) {
+                event($started);
+
+                return $started->result;
+            }
+            if (is_string($started)) {
+                return $started;
+            }
+            if ($started !== true) {
+                return $position !== null && $session->thread()->startedOrAnswered($position, $call) ? ToolResultRuns::NO_RESULT : ApprovedTools::NOT_OPEN;
+            }
+            if ($starting) {
+                Session::rememberRunningCalls($session->key(), [$session->thread()->pairingKey($call) => true]);
+                RunningStep::starting($runId, $call);
+                $run?->ledger->startCalls();
+            }
+
+            return null;
         };
     }
 

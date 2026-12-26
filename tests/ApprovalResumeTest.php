@@ -102,7 +102,7 @@ it('runs an approved call once, sends every call its output, and records the tur
             'call_huHZrdh8RFUy8a8Uqbb2qV1x' => 'The weather will be 75 and sunny',
         ])
         // The step's results, the decision, the approved call's write-ahead
-        // started row (G-410), the merged results, the reply. Before the fix
+        // started row, the merged results, the reply. Before the fix
         // the resume recorded the user and assistant rows again.
         ->and(storedTypes())->toBe(['user', 'assistant', 'tool_result', 'tool_result', 'tool_result', 'tool_result', 'assistant']);
 });

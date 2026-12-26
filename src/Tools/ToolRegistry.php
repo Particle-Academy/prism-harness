@@ -6,9 +6,11 @@ namespace Prism\Harness\Tools;
 
 use Closure;
 use LogicException;
+use Prism\Harness\Exceptions\InvalidToolName;
 use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
+use Prism\Harness\Support\EmptyCallId;
 use Prism\Harness\Support\RegistrationOwner;
 use Prism\Prism\Tool;
 
@@ -129,6 +131,7 @@ final class ToolRegistry
 
     private function claim(string $name, ?string $owner, string $source, ?string $predecessor = null): void
     {
+        self::assertNamed($name);
         $label = RegistrationOwner::label($owner, $this->agent);
         $previous = $this->metadata[$name] ?? null;
         if ($predecessor !== null) {
@@ -196,6 +199,7 @@ final class ToolRegistry
         $provided = [];
         $metadata = $this->metadata;
         foreach ($additional as $name => $entry) {
+            self::assertNamed((string) $name);
             $owner = RegistrationOwner::label($entry['owner'], $this->agent);
             if ($this->strict() && isset($metadata[$name])) {
                 throw new RegistrationCollision($this->agent, $name, $metadata[$name]['owner'], $owner);
@@ -209,6 +213,7 @@ final class ToolRegistry
         if ($session instanceof Session) {
             foreach ($this->providers as $registration) {
                 foreach (($registration['provider'])($session) as $tool) {
+                    self::assertNamed($tool->name());
                     if ($this->strict() && isset($metadata[$tool->name()])) {
                         throw new RegistrationCollision($this->agent, $tool->name(), $metadata[$tool->name()]['owner'], $registration['owner']);
                     }
@@ -246,5 +251,17 @@ final class ToolRegistry
         }
 
         return $detailed;
+    }
+
+    /**
+     * A tool name needs a visible character: one that is empty or made only
+     * of the invisible characters EmptyCallId judges by is refused. Any other
+     * name is kept exactly as given.
+     */
+    private static function assertNamed(string $name): void
+    {
+        if (EmptyCallId::is($name)) {
+            throw InvalidToolName::registered();
+        }
     }
 }

@@ -8,7 +8,11 @@ use Closure;
 use Generator;
 use Illuminate\Support\Collection;
 use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Support\PairingFormat;
+use Prism\Harness\Support\StepCallIds;
+use Prism\Harness\Support\StepGate;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\TurnCallIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Providers\Provider;
@@ -163,7 +167,7 @@ final readonly class BudgetedCalls
      * @param  Closure(list<Message>):void  $resolved
      * @return Generator<StreamEvent>
      */
-    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null): Generator
+    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepGate $gate = null, ?TurnCallIds $turnIds = null): Generator
     {
         do {
             $run->ledger->assertCallAvailable($run->budget);
@@ -185,6 +189,7 @@ final readonly class BudgetedCalls
             // that stops reading early, or an exception, cannot skip it.
             $final = false;
             $failed = false;
+            $counted = true;
             $failureFinish = null;
             try {
                 $run->ledger->recordSteps(1);
@@ -192,7 +197,14 @@ final readonly class BudgetedCalls
                     function (mixed $pending, Collection $messages, TextResponse $response) use (&$collected): void {
                         $collected = ['messages' => $messages->all(), 'response' => $response];
                     });
+                $stepIds = [];
+                $offered = StepCallIds::offeredBy($generation);
+                $byName = PairingFormat::byName($generation->providerKey());
                 foreach ($collector->collect() as $event) {
+                    StepCallIds::observe($event, $stepIds, $offered, $gate, $byName);
+                    if ($turnIds?->observe($event, $byName, $gate) === true) {
+                        continue;
+                    }
                     if ($event instanceof StepFinishEvent) {
                         $billingSteps++;
                         $billing = $event->additionalContent;
@@ -219,9 +231,15 @@ final readonly class BudgetedCalls
                     // A stream end without usage is core saying the call's total is
                     // unknown (no final usage arrived). An earlier step's partial
                     // usage is evidence, not the cost: never price it.
+                    // When the step ends on tool calls the reply is whole all the
+                    // same: its calls and questions stand, the reserved maximum
+                    // is charged.
                     if ($event instanceof StreamEndEvent && $event->usage === null) {
-                        $failed = true;
-                        $failureFinish ??= FinishReason::Unknown;
+                        $counted = false;
+                        if ($event->finishReason !== FinishReason::ToolCalls) {
+                            $failed = true;
+                            $failureFinish ??= FinishReason::Unknown;
+                        }
                     }
                     if ($event instanceof StreamEndEvent) {
                         $final = ! $failed;
@@ -231,6 +249,7 @@ final readonly class BudgetedCalls
                     }
                     yield $event;
                 }
+                $turnIds?->finish();
                 // Read to the end, but not ended normally: a provider error, a
                 // truncated stream, an Error/Unknown finish. Hosts label these.
                 $outcome = $final && ! $failed ? 'completed' : 'failed';
@@ -265,7 +284,7 @@ final readonly class BudgetedCalls
                 // Every capped request uses maxSteps(1). One StepFinish owns
                 // the provenance; only StreamEnd supplies the final total.
                 $billingComplete = ! $this->price->requiresCompleteBilling || ($billingSteps === 1 && $billingEnds === 1);
-                $this->settle($run, $reservation, $call, $usage, $outcome, trusted: $final && ! $failed && $billingComplete,
+                $this->settle($run, $reservation, $call, $usage, $outcome, trusted: $final && ! $failed && $counted && $billingComplete,
                     additionalContent: $billing);
             }
         } while ($final && ! $failed && $approvals === [] && $this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)

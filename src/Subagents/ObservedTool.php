@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Subagents;
 
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolError;
@@ -37,9 +38,16 @@ final class ObservedTool extends DelegatingTool
 
     public function handle(...$args): string|ToolOutput|ToolError
     {
-        // The write-ahead started row, before the call runs (G-410).
-        if (! $this->recorder->starting($this->inner->name(), $args)) {
-            $output = ApprovedTools::NOT_OPEN;
+        return Session::whileRunning(fn (): string|ToolOutput|ToolError => $this->observed($args));
+    }
+
+    /** @param  array<int|string, mixed>  $args */
+    private function observed(array $args): string|ToolOutput|ToolError
+    {
+        // The policies, then the write-ahead started row, before the call runs.
+        $output = $this->recorder->starting($this->inner->name(), $args, fn (): bool => $this->admitsCall($args), $this->stillAdmitsCall(...));
+        if ($output !== null) {
+            $this->dropsCall();
             $this->recorder->completed($this->inner->name(), $args, $output);
 
             return $output;

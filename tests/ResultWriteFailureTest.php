@@ -13,7 +13,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-410: an approved call runs, and then the write of its result row fails.
+// An approved call runs, and then the write of its result row fails.
 // Its write-ahead started row is stored, so the call reads interrupted and a
 // later resume never runs it again.
 

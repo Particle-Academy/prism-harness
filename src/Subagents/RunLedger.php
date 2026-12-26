@@ -31,12 +31,17 @@ final class RunLedger
 
     private bool $cancelled = false;
 
+    /** What a model reads about a cancelled run, in place of the application's reason. */
+    public const CANCELLED = 'its run was cancelled';
+
     private ?string $cancelReason = null;
 
     /** @var array<int, float> */
     private array $reservations = [];
 
     private int $reservationSequence = 0;
+
+    private int $callsStarted = 0;
 
     private ?CallCostObserver $observer = null;
 
@@ -117,11 +122,11 @@ final class RunLedger
         if (! array_key_exists($reservation, $this->reservations)) {
             throw new \LogicException('The call reservation has already been settled.');
         }
-        $cost ??= $this->reservations[$reservation];
+        $cost = self::usable($cost) ?? $this->reservations[$reservation];
         unset($this->reservations[$reservation]);
         $this->recordCost($cost);
 
-        return max(0.0, $cost);
+        return $cost;
     }
 
     /** A host veto happened before any provider request, so nothing was spent. */
@@ -152,16 +157,51 @@ final class RunLedger
      * and indistinguishable from a tree that genuinely spent nothing. Counted
      * separately so {@see self::exhaustion()} can say the cap is unenforceable
      * instead of quietly failing open.
+     *
+     * A cost that is no finite number of zero or more says as little, and is
+     * counted the same way.
      */
     public function recordCost(?float $usd): void
     {
+        $usd = self::usable($usd);
         if ($usd === null) {
             $this->unmeteredRuns++;
 
             return;
         }
 
-        $this->costUsd += max(0.0, $usd);
+        $this->costUsd += $usd;
+    }
+
+    /**
+     * The cost, or null when it is unknown or no finite number of zero or more.
+     *
+     * @internal
+     */
+    public static function usable(?float $usd): ?float
+    {
+        return $usd !== null && is_finite($usd) && $usd >= 0 ? $usd : null;
+    }
+
+    /**
+     * Tool calls of the tree are about to run.
+     *
+     * @internal
+     */
+    public function startCalls(int $calls = 1): void
+    {
+        $this->callsStarted += $calls;
+    }
+
+    /**
+     * How many tool calls of the tree were handed over to run. One of them may
+     * still have been refused; a call that is not counted has not started.
+     *
+     * @internal
+     */
+    public function callsStarted(): int
+    {
+        return $this->callsStarted;
     }
 
     public function unmeteredRuns(): int

@@ -320,13 +320,24 @@ it('never lets empty resumes take a turn past max_steps steps or model calls', f
     $seeds = $replay !== null ? [$replay] : array_map(fn (int $i): int => crc32("budget/{$base}/{$i}") ?: 1, range(0, $examples - 1));
     fwrite(STDERR, '[step-budget-property] base='.$base.' examples='.count($seeds).($replay !== null ? ' replay='.$replay : '')."\n");
 
+    $failed = [];
+    $reached = ['checked' => 0, 'every step of the turn was used' => 0, 'an approved call ran' => 0];
     foreach ($seeds as $seed) {
         $case = stepBudgetPropertyGenerate($seed);
         $violations = stepBudgetPropertyCheck($case);
-        if ($violations === []) {
-            continue;
+        $reached['checked']++;
+        $reached['every step of the turn was used'] += StepBudgetPropertyWorld::$calls >= $case['maxSteps'] ? 1 : 0;
+        $reached['an approved call ran'] += StepBudgetPropertyWorld::$ran > 0 ? 1 : 0;
+        if ($violations !== []) {
+            $failed[] = [$seed, $violations];
         }
+    }
+    $summary = "checked {$reached['checked']} of ".count($seeds).', '.count($failed).' broken';
+    fwrite(STDERR, "[step-budget-property] {$summary}: ".json_encode($reached)."\n");
 
+    if ($failed !== []) {
+        [$seed, $violations] = $failed[0];
+        $case = stepBudgetPropertyGenerate($seed);
         $minimal = $case;
         $minimalViolations = $violations;
         for ($budget = 40, $progress = true; $progress && $budget > 0;) {
@@ -344,14 +355,21 @@ it('never lets empty resumes take a turn past max_steps steps or model calls', f
             }
         }
 
-        $this->fail("Step budget property FAILED\n"
+        $this->fail("Step budget property FAILED: {$summary}\n"
+            .implode('', array_map(fn (array $one): string => "  seed {$one[0]}: ".json_encode($one[1])."\n", $failed))
             ."  replay: PRISM_PROPERTY_SEED={$seed}\n"
             .'  minimal case: '.json_encode($minimal)."\n"
             .'  violations: '.json_encode($minimalViolations, JSON_PRETTY_PRINT)."\n"
             .'  original case: '.json_encode($case));
     }
 
-    expect(true)->toBeTrue();
+    expect($reached['checked'])->toBe(count($seeds));
+    if (count($seeds) >= STEP_BUDGET_FAST_EXAMPLES) {
+        // An action that is refused is allowed, so a run in which every one is
+        // refused would pass. The budget is only tested in a turn that uses it.
+        expect($reached['every step of the turn was used'])->toBeGreaterThanOrEqual((int) (count($seeds) / 3))
+            ->and($reached['an approved call ran'])->toBeGreaterThanOrEqual((int) (count($seeds) / 3));
+    }
 });
 
 it('generates the shapes the budget property needs, in the fixed-seed set', function (): void {

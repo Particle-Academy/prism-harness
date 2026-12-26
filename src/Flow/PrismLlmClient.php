@@ -9,8 +9,10 @@ use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\ToolNotAvailable;
 use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\SentHistory;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Throwable;
 
 /**
@@ -152,10 +154,13 @@ final class PrismLlmClient implements LlmClient
         if ($this->session instanceof Session) {
             // The durable conversation. Everything before this turn travels
             // with it, which is what a checkpointed run resumes into.
-            $pending->withThread($this->session->thread());
+            $history = SentHistory::of($this->session->thread()->historyToSend());
+            $pending->withMessages($prompt === '' ? $history : [...$history, new UserMessage($prompt)]);
+        } else {
+            $pending->withPrompt($prompt);
         }
 
-        $response = $pending->withPrompt($prompt)->asText();
+        $response = $pending->asText();
 
         $result = [
             'text' => $response->text,

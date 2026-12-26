@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       # The parser is tested before it is trusted: a check that reads a
@@ -42,7 +42,7 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     needs: [third-party, core-floor]
-    timeout-minutes: 5
+    timeout-minutes: 15
     strategy:
       fail-fast: true
       matrix:
@@ -64,10 +64,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           # sqlite/pdo_sqlite are what the suite runs against, and the schema
@@ -126,10 +128,10 @@ jobs:
     needs: [third-party, core-floor]
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: shivammathur/setup-php@v2
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
@@ -152,10 +154,10 @@ jobs:
     needs: [third-party, core-floor]
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: shivammathur/setup-php@v2
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
@@ -178,10 +180,10 @@ jobs:
     needs: [third-party, core-floor]
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: shivammathur/setup-php@v2
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
@@ -208,7 +210,7 @@ jobs:
     steps:
       # This job only reads files, so it keeps no token in .git/config for
       # the fetched checker to find.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -219,10 +221,10 @@ jobs:
       # requires this workflow to have succeeded, can only withhold the GitHub
       # release. It cannot withdraw a version.
       - name: Fetch the third-party allowlist
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
-          ref: cb221e7936f8a01f2ab047a6488b253bc435d7f9
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           path: .third-party-allowlist
           persist-credentials: false
 
@@ -249,11 +251,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .third-party-allowlist
           PIN_DIR: .third-party-allowlist/third-party
-          PIN_SHA: cb221e7936f8a01f2ab047a6488b253bc435d7f9
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           PIN_SHA256: |
-            b6ce9746345825e37beb9655e1b124c706cf5451e960b7ee3e548fa3a086f706  check.mjs
+            1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            720d6d7393e943c599dab248511b8e89f29d51993c31cfaf7bda9292638b74e3  allowlist.json
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");
@@ -298,7 +300,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -309,10 +311,10 @@ jobs:
       # that has already drifted without telling anyone -- prism-parity found 38
       # of 111 hand-maintained copies stale. So it is diffed, not trusted.
       - name: Fetch the canonical checker
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Particle-Academy/.github
-          ref: cb221e7936f8a01f2ab047a6488b253bc435d7f9
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           path: .canonical
           persist-credentials: false
 
@@ -339,11 +341,11 @@ jobs:
           DYLD_LIBRARY_PATH: ''
           PIN_ROOT: .canonical
           PIN_DIR: .canonical/third-party
-          PIN_SHA: cb221e7936f8a01f2ab047a6488b253bc435d7f9
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
           PIN_SHA256: |
-            b6ce9746345825e37beb9655e1b124c706cf5451e960b7ee3e548fa3a086f706  check.mjs
+            1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
             1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
-            720d6d7393e943c599dab248511b8e89f29d51993c31cfaf7bda9292638b74e3  allowlist.json
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
         run: |
           node -e '
           const fs = require("node:fs");

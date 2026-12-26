@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -16,7 +17,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
-// G-392/G-397/G-404/G-407: a write that would supersede a parked step, made
+// A write that would supersede a parked step, made
 // WHILE a run is acting on that step's approved call, does not end that call.
 // The call keeps exactly one outcome, its own result, and no denial is
 // recorded for it. A host tool writing on its own session is never refused;
@@ -150,13 +151,20 @@ it('keeps one outcome when a host tool records a later tool-call step while the 
                 [new ToolApprovalRequest('apr_later', $laterId, ToolApprovalRequest::ARGUMENTS_AS_SENT)])], null, ['weather']);
         } catch (SessionLocked $e) {
             $this->refused = $e::class;
+        } catch (DuplicateToolCallId $e) {
+            // On Responses no two steps share a call id: a later step
+            // reusing the running call's is refused, writing nothing.
+            $this->duplicate = [$e->code(), $e->getMessage()];
         }
     };
+    $this->duplicate = null;
 
     supersedeRunningResumes()[$resume](supersedeRunningSession(), $approvalId);
 
-    // Never refused: the running call's result rows name its step (G-407).
+    // Never refused for the lock: the running call's result rows name its
+    // step.
     expect($this->refused)->toBeNull()
+        ->and($this->duplicate)->toBe($laterId === 'c1' ? ['duplicate_tool_call_id', 'A recorded step reuses the id of a call that is still running, so nothing was recorded.'] : null)
         ->and($this->ran)->toBe(['Paris'])
         ->and(supersedeRunningOutcomes())->toBe(['Sunny in Paris']);
 })->with(array_keys(supersedeRunningResumes()))->with(['its own id' => ['later'], "the running call's id" => ['c1']]);

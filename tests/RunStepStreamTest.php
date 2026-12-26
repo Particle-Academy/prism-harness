@@ -38,7 +38,7 @@ use Tests\Fixtures\Participant;
 require_once __DIR__.'/Support/CallBudgetFixtures.php';
 require_once __DIR__.'/Support/CallBudgetHttpFixtures.php';
 
-// G-282 A and A+ (G-284): the tagged run step stream. The field names are an
+// The tagged run step stream. The field names are an
 // agreed contract with Fancy (contractVersion g282.1); these tests pin the
 // shape, the sequence, the timing, refused-versus-failed, and that the
 // streamed approval continuation records every decision before any tool runs.
@@ -139,7 +139,7 @@ it('numbers steps from 1 with no gaps, and dispatches each one as RunStepped in 
 
 it('leaves stream() yielding exactly the core events it yielded before', function (): void {
     config(['prism-harness.step_events' => true]);
-    // Pinned against the pre-G-282 runtime: same classes, same order, same
+    // Pinned against the runtime before run steps: same classes, same order, same
     // keys. A run step is never yielded on this method.
     Prism::fake([TextResponseFake::make()->withText('streamed answer')]);
     $steps = 0;
@@ -349,7 +349,7 @@ it('keeps the run going when a RunStepped listener throws', function (): void {
 
 /*
 |--------------------------------------------------------------------------
-| A+ (G-284): streamed approval continuation
+| Streamed approval continuation
 |--------------------------------------------------------------------------
 */
 
@@ -431,7 +431,7 @@ it('runs nothing twice when the same decision is streamed again', function (): v
     $again = collectSteps(stepSession('approval')->streamDecision([new ToolApprovalResponse($approvalId, true)]));
 
     // The call already ran, and the first decision for an approval is the
-    // one that counts (G-401): the same decision sent again is recorded as
+    // one that counts: the same decision sent again is recorded as
     // nothing, so it is not reported, and nothing runs again.
     expect($ran['tick'])->toBe(1)
         ->and(stepsOfType($again, RunStep::DECISION_RECORDED))->toBe([])

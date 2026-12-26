@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Tools;
 
+use Closure;
 use LogicException;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\Sessions\Session;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
 use ReflectionClass;
+use ReflectionFunction;
 use ReflectionMethod;
 use Throwable;
 
@@ -56,10 +59,17 @@ final class AuthorizedTool
         // are what they are unwrapped. A tool it cannot stand in for is guarded
         // by a clone re-pointed at the check below, as before; core then
         // handles that call's return value and arguments a second time.
-        $refusal = static function (array $arguments) use ($tool, $session, $authorizer): ?string {
+        //
+        // The permission to be offered the tool can be withdrawn while the run
+        // goes on, so that policy is asked again first.
+        $check = new CallCheck(static function (array $arguments) use ($tool, $session, $authorizer): ?string {
+            if (! $authorizer->offers($session->asStoredNow(), $tool)) {
+                return self::notOffered($session, $tool);
+            }
+
             return $authorizer->allowsCall($session, $tool, $arguments) ? null : self::refusal($session, $tool);
-        };
-        $guarded = GuardedTool::of($tool, $refusal);
+        }, $session, $authorizer);
+        $guarded = GuardedTool::of($tool, $check);
         if ($guarded instanceof Tool) {
             return $guarded;
         }
@@ -71,11 +81,18 @@ final class AuthorizedTool
             return null;
         }
 
-        $guard = function (...$args) use ($tool, $session, $authorizer): string|ToolOutput|ToolError {
+        $guard = function (...$args) use ($tool, $session, $check): string|ToolOutput|ToolError {
             /** @var array<string, mixed> $arguments */
             $arguments = $args;
 
-            if (! $authorizer->allowsCall($session, $tool, $arguments)) {
+            try {
+                $refused = $check->answer($arguments);
+            } catch (Throwable $failure) {
+                // Core would hand the error's own message to the model.
+                report($failure);
+                $refused = self::notOffered($session, $tool);
+            }
+            if ($refused !== null) {
                 // RETURNED, not thrown, and this is the one place in the
                 // package where that is right. A refusal is information the
                 // model should act on — pick a different path, or stop — and it
@@ -86,7 +103,7 @@ final class AuthorizedTool
                 // Framed so it cannot be mistaken for the tool's own output,
                 // and recorded as a refusal so a run step can say so without
                 // reading it back out of the text.
-                return self::refusal($session, $tool);
+                return $refused;
             }
 
             // PASSED THROUGH UNCHANGED, including ToolError.
@@ -118,6 +135,37 @@ final class AuthorizedTool
         return $resolved === $guard ? $guarded : null;
     }
 
+    /**
+     * Asks the policies in front of a tool about the call that comes next, as
+     * its guard would; the guard then takes that answer. Null: allowed, or no
+     * policy stands in front of the tool.
+     *
+     * @internal
+     *
+     * @param  array<int|string, mixed>  $arguments
+     *
+     * @throws Throwable the policy's own error
+     */
+    public static function ask(Tool $tool, array $arguments): ?string
+    {
+        if ($tool instanceof GuardedTool) {
+            return $tool->check()->ask($arguments);
+        }
+        // A re-pointed clone: its guard gets the arguments as core reads them.
+        try {
+            $guard = (new ReflectionMethod(Tool::class, 'resolveHandler'))->invoke($tool);
+            $check = $guard instanceof Closure ? (new ReflectionFunction($guard))->getClosureUsedVariables()['check'] ?? null : null;
+            if (! $check instanceof CallCheck) {
+                return null;
+            }
+            $arguments = (new ReflectionMethod(Tool::class, 'coerceArguments'))->invoke($tool, $guard, $arguments);
+        } catch (Throwable) {
+            return null;
+        }
+
+        return $check->ask($arguments);
+    }
+
     /** @var array<string, true> the tool classes already reported, once per process */
     private static array $unguardable = [];
 
@@ -144,6 +192,11 @@ final class AuthorizedTool
         }
 
         return true;
+    }
+
+    private static function notOffered(Session $session, Tool $tool): string
+    {
+        return ToolRefusals::record(ToolRefusals::runOf($session), $tool->name(), Thread::NOT_OFFERED_RESULT);
     }
 
     private static function refusal(Session $session, Tool $tool): string

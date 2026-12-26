@@ -8,7 +8,6 @@ use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
-use Prism\Harness\Subagents\ApprovedTools;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
@@ -18,7 +17,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
-// G-410: the write-ahead STARTED row. The runtime records it right before an
+// The write-ahead STARTED row. The runtime records it right before an
 // approved call runs; a started call with no result of its own reads
 // interrupted, is never run again, and the started row is never replayed.
 // The byte fixtures are the cross-language thread-rows corpus rows thr-0022
@@ -27,7 +26,8 @@ use Tests\Fixtures\Participant;
 
 const STARTED_ROW_THR_0022 = '[{"type":"tool_result","tool_results":[],"tool_approval_responses":[],"harness_started":{"tool_call_id":"call_paris","tool_name":"weather","approval_id":"apr_1"},"harness_answers_step":{"position":2}}]';
 
-const STARTED_ROW_THR_0019 = '[{"type":"user","content":"Weather in Paris?","additional_content":[],"additional_attributes":[]},{"type":"assistant","content":"","tool_calls":[{"id":"call_paris","name":"weather","arguments":{"city":"Paris"},"result_id":null,"reasoning_id":null,"reasoning_summary":null}],"additional_content":{},"tool_approval_requests":[{"approval_id":"apr_1","tool_call_id":"call_paris"}]},{"type":"tool_result","tool_results":[{"tool_call_id":"call_paris","tool_name":"weather","args":{"city":"Paris"},"result":"Tool call was interrupted, it may have run","tool_call_result_id":null,"artifacts":[]}],"tool_approval_responses":[{"approval_id":"apr_1","approved":true,"reason":null}]}]';
+// The text of a call with no stored result differs here from the shared case until that case follows.
+const STARTED_ROW_THR_0019 = '[{"type":"user","content":"Weather in Paris?","additional_content":[],"additional_attributes":[]},{"type":"assistant","content":"","tool_calls":[{"id":"call_paris","name":"weather","arguments":{"city":"Paris"},"result_id":null,"reasoning_id":null,"reasoning_summary":null}],"additional_content":{},"tool_approval_requests":[{"approval_id":"apr_1","tool_call_id":"call_paris"}]},{"type":"tool_result","tool_results":[{"tool_call_id":"call_paris","tool_name":"weather","args":{"city":"Paris"},"result":"Tool call has no stored result, it may have run","tool_call_result_id":null,"artifacts":[]}],"tool_approval_responses":[{"approval_id":"apr_1","approved":true,"reason":null}]}]';
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -162,7 +162,7 @@ it('never runs a call whose approval was denied after the run read the conversat
     $replay = json_encode(startedRowReplay(startedRowSession()->thread()));
 
     expect($this->ran)->toBe(['Paris'])
-        ->and($replay)->toContain(ApprovedTools::NOT_OPEN);
+        ->and($replay)->toContain('User denied tool execution');
 });
 
 it('never records a started row from outside a run', function (): void {

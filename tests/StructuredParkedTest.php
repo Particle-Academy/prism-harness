@@ -12,7 +12,7 @@ use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
-// G-405: the schema check runs on a structured turn whose step also calls a
+// The schema check runs on a structured turn whose step also calls a
 // gated tool: a document the schema refuses is never returned, the turn
 // raises StructuredSchemaViolation, and the gated call does not run. Both
 // shapes of the step: stopping for the call, and ending its turn beside it.

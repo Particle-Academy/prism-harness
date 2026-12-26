@@ -250,7 +250,7 @@ it('runs each approved call once across the resolving turn and the next', functi
     $result = resumeScenario($route, $path, $listener);
 
     // A tool that throws its own exception was started and has no result: it
-    // reads interrupted and never runs again (G-410); every call resolved
+    // reads interrupted and never runs again; every call resolved
     // before it runs once.
     $expected = str_starts_with($route, 'raw') ? ['search' => 1, 'weather' => 1] : ($route === 'decide2' ? ['search' => 1, 'weather' => 1] : ['search' => 0, 'weather' => 1]);
     expect($result['runs'])->toBe($expected);
@@ -261,7 +261,7 @@ it('runs each approved call once across the resolving turn and the next', functi
 // A tool's own exception, during the resolution or on a later step of the
 // same turn, costs no call a second run, on any path. The call that threw
 // was started and has no result: it reads interrupted and is never run
-// again (G-410).
+// again.
 it('runs every call resolved before a tool\'s own exception once', function (string $route, string $provider, string $path, string $listener): void {
     $result = resumeScenario($route, $path, $listener, $provider);
 

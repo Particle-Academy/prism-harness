@@ -207,6 +207,7 @@ function guardOutcome(Tool $tool, array $args): mixed
 function guarded(Tool $tool, bool $allow): Tool
 {
     config()->set('prism-harness.agent.authorize_tools', true);
+    Gate::define(ToolAuthorizer::ABILITY, fn (): bool => true);
     Gate::define(ToolAuthorizer::CALL_ABILITY, fn (): bool => $allow);
     $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
 

@@ -54,7 +54,8 @@ beforeEach(function (): void {
     $fixture = fn (string $name): string => (string) file_get_contents(__DIR__.'/Fixtures/openai/'.$name.'.json');
     Http::fakeSequence()
         ->push($fixture('tool-calls'))
-        ->push($fixture('tool-calls'))
+        // Another reply of the same calls: a provider gives each its own ids.
+        ->push(str_replace(['fc_6', 'fc_1', 'call_A', 'call_h'], ['fc_8', 'fc_3', 'call_B', 'call_i'], $fixture('tool-calls')))
         ->push($fixture('after-tools'))
         ->push($fixture('after-tools'))
         ->push($fixture('text-reply'))

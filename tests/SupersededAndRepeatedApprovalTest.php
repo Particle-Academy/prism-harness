@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -14,7 +15,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
-// G-392/G-397: an approval decides only the call of the step it was asked in,
+// An approval decides only the call of the step it was asked in,
 // and only while that step is the one core resolves.
 //
 //  - A parked step followed by a later tool-call step is REPLACED: each of its
@@ -23,7 +24,7 @@ use Tests\Fixtures\Participant;
 //  - A step whose approval requests repeat an APPROVAL id is a repeated-id
 //    step: none of its gated calls runs, each gets the repeated-id denial.
 
-const G397_REPLACED_REASON = 'Tool call was not run because a later step replaced it';
+const LATER_STEP_REPLACED_REASON = 'Tool call was not run because a later step replaced it';
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -72,7 +73,7 @@ function supersededSession(): Session
 function supersededRecordStep(array $calls): void
 {
     supersededSession()->thread()->record([new AssistantMessage('', array_map(
-        fn (array $call): ToolCall => new ToolCall($call[0], 'weather', ['city' => $call[1]]),
+        fn (array $call): ToolCall => new ToolCall($call[0], 'weather', ['city' => $call[1]], $call[0]),
         $calls,
     ), [], array_map(
         fn (array $call): ToolApprovalRequest => new ToolApprovalRequest($call[2], $call[0], ToolApprovalRequest::ARGUMENTS_AS_SENT),
@@ -115,17 +116,17 @@ it('denies, once, every call of a parked step that a later tool-call step replac
     $pending = supersededSession()->send('Weather in Paris and Rome?')->pendingApprovals();
     supersededRecordStep([['o1', 'Oslo', 'apr_oslo']]);
 
-    supersededResumes()[$resume](supersededSession(), [
+    expect(fn () => supersededResumes()[$resume](supersededSession(), [
         new ToolApprovalResponse($pending[0]->approvalId, true),
         new ToolApprovalResponse($pending[1]->approvalId, true),
-    ]);
+    ]))->toThrow(ApprovalNotPending::class);
     supersededSession()->send('');
 
     expect($this->ran)->toBe([])
         ->and(supersededOutcomes())->toBe([
             'Oslo' => ['No approval response provided'],
-            'Paris' => [G397_REPLACED_REASON],
-            'Rome' => [G397_REPLACED_REASON],
+            'Paris' => [LATER_STEP_REPLACED_REASON],
+            'Rome' => [LATER_STEP_REPLACED_REASON],
         ]);
 
     $old = [];
@@ -136,23 +137,26 @@ it('denies, once, every call of a parked step that a later tool-call step replac
             }
         }
     }
-    expect(array_values(array_unique($old, SORT_REGULAR)))->toBe([[false, G397_REPLACED_REASON]]);
+    expect($old)->toBe([]);
 })->with(array_keys(supersededResumes()));
 
 it('still decides the later step by its own approval', function (): void {
     $pending = supersededSession()->send('Weather in Paris and Rome?')->pendingApprovals();
     supersededRecordStep([['o1', 'Oslo', 'apr_oslo']]);
 
-    supersededSession()->decide([
+    expect(fn () => supersededSession()->decide([
         new ToolApprovalResponse($pending[0]->approvalId, true),
         new ToolApprovalResponse('apr_oslo', true),
-    ]);
+    ]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
+
+    supersededSession()->decide([new ToolApprovalResponse('apr_oslo', true)]);
 
     expect($this->ran)->toBe(['Oslo'])
         ->and(supersededOutcomes())->toBe([
             'Oslo' => ['Sunny in Oslo'],
-            'Paris' => [G397_REPLACED_REASON],
-            'Rome' => [G397_REPLACED_REASON],
+            'Paris' => [LATER_STEP_REPLACED_REASON],
+            'Rome' => [LATER_STEP_REPLACED_REASON],
         ]);
 });
 
@@ -167,7 +171,7 @@ it('runs no call of a step whose approval requests repeat an approval id', funct
         ->and(supersededOutcomes())->toBe([
             'Lima' => [Session::REPEATED_CALL_ID_REASON],
             'Oslo' => [Session::REPEATED_CALL_ID_REASON],
-            'Paris' => [G397_REPLACED_REASON],
-            'Rome' => [G397_REPLACED_REASON],
+            'Paris' => [LATER_STEP_REPLACED_REASON],
+            'Rome' => [LATER_STEP_REPLACED_REASON],
         ]);
 })->with(array_keys(supersededResumes()));

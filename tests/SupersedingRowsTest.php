@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -16,7 +17,7 @@ use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-392/G-397: which rows supersede a parked step.
+// Which rows supersede a parked step.
 //
 //  - An assistant text row or a user row recorded OUTSIDE the run that owns
 //    the step supersedes it: each of its calls with no result gets one
@@ -106,7 +107,8 @@ it('supersedes a parked step with a text or user row recorded outside its run, w
     $pending = supersedingSession()->send('Weather in Paris and Rome?')->pendingApprovals();
 
     supersedingSession()->thread()->record([supersedingRows()[$row]], supersedingRunIds()[$runId](supersedingSession()));
-    supersedingSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending));
+    expect(fn () => supersedingSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)))
+        ->toThrow(ApprovalNotPending::class);
     supersedingSession()->send('');
 
     $decisions = [];
@@ -118,10 +120,10 @@ it('supersedes a parked step with a text or user row recorded outside its run, w
 
     expect($this->ran)->toBe([])
         ->and(supersedingOutcomes())->toBe(['Paris' => [SUPERSEDING_REPLACED], 'Rome' => [SUPERSEDING_REPLACED]])
-        ->and(array_values(array_unique($decisions, SORT_REGULAR)))->toBe([[false, SUPERSEDING_REPLACED]]);
+        ->and($decisions)->toBe([]);
 })->with(array_keys(supersedingRows()))->with(array_keys(supersedingRunIds()));
 
-it('does not supersede a parked step with a structured turn\'s own answer', function (): void {
+it('does not run an approved call once a structured turn has answered behind the approval, and never says a later step replaced it', function (): void {
     $pending = supersedingSession()->send('Weather in Paris and Rome?')->pendingApprovals();
 
     // The decisions recorded, then a structured turn (its answer is the
@@ -133,7 +135,7 @@ it('does not supersede a parked step with a structured turn\'s own answer', func
     supersedingSession()->sendStructured('', new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']));
     supersedingSession()->send('');
 
-    expect($this->ran)->toBe(['Paris'])
-        ->and(supersedingOutcomes()['Paris'])->toBe(['Sunny in Paris'])
+    expect($this->ran)->toBe([])
+        ->and(supersedingOutcomes()['Paris'])->toBe(['Tool call was not run because a message followed its approval'])
         ->and(supersedingOutcomes()['Rome'])->not->toContain(SUPERSEDING_REPLACED);
 });

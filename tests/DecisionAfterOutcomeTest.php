@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -109,10 +110,8 @@ it('records no approval for a call an empty resume already closed', function (st
     // An empty resume with no decision: the call's outcome is the default denial.
     decisionAfterOutcomeSession()->send('');
 
-    $reported = decisionAfterOutcomePaths()[$path]($id, true);
-
-    expect(decisionAfterOutcomeStored($id))->toBe([])
-        ->and($reported)->toBe([])
+    expect(fn () => decisionAfterOutcomePaths()[$path]($id, true))->toThrow(ApprovalNotPending::class)
+        ->and(decisionAfterOutcomeStored($id))->toBe([])
         ->and($this->ran)->toBe(0);
 })->with(array_keys(decisionAfterOutcomePaths()));
 
@@ -120,10 +119,8 @@ it('records no later decision for a call that already ran', function (string $pa
     $id = decisionAfterOutcomeSession()->send('Weather?')->pendingApprovals()[0]->approvalId;
     decisionAfterOutcomeSession()->approve($id);
 
-    $reported = decisionAfterOutcomePaths()[$path]($id, false);
-
-    expect(decisionAfterOutcomeStored($id))->toBe([true])
-        ->and($reported)->toBe([])
+    expect(fn () => decisionAfterOutcomePaths()[$path]($id, false))->toThrow(ApprovalNotPending::class)
+        ->and(decisionAfterOutcomeStored($id))->toBe([true])
         ->and($this->ran)->toBe(1);
 })->with(array_keys(decisionAfterOutcomePaths()));
 

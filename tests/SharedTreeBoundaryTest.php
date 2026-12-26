@@ -61,8 +61,8 @@ it('rechecks cancellation after resolving and persisting an approved side effect
     $session->thread()->record([
         new AssistantMessage('', [new ToolCall('approved-call', 'tick', [])],
             toolApprovalRequests: [new ToolApprovalRequest('approval', 'approved-call')]),
-        new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('approval', true)]),
     ]);
+    $session->thread()->recordDecisions(new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('approval', true)]));
     expect(fn () => callBudgetRun($shape, $session, $run))->toThrow(RunNotPermitted::class);
     Http::assertNothingSent();
     $results = $session->thread()->storedMessages()->where('type', 'tool_result')->get()

@@ -142,6 +142,42 @@ abstract class DelegatingTool extends Tool
             && ! (new ReflectionProperty($this->inner, $property))->isStatic();
     }
 
+    /**
+     * Whether a call may be recorded as started, asked before it is. handle()
+     * with the same arguments then gives the answer found here.
+     *
+     * @internal
+     *
+     * @param  array<int|string, mixed>  $arguments
+     */
+    public function admitsCall(array $arguments): bool
+    {
+        return ! $this->inner instanceof self || $this->inner->admitsCall($arguments);
+    }
+
+    /**
+     * Whether the call admitsCall() let through may still be recorded as
+     * started, asked in the step that stores the start.
+     *
+     * @internal
+     */
+    public function stillAdmitsCall(): bool
+    {
+        return ! $this->inner instanceof self || $this->inner->stillAdmitsCall();
+    }
+
+    /**
+     * The call admitsCall() was asked about does not come after all.
+     *
+     * @internal
+     */
+    public function dropsCall(): void
+    {
+        if ($this->inner instanceof self) {
+            $this->inner->dropsCall();
+        }
+    }
+
     public function handle(...$args): string|ToolOutput|ToolError
     {
         return $this->inner->handle(...$args);

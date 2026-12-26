@@ -27,6 +27,12 @@ use Throwable;
  */
 final readonly class SubagentRunner
 {
+    private const FAILED = 'The [%s] subagent failed. Calls it made may have run.';
+
+    private const FAILED_BEFORE_A_CALL = 'The [%s] subagent failed before it made a call.';
+
+    private const NO_TASK = 'The [%s] subagent did not start: its task has to be text.';
+
     public function __construct(
         private PrismHarness $harness,
         private AgentRuntime $runtime,
@@ -41,6 +47,11 @@ final readonly class SubagentRunner
             ->using(function (string $task) use ($subagent, $parent, $context, $parentRunId): string {
                 if ($context === null) {
                     throw new \LogicException('Tool inspection cannot invoke a subagent.');
+                }
+
+                // The task is all a subagent is told, so without words in it none starts.
+                if (trim($task) === '') {
+                    return sprintf(self::NO_TASK, $subagent->name);
                 }
 
                 $result = $this->run($subagent, $parent, $context, $parentRunId, $task);
@@ -75,37 +86,39 @@ final readonly class SubagentRunner
             );
         }
 
-        $childContext = $context->forChild($subagent, $parentRunId, $parent->thread()->getKey());
-
-        // Refused BEFORE the child's address is built. Two modes that name each
-        // other as subagents form a cycle that budgets would eventually stop,
-        // but only after each level had appended `::sub::<name>` to a scope
-        // column that truncates rather than errors — and two children truncated
-        // to the same string are one conversation.
-        if ($childContext->tooDeep()) {
-            return SubagentResult::refused(
-                $subagent->name,
-                $childRunId,
-                $parentRunId,
-                SubagentOutcome::Denied,
-                sprintf('subagent nesting reached the maximum depth of %d', RunContext::MAX_DEPTH),
-            );
-        }
-
-        // A child that has been narrowed to nothing is refused rather than run:
-        // a zero-step budget can only produce an empty answer, and an empty
-        // answer reads to the parent like the work was done.
-        if ($childContext->budget->maxSteps < 1) {
-            return SubagentResult::refused(
-                $subagent->name,
-                $childRunId,
-                $parentRunId,
-                SubagentOutcome::Exhausted,
-                'no steps remain in the run tree for this subagent',
-            );
-        }
+        $before = $context->ledger->callsStarted();
 
         try {
+            $childContext = $context->forChild($subagent, $parentRunId, $parent->thread()->getKey());
+
+            // Refused BEFORE the child's address is built. Two modes that name each
+            // other as subagents form a cycle that budgets would eventually stop,
+            // but only after each level had appended `::sub::<name>` to a scope
+            // column that truncates rather than errors — and two children truncated
+            // to the same string are one conversation.
+            if ($childContext->tooDeep()) {
+                return SubagentResult::refused(
+                    $subagent->name,
+                    $childRunId,
+                    $parentRunId,
+                    SubagentOutcome::Denied,
+                    sprintf('subagent nesting reached the maximum depth of %d', RunContext::MAX_DEPTH),
+                );
+            }
+
+            // A child that has been narrowed to nothing is refused rather than run:
+            // a zero-step budget can only produce an empty answer, and an empty
+            // answer reads to the parent like the work was done.
+            if ($childContext->budget->maxSteps < 1) {
+                return SubagentResult::refused(
+                    $subagent->name,
+                    $childRunId,
+                    $parentRunId,
+                    SubagentOutcome::Exhausted,
+                    'no steps remain in the run tree for this subagent',
+                );
+            }
+
             $child = $this->harness->forAgent($parent->agent())->session(
                 $parent->participant(), $subagent->scopeUnder($parent->scope()), $parent->actor(),
             );
@@ -140,18 +153,25 @@ final readonly class SubagentRunner
             // run, losing everything it had done before calling out — and the
             // parent can reasonably decide what to do about a child that broke.
             //
-            // ONLY THE CLASS NAME TRAVELS. A provider exception's message can
+            // NOTHING OF THE ERROR TRAVELS. A provider exception's message can
             // carry the request URL, headers, or a key embedded in either, and
             // whatever goes in `reason` is read by a model and may be shown to
-            // a user. The full message goes to the log, where it is useful to
-            // an operator and reaches nobody else.
+            // a user. The error itself is reported, where it is useful to an
+            // operator and reaches nobody else.
+            //
+            // What the parent has to know is whether a call of the child may
+            // have run: core and ApprovedTools hand every call over before it
+            // runs, and the tree's ledger counts them.
             report($e);
+
+            $called = $context->ledger->callsStarted() > $before;
 
             return SubagentResult::failed(
                 $subagent->name,
                 $childRunId,
                 $parentRunId,
-                sprintf('The subagent failed with %s. The details are in the application log.', $e::class),
+                sprintf($called ? self::FAILED : self::FAILED_BEFORE_A_CALL, $subagent->name),
+                retryable: ! $called,
             );
         }
     }

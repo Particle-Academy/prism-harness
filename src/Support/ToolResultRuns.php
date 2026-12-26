@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Generator;
+use Prism\Harness\Models\Thread;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 
 /**
@@ -28,7 +31,7 @@ use Prism\Prism\ValueObjects\ToolResult;
  * step the same id, and each keeps its own result. A decision is keyed by its
  * approval id, and the one that stands is the same in every row: a denial,
  * when any decision recorded for that approval is one, and otherwise the first
- * approval (G-401). A later approval never replaces a denial, and a denial
+ * approval. A later approval never replaces a denial, and a denial
  * revokes an approval no run has acted on yet.
  */
 class ToolResultRuns
@@ -36,37 +39,104 @@ class ToolResultRuns
     /**
      * @param  iterable<int, Message>  $messages
      * @param  array<int, int>  $answers  message index => index of the step that
-     *                                    harness result row answers (G-407)
-     * @param  array<int, true>  $additive  the rows of new outcomes, by object id: they restate no earlier result (G-412)
+     *                                    harness result row answers
+     * @param  array<int, true>  $additive  the rows of new outcomes, by object id: they restate no earlier result
+     * @param  array<int, list<string>>  $mayHaveRun  by message index of a step: its requested calls that may have run without a trace (see Thread::approvalsToGiveAgain())
+     * @param  bool  $toSend  answer the last step's calls that no result answers and no request names too
+     * @param  array<int, array<array-key, string>>  $texts  by message index of a step: what its refused calls without a result read, by call id
+     * @param  bool  $byOrder  the format sends no ids: a result is read for the call at its place
      * @return Generator<int, Message>
      */
-    public static function fold(iterable $messages, array $answers = [], array $additive = []): Generator
+    public static function fold(iterable $messages, array $answers = [], array $additive = [], bool $toSend = false, array $mayHaveRun = [], array $texts = [], bool $byOrder = false): Generator
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        /** @var \SplObjectStorage<Message, list<string>> $unknown */
+        $unknown = new \SplObjectStorage;
+        foreach ($mayHaveRun as $index => $callIds) {
+            $unknown[$messages[$index]] = $callIds;
+        }
+        /** @var \SplObjectStorage<Message, array<array-key, string>> $read */
+        $read = new \SplObjectStorage;
+        foreach ($texts as $index => $ofCalls) {
+            $read[$messages[$index]] = $ofCalls;
+        }
         $final = self::finalDecisions($messages);
 
         yield from self::oncePerSegment(array_map(
             static fn (Message $message): Message => $message instanceof ToolResultMessage ? self::withFinalDecisions($message, $final) : $message,
-            self::earlierStepsAnswered(iterator_to_array(self::foldRuns(self::resultsAfterTheirStep(self::withAnswersInPlace($messages, $answers)), $additive), false)),
+            self::earlierStepsAnswered(iterator_to_array(self::foldRuns(self::resultsAfterTheirStep(self::withAnswersInPlace($messages, $answers)), $additive), false), $toSend, $unknown, $read, $byOrder),
         ));
     }
 
-    /** What a call of an earlier step with no result of its own is replayed with (G-412). */
+    /** What a call with no stored result that no approval request names is sent with. Never stored. */
+    public const NO_RESULT = 'Tool call has no stored result, it may have run';
+
+    /**
+     * The results no run stores: those made for a request, and those storedOnce() names.
+     *
+     * @var \WeakMap<ToolResult, true>|null
+     */
+    private static ?\WeakMap $unstored = null;
+
+    /**
+     * `$messages` without the results made for a request (see NO_RESULT):
+     * core hands them back beside the results it resolved. Nor is that text
+     * ever stored for a run, whatever result holds it, nor the one stored
+     * already when a message followed an approval (see
+     * Thread::recordStarted()). A row left with nothing is dropped.
+     *
+     * @param  iterable<Message>  $messages
+     * @return list<Message>
+     */
+    public static function withoutUnstored(iterable $messages): array
+    {
+        $out = [];
+        foreach ($messages as $message) {
+            if ($message instanceof ToolResultMessage) {
+                $unstored = self::$unstored ??= new \WeakMap;
+                $kept = array_values(array_filter($message->toolResults, static fn (ToolResult $result): bool => ! isset($unstored[$result]) && ! in_array($result->result, [self::NO_RESULT, Thread::PASSED_RESULT], true)));
+                if (count($kept) !== count($message->toolResults)) {
+                    if ($kept === [] && $message->toolApprovalResponses === []) {
+                        continue;
+                    }
+                    $message = new ToolResultMessage($kept, $message->toolApprovalResponses);
+                }
+            }
+            $out[] = $message;
+        }
+
+        return $out;
+    }
+
+    /** A result of the application that is read from its own row only: no run stores it again. */
+    public static function storedOnce(ToolResult $result): void
+    {
+        self::$unstored ??= new \WeakMap;
+        self::$unstored[$result] = true;
+    }
+
+    /** What a call of an earlier step with no result of its own is replayed with, when an approval request names it. */
     public const REPLACED_RESULT = 'Tool call was not run because a later step replaced it';
 
     /**
      * `$messages` with every call of a step that is not the last tool-call
      * step, and that no result answers, given ONE result in the replay:
-     * {@see self::REPLACED_RESULT} (G-412). No later turn resolves such a
+     * {@see self::REPLACED_RESULT} when an approval request names it, and
+     * {@see self::NO_RESULT} when none does or it is one of
+     * `$mayHaveRun`. A refused call reads its text in `$texts`. With `$toSend` so are
+     * the last step's calls that no request names. No later turn resolves such a
      * call (core resolves only the newest step), and a provider rejects a
      * request with a tool call that is not answered in the very next
      * message. Nothing is stored. Results pair with calls by id and tool
      * name, in order.
      *
      * @param  list<Message>  $messages
+     * @param  \SplObjectStorage<Message, list<string>>  $mayHaveRun
+     * @param  \SplObjectStorage<Message, array<array-key, string>>  $texts
+     * @param  bool  $byOrder  see fold()
      * @return list<Message>
      */
-    private static function earlierStepsAnswered(array $messages): array
+    private static function earlierStepsAnswered(array $messages, bool $toSend, \SplObjectStorage $mayHaveRun, \SplObjectStorage $texts, bool $byOrder): array
     {
         $last = null;
         foreach ($messages as $index => $message) {
@@ -75,10 +145,16 @@ class ToolResultRuns
             }
         }
         $out = [];
-        foreach ($messages as $index => $message) {
+        foreach (array_keys($messages) as $index) {
+            // Read here: a step's result row may have been completed below.
+            $message = $messages[$index];
             $out[] = $message;
-            if (! $message instanceof AssistantMessage || $message->toolCalls === [] || $index === $last) {
+            if (! $message instanceof AssistantMessage || $message->toolCalls === [] || ($index === $last && ! $toSend)) {
                 continue;
+            }
+            $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $message->toolApprovalRequests), true);
+            if (isset($mayHaveRun[$message])) {
+                $requested = array_diff_key($requested, array_fill_keys($mayHaveRun[$message], true));
             }
             $next = $messages[$index + 1] ?? null;
             $held = [];
@@ -94,13 +170,22 @@ class ToolResultRuns
 
                     continue;
                 }
-                $missing[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), self::REPLACED_RESULT, $call->resultId);
+                if ($index === $last && in_array($call->id, array_map(static fn (int|string $id): string => StepCallIds::callNamed((string) $id, $message->toolCalls), array_keys($requested)), true)) {
+                    // Its approval decides it.
+                    continue;
+                }
+                $text = isset($texts[$message]) ? ($texts[$message][$call->id] ?? null) : null;
+                $made = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text ?? (isset($requested[$call->id]) ? self::REPLACED_RESULT : self::NO_RESULT), $call->resultId);
+                self::$unstored ??= new \WeakMap;
+                self::$unstored[$made] = true;
+                $missing[] = $made;
             }
             if ($missing === []) {
                 continue;
             }
             if ($next instanceof ToolResultMessage) {
-                $messages[$index + 1] = new ToolResultMessage([...$next->toolResults, ...$missing], $next->toolApprovalResponses);
+                $results = [...$next->toolResults, ...$missing];
+                $messages[$index + 1] = new ToolResultMessage($byOrder ? self::inOrderOfCalls($results, $message->toolCalls) : $results, $next->toolApprovalResponses);
             } else {
                 $out[] = new ToolResultMessage($missing);
             }
@@ -110,8 +195,33 @@ class ToolResultRuns
     }
 
     /**
+     * `$results` with each one where its call stands in `$calls`, any other
+     * behind them. The n-th with an id and a tool is for the n-th such call.
+     *
+     * @param  array<int, ToolResult>  $results
+     * @param  array<int, ToolCall>  $calls
+     * @return list<ToolResult>
+     */
+    private static function inOrderOfCalls(array $results, array $calls): array
+    {
+        $ordered = [];
+        foreach ($calls as $call) {
+            foreach ($results as $at => $result) {
+                if (self::ownerKey($result->toolCallId, $result->toolName) === self::ownerKey($call->id, $call->name)) {
+                    $ordered[] = $result;
+                    unset($results[$at]);
+
+                    break;
+                }
+            }
+        }
+
+        return [...$ordered, ...array_values($results)];
+    }
+
+    /**
      * `$messages` with each step's tool result rows moved directly after the
-     * step, ahead of every other row of its segment (G-412). A provider
+     * step, ahead of every other row of its segment. A provider
      * requires a tool call to be answered in the very next message, so a
      * user, assistant text or system row recorded between a step and its
      * results (a host's row while the call ran, or a new message before the
@@ -147,7 +257,7 @@ class ToolResultRuns
     /**
      * `$messages` with each harness result row that names an earlier step
      * moved to the end of that step's rows, so it is read as that step's,
-     * not as a later step's (G-407). A mark that does not name an earlier
+     * not as a later step's. A mark that does not name an earlier
      * tool-call step with a call of each of its results' ids and tool names
      * is ignored: the row stays where it is.
      *
@@ -307,7 +417,7 @@ class ToolResultRuns
 
     /**
      * The decision that stands for each approval across all of `$messages`
-     * (G-401): a denial, when any decision recorded for it is one, and
+     *: a denial, when any decision recorded for it is one, and
      * otherwise the first approval.
      *
      * @param  list<Message>  $messages
@@ -371,7 +481,7 @@ class ToolResultRuns
             foreach ($message->toolResults as $result) {
                 // The same call is the same id, tool name and arguments, the
                 // n-th such result of a row replacing the n-th of an earlier
-                // row; never the id alone. A row of new outcomes (G-412)
+                // row; never the id alone. A row of new outcomes
                 // restates nothing: its results come after those held.
                 $same = self::callKey($result);
                 $seen[$same] = ($seen[$same] ?? ($adds ? count(array_filter(array_keys($results), static fn (string $key): bool => str_starts_with($key, $same.'#'))) : 0)) + 1;

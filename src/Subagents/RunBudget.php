@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Subagents;
 
+use InvalidArgumentException;
+
 /**
  * What a run is allowed to spend.
  *
@@ -25,24 +27,82 @@ final readonly class RunBudget
         public ?float $maxCostUsd = null,
         public ?int $maxSeconds = null,
         public ?int $maxOutputTokensPerCall = null,
-    ) {}
+    ) {
+        self::steps($maxSteps);
+        self::usd($maxCostUsd);
+        self::seconds($maxSeconds);
+        self::outputTokens($maxOutputTokensPerCall);
+    }
 
     /**
      * @param  array<string, mixed>  $config
      */
     public static function fromArray(array $config, int $defaultSteps = 8): self
     {
-        $steps = $config['max_steps'] ?? $defaultSteps;
-        $cost = $config['max_cost_usd'] ?? null;
-        $seconds = $config['max_seconds'] ?? null;
-
         return new self(
-            maxSteps: is_numeric($steps) ? (int) $steps : $defaultSteps,
-            maxCostUsd: is_numeric($cost) ? (float) $cost : null,
-            maxSeconds: is_numeric($seconds) ? (int) $seconds : null,
-            maxOutputTokensPerCall: isset($config['max_output_tokens_per_call']) && is_int($config['max_output_tokens_per_call'])
-                ? $config['max_output_tokens_per_call'] : null,
+            maxSteps: self::steps($config['max_steps'] ?? null) ?? $defaultSteps,
+            maxCostUsd: self::usd($config['max_cost_usd'] ?? null),
+            maxSeconds: self::seconds($config['max_seconds'] ?? null),
+            maxOutputTokensPerCall: self::outputTokens($config['max_output_tokens_per_call'] ?? null),
         );
+    }
+
+    /**
+     * A step limit as configured. A limit that is no usable number is refused
+     * here: read as "no limit", it would never stop anything. Null and an
+     * empty text (an environment variable without a value) set none.
+     *
+     * @internal
+     */
+    public static function steps(mixed $value): ?int
+    {
+        return self::whole($value, 0, 'A step budget must be a whole, non-negative number of steps.');
+    }
+
+    /** @internal See steps(). */
+    public static function usd(mixed $value): ?float
+    {
+        return self::number($value, 'A cost budget must be a finite, non-negative number of USD or null.');
+    }
+
+    /**
+     * A part of a second is cut off.
+     *
+     * @internal See steps().
+     */
+    public static function seconds(mixed $value): ?int
+    {
+        $seconds = self::number($value, 'A time budget must be a finite, non-negative number of seconds or null.');
+
+        return $seconds === null ? null : ($seconds >= PHP_INT_MAX ? PHP_INT_MAX : (int) $seconds);
+    }
+
+    /** @internal See steps(). */
+    public static function outputTokens(mixed $value): ?int
+    {
+        return self::whole($value, 1, 'Output ceilings must be positive integers or null.');
+    }
+
+    private static function whole(mixed $value, int $least, string $refusal): ?int
+    {
+        $number = self::number($value, $refusal);
+        if ($number !== null && ($number < $least || floor($number) !== $number)) {
+            throw new InvalidArgumentException($refusal);
+        }
+
+        return $number === null ? null : ($number >= PHP_INT_MAX ? PHP_INT_MAX : (int) $number);
+    }
+
+    private static function number(mixed $value, string $refusal): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (! is_numeric($value) || ! is_finite((float) $value) || (float) $value < 0) {
+            throw new InvalidArgumentException($refusal);
+        }
+
+        return (float) $value;
     }
 
     /**
@@ -88,7 +148,7 @@ final readonly class RunBudget
                 $parent->maxCostUsd,
                 $this->maxCostUsd === null ? null : $ledger->costUsd() + $this->maxCostUsd,
             ),
-            maxSeconds: $seconds === null ? null : (int) ceil($seconds),
+            maxSeconds: self::seconds($seconds === null ? null : ceil($seconds)),
             maxOutputTokensPerCall: $parent->maxOutputTokensPerCall === null ? $this->maxOutputTokensPerCall
                 : ($this->maxOutputTokensPerCall === null ? $parent->maxOutputTokensPerCall
                     : min($parent->maxOutputTokensPerCall, $this->maxOutputTokensPerCall)),

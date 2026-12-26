@@ -11,7 +11,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-401: a decision is stored, its turn never runs because another worker
+// A decision is stored, its turn never runs because another worker
 // holds the session (decide() and approve() throw SessionLocked after the
 // decision is durable), and a second, opposite decision follows. A call a
 // person denied never runs:

@@ -13,7 +13,10 @@ use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\SessionStore;
+use Prism\Harness\Events\DenialAfterCallStarted;
 use Prism\Harness\Events\RunStepped;
+use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Flow\FlowToolset;
@@ -22,6 +25,8 @@ use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Steps\RunStep;
 use Prism\Harness\StructuredAgentResponse;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Support\EmptyCallId;
+use Prism\Harness\Support\StoredAnswer;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Prism\Contracts\Schema;
 use Prism\Prism\Streaming\Events\StreamEvent;
@@ -41,7 +46,8 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
  *
  * State is split deliberately:
  *
- *  - mode and model are **ephemeral**. Lose them and the next request falls
+ *  - the mode has a lasting copy: it stays until it is switched or forgotten.
+ *  - the model is **ephemeral**. Lose it and the next request falls
  *    back to a default, which is a shrug.
  *  - the thread is **durable**, and lives in the database as Eloquent rows.
  */
@@ -51,6 +57,15 @@ class Session
      * The reason a decision for a step whose call ids repeat is recorded as.
      */
     public const REPEATED_CALL_ID_REASON = 'Tool call was not run because another call in this step has the same id';
+
+    /** The result a call gets when its step reuses the call id of an earlier step's call. */
+    public const REUSED_CALL_ID_REASON = 'Tool call was not run because its step reuses an id of an earlier step\'s call';
+
+    /**
+     * The reason a decision for a step with a call of an empty id is
+     * recorded as.
+     */
+    public const EMPTY_CALL_ID_REASON = 'Tool call was not run because a call in this step has an empty id';
 
     /** @var array<string, mixed>|null */
     protected ?array $cachedState = null;
@@ -130,19 +145,72 @@ class Session
         return $this->address->sessionKey();
     }
 
+    /**
+     * The mode this session was switched to, or null when it never was: the
+     * next run then uses the default. See modeIn() for which copy counts.
+     */
     public function mode(): ?string
     {
-        if ($this->resolvedMode !== null) {
-            return $this->resolvedMode;
-        }
-        $mode = $this->state()['mode'] ?? null;
-
-        return is_string($mode) ? $mode : null;
+        return $this->resolvedMode ?? self::modeIn($this->state(), $this->durable, $this->key());
     }
 
+    /**
+     * The mode of the session at `$key`, whose short-lived state is `$state`.
+     * The only place that decides which of its two copies counts.
+     *
+     * usingMode() writes the lasting copy first and then the mode twice into
+     * the state, as `mode` and as `mode_kept`. A worker of an earlier version
+     * writes only `mode`: where the two differ, that is the newest switch.
+     * Otherwise the lasting copy counts, which a worker with a state of its
+     * own may have switched since.
+     *
+     * @internal
+     *
+     * @param  array<string, mixed>  $state
+     */
+    public static function modeIn(array $state, SessionStore $durable, string $key): ?string
+    {
+        $mode = is_string($state['mode'] ?? null) ? $state['mode'] : null;
+        if ($mode !== null && ($state['mode_kept'] ?? null) !== $mode) {
+            return $mode;
+        }
+
+        $kept = self::keptMode($durable, $key);
+
+        // Forgotten, whatever the state still holds. An entry that is gone was
+        // lost: the state still has its mode.
+        return $kept === false ? null : $kept ?? $mode;
+    }
+
+    /**
+     * Switch the mode. It lasts until it is switched again or forget() is
+     * called. The lasting copy is written first, and counts from then on. When
+     * only one of the two can be written, the error reaches the caller.
+     */
     public function usingMode(string $mode): self
     {
-        return $this->write('mode', $mode);
+        return $this->changing(function () use ($mode): self {
+            $this->durable->put($this->key().':mode', ['mode' => $mode]);
+
+            return $this->put(['mode' => $mode, 'mode_kept' => $mode]);
+        });
+    }
+
+    /**
+     * The lasting copy of the mode of the session at `$key`: null when there
+     * is none, false when forget() left its mark there. One that cannot be
+     * read is an error, never the default mode: that one could allow more.
+     */
+    private static function keptMode(SessionStore $durable, string $key): string|false|null
+    {
+        $kept = $durable->get($key.':mode');
+        $mode = $kept['mode'] ?? null;
+        $forgotten = $kept !== null && array_key_exists('mode', $kept) && $mode === null && ($kept['forgotten'] ?? null) === true;
+        if ($kept !== null && ! is_string($mode) && ! $forgotten) {
+            throw new \RuntimeException('The stored mode of the session cannot be read.');
+        }
+
+        return $forgotten ? false : (is_string($mode) ? $mode : null);
     }
 
     public function model(): ?string
@@ -213,25 +281,31 @@ class Session
     public function usingCapability(string $name, array $state): self
     {
         $this->assertWritableResolution();
-        $durable = $this->durable->get($this->durableKey()) ?? [];
-        $capabilities = is_array($durable['capabilities'] ?? null) ? $durable['capabilities'] : [];
-        $capabilities[$name] = $state;
-        $durable['capabilities'] = $capabilities;
-        $this->durable->put($this->durableKey(), $durable);
 
-        return $this;
+        return $this->durable->withLock($this->durableKey(), function () use ($name, $state): self {
+            $durable = $this->durable->get($this->durableKey()) ?? [];
+            $capabilities = is_array($durable['capabilities'] ?? null) ? $durable['capabilities'] : [];
+            $capabilities[$name] = $state;
+            $durable['capabilities'] = $capabilities;
+            $this->durable->put($this->durableKey(), $durable);
+
+            return $this;
+        });
     }
 
     public function forgetCapability(string $name): self
     {
         $this->assertWritableResolution();
-        $durable = $this->durable->get($this->durableKey()) ?? [];
-        $capabilities = is_array($durable['capabilities'] ?? null) ? $durable['capabilities'] : [];
-        unset($capabilities[$name]);
-        $durable['capabilities'] = $capabilities;
-        $this->durable->put($this->durableKey(), $durable);
 
-        return $this;
+        return $this->durable->withLock($this->durableKey(), function () use ($name): self {
+            $durable = $this->durable->get($this->durableKey()) ?? [];
+            $capabilities = is_array($durable['capabilities'] ?? null) ? $durable['capabilities'] : [];
+            unset($capabilities[$name]);
+            $durable['capabilities'] = $capabilities;
+            $this->durable->put($this->durableKey(), $durable);
+
+            return $this;
+        });
     }
 
     /**
@@ -362,6 +436,22 @@ class Session
     }
 
     /**
+     * This session as it is stored now, the mode included, for a check made
+     * while a run goes on. Where no mode is stored it has the run's own.
+     *
+     * @internal
+     */
+    public function asStoredNow(): self
+    {
+        $now = clone $this;
+        $now->cachedState = null;
+        $now->resolvedMode = null;
+        $now->resolvedMode = $now->mode() ?? $this->resolvedMode;
+
+        return $now;
+    }
+
+    /**
      * Take a turn whose answer is a document.
      *
      * The same run as `send()` — the mode's system prompt, tools and budget all
@@ -466,8 +556,9 @@ class Session
      * calling.
      *
      * @param  ToolApprovalRequest|string  $approval  the request, or its approval id
+     * @param  mixed  $approved  true, 1 or "1" approves; any other value denies
      */
-    public function approve(ToolApprovalRequest|string $approval, bool $approved = true, ?string $reason = null, ?RunContext $context = null): AgentResponse
+    public function approve(ToolApprovalRequest|string $approval, mixed $approved = true, ?string $reason = null, ?RunContext $context = null): AgentResponse
     {
         if (! $this->runtime instanceof AgentRuntime) {
             throw new \LogicException('This Harness session has no agent runtime.');
@@ -475,7 +566,7 @@ class Session
 
         $id = $approval instanceof ToolApprovalRequest ? $approval->approvalId : $approval;
 
-        return $this->decide([new ToolApprovalResponse($id, $approved, $reason)], $context);
+        return $this->decide([new ToolApprovalResponse($id, StoredAnswer::isYes($approved), $reason)], $context);
     }
 
     /**
@@ -511,7 +602,7 @@ class Session
     }
 
     /**
-     * Answer pending approvals and continue the run AS IT HAPPENS (G-284).
+     * Answer pending approvals and continue the run AS IT HAPPENS.
      *
      * The same decisions as {@see self::decide()}, written to the thread by the
      * same code, WHEN THE STREAM STARTS: on its first iteration, once the
@@ -519,11 +610,13 @@ class Session
      * Recording at call time instead would write into a session another
      * request may be running, and would leave a lock held by a stream nobody
      * iterates. A stream that is never iterated records nothing; one dropped
-     * after it started has recorded every decision, and resuming again executes
-     * nothing twice.
+     * after it started has recorded every decision. A later run starts only the
+     * approved calls that have no stored result and no stored start.
      *
-     * Throws SessionLocked, having recorded nothing, while another request
-     * holds the session.
+     * While another request holds the session, the denials are recorded and
+     * SessionLocked is thrown: its run reads them right before it starts a
+     * call. No approval is recorded, and `$denied` of the exception names the
+     * denials that are. approve(), deny() and decide() record at the call.
      *
      * Yields one `decision_recorded` step per decision first, then the rest of
      * the run as {@see self::streamSteps()} does. `seq` continues the parked
@@ -548,7 +641,10 @@ class Session
             throw new \InvalidArgumentException('streamDecision() needs at least one decision.');
         }
 
-        return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions): array {
+        /** @var list<ToolApprovalResponse> $before the denials recorded while another request held the session */
+        $before = [];
+
+        return $this->runtime->streamDecisionSteps($this, $decisions, function () use ($decisions, &$before): array {
             // Inside the held lock: the run state read here is the one the
             // lock protects, and the decisions are durable before anything runs.
             $parked = $this->run();
@@ -556,55 +652,201 @@ class Session
                 ? $parked['id'] : null;
             $lastSeq = $parkedId !== null && is_int($parked['last_seq'] ?? null) ? $parked['last_seq'] : 0;
 
-            return [$parkedId, $lastSeq, $this->recordDecisions($decisions)];
-        }, $context);
+            return [$parkedId, $lastSeq, [...$before, ...$this->recordDecisions($decisions)]];
+        }, $context, function () use ($decisions, &$before): array {
+            $denials = array_values(array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => ! $decision->approved));
+            try {
+                $before = $denials === [] ? [] : $this->recordDecisions($denials);
+            } catch (ApprovalNotPending $refused) {
+                // Refused again, with its reasons, once the session is free.
+                return $refused->denied;
+            }
+
+            return array_values(array_unique(array_map(static fn (ToolApprovalResponse $decision): string => $decision->approvalId, $denials)));
+        });
     }
 
     /**
-     * Where decisions are made durable, for every path that takes them.
+     * Where decisions are made durable, for every path that takes them. They
+     * are judged and written under the lock a call's started row takes.
+     *
+     * Every denial given in time is recorded. When a decision of the batch is
+     * refused, no approval of it is, and ApprovalNotPending names each
+     * decision that was not recorded.
      *
      * @param  list<ToolApprovalResponse>  $decisions
      * @return list<ToolApprovalResponse> the decisions as recorded
      */
     protected function recordDecisions(array $decisions): array
     {
-        // A decision for a call that already has an outcome is not recorded:
-        // the call is no longer pending, and nothing it says would happen.
-        // Decisions for a repeated-id or replaced step are still recorded,
-        // as the denials deniedWhenCallIdsRepeat() makes them.
-        $answered = array_diff_key(
-            array_fill_keys($this->thread()->answeredApprovalIds(), true),
-            array_fill_keys($this->thread()->repeatedIdApprovalIds(), true),
-            array_fill_keys($this->thread()->replacedApprovalIds(), true),
-        );
-        $decisions = $this->deniedWhenCallIdsRepeat($this->standingDecisions(array_values(array_filter(
-            $decisions,
-            static fn (ToolApprovalResponse $decision): bool => ! isset($answered[$decision->approvalId]),
-        ))));
-        if ($decisions === []) {
-            return [];
+        $runId = $this->run()['id'] ?? null;
+        [$recorded, $refused, $taken, $late] = $this->thread()->deciding(function () use ($decisions, $runId): array {
+            $states = $this->thread()->approvalStates();
+            $decisions = self::denialsByQuestion($decisions, $states);
+            $refused = $this->refusedDecisions($decisions, $states);
+            $taken = $refused === [] ? $decisions : array_values(array_filter(
+                $decisions,
+                static fn (ToolApprovalResponse $decision): bool => ! $decision->approved && ! isset($refused[$decision->approvalId]),
+            ));
+            $recorded = $this->deniedWhenCallIdsRepeat($this->standingDecisions($taken));
+            if ($recorded !== []) {
+                $this->thread()->recordDecisions(new ToolResultMessage(toolApprovalResponses: $recorded), $runId);
+            }
+
+            return [$recorded, $refused, $taken, array_filter($recorded, static fn (ToolApprovalResponse $decision): bool => ! $decision->approved
+                && in_array('partly_started', array_column($states[$decision->approvalId] ?? [], 'state'), true))];
+        });
+        foreach ($late as $decision) {
+            event(new DenialAfterCallStarted($this->key(), $decision->approvalId));
+        }
+        if ($refused !== []) {
+            // Thrown after the denials are written, so it never undoes them.
+            throw ApprovalNotPending::refused($refused, array_values(array_unique(array_map(static fn (ToolApprovalResponse $decision): string => $decision->approvalId, $taken))));
         }
 
-        $this->thread()->record([
-            new ToolResultMessage(toolApprovalResponses: $decisions),
-        ], $this->run()['id'] ?? null);
-
-        return $decisions;
+        return $recorded;
     }
 
     /**
-     * The decisions that change what stands (G-401). A denial is final: once
+     * A denial whose id is empty, or holds only invisible characters, names
+     * no question: it counts for every question of the newest step whose call
+     * can still be stopped, and is recorded for each of them. A denial that
+     * names one of them comes first, so its own reason is kept. Where no such
+     * question is left it stays as it is, and is refused.
+     *
+     * @param  list<ToolApprovalResponse>  $decisions
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @return list<ToolApprovalResponse>
+     */
+    private static function denialsByQuestion(array $decisions, array $states): array
+    {
+        $waiting = self::waiting($states);
+        $named = $each = [];
+        foreach ($decisions as $decision) {
+            if ($waiting === [] || $decision->approved || ! EmptyCallId::is($decision->approvalId)) {
+                $named[] = $decision;
+
+                continue;
+            }
+            foreach ($waiting as $id) {
+                $each[] = new ToolApprovalResponse((string) $id, false, $decision->reason);
+            }
+        }
+
+        return [...$named, ...$each];
+    }
+
+    /**
+     * The questions of the newest step whose call can still be stopped.
+     *
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @return list<array-key>
+     */
+    private static function waiting(array $states): array
+    {
+        return array_keys(array_filter($states, static fn (array $asked): bool => $asked[count($asked) - 1]['last']
+            && in_array($asked[count($asked) - 1]['state'], ['open', 'partly_started'], true)));
+    }
+
+    /**
+     * The decisions that cannot be recorded, each with its reason (see
+     * ApprovalNotPending::$notRecorded).
+     *
+     * A denial is refused only when every call its approval can mean has
+     * started or has a result. An approval is refused when its call can no
+     * longer run by it. A denial that is recorded already, and the same
+     * approval sent again once its call started, are not refused: they
+     * change nothing. Nor is a denial that names no question while a call
+     * waits: it stops every call that does (see Thread::denied()).
+     *
+     * @param  list<ToolApprovalResponse>  $decisions
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @return array<string, string>
+     */
+    private function refusedDecisions(array $decisions, array $states): array
+    {
+        $standing = $this->thread()->recordedDecisions();
+        $recovered = array_fill_keys($this->thread()->recoveredApprovalIds(), true);
+        $closed = array_fill_keys($this->thread()->approvalsNoLongerPending(), true);
+        // Of these an approval recorded before starts nothing: a new one is needed.
+        $again = $this->thread()->approvalsToGiveAgain();
+        $replaced = array_fill_keys($this->thread()->replacedApprovalIds(), true);
+        $repeated = array_fill_keys($this->thread()->repeatedIdApprovalIds(), true);
+        $denied = [];
+        foreach ($decisions as $decision) {
+            if (! $decision->approved) {
+                $denied[$decision->approvalId] = true;
+            }
+        }
+        $refused = [];
+        foreach ($decisions as $decision) {
+            $id = $decision->approvalId;
+            if ($decision->approved && isset($denied[$id])) {
+                // The denial stands, in any order.
+                continue;
+            }
+            // An approval that names nothing approves nothing.
+            $asked = $id === '' && $decision->approved ? [] : ($states[$id] ?? []);
+            if ($asked === []) {
+                if ($decision->approved || isset($recovered[$id]) || self::waiting($states) === []) {
+                    $refused[$id] = isset($recovered[$id]) ? 'step_recovered' : 'not_waiting';
+                }
+
+                continue;
+            }
+            if (($standing[$id] ?? null) === false) {
+                continue;
+            }
+            if (! $decision->approved) {
+                if (array_intersect(array_column($asked, 'state'), ['open', 'partly_started']) === []) {
+                    $refused[$id] = in_array('started', array_column($asked, 'state'), true) ? 'call_started' : 'call_answered';
+                }
+
+                continue;
+            }
+            $now = $asked[count($asked) - 1];
+            $reason = match (true) {
+                in_array($now['state'], ['started', 'answered'], true) && ($standing[$id] ?? false) && ! isset($again[$id]) => null,
+                in_array($now['state'], ['started', 'answered', 'ended'], true) => 'call_answered',
+                ! $now['last'], isset($replaced[$id]) => 'step_replaced',
+                $now['passed'], isset($closed[$id]) => 'conversation_went_on',
+                // Its id does not say which call an approval would run.
+                isset($repeated[$id]) => 'not_waiting',
+                $now['several'] => 'several_questions',
+                // The question names no call of its step.
+                ! $now['named'] => 'not_waiting',
+                default => null,
+            };
+            if ($reason !== null) {
+                $refused[$id] = $reason;
+            }
+        }
+        // One recorded before still stands: this batch does not change it.
+        $kept = $refused === [] ? [] : array_diff_key($standing, $again);
+        foreach ($refused === [] ? [] : $decisions as $decision) {
+            if ($decision->approved && ! isset($denied[$decision->approvalId]) && ! isset($kept[$decision->approvalId])) {
+                $refused[$decision->approvalId] ??= 'batch_refused';
+            }
+        }
+
+        return $refused;
+    }
+
+    /**
+     * The decisions that change what stands. A denial is final: once
      * one is recorded for an approval, nothing more is recorded for it. An
      * approval is recorded only for an approval with no decision yet, and
      * not when this batch also denies it. The same decision sent again
-     * records nothing.
+     * records nothing, unless its call waits for it (see
+     * Thread::approvalsToGiveAgain()).
      *
      * @param  list<ToolApprovalResponse>  $decisions
      * @return list<ToolApprovalResponse>
      */
     protected function standingDecisions(array $decisions): array
     {
-        $recorded = $this->thread()->recordedDecisions();
+        // An approval from before calls' starts were recorded is given again.
+        $recorded = array_diff_key($this->thread()->recordedDecisions(), $this->thread()->approvalsToGiveAgain());
         $denied = [];
         foreach ($decisions as $decision) {
             if (! $decision->approved) {
@@ -627,15 +869,13 @@ class Session
     }
 
     /**
-     * Every decision for a step whose call ids repeat, as a denial.
+     * Each denial as it is stored: for a step whose call ids repeat, or one a
+     * later tool-call step replaced, with the reason its calls are stored with.
      *
      * A decision reaches a call through the call id its request names, and a
-     * provider can give two calls in one step the same id. A decision naming
-     * an approval of such a step is recorded as a denial whatever was
-     * decided, wherever that step sits in the thread, so no gated call in it
-     * runs and the recorded decisions say so. So is a decision for a step a
-     * later tool-call step replaced: core never resolves that step again
-     * (G-392/G-397).
+     * provider can give two calls in one step the same id. An approval of
+     * such a step is refused (see refusedDecisions()), wherever that step
+     * sits in the thread, and is never stored as a denial.
      *
      * @param  list<ToolApprovalResponse>  $decisions
      * @return list<ToolApprovalResponse>
@@ -643,14 +883,29 @@ class Session
     protected function deniedWhenCallIdsRepeat(array $decisions): array
     {
         $repeated = array_fill_keys($this->thread()->repeatedIdApprovalIds(), true);
+        $empty = array_fill_keys($this->thread()->emptyIdApprovalIds(), true);
+        $reused = array_fill_keys($this->thread()->reusedIdApprovalIds(), true);
+        // Of those, the steps the application recorded: it may have run their
+        // calls itself, so the denial never says they were not run.
+        $recorded = array_fill_keys($this->thread()->reusedIdApprovalIds(recordedByHost: true), true);
         $replaced = array_fill_keys($this->thread()->replacedApprovalIds(), true);
-        if ($repeated === [] && $replaced === []) {
-            return $decisions;
-        }
+        // Whatever was refused before: no approval of such a step is written.
+        $decisions = array_values(array_filter($decisions, static fn (ToolApprovalResponse $decision): bool => ! $decision->approved
+            || (! isset($repeated[$decision->approvalId]) && ! isset($replaced[$decision->approvalId]))));
+        // One that may have run is never recorded as not run.
+        $mayHaveRun = $decisions === [] ? [] : array_fill_keys($this->thread()->approvalsThatMayHaveRun(), true);
+        // Nor one of a step the application recorded whose tool takes no
+        // approval in the current mode: the application may have run it.
+        $hostMayHaveRun = $decisions === [] ? [] : array_fill_keys($this->thread()->hostApprovalIdsThatMayHaveRun(), true);
 
         return array_map(
             static fn (ToolApprovalResponse $decision): ToolApprovalResponse => match (true) {
+                $decision->approved => $decision,
+                isset($mayHaveRun[$decision->approvalId]) => new ToolApprovalResponse($decision->approvalId, false, $decision->reason ?: Thread::INTERRUPTED_RESULT),
+                isset($hostMayHaveRun[$decision->approvalId]) && (isset($replaced[$decision->approvalId]) || isset($empty[$decision->approvalId]) || isset($reused[$decision->approvalId]) || isset($repeated[$decision->approvalId])) => new ToolApprovalResponse($decision->approvalId, false, $decision->reason ?: Thread::INTERRUPTED_RESULT),
                 isset($replaced[$decision->approvalId]) => new ToolApprovalResponse($decision->approvalId, false, Thread::REPLACED_REASON),
+                isset($empty[$decision->approvalId]) => new ToolApprovalResponse($decision->approvalId, false, self::EMPTY_CALL_ID_REASON),
+                isset($reused[$decision->approvalId]) => new ToolApprovalResponse($decision->approvalId, false, isset($recorded[$decision->approvalId]) ? Thread::INTERRUPTED_RESULT : self::REUSED_CALL_ID_REASON),
                 isset($repeated[$decision->approvalId]) => new ToolApprovalResponse($decision->approvalId, false, self::REPEATED_CALL_ID_REASON),
                 default => $decision,
             },
@@ -676,10 +931,21 @@ class Session
 
     public function beginRun(string $id, string $mode, string $provider, string $model): self
     {
-        return $this->write('run', [
-            'id' => $id, 'status' => 'running', 'mode' => $mode,
-            'provider' => $provider, 'model' => $model, 'started_at' => now()->toIso8601String(),
-        ]);
+        return $this->changing(function () use ($id, $mode, $provider, $model): self {
+            // The lasting copy is behind when an earlier version switched the
+            // session, and is brought up to it. One that was lost is put back.
+            // It is never overwritten otherwise.
+            $state = $this->storedState();
+            $switched = is_string($state['mode'] ?? null) ? $state['mode'] : null;
+            if ($switched !== null && (($state['mode_kept'] ?? null) !== $switched || $this->durable->get($this->key().':mode') === null)) {
+                $this->durable->put($this->key().':mode', ['mode' => $switched]);
+            }
+
+            return $this->put([...($switched === null ? [] : ['mode_kept' => $switched]), 'run' => [
+                'id' => $id, 'status' => 'running', 'mode' => $mode,
+                'provider' => $provider, 'model' => $model, 'started_at' => now()->toIso8601String(),
+            ]]);
+        });
     }
 
     /**
@@ -711,12 +977,11 @@ class Session
      */
     public function rememberStepSeq(string $id, int $seq): self
     {
-        $run = $this->run();
-        if (! is_array($run) || ($run['id'] ?? null) !== $id) {
-            return $this;
-        }
+        return $this->changing(function () use ($id, $seq): self {
+            $run = $this->storedState()['run'] ?? null;
 
-        return $this->write('run', [...$run, 'last_seq' => $seq]);
+            return is_array($run) && ($run['id'] ?? null) === $id ? $this->put(['run' => [...$run, 'last_seq' => $seq]]) : $this;
+        });
     }
 
     /**
@@ -810,9 +1075,9 @@ class Session
 
     /**
      * The session locks this process holds, by session key, with the step
-     * position the run holding each one is answering (G-407).
+     * position the run holding each one is answering.
      *
-     * @var array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string}>
+     * @var array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string, running?: array<string, true>}>
      */
     private static array $held = [];
 
@@ -836,7 +1101,7 @@ class Session
         }
     }
 
-    /** @internal The newest stored position when the run holding `$key` read the conversation (G-410). */
+    /** @internal The newest stored position when the run holding `$key` read the conversation. */
     public static function readUpTo(string $key): ?int
     {
         return self::$held[$key]['readUpTo'] ?? null;
@@ -851,7 +1116,52 @@ class Session
         }
     }
 
-    /** @internal The id of the run holding `$key` that read the conversation, if any (G-410). */
+    /**
+     * @internal The pairing keys (see Thread::pairingKey()) of the calls running in the run holding `$key`.
+     *
+     * @return array<string, true>
+     */
+    public static function runningCalls(string $key): array
+    {
+        return self::$held[$key]['running'] ?? [];
+    }
+
+    /**
+     * @internal Record the calls running in the run holding `$key`.
+     *
+     * @param  array<string, true>  $calls
+     */
+    public static function rememberRunningCalls(string $key, array $calls): void
+    {
+        if (isset(self::$held[$key])) {
+            self::$held[$key]['running'] = $calls;
+        }
+    }
+
+    /**
+     * Run `$call`, then forget the calls it was remembered to be running
+     * (see rememberRunningCalls()): those remembered before it stay.
+     *
+     * @internal
+     *
+     * @template TReturn
+     *
+     * @param  Closure(): TReturn  $call
+     * @return TReturn
+     */
+    public static function whileRunning(Closure $call): mixed
+    {
+        $before = array_map(static fn (array $held): array => $held['running'] ?? [], self::$held);
+        try {
+            return $call();
+        } finally {
+            foreach ($before as $key => $running) {
+                self::rememberRunningCalls($key, $running);
+            }
+        }
+    }
+
+    /** @internal The id of the run holding `$key` that read the conversation, if any. */
     public static function heldRun(string $key): ?string
     {
         return self::$held[$key]['run'] ?? null;
@@ -861,8 +1171,8 @@ class Session
      * Run something that must not happen twice.
      *
      * Two workers can hold the same session at the same moment: a queued job
-     * finishing a run while the user sends another message is ordinary. Advance
-     * a run inside this, not outside it.
+     * finishing a run while the user sends another message is ordinary. A turn
+     * takes this lock itself, so start none inside it.
      *
      * @template TReturn
      *
@@ -889,15 +1199,26 @@ class Session
     }
 
     /**
-     * Drop the ephemeral half. The conversation is untouched.
+     * Drop the ephemeral half, and the mode. The conversation is untouched.
+     * In place of the lasting copy of the mode stays a mark that it was
+     * forgotten: another worker may still hold the mode in a state of its own.
+     * The mark is written first. When that fails nothing has changed; when the
+     * state cannot be dropped after it, the default mode counts all the same;
+     * only the mode in a state an earlier version wrote counts until the next
+     * forget().
      */
     public function forget(): self
     {
-        $this->assertWritableResolution();
-        $this->ephemeral->forget($this->ephemeralKey());
-        // Pre-runtime releases stored ephemeral state at the unsuffixed key.
-        $this->ephemeral->forget($this->key());
         $this->cachedState = null;
+        $this->changing(function (): void {
+            $this->durable->put($this->key().':mode', ['mode' => null, 'forgotten' => true]);
+            $this->ephemeral->forget($this->ephemeralKey());
+            // Pre-runtime releases stored ephemeral state at the unsuffixed key.
+            // One that ends in ":mode" holds the mode of another session.
+            if (! str_ends_with($this->key(), ':mode')) {
+                $this->ephemeral->forget($this->key());
+            }
+        });
 
         return $this;
     }
@@ -907,9 +1228,36 @@ class Session
      */
     public function state(): array
     {
-        return $this->cachedState ??= $this->ephemeral->get($this->ephemeralKey())
-            ?? $this->ephemeral->get($this->key())
-            ?? [];
+        return $this->cachedState ??= $this->storedState();
+    }
+
+    /** @return array<string, mixed> The state as it is stored now. */
+    private function storedState(): array
+    {
+        return self::stateAt($this->ephemeral, $this->key());
+    }
+
+    /**
+     * The short-lived state of the session at `$key`, in one read.
+     *
+     * The first releases stored it at the key without a suffix, and an entry
+     * of theirs can still be there. Its mode is taken as older than any
+     * lasting copy, the mark of forget() included, so it is read as one that
+     * was kept: it counts only where there is no lasting copy at all.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>
+     */
+    public static function stateAt(SessionStore $ephemeral, string $key): array
+    {
+        $state = $ephemeral->get($key.':ephemeral');
+        if ($state !== null || str_ends_with($key, ':mode')) {
+            return $state ?? [];
+        }
+        $first = $ephemeral->get($key) ?? [];
+
+        return is_string($first['mode'] ?? null) ? [...$first, 'mode_kept' => $first['mode']] : $first;
     }
 
     /**
@@ -947,11 +1295,43 @@ class Session
         }
     }
 
-    protected function write(string $key, mixed $value): self
+    /**
+     * Every change of the short-lived state and of the kept mode runs in here,
+     * one at a time over all processes: a change read before another one and
+     * stored after it would bring the old mode back. Taken inside the session's
+     * lock when a run holds that one, never the other way round, and never twice:
+     * nothing in `$change` may ask for a lock or call into the application.
+     *
+     * @template TReturn
+     *
+     * @param  Closure(): TReturn  $change
+     * @return TReturn
+     *
+     * @throws SessionLocked when others hold the lock all that time; nothing is stored then
+     */
+    private function changing(Closure $change): mixed
     {
         $this->assertWritableResolution();
-        $state = $this->state();
-        $state[$key] = $value;
+
+        return $this->durable->withLock($this->key().':mode', $change);
+    }
+
+    protected function write(string $key, mixed $value): self
+    {
+        return $this->changing(fn (): self => $this->put([$key => $value]));
+    }
+
+    /**
+     * Stores these fields on top of the state as it is stored now, in one
+     * write. Another request or a tool may have changed the other fields since this session
+     * read them, so they are never written back from its own copy. Only inside
+     * changing().
+     *
+     * @param  array<string, mixed>  $fields
+     */
+    private function put(array $fields): self
+    {
+        $state = [...$this->storedState(), ...$fields];
 
         if ($this->writeFence !== null) {
             if (! ($this->writeFence)($state)) {
@@ -974,9 +1354,20 @@ class Session
             throw new \LogicException('Harness run state changed while the run was active.');
         }
 
-        return $this->write('run', [
-            ...$run, ...$details, 'status' => $status, 'finished_at' => now()->toIso8601String(),
-        ]);
+        return $this->changing(function () use ($id, $status, $details): self {
+            // What is stored of the run, not this session's copy: after
+            // forget() that is nothing, and its mode is not brought back.
+            $stored = $this->storedState()['run'] ?? null;
+            if (is_array($stored) && ($stored['id'] ?? null) !== $id) {
+                // A newer run's record stands. Inside a turn it is offered to
+                // the store unchanged, which refuses it when the lock was lost.
+                return $this->writeFence === null ? $this : $this->put(['run' => $stored]);
+            }
+
+            return $this->put(['run' => [
+                ...(is_array($stored) ? $stored : ['id' => $id]), ...$details, 'status' => $status, 'finished_at' => now()->toIso8601String(),
+            ]]);
+        });
     }
 
     protected function ephemeralKey(): string

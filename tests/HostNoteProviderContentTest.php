@@ -13,7 +13,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
-// G-415: a host records an assistant row through Thread::record() carrying a
+// A host records an assistant row through Thread::record() carrying a
 // stored step's provider content (OpenAI `output_items`, Anthropic
 // `content_blocks`): a note with no tool calls, or a copy with a call of its
 // own. Core sends that content in place of the row's text and calls, so the

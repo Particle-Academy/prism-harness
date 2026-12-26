@@ -6,6 +6,12 @@ use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentResponse;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\ApprovalPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\InvalidToolCallId;
+use Prism\Harness\Exceptions\UnresolvedToolResult;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -25,8 +31,9 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
-// G-392 QC: PROPERTY TESTS for approval pairing.
+// PROPERTY TESTS for approval pairing.
 //
 // Each example is a generated conversation driven through the session API a
 // host uses (send / stream to park, decide / approve / streamDecision / a new
@@ -45,7 +52,7 @@ use Tests\Fixtures\Participant;
 //
 // Between a park and its decision the host sometimes records a row of its
 // own (an assistant note, a user message, a system row, a tool result row):
-// none of them changes which step a decision belongs to (G-392/G-397).
+// none of them changes which step a decision belongs to.
 //
 // PRISM_PROPERTY_EXAMPLES sets the number of examples (a small fixed set by
 // default). PRISM_PROPERTY_BASE_SEED moves the base seed. PRISM_PROPERTY_SEED
@@ -121,10 +128,24 @@ final class PairingPropertyWorld
     /** @var list<string> tokens, in the order their calls ran */
     public static array $ran = [];
 
+    /** @var array<string, true> the provider ids of the calls served so far, in the case being run */
+    public static array $servedIds = [];
+
+    /** Whether two provider steps of the case just run hold one call id in the stored rows. */
+    public static bool $idAcrossSteps = false;
+
+    /** @var array<string, int> how many cases got as far as each point, counted where they are checked */
+    public static array $reached = [];
+
     public static int $item = 0;
 
     /** @var list<array<string, mixed>> the body of every provider request sent */
     public static array $requests = [];
+
+    public static bool $insertRefused = false;
+
+    /** The code record() refused the inserted row with, or null when it was recorded. */
+    public static ?string $insertRefusedCode = null;
 
     public static string $provider = 'anthropic';
 
@@ -136,7 +157,7 @@ const PAIRING_REPEATED_REASON = 'Tool call was not run because another call in t
 const PAIRING_REPLACED_REASON = 'Tool call was not run because a later step replaced it';
 
 /**
- * G-401: which recorded decision for an approval counts. `first`: the first
+ * Which recorded decision for an approval counts. `first`: the first
  * one. `deny`: any denial is final, otherwise the first approval.
  */
 const PAIRING_DECISION_RULE = 'deny';
@@ -153,7 +174,7 @@ beforeEach(function (): void {
     config()->set('prism.providers.anthropic.api_key', 'sk-test');
     config()->set('prism-harness.agent.provider', 'anthropic');
     config()->set('prism-harness.agent.model', 'claude-sonnet-5-5');
-    // `phantom` is listed and never registered (G-412).
+    // `phantom` is listed and never registered.
     config()->set('prism-harness.agent.modes.chat.tools', ['gated', 'free', 'phantom']);
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['gated']);
     config()->set('prism-harness.agent.modes.chat.max_steps', 8);
@@ -175,8 +196,20 @@ beforeEach(function (): void {
 
     Http::fake(['*' => function (HttpRequest $request) {
         $sent = json_decode((string) $request->body(), true);
-        PairingPropertyWorld::$requests[] = is_array($sent) ? $sent : [];
+        // Recorded as the earlier release sent it (see ReleasedSteps).
+        PairingPropertyWorld::$requests[] = is_array($sent) ? ReleasedSteps::restore($sent) : [];
         $next = array_shift(PairingPropertyWorld::$queue) ?? ['kind' => 'text'];
+        $ids = $next['kind'] === 'calls' ? array_column($next['calls'], 'id') : [];
+        $reused = array_intersect_key(array_flip($ids), PairingPropertyWorld::$servedIds) !== [];
+        PairingPropertyWorld::$servedIds += array_fill_keys($ids, true);
+        if ($reused || count(array_unique($ids)) !== count($ids) || in_array('', $ids, true)) {
+            // A step whose calls repeat an id, with an empty id, or reusing
+            // an id of an earlier step's call, is refused when the harness
+            // receives it; it is served with distinct ids and renamed in the
+            // stored rows after the turn, as the release that kept such
+            // steps stored them.
+            $next['calls'] = array_map(fn (array $call): array => [...$call, 'id' => ReleasedSteps::sent($call['id'])], $next['calls']);
+        }
         if (PairingPropertyWorld::$provider === 'openai') {
             if ($next['kind'] === 'calls') {
                 PairingPropertyWorld::$served[] = $next['step'];
@@ -253,7 +286,7 @@ function pairingGenerate(int $seed): array
 }
 
 /**
- * G-415: the provider a case runs against, and a host note carrying the
+ * The provider a case runs against, and a host note carrying the
  * parked step's provider content (in place of a plain note), from a
  * generator of their own so every
  * seed's case above is what it was before. OpenAI cases are driven without
@@ -276,12 +309,12 @@ function pairingWithProvider(array $case, int $seed): array
         $case['insert']['kind'] = 'assistant_mismatch';
     }
     // A host step with an approval request of its own, recorded without its
-    // tool offer (G-412).
+    // tool offer.
     if (($case['insert']['kind'] ?? null) === 'assistant_call' && $g->chance(0.5)) {
         $case['insert']['kind'] = 'assistant_request';
     }
     // Its request for a tool that takes no approval, or for a listed tool
-    // that is not registered (G-412).
+    // that is not registered.
     if (($case['insert']['kind'] ?? null) === 'assistant_request') {
         $case['insert']['tool'] = ['gated', 'free', 'phantom'][($seed >> 1) % 3];
     }
@@ -347,7 +380,7 @@ function pairingGenerateBase(int $seed): array
 
     $case = ['entry' => $rng->pick(['send', 'stream']), 'steps' => $steps, 'repeats' => $repeats, 'mode' => 'normal', 'insert' => null];
 
-    // G-397 / G-399 shapes, from a generator of their own, so every seed's
+    // Shapes of rows a host records after the park, from a generator of their own, so every seed's
     // case above is what it was before they were added.
     $g = new PairingPropertyRng(($seed ^ 0x397397) & 0xFFFFFFFF);
     $gated = array_keys(array_filter($steps[0]['calls'], fn (array $call): bool => $call['gated']));
@@ -415,12 +448,12 @@ function pairingGenerateBase(int $seed): array
     }
     if ($spent) {
         // The run's steps are spent when it resumes: no assistant row
-        // follows the park; then repeat resumes (G-399).
+        // follows the park; then repeat resumes.
         $case['mode'] = 'spent';
         $case['steps'] = [$steps[0]];
         $case['repeats'] = $repeats === [] ? [$g->pick(['send', 'stream', 'redecide', 'lateApprove'])] : $repeats;
     }
-    // G-401: two decision rows already in the thread for one call, as two
+    // Two decision rows already in the thread for one call, as two
     // writers leave them; and a late denial among the repeat resumes.
     $case['pair'] = $gated !== [] && $g->chance(0.3) ? ['call' => $g->pick($gated), 'first' => $g->chance(0.5)] : null;
     if ($g->chance(0.3)) {
@@ -467,7 +500,7 @@ function pairingWithTwin(array $case, int $k): array
 
 /**
  * The decisions that count for step `$s`'s calls: the resume's, and for the
- * call a decision pair names, the pair's under the G-401 rule (a decision the
+ * call a decision pair names, the pair's under the denial-wins rule (a decision the
  * person sends for it later is recorded as nothing).
  *
  * @return array<int, string>
@@ -500,15 +533,29 @@ function pairingOracle(array $case): array
     $refused = false;
     $may = [];
     // A host step with an approval request recorded after the first park,
-    // before its decision, without its tool offer, is offered only the tool its request names
-    // (G-412). The resume that resolves it, and every step after it, keep
+    // before its decision, without its tool offer, is offered only the tool its request names.
+    // The resume that resolves it, and every step after it, keep
     // that offer: a later call of another tool is not offered, so it never
     // runs.
     $hostScope = pairingInsertBefore($case) === 'assistant_request' && ($case['mode'] ?? 'normal') === 'normal'
         && array_filter($case['steps'][0]['calls'], fn (array $call): bool => $call['gated']) !== [] ? ($case['insert']['tool'] ?? 'gated') : null;
-    foreach ($case['steps'] as $step) {
+    $storedRepeated = false;
+    foreach ($case['steps'] as $s => $step) {
         $ids = array_column($step['calls'], 'id');
-        $repeated = count($ids) !== count(array_unique($ids));
+        // A step is stored as the release that wrote it gave it its ids; one
+        // whose calls share an id, or with an empty id, is never sent back.
+        $repeated = count($ids) !== count(array_unique($ids)) || in_array('', $ids, true);
+        // Both providers here pair results by id, so no two steps of a
+        // conversation share a call id: a later step reusing an earlier step's is not sent, as if its ids repeated.
+        $repeated = $repeated || pairingStepRecovered($case, $s);
+        // An earlier step holding an empty id is stored as the release
+        // that kept such steps stored it, and core refuses to send it back:
+        // the resume of any later step that parks is refused, so none of
+        // that step's gated calls runs on it. As for any refused turn, a call
+        // not denied may run on a later approval: the decision path runs the
+        // approved call before the request core refuses.
+        $refusedLater = ! $refused && $storedRepeated && array_filter($step['calls'], fn (array $call): bool => $call['gated']) !== [];
+
         $effective = pairingEffectiveFor($case, count($steps));
         $parks = array_filter($step['calls'], fn (array $call): bool => $call['gated']) !== [];
         $unserved = $refused;
@@ -524,35 +571,58 @@ function pairingOracle(array $case): array
         // without a call, or a user row) runs none of its gated calls; a
         // forged result is its call's only outcome, and that call never runs.
         $superseded = in_array($insert, ['assistant_text', 'assistant_content', 'assistant_call', 'assistant_mismatch', 'assistant_request', 'user'], true);
-        $forged = ($case['insert']['kind'] ?? null) === 'tool_result' && $steps === [] && $insert !== null
+        $forged = ($case['insert']['kind'] ?? null) === 'tool_result' && ! isset($case['insert']['refused']) && $steps === [] && $insert !== null
             && ($case['insert']['segment'] ?? 'earlier') === 'earlier' ? $case['insert']['call'] : null;
         $runs = [];
         foreach ($step['calls'] as $k => $call) {
             $approved = ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') === 'approve';
             $offered = $hostScope === null || $steps === [] || $hostScope === ($call['gated'] ? 'gated' : 'free');
-            $runs[$k] = ! $unserved && $offered && (! $call['gated'] || (! $refusedHere && ! $stopped && $approved));
+            $runs[$k] = ! $unserved && $offered && (! $call['gated'] || (! $refusedHere && ! $refusedLater && ! $stopped && $approved));
             if ($runs[$k]) {
                 $ran[] = $call['token'];
             }
             // The refused turn resolved nothing; a call of a step with
             // distinct ids that was not denied may run on a later approval.
-            // A call a person denied never runs: a denial is final (G-401),
+            // A call a person denied never runs: a denial is final,
             // and no denied call is exempt from invariant 1.
-            if ($refusedHere && $call['gated'] && ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') !== 'deny') {
+            if (($refusedHere || $refusedLater) && $call['gated'] && ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') !== 'deny') {
                 $may[] = $call['token'];
             }
         }
-        $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere,
+        // A stored step whose calls share an id is no longer sent: it is
+        // marked recovered before the next request, so its resume and every
+        // later step are served, and the session continues. One holding an
+        // empty id is still refused until the thread is recovered.
+        $refusedByCore = ! $refused && in_array('', $ids, true) && $parks;
+        // Only a step holding an empty id stays unsendable; one whose ids
+        // repeat is recovered before the next request.
+        $storedRepeated = $storedRepeated || in_array('', $ids, true);
+        $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere || $refusedLater,
             'superseded' => $superseded, 'forged' => $forged,
             // Its gated calls' tool is not offered: they never park.
             'unoffered' => $hostScope !== null && $steps !== [] && $hostScope !== 'gated'];
-        $refused = $refused || $refusedHere;
+        $refused = $refused || $refusedHere || $refusedByCore || $refusedLater;
     }
     $recorded = null;
     if (($case['mode'] ?? 'normal') === 'replaced') {
         $r = $case['recorded'];
         $ids = array_column($r['calls'], 'id');
-        $repeatedR = count($ids) !== count(array_unique($ids)) || count($r['approvals']) !== count(array_unique($r['approvals']));
+        // An empty id pairs with no result, as a repeated one does (both
+        // providers here pair results by call id).
+        $repeatedR = count($ids) !== count(array_unique($ids)) || in_array('', $ids, true) || count($r['approvals']) !== count(array_unique($r['approvals']));
+        // Both providers here pair results by id, so no two steps of a
+        // conversation share a call id: a recorded step reusing an earlier
+        // step's is not sent, and none of its calls runs.
+        $earlier = [];
+        foreach ($case['steps'] as $e => $earlierStep) {
+            if (! pairingStepRecovered($case, $e)) {
+                $earlier = [...$earlier, ...array_column($earlierStep['calls'], 'id')];
+            }
+        }
+        if (($case['insert']['kind'] ?? null) === 'assistant_call' && pairingInsertBefore($case) !== null) {
+            $earlier[] = $case['steps'][0]['calls'][$case['insert']['call']]['id'];
+        }
+        $repeatedR = $repeatedR || array_intersect($ids, $earlier) !== [];
         $effectiveR = array_fill_keys(array_keys($r['calls']), 'none');
         $mix = $r['resume'] === 'approveOne' ? array_slice($r['mix'], 0, 1) : $r['mix'];
         foreach ($mix as [$which, $k]) {
@@ -567,9 +637,10 @@ function pairingOracle(array $case): array
         $kind = pairingInsertBefore($case);
         $later = ($case['insert']['segment'] ?? null) === 'later';
         $supersededR = $later && in_array($kind, ['assistant_text', 'assistant_content', 'assistant_call', 'assistant_mismatch', 'assistant_request', 'user'], true);
-        $refusedR = $kind === 'system';
+        // So does core, when the parked step's calls share an id.
+        $refusedR = $kind === 'system' || $steps[0]['repeated'];
         $forgedK = null;
-        if ($later && $kind === 'tool_result') {
+        if ($later && $kind === 'tool_result' && ! isset($case['insert']['refused'])) {
             $forgedId = $case['steps'][0]['calls'][$case['insert']['call']]['id'];
             foreach ($r['calls'] as $k => $call) {
                 if ($call['id'] === $forgedId) {
@@ -646,8 +717,12 @@ function pairingRun(array $case): array
 {
     PairingPropertyWorld::$queue = [];
     PairingPropertyWorld::$served = [];
+    PairingPropertyWorld::$servedIds = [];
+    PairingPropertyWorld::$idAcrossSteps = false;
     PairingPropertyWorld::$ran = [];
     PairingPropertyWorld::$requests = [];
+    PairingPropertyWorld::$insertRefused = false;
+    PairingPropertyWorld::$insertRefusedCode = null;
     PairingPropertyWorld::$provider = $case['provider'] ?? 'anthropic';
     config()->set('prism.providers.openai.api_key', 'sk-test');
     config()->set('prism-harness.agent.provider', PairingPropertyWorld::$provider);
@@ -662,7 +737,7 @@ function pairingRun(array $case): array
     }
     $who = 'pairing-'.(++PairingPropertyWorld::$participant);
     $session = fn (): Session => pairingSession($who);
-    $observed = ['parks' => [], 'recorded' => [], 'errors' => [], 'lateFrom' => null];
+    $observed = ['parks' => [], 'recorded' => [], 'errors' => [], 'refusedBatches' => [], 'lateFrom' => null];
 
     // Park.
     $pending = [];
@@ -679,6 +754,8 @@ function pairingRun(array $case): array
     } catch (Throwable $e) {
         $observed['errors'][] = 'entry: '.$e::class.': '.$e->getMessage();
     }
+    ReleasedSteps::stored();
+    $pending = pairingRestored($pending);
 
     // Resume each step that parked, as the case says.
     for ($guard = 0; $pending !== [] && $guard < 4; $guard++) {
@@ -704,7 +781,8 @@ function pairingRun(array $case): array
             }
         }
         if ($s === 0 && pairingInsertBefore($case) !== null && ($case['mode'] ?? 'normal') !== 'replaced') {
-            $session()->thread()->record([pairingInsertedRow($case, $session())]);
+            pairingRecordInserted($case, $session());
+            ReleasedSteps::stored();
         }
         if (($case['mode'] ?? 'normal') === 'replaced') {
             pairingReplace($session(), $case, $requestFor, $step, $observed);
@@ -714,36 +792,23 @@ function pairingRun(array $case): array
         }
         $pending = [];
         try {
-            switch ($resume) {
-                case 'decide':
-                    $pending = pairingPending($session()->decide($decisions));
-                    break;
-                case 'approveOne':
-                    $pending = pairingPending($session()->approve($decisions[0]->approvalId, $decisions[0]->approved));
-                    break;
-                case 'streamDecision':
-                    foreach ($session()->streamDecision($decisions) as $runStep) {
-                        if ($runStep->type === RunStep::DECISION_RECORDED) {
-                            $observed['recorded'][$s][] = [$runStep->data['approvalId'], $runStep->data['verdict']];
-                        }
-                        if ($runStep->type === RunStep::APPROVAL_REQUEST) {
-                            $pending[] = ['approvalId' => $runStep->data['approvalId'], 'toolCallId' => $runStep->data['toolCallId']];
-                        }
-                    }
-                    break;
-                default:
-                    $pending = pairingPending($session()->send('Something else.'));
-            }
+            $observed['recorded'][$s] ??= [];
+            $pending = in_array($resume, ['decide', 'approveOne', 'streamDecision'], true)
+                ? pairingAnswer($session, $resume, $decisions, $observed['recorded'][$s], $observed['refusedBatches'])
+                : pairingPending($session()->send('Something else.'));
         } catch (Throwable $e) {
             $observed['errors'][] = "resume {$resume}: ".$e::class.': '.$e->getMessage();
         }
+        ReleasedSteps::stored();
+        $pending = pairingRestored($pending);
     }
 
     // Repeat resumes over the history: nothing may run twice.
     $observed['lateFrom'] = count(PairingPropertyWorld::$ran);
     $observed['lateRow'] = $session()->thread()->storedMessages()->count();
     if (($case['insert']['when'] ?? null) === 'after_decision') {
-        $session()->thread()->record([pairingInsertedRow($case, $session())]);
+        pairingRecordInserted($case, $session());
+        ReleasedSteps::stored();
     }
     $schema = new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']);
     foreach ($case['repeats'] as $repeat) {
@@ -788,16 +853,105 @@ function pairingRun(array $case): array
         } catch (Throwable $e) {
             $observed['errors'][] = "repeat {$repeat}: ".$e::class;
         }
+        ReleasedSteps::stored();
     }
 
     $observed['ran'] = PairingPropertyWorld::$ran;
     $observed['rows'] = $session()->thread()->storedMessages()->reorder('position')->get()
         ->map(fn ($row): array => ['type' => $row->type, 'message' => $row->toPrismMessage(), 'payload' => $row->payload])->all();
+    $holders = [];
+    foreach ($observed['rows'] as $row) {
+        if ($row['type'] === 'assistant' && ($row['payload']['additional_content'][Thread::HOST_ROW] ?? null) !== true) {
+            array_push($holders, ...array_unique(array_column($row['payload']['tool_calls'] ?? [], 'id')));
+        }
+    }
+    PairingPropertyWorld::$idAcrossSteps = count($holders) !== count(array_unique($holders));
     $observed['session'] = $session();
     // What the thread replays to the provider and the resolver.
-    $observed['replay'] = iterator_to_array($session()->thread()->messages(), false);
+    // A thread holding a stored step with an empty id is not replayed.
+    $observed['replay_refused'] = null;
+    try {
+        $observed['replay'] = iterator_to_array($session()->thread()->messages(), false);
+    } catch (InvalidToolCallId $refused) {
+        $observed['replay'] = [];
+        $observed['replay_refused'] = $refused->code();
+    }
 
     return $observed;
+}
+
+/**
+ * Answer as an application does: with `$batch`, and, when it is refused
+ * because one of its decisions came too late, again with the approvals that
+ * were refused only for that. With none of those left, the person sends a new
+ * message.
+ *
+ * A refused batch stores no approval, and each denial of it is recorded or
+ * named in the error: what does not hold is written to `$refusedBatches`.
+ *
+ * @param  Closure(): Session  $session
+ * @param  non-empty-list<ToolApprovalResponse>  $batch
+ * @param  list<array{0: string, 1: string}>  $verdicts  what streamDecision() reported as recorded
+ * @param  list<string>  $refusedBatches
+ * @return list<array{approvalId: string, toolCallId: string}> the requests now pending
+ */
+function pairingAnswer(Closure $session, string $resume, array $batch, array &$verdicts, array &$refusedBatches): array
+{
+    $batch = $resume === 'approveOne' ? [$batch[0]] : $batch;
+    $approved = pairingApprovedRows($session());
+    try {
+        return pairingSendAnswer($session(), $resume, $batch, $verdicts);
+    } catch (ApprovalNotPending $refused) {
+        if (pairingApprovedRows($session()) !== $approved) {
+            $refusedBatches[] = 'inv8: a refused batch stored an approval';
+        }
+        foreach ($batch as $decision) {
+            if (! $decision->approved && ! in_array($decision->approvalId, $refused->denied, true) && ! isset($refused->notRecorded[$decision->approvalId])) {
+                $refusedBatches[] = "inv8: the denial of {$decision->approvalId} in a refused batch is neither recorded nor named";
+            }
+        }
+        $again = array_values(array_filter($batch, fn (ToolApprovalResponse $decision): bool => $decision->approved
+            && ($refused->notRecorded[$decision->approvalId] ?? null) === 'batch_refused'));
+
+        return $again === [] ? pairingPending($session()->send('Something else.')) : pairingSendAnswer($session(), $resume, $again, $verdicts);
+    }
+}
+
+/**
+ * @param  non-empty-list<ToolApprovalResponse>  $batch
+ * @param  list<array{0: string, 1: string}>  $verdicts
+ * @return list<array{approvalId: string, toolCallId: string}>
+ */
+function pairingSendAnswer(Session $session, string $resume, array $batch, array &$verdicts): array
+{
+    if ($resume === 'approveOne') {
+        return pairingPending($session->approve($batch[0]->approvalId, $batch[0]->approved));
+    }
+    if ($resume === 'decide') {
+        return pairingPending($session->decide($batch));
+    }
+    $pending = [];
+    foreach ($session->streamDecision($batch) as $runStep) {
+        if ($runStep->type === RunStep::DECISION_RECORDED) {
+            $verdicts[] = [$runStep->data['approvalId'], $runStep->data['verdict']];
+        }
+        if ($runStep->type === RunStep::APPROVAL_REQUEST) {
+            $pending[] = ['approvalId' => $runStep->data['approvalId'], 'toolCallId' => $runStep->data['toolCallId']];
+        }
+    }
+
+    return $pending;
+}
+
+/** How many approvals the stored rows hold. */
+function pairingApprovedRows(Session $session): int
+{
+    $approved = 0;
+    foreach ($session->thread()->storedMessages()->get() as $row) {
+        $approved += count(array_filter($row->payload['tool_approval_responses'] ?? [], fn (array $response): bool => $response['approved'] === true));
+    }
+
+    return $approved;
 }
 
 /**
@@ -819,8 +973,12 @@ function pairingReplace(Session $session, array $case, array $requestFor, array 
     }
     $before = pairingInsertBefore($case) !== null;
     if ($before && $case['insert']['segment'] === 'earlier') {
-        $session->thread()->record([pairingInsertedRow($case, $session)]);
+        pairingRecordInserted($case, $session);
+        ReleasedSteps::stored();
     }
+    // Recorded as an earlier release that accepted a call id an earlier
+    // step used stored it: the harness now refuses such a row.
+    $recorded['calls'] = array_map(fn (array $call): array => [...$call, 'id' => pairingAsReleased($call['id'])], $recorded['calls']);
     $session->thread()->record([new AssistantMessage('', array_map(
         fn (array $call): ToolCall => new ToolCall($call['id'], 'gated', ($recorded['stringArgs'] ?? false)
             ? (string) json_encode(['token' => $call['token']]) : ['token' => $call['token']], pairingResultId($call['id'])),
@@ -830,8 +988,10 @@ function pairingReplace(Session $session, array $case, array $requestFor, array 
         $recorded['calls'],
         $recorded['approvals'],
     ))], null, ['gated', 'free']);
+    ReleasedSteps::stored();
     if ($before && $case['insert']['segment'] === 'later') {
-        $session->thread()->record([pairingInsertedRow($case, $session)]);
+        pairingRecordInserted($case, $session);
+        ReleasedSteps::stored();
     }
 
     $batch = [];
@@ -843,20 +1003,25 @@ function pairingReplace(Session $session, array $case, array $requestFor, array 
     try {
         if ($batch === []) {
             $session->send('Something else.');
-        } elseif ($recorded['resume'] === 'approveOne') {
-            $session->approve($batch[0]->approvalId, $batch[0]->approved);
-        } elseif ($recorded['resume'] === 'streamDecision') {
-            foreach ($session->streamDecision($batch) as $runStep) {
-                if ($runStep->type === RunStep::DECISION_RECORDED) {
-                    $observed['recordedAll'][] = [$runStep->data['approvalId'], $runStep->data['verdict']];
-                }
-            }
         } else {
-            $session->decide($batch);
+            $observed['recordedAll'] = [];
+            pairingAnswer(fn (): Session => $session, $recorded['resume'], $batch, $observed['recordedAll'], $observed['refusedBatches']);
         }
     } catch (Throwable $e) {
         $observed['errors'][] = 'replace: '.$e::class.': '.$e->getMessage();
     }
+    ReleasedSteps::stored();
+}
+
+/**
+ * Pending requests with the ids the provider gave.
+ *
+ * @param  list<array{approvalId: string, toolCallId: string}>  $pending
+ * @return list<array{approvalId: string, toolCallId: string}>
+ */
+function pairingRestored(array $pending): array
+{
+    return array_map(fn (array $request): array => [...$request, 'toolCallId' => ReleasedSteps::given($request['toolCallId'])], $pending);
 }
 
 /** The kind of row recorded before the first step's decision, or null. */
@@ -865,7 +1030,7 @@ function pairingInsertBefore(array $case): ?string
     return ($case['insert']['when'] ?? null) === 'before_decision' ? $case['insert']['kind'] : null;
 }
 
-/** The row a host records after the park (G-397 / G-399). Its own call's token is never a step call's. */
+/** The row a host records after the park. Its own call's token is never a step call's. */
 function pairingInsertedRow(array $case, Session $session): Message
 {
     $call = $case['steps'][0]['calls'][$case['insert']['call']];
@@ -873,13 +1038,13 @@ function pairingInsertedRow(array $case, Session $session): Message
     return match ($case['insert']['kind']) {
         'assistant_text' => new AssistantMessage('A note.'),
         // A note with no tool calls carrying the newest step's provider
-        // content (output_items / content_blocks), as a host can copy it (G-415).
+        // content (output_items / content_blocks), as a host can copy it.
         'assistant_content' => new AssistantMessage('A note.', [], pairingNewestStepContent($session)),
         // A copy whose call is its own, carrying the newest step's provider
-        // content, whose tool items are another step's (G-415).
+        // content, whose tool items are another step's.
         'assistant_request' => new AssistantMessage('', [new ToolCall('h900', $case['insert']['tool'] ?? 'gated', ['token' => 'x902'], pairingResultId('h900'))], [], [new ToolApprovalRequest('apr_h900', 'h900')]),
         'assistant_mismatch' => new AssistantMessage('A copy.', [new ToolCall('q900', 'free', ['token' => 'x901'], pairingResultId('q900'))], pairingNewestStepContent($session)),
-        'assistant_call' => new AssistantMessage('', [new ToolCall($call['id'], 'free', ['token' => 'x900'], pairingResultId($call['id']))]),
+        'assistant_call' => new AssistantMessage('', [new ToolCall($id = pairingAsReleased($call['id']), 'free', ['token' => 'x900'], pairingResultId($id))]),
         'user' => new UserMessage('Something else.'),
         'system' => new SystemMessage('A system note.'),
         'tool_empty' => new ToolResultMessage([]),
@@ -892,6 +1057,52 @@ function pairingInsertedRow(array $case, Session $session): Message
  * function_call_output with its call by call_id, which the harness keeps as
  * the call's result id; Anthropic uses the call id alone.
  */
+/**
+ * Whether step `$s` is marked recovered and no longer sent: its ids repeat,
+ * or one reuses an earlier step's; never one holding an empty
+ * id, which stays refused until the thread is recovered.
+ */
+function pairingStepRecovered(array $case, int $s): bool
+{
+    $ids = array_column($case['steps'][$s]['calls'], 'id');
+    if (in_array('', $ids, true)) {
+        return false;
+    }
+    if (count($ids) !== count(array_unique($ids))) {
+        return true;
+    }
+    // Only against an earlier step that is still sent.
+    foreach (array_slice($case['steps'], 0, $s, true) as $e => $earlier) {
+        if (! pairingStepRecovered($case, $e) && array_intersect($ids, array_column($earlier['calls'], 'id')) !== []) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Record the inserted row. A row record() refuses (a result answering no
+ * call of a step that is still sent, one for a call whose approval is
+ * pending, or a second answer for a call) is refused with nothing written:
+ * the row is then absent, and the refusal's code is kept for the checks.
+ */
+function pairingRecordInserted(array $case, Session $session): void
+{
+    try {
+        $session->thread()->record([pairingInsertedRow($case, $session)]);
+    } catch (UnresolvedToolResult|ApprovalPending|DuplicateToolCallId $refused) {
+        PairingPropertyWorld::$insertRefused = true;
+        PairingPropertyWorld::$insertRefusedCode = $refused->code();
+    }
+}
+
+/** An id to record in place of `$id`, renamed back by ReleasedSteps::stored(). */
+function pairingAsReleased(string $id): string
+{
+    return ReleasedSteps::sent($id);
+}
+
 function pairingResultId(string $id): ?string
 {
     return PairingPropertyWorld::$provider === 'openai' ? $id : null;
@@ -919,8 +1130,19 @@ function pairingToken(array $arguments): ?string
 function pairingViolations(array $case, array $observed): array
 {
     $oracle = pairingOracle($case);
-    $violations = [];
+    $violations = $observed['refusedBatches'];
     $ran = $observed['ran'];
+
+    // A refused inserted row is refused with one of record()'s codes, and
+    // nothing of it is stored.
+    if (($case['insert']['refused'] ?? null) !== null) {
+        if (! in_array($case['insert']['refused'], ['unresolved_tool_result', 'approval_pending', 'duplicate_tool_call_id'], true)) {
+            $violations[] = 'inv0: the inserted row was refused with '.$case['insert']['refused'];
+        }
+        if (($case['insert']['kind'] ?? null) === 'tool_result' && str_contains(json_encode(array_column($observed['rows'], 'payload')) ?: '', '"forged:')) {
+            $violations[] = 'inv0: a refused forged result was stored';
+        }
+    }
 
     // 3. A call runs at most once, across every resume.
     // A copied call runs as itself and, when its copy runs, once more.
@@ -1058,9 +1280,13 @@ function pairingViolations(array $case, array $observed): array
             $sharing = count(array_keys(array_column($step['calls'], 'token'), $token, true));
             if ($fixed !== null && $sharing > 1) {
                 // Identical calls: one outcome each. A forged result answers
-                // one of them; the others end as the step's ids repeat.
+                // one of them; the others end as the step's ids repeat, or
+                // as an empty id when the step holds one.
+                $unpaired = in_array('', array_column($step['calls'], 'id'), true)
+                    ? Session::EMPTY_CALL_ID_REASON
+                    : Session::REPEATED_CALL_ID_REASON;
                 $want = $expected['forged'] === $k
-                    ? [...array_fill(0, $sharing - 1, Session::REPEATED_CALL_ID_REASON), 'forged:'.$token]
+                    ? [...array_fill(0, $sharing - 1, $unpaired), 'forged:'.$token]
                     : array_fill(0, $sharing, $fixed);
                 $sorted = $got;
                 sort($sorted);
@@ -1259,6 +1485,18 @@ function pairingSentViolations(array $requests): array
  */
 function pairingReplayViolations(array $case, array $observed): array
 {
+    if (($observed['replay_refused'] ?? null) !== null) {
+        // Refused only when a stored step holds an empty id; nothing is
+        // replayed then, so there is nothing to count.
+        foreach ($observed['rows'] as $row) {
+            if ($row['message'] instanceof AssistantMessage && in_array('', array_map(fn ($call): string => $call->id, $row['message']->toolCalls), true)) {
+                return [];
+            }
+        }
+
+        return ['inv5: the replay was refused '.$observed['replay_refused'].' with no stored step holding an empty id'];
+    }
+
     $segments = function (array $messages) use ($case): array {
         $found = [];
         $current = null;
@@ -1300,7 +1538,13 @@ function pairingReplayViolations(array $case, array $observed): array
             // Never lost from the replay, and exactly once in its segment,
             // across every replayed row of it.
             $calls = count(array_keys(array_column($step['calls'], 'token'), $call['token'], true));
-            if ($distinct === 1 && $times !== $calls) {
+            // A stored step whose calls share an id is not sent at all (both
+            // providers here pair results by call id); its calls keep their
+            // stored outcome.
+            // A step marked recovered is left out from the next turn on; read
+            // before any later turn it is still whole. Either way never torn.
+            $recovered = pairingStepRecovered($case, $s);
+            if ($distinct === 1 && $times !== $calls && ! ($recovered && $times === 0)) {
                 $violations[] = "inv5: {$call['token']}'s own result is replayed {$times} times";
             }
             if ($distinct === 0 && $times > 1) {
@@ -1566,14 +1810,35 @@ function pairingWithoutCall(array $case, int $s, int $k): array
 function pairingCheck(array $case): array
 {
     $observed = pairingRun($case);
+    // An inserted row record() refused is absent: the oracle models it as
+    // never inserted (no forged outcome), from what was observed.
+    if (PairingPropertyWorld::$insertRefusedCode !== null && isset($case['insert'])) {
+        $case['insert']['refused'] = PairingPropertyWorld::$insertRefusedCode;
+    }
 
-    return pairingViolations($case, $observed);
+    $violations = pairingViolations($case, $observed);
+    $approved = array_intersect(pairingOracle($case)['ran'], $observed['ran']) !== [];
+    foreach (['checked' => true, 'an approved call ran' => $approved] as $point => $reached) {
+        PairingPropertyWorld::$reached[$point] = (PairingPropertyWorld::$reached[$point] ?? 0) + ($reached ? 1 : 0);
+    }
+
+    return $violations;
+}
+
+/**
+ * One line for each broken seed.
+ *
+ * @param  list<array{int, list<string>|null, string}>  $failed
+ */
+function pairingFailures(array $failed): string
+{
+    return implode('', array_map(fn (array $one): string => "\n  seed {$one[0]}: ".($one[1] === null ? 'threw' : json_encode($one[1])), $failed));
 }
 
 /** The same printable shape for a case, its seed and what broke. */
 function pairingReport(int $seed, array $case, array $violations, array $original): string
 {
-    return "G-392 approval pairing property FAILED\n"
+    return "Approval pairing property FAILED\n"
         ."  replay: PRISM_PROPERTY_SEED={$seed}\n"
         .'  minimal case: '.json_encode($case)."\n"
         .'  violations: '.json_encode($violations, JSON_PRETTY_PRINT)."\n"
@@ -1611,21 +1876,38 @@ it('holds the approval pairing invariants on generated steps, decisions and resu
     $seeds = $replay !== null ? [$replay] : array_map(fn (int $i): int => pairingSeed($base, $i), range(0, $examples - 1));
     fwrite(STDERR, '[pairing-property] base='.$base.' examples='.count($seeds).($replay !== null ? ' replay='.$replay : '')."\n");
 
+    $idAcrossSteps = 0;
+    $failed = [];
+    PairingPropertyWorld::$reached = [];
     foreach ($seeds as $seed) {
         $case = pairingGenerate($seed);
         try {
             $violations = pairingCheck($case);
+            $idAcrossSteps += PairingPropertyWorld::$idAcrossSteps ? 1 : 0;
         } catch (Throwable $e) {
             // The driver or the code under test threw: report the seed, so
             // the case can be replayed.
-            $this->fail("G-392 approval pairing property THREW
+            $failed[] = [$seed, null, "Approval pairing property THREW
   replay: PRISM_PROPERTY_SEED={$seed}
   ".$e::class.': '.$e->getMessage().' at '.basename($e->getFile()).':'.$e->getLine().'
-  case: '.json_encode($case));
-        }
-        if ($violations === []) {
+  case: '.json_encode($case)];
+
             continue;
         }
+        if ($violations !== []) {
+            $failed[] = [$seed, $violations, ''];
+        }
+    }
+    $reached = PairingPropertyWorld::$reached;
+    $summary = 'checked '.($reached['checked'] ?? 0).' of '.count($seeds).', '.count($failed).' broken';
+    fwrite(STDERR, "[pairing-property] {$summary}: ".json_encode($reached)."\n");
+
+    if ($failed !== []) {
+        [$seed, $violations, $report] = $failed[0];
+        if ($violations === null) {
+            $this->fail($summary.pairingFailures($failed)."\n".$report);
+        }
+        $case = pairingGenerate($seed);
 
         // Shrink: keep the smallest case that still fails.
         $original = $case;
@@ -1653,21 +1935,29 @@ it('holds the approval pairing invariants on generated steps, decisions and resu
             }
         }
 
-        $this->fail(pairingReport($seed, $minimal, $minimalViolations, $original));
+        $this->fail($summary.pairingFailures($failed)."\n".pairingReport($seed, $minimal, $minimalViolations, $original));
     }
 
-    expect(true)->toBeTrue();
+    expect($reached['checked'])->toBe(count($seeds));
+    if (count($seeds) >= PAIRING_FAST_EXAMPLES) {
+        // Three in four generated cases run a call on its approval. A run
+        // whose cases do not get that far proves nothing about approvals.
+        expect($reached['an approved call ran'])->toBeGreaterThanOrEqual((int) (count($seeds) * 0.6));
+    }
+    fwrite(STDERR, '[pairing-property] cases whose stored steps hold one call id in two steps: '.$idAcrossSteps."\n");
+    // A replayed seed is one case, which need not be such a case.
+    expect($replay !== null || $idAcrossSteps > 0)->toBeTrue();
 });
 
 // Seeds a run found failing, kept so they stay fixed:
 //  - 365504846: identical gated calls with empty ids, a forged result before
-//    the decision, a spent run (G-412);
+//    the decision, a spent run;
 //  - 3874437715 and 1272123914: a host step with an approval request recorded
-//    without its offer, then later steps whose calls name other tools
-//    (G-412).
+//    without its offer, then later steps whose calls name other tools;
+//  - 1694921929: a call without a result, then a streamed turn.
 it('holds on the seeds a run found failing', function (int $seed): void {
     expect(pairingCheck(pairingGenerate($seed)))->toBe([]);
-})->with([365504846, 3874437715, 1272123914]);
+})->with([365504846, 3874437715, 1272123914, 1694921929]);
 
 it('generates every shape the rule distinguishes, in the fixed-seed set', function (): void {
     $seen = [];
@@ -1785,3 +2075,32 @@ it('generates every shape the rule distinguishes, in the fixed-seed set', functi
         'a later call with the id and arguments of an earlier call that ran', 'a later step asking under the first step approval id',
     ]);
 });
+
+it('refuses a step whose calls repeat an id when it is received: nothing is stored, no gated call runs, and the next send works', function (string $entry, string $provider): void {
+    PairingPropertyWorld::$queue = [['kind' => 'calls', 'step' => 0, 'calls' => [
+        ['id' => 'b', 'gated' => true, 'token' => 't00'], ['id' => 'b', 'gated' => false, 'token' => 't01'],
+    ]]];
+    PairingPropertyWorld::$served = [];
+    PairingPropertyWorld::$ran = [];
+    PairingPropertyWorld::$provider = $provider;
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+    $session = pairingSession('pairing-entry-'.$entry.'-'.$provider);
+
+    $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(fn () => $entry === 'stream'
+        ? iterator_to_array($session->stream('Go.'), false)
+        : $session->send('Go.')));
+
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and($session->thread()->storedMessages()->count())->toBe(0)
+        ->and(array_values(array_diff(PairingPropertyWorld::$ran, ['t01'])))->toBe([]);
+
+    $session->send('Again?');
+    expect($session->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
+})->with([
+    // The faked OpenAI provider answers without streaming, as in the property.
+    'sent, Anthropic' => ['send', 'anthropic'],
+    'sent, OpenAI' => ['send', 'openai'],
+    'streamed, Anthropic' => ['stream', 'anthropic'],
+]);

@@ -1,0 +1,90 @@
+{
+    "written_by": "particle-academy/prism-harness v0.26.11 with particle-academy/prism v0.156.2",
+    "chats": {
+        "numbers-written-differently": {
+            "provider": "gemini",
+            "rows": [
+                {
+                    "type": "user",
+                    "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+                },
+                {
+                    "type": "assistant",
+                    "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"1\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"01\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAQDSAH2PS19PA1BMKWHFRSP\",\"tool_call_id\":\"pay\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+                },
+                {
+                    "type": "tool_result",
+                    "payload": "{\"tool_results\":[{\"tool_call_id\":\"pay\",\"tool_name\":\"pay\",\"args\":{\"to\":\"01\"},\"result\":\"PAID\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+                }
+            ]
+        },
+        "different-numbers": {
+            "provider": "gemini",
+            "rows": [
+                {
+                    "type": "user",
+                    "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+                },
+                {
+                    "type": "assistant",
+                    "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"1\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"2\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAQDSAMHW0DM4YXMPRH0V06M\",\"tool_call_id\":\"pay\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+                },
+                {
+                    "type": "tool_result",
+                    "payload": "{\"tool_results\":[{\"tool_call_id\":\"pay\",\"tool_name\":\"pay\",\"args\":{\"to\":\"2\"},\"result\":\"PAID\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+                }
+            ]
+        },
+        "equal-arguments": {
+            "provider": "gemini",
+            "rows": [
+                {
+                    "type": "user",
+                    "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+                },
+                {
+                    "type": "assistant",
+                    "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"1\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"pay\",\"name\":\"pay\",\"arguments\":{\"to\":\"1\"},\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAQDSAPQJ39HQQSVZTP6FKS8\",\"tool_call_id\":\"pay\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+                },
+                {
+                    "type": "tool_result",
+                    "payload": "{\"tool_results\":[{\"tool_call_id\":\"pay\",\"tool_name\":\"pay\",\"args\":{\"to\":\"1\"},\"result\":\"PAID\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+                }
+            ]
+        },
+        "two-names": {
+            "provider": "groq",
+            "rows": [
+                {
+                    "type": "user",
+                    "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+                },
+                {
+                    "type": "assistant",
+                    "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"note\\\":\\\"x\\\",\\\"to\\\":\\\"1\\\"}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"note\\\":\\\"x\\\",\\\"to\\\":\\\"2\\\"}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAQDSARX4BQSNTJ84DA1M99V\",\"tool_call_id\":\"call_1\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+                },
+                {
+                    "type": "tool_result",
+                    "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"note\":\"x\",\"to\":\"2\"},\"result\":\"PAID\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+                }
+            ]
+        },
+        "whole-amount": {
+            "provider": "groq",
+            "rows": [
+                {
+                    "type": "user",
+                    "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+                },
+                {
+                    "type": "assistant",
+                    "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"amount\\\":2.5}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null},{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"amount\\\":1.0}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAQDSATQ96DDGAMAAXJ1RDR4\",\"tool_call_id\":\"call_1\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+                },
+                {
+                    "type": "tool_result",
+                    "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"amount\":1},\"result\":\"PAID\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+                }
+            ]
+        }
+    }
+}

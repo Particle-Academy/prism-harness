@@ -13,7 +13,7 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Tests\Fixtures\Participant;
 
-// G-392/G-397/G-406/G-407: a row a host records through Thread::record() is
+// A row a host records through Thread::record() is
 // outside every run, whatever run id it names, even while a run is writing
 // the step it would supersede: recorded from inside that run it is never
 // refused, and as the run is parking the step (not answering it), the host

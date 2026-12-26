@@ -220,9 +220,10 @@ it('reports a child that threw as failed, without tearing down the parent run', 
     $result = runner()->run($broken, $parent, RunContext::root('r', new RunBudget(8)), 'run_parent', 'go');
 
     expect($result->outcome)->toBe(SubagentOutcome::Failed)
-        // Retryable, unlike exhaustion or cancellation — nobody chose this.
-        ->and($result->outcome->retryable())->toBeTrue()
-        ->and($result->reason)->not->toBeNull();
+        // Retryable, unlike exhaustion or cancellation — nobody chose this,
+        // and it failed before it made a call.
+        ->and($result->retryable)->toBeTrue()
+        ->and($result->reason)->toBe('The [run_op] subagent failed before it made a call.');
 });
 
 /*

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -12,8 +13,9 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
+use Tests\Support\ReleasedSteps;
 
-// G-412: a host records an assistant step with an approval request through
+// A host records an assistant step with an approval request through
 // Thread::record() without its tool offer ($toolNames). The step is offered
 // the tools its own approval requests name, so the next turn resolves it: an
 // undecided call gets its denial, an approved one runs. A call naming a tool
@@ -128,10 +130,28 @@ function hostOfferOrphans(array $requests): array
 function hostOfferRecord(string $shape): string
 {
     $thread = hostOfferSession()->thread();
-    if ($shape === 'a copy of the resolved step') {
+    if ($shape === 'a copy of the resolved step' || $shape === 'a copy of the resolved step, stored by a release that accepted it') {
         $step = $thread->storedMessages()->where('type', 'assistant')->reorder('position')->get()
             ->first(fn ($row): bool => ! empty($row->payload['tool_calls']))->toPrismMessage();
-        $thread->record([$step]);
+        if ($shape === 'a copy of the resolved step') {
+            $thread->record([$step]);
+        } else {
+            // Recorded under distinct ids, then renamed back to the step's own,
+            // as the earlier release that accepted the copy stored it.
+            $map = [];
+            $calls = array_map(function (ToolCall $call) use (&$map): ToolCall {
+                $map['copy-'.$call->id] = $call->id;
+                if ($call->resultId !== null) {
+                    $map['copy-'.$call->resultId] = $call->resultId;
+                }
+
+                return new ToolCall('copy-'.$call->id, $call->name, $call->arguments(), $call->resultId === null ? null : 'copy-'.$call->resultId);
+            }, $step->toolCalls);
+            $requests = array_map(fn (ToolApprovalRequest $request): ToolApprovalRequest => new ToolApprovalRequest($request->approvalId, 'copy-'.$request->toolCallId), $step->toolApprovalRequests);
+            $thread->record([new AssistantMessage($step->content, $calls, [], $requests)]);
+            ReleasedSteps::rename($map);
+            expect(json_encode($thread->storedMessages()->get()->pluck('payload')->all()))->not->toContain('copy-');
+        }
 
         return $step->toolApprovalRequests[0]->approvalId;
     }
@@ -152,7 +172,16 @@ it('answers every call of a host step recorded without its tool offer', function
 
     $id = hostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     hostOfferSession()->approve($id);
-    $hostApproval = hostOfferRecord($shape);
+    $refused = null;
+    try {
+        $hostApproval = hostOfferRecord($shape);
+    } catch (HasErrorCode $failure) {
+        // No two steps sent share a call id: a host's copy of the
+        // resolved step is refused when recorded, with nothing written.
+        $refused = $failure->code();
+        $hostApproval = $id;
+    }
+    expect($refused)->toBe($shape === 'a copy of the resolved step' ? 'duplicate_tool_call_id' : null);
     if ($resume === 'approve') {
         hostOfferSession()->approve($hostApproval);
     } else {
@@ -168,6 +197,6 @@ it('answers every call of a host step recorded without its tool offer', function
         ->and($this->rejected)->toBe(0)
         ->and($this->ran)->toBe($expected);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic'])
-    ->with(['a new step with its own request', 'a copy of the resolved step', 'a step naming a tool not offered',
+    ->with(['a new step with its own request', 'a copy of the resolved step', 'a copy of the resolved step, stored by a release that accepted it', 'a step naming a tool not offered',
         'a step naming a listed tool that is not registered', 'a step requesting a tool that takes no approval'])
     ->with(['an empty resume' => 'empty', 'an approval' => 'approve']);

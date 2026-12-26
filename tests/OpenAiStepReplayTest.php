@@ -13,7 +13,7 @@ use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// G-415: an OpenAI step the harness records is replayed exactly as stored,
+// An OpenAI step the harness records is replayed exactly as stored,
 // streamed or not, with or without a reasoning item: a streamed step that
 // parked is stored with no provider content (core keeps its output items
 // only for steps it continues), and its calls name their reasoning item, so

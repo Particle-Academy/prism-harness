@@ -51,9 +51,12 @@ enum SubagentOutcome: string
      *
      * Exhausted is retryable only in the sense that a LARGER budget would help,
      * so it is not retryable as-is; the caller must change something first.
+     *
+     * Failed is not either: the outcome alone cannot say whether a tool call
+     * of the child ran. SubagentResult says so when it is known that none did.
      */
     public function retryable(): bool
     {
-        return $this === self::Failed;
+        return false;
     }
 }

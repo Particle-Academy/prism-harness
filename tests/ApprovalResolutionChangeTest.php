@@ -8,21 +8,21 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
-// Resolving a resumed run's approvals before the generation (G-380) decides
+// Resolving a resumed run's approvals before the generation decides
 // whether anything was resolved from what the resolver did, never from the
 // message list: core rebuilds an answered call with unparseable arguments on
 // every read, and a list comparison would record a resolution that never
 // happened, every turn.
 
-function g380Usage(): array
+function resolutionUsage(): array
 {
     return ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2];
 }
 
 /** @return array<string, mixed> */
-function g380Text(string $id): array
+function resolutionText(string $id): array
 {
-    return ['id' => $id, 'object' => 'response', 'status' => 'completed', 'model' => 'gpt-4o', 'usage' => g380Usage(), 'output' => [
+    return ['id' => $id, 'object' => 'response', 'status' => 'completed', 'model' => 'gpt-4o', 'usage' => resolutionUsage(), 'output' => [
         ['id' => 'msg_'.$id, 'type' => 'message', 'role' => 'assistant', 'status' => 'completed', 'content' => [['type' => 'output_text', 'text' => 'Done '.$id, 'annotations' => []]]],
     ]];
 }
@@ -65,12 +65,10 @@ it('records nothing more on later turns after a streamed call whose arguments co
     $fresh()->send('two');
     $fresh()->send('three');
 
-    // One row per message, and no resolution recorded on a turn that
-    // resolved nothing. The copy of the call the streamed turn recorded has
-    // no request and no result, so the next turn gives it its one outcome
-    // before it reads the conversation (G-412): before that, every later
-    // request sent the copy with no tool result after it.
-    $expected = ['user', 'assistant', 'tool_result', 'assistant', 'assistant', 'user', 'assistant', 'tool_result', 'assistant', 'user', 'assistant'];
+    // One row per message: a turn that resolved nothing records nothing of
+    // the resolution, and the step is not stored again when it is sent back
+    // with no arguments.
+    $expected = ['user', 'assistant', 'tool_result', 'assistant', 'user', 'assistant', 'user', 'assistant'];
     expect($runs)->toBe(0)
         ->and($fresh()->thread()->storedMessages()->orderBy('position')->pluck('type')->all())->toBe($expected);
 })->with(['gated', 'ungated']);
@@ -85,7 +83,7 @@ it('runs nothing when a refused call with unparseable arguments is approved twic
 
             return 'pong';
         })]);
-    Http::fakeSequence()->push(g380Text('a'))->push(g380Text('b'))->push(g380Text('c'));
+    Http::fakeSequence()->push(resolutionText('a'))->push(resolutionText('b'))->push(resolutionText('c'));
     $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
     $rows = [
         ['type' => 'user', 'payload' => ['content' => 'first', 'additional_content' => [], 'additional_attributes' => []]],

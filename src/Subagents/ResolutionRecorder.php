@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Support\ToolResultText;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -42,41 +43,47 @@ final class ResolutionRecorder
     private array $results = [];
 
     /**
-     * Asked right before a queued call runs (G-410).
+     * Asked right before a queued call runs.
      *
-     * @var (\Closure(ToolCall): bool)|null
+     * @var (\Closure(ToolCall, \Closure(): bool): ?string)|null
      */
     private ?\Closure $starter = null;
 
     /** @param non-empty-list<ToolCall> $queue */
     private function __construct(private readonly array $queue) {}
 
-    /** @param (\Closure(ToolCall): bool)|null $starter */
+    /** @param (\Closure(ToolCall, \Closure(): bool): ?string)|null $starter */
     public function startWith(?\Closure $starter): void
     {
         $this->starter = $starter;
     }
 
     /**
-     * Whether the watched tool's call with `$args` may run: true when it is
-     * no queued call, or when the starter recorded the queued call it is
-     * (G-410). Matched as completed() matches.
+     * Null when the watched tool's call with `$args` may run: it is no queued
+     * call, or the starter recorded the queued call it is. Otherwise
+     * what the call reads instead. Matched as completed() matches. `$admits`
+     * is asked first, of a queued call only, and `$still` in the step that
+     * stores the start.
      *
      * @param  array<int|string, mixed>  $args
+     * @param  \Closure(): bool  $admits
+     * @param  \Closure(): bool  $still
      */
-    public function starting(string $name, array $args): bool
+    public function starting(string $name, array $args, \Closure $admits, \Closure $still): ?string
     {
         if (! $this->open || $this->starter === null) {
-            return true;
+            return null;
         }
         for ($i = $this->next, $count = count($this->queue); $i < $count; $i++) {
             $call = $this->queue[$i];
             if ($call->name === $name && $call->arguments() === $args) {
-                return ($this->starter)($call);
+                $admitted = $admits();
+
+                return ($this->starter)($call, static fn (): bool => $admitted && $still());
             }
         }
 
-        return true;
+        return null;
     }
 
     /**
@@ -156,23 +163,31 @@ final class ResolutionRecorder
             if ($call->name === $name && $call->arguments() === $args) {
                 $this->next = $i + 1;
                 $this->open = $this->next < $count;
-                $this->results[] = new ToolResult(
-                    toolCallId: $call->id,
-                    toolName: $call->name,
-                    args: $call->arguments(),
-                    result: match (true) {
-                        $output instanceof ToolError => $output->message,
-                        $output instanceof ToolOutput => $output->result,
-                        default => $output,
-                    },
-                    toolCallResultId: $call->resultId,
-                    artifacts: $output instanceof ToolOutput ? $output->artifacts : [],
-                );
+                $this->results[] = self::result($call, $output);
 
                 return;
             }
         }
         $this->open = false;
+    }
+
+    /** What a call returned, as its result. */
+    public static function result(ToolCall $call, string|ToolOutput|ToolError $output): ToolResult
+    {
+        return new ToolResult(
+            toolCallId: $call->id,
+            toolName: $call->name,
+            args: $call->arguments(),
+            // As core gives it to the model: a text no request can carry could
+            // not be stored either.
+            result: ToolResultText::writable(match (true) {
+                $output instanceof ToolError => $output->message,
+                $output instanceof ToolOutput => $output->result,
+                default => $output,
+            }),
+            toolCallResultId: $call->resultId,
+            artifacts: $output instanceof ToolOutput ? $output->artifacts : [],
+        );
     }
 
     /** @return list<ToolResult> */

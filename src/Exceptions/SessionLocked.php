@@ -15,11 +15,26 @@ use RuntimeException;
  */
 final class SessionLocked extends RuntimeException
 {
+    /** @var list<string> the approval ids whose denials were recorded before this was thrown (see Session::streamDecision()) */
+    public array $denied = [];
+
+    /** The text can reach a model, so the session's key is not in it. */
     public static function forKey(string $key, int $waitSeconds): self
     {
         return new self(
-            "Timed out after {$waitSeconds}s waiting for the harness session lock [{$key}]. "
-            .'Another worker is advancing this session.'
+            "Timed out after {$waitSeconds}s waiting for the harness session lock. "
+            .'Another worker is holding it, so nothing was done under the lock.'
         );
+    }
+
+    /** @param list<string> $denied */
+    public function withDenied(array $denied): self
+    {
+        if ($denied !== []) {
+            $this->denied = $denied;
+            $this->message .= ' The denials given were recorded.';
+        }
+
+        return $this;
     }
 }

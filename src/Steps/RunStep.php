@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Steps;
 
 /**
- * One observed moment of a run, tagged with the run it belongs to (G-282 A).
+ * One observed moment of a run, tagged with the run it belongs to.
  *
  * The shape is an AGREED CONTRACT with Fancy's agent chat, versioned as
  * `contractVersion` so a consumer refuses a version it does not know rather

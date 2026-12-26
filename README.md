@@ -35,7 +35,8 @@ $session->lock(function (Session $session) {
 
 **Resolved, never held.** A Laravel request boots, serves and dies, so a session cannot be an
 object kept in memory the way Mastra's is. Every call rebuilds one from a store, which is what
-makes a fresh worker see the same mode, model and conversation as the request that set them.
+makes a fresh worker see the same mode and conversation as the request that set them. The chosen
+model and provider are kept with the short-lived state: see the table below.
 
 ### Named agents
 
@@ -71,7 +72,8 @@ purge expired entries, exactly as an ordinary store read does. Factories and
 tool-discovery providers run during resolution; explicit state writes refuse.
 A mode's tool list is its authority ceiling; a caller can narrow it. A named
 agent inherits no legacy tools/providers or modes. Builtins must be explicit.
-Even a same-owner duplicate in a named namespace is refused. Intentional tool replacement uses
+Even a same-owner duplicate in a named namespace is refused. In every registry a tool whose name has
+no visible character is refused with `InvalidToolName`. Intentional tool replacement uses
 $tools->replace($replacement, 'app.support', 'app.support.v2'); mode replacement
 also names its predecessor owner.
 
@@ -108,8 +110,33 @@ State is split into named slots, because the halves have genuinely different req
 
 | Slot | Holds | Losing it means |
 |---|---|---|
-| `ephemeral` | active mode, selected model, run bookkeeping | falls back to a default |
-| `durable` | threads, pending tool approvals | work is gone |
+| `ephemeral` | selected model and provider, run bookkeeping | falls back to a default |
+| `durable` | threads, pending tool approvals, the active mode | work is gone |
+
+The mode lasts until you switch it with `usingMode()` or call `forget()`, also when the ephemeral
+state has expired. The chosen model, provider and step limit do not: the next run then uses the configured
+defaults. When the stored mode is no longer configured, or cannot be read, the turn fails before
+anything runs. It never goes on in the default mode, which could allow more. `forget()` leaves one
+entry in the durable store, so that every worker knows the mode was forgotten. The entry holds the
+session's key as the store writes it, and nothing of the conversation. Without a named agent, that
+key contains the participant's id and the scope in readable form.
+
+When your application changes a mode under the same name while a run goes on, the change counts from
+the next run. A tool that now needs approval still runs without it until then. To have it count for
+the calls that have not started, switch the session to a mode with another name that has the change,
+or cancel the run: call `$context->ledger->cancel()` on the `RunContext` you gave it, in the process
+the run is in. Switching back to the first name during the same run brings back the rules the run
+began with. Cancelling does not reach a call that was handed to another process. A switch does not
+reach the calls of a running subagent, which has a session of its own. A worker that keeps running
+has a changed configuration only after a restart.
+
+A named agent keeps its own copy of its modes, made when the agent is first used. A later change to
+the configuration or to the application's other modes does not reach it. A tool that now needs
+approval keeps running without it there. Change such a mode with `replace()` on `forAgent('<name>')`;
+that change counts from the next run.
+
+`usingMode()` throws when a store cannot write the change. The new mode can already be in use then:
+set the mode you want again before the next run.
 
 Configure them independently — Redis for the first, database for the second is the intended
 shape:
@@ -160,6 +187,18 @@ sends another message is ordinary. `lock()` takes an exclusive lock and **throws
 only thing it is for. Locks carry an expiry, so a worker that dies mid-run does not hold the
 session shut forever.
 
+The start and the end of a run, `usingMode()`, `usingModel()`, `usingProvider()`, `usingMaxSteps()`
+and `forget()` take a short lock of their own, so that a change of the mode made at the same moment
+is kept. `usingCapability()` and `forgetCapability()` take one too. If it cannot be had within five
+seconds, they throw `SessionLocked`. At the start of a run nothing has been sent then. At its end the
+messages and tool results are stored already, so do not send the same message again. When
+the run ended with an error, that error is thrown instead.
+
+A capability taken away during a run does not take away the tools that run already has: a tool built
+from it when the run started keeps what it read then until that run ends or stops for an approval.
+To stop its calls too, turn on `authorize_tools` and check the capability in the `harness.tool` or
+`harness.tool.call` policy.
+
 ## Threads
 
 The first piece, and the one everything else needs. Prism 0.113 added a `Thread` contract —
@@ -180,8 +219,43 @@ $response = Prism::text()
 $thread->record($response->messages);  // the full exchange, tool steps included
 ```
 
-`$response->messages` carries every step of a tool loop, so recording a turn is one call and
-a run interrupted mid-tool resumes exactly where it stopped.
+`$response->messages` carries every step of a tool loop, so recording a turn is one call. It is made
+after the response arrived: when the process stops or the request fails before that, the thread has
+nothing of the turn. The start of an approved call is stored only when a session runs the turn.
+
+When two steps have a call with the same id and tool, a result your application stores directly after
+the later one counts for the later call. With providers other than Gemini, Vertex and Ollama, the
+later step is not sent, and neither is that result. Behind one more step with tool calls, a result is
+sent with one of the two only when its arguments fit that call alone. On Gemini, Vertex and Ollama
+that has to be the later call, with all other providers the earlier one. A result that is sent with
+neither call stays in the thread. When the later call is approved and has not started, it does not
+run, and no error says so. When only the id is the same and the tools differ, the result is sent with
+the earlier call on Gemini, Vertex and Ollama, and the later call still runs once it is approved. With
+other providers the later step is not sent, its call does not run, and the result is not sent either.
+Record each result directly after its step, and give every call you record its own id.
+On OpenAI's Responses format, a result recorded together with the decision about a later call that has
+the same id ends every turn with `unreplayable_stored_content`, until you recover the thread with
+`PrismHarness::recoverRepeatedIdSteps()` (see [Steps that cannot be replayed](docs/recovering-threads.md)):
+the conversation then goes on without the later step, and its call does not run.
+
+`record()` refuses a tool result, and stores nothing of that call to `record()`, when its call waits
+for an approval or for a denial to be carried out (`approval_pending`), or when its call already has
+a result (`duplicate_tool_call_id`). It also refuses a result that belongs to no call of the
+conversation when that result is alone in its message (`unresolved_tool_result`). Record each result
+in a message of its own. Store it with the ids the call has: its `id`, its `resultId` as
+`toolCallResultId` when it has one, and the tool's name. A result stored as one that may have run counts as
+none: record the real one. On Gemini, Vertex and Ollama, record it before a later step holds a call
+with the same id. The result of an approved call is taken, and the harness then does not run that
+call. A step whose call takes the id of an earlier step's call is refused with
+`duplicate_tool_call_id`, except on Gemini, Vertex and Ollama. The codes are those of the exception's
+`code()`.
+
+When your application has done the work of a call that still waits, deny the call and say so in the
+reason: `$session->deny($pending, 'The application has already done this.')`. The tool does not run,
+and the model reads the reason.
+
+Whoever can write an assistant message with tool calls and approval requests decides what a
+later approval runs. Never build such a message from client input or from an imported transcript.
 
 **Addressed by participant *and* scope.** One user holds several unrelated conversations at
 once — a support chat and a coding session are not the same thread — so the scope is part of
@@ -233,6 +307,22 @@ None of this is reachable without write access to your database — at which poi
 table is not your first problem. It matters because it sets where the boundary is: treat
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
+
+### Steps that cannot be replayed
+
+A step whose tool calls repeat an id, or whose stored provider content does not match its
+calls, is refused when it is received, and the run ends. So is a step with a call
+that takes the id of an earlier step's call, or that reaches the harness with an empty id or
+without a name. Read the exception's `code()` for the reason.
+
+When a run ends with an error after one of its tools was started, the turn is stored: what the
+tools returned, and for each call that was not started, that it did not run. A call that was
+started and has no result is stored as one that may have run. The text the model wrote with its
+last calls can be missing, and provider content that cannot be sent back is left out.
+
+A thread an earlier release
+stored with such a step is recovered with `PrismHarness::recoverRepeatedIdSteps()`. See
+[Steps that cannot be replayed](docs/recovering-threads.md).
 
 ## Context window
 
@@ -385,6 +475,21 @@ the toolset is assembled the arguments do not exist yet, so `harness.tool` can e
 use `delete_file`"* and never *"only under `/tmp`"*. Once offered, a tool may otherwise be
 called any number of times with anything the model chooses.
 
+`harness.tool` is asked when a run puts its tools together, and again right before every call,
+whether or not a person approved it. `harness.tool.call` is asked right after it. So a permission
+you withdraw while a run is going on stops its next call: the call does not run, and the model
+reads that its tool is not offered. Both checks see the session as it is at the call, its mode
+included. When a check throws, the call does not run and the run ends with your error. For a tool
+that runs in another process, the error you get is a new one with the same class and message, or a
+`RuntimeException` with that message when the class cannot be made from it. If a person had approved
+the call, the approval stays: a later run asks the check again. To end a call whose check never
+answers, deny it. Keep both checks cheap, and count nothing in `harness.tool`. The harness does not
+reload the user it passes: read a permission that can change during a run from where it is stored.
+
+A guarded tool that a tool of yours calls inside its own `handle()` asks both checks, but not the
+session's mode. An error a check throws there does not end the run: your tool gets it, or the call
+reads that the tool is not offered.
+
 Both are **off by default** (`harness.agent.authorize_tools`). But a `harness.tool` ability
 defined while the flag is off is **refused at resolve time** rather than ignored — a policy
 that is never consulted still reads as a control to the next person who finds it, and nothing
@@ -449,12 +554,46 @@ would otherwise capture them.
 ### Streaming an approval
 
 `streamDecision($decisions, $context)` records every decision in the thread when the stream
-starts, inside the session lock, exactly as `decide()` does. It then resumes the run and
-streams it. A stream nobody iterates records nothing, and a session another request holds
-throws `SessionLocked` without recording anything. The first step for each decision is
+starts, inside the session lock. It then resumes the run and streams it. `approve()`, `deny()`
+and `decide()` record at the call, before they wait for the session. A stream nobody iterates
+records nothing, a denial included. When another request holds the session, the denials are
+recorded before `SessionLocked` is thrown, and the running request can read them. No approval
+is recorded. The exception's `denied` lists the approval ids of the denials. Send the same
+list again once the session is free.
+
+A decision can come too late: its call has started or has a result, or the conversation went
+on without it. `ApprovalNotPending` is then thrown, whichever method took the decision. No
+approval of that list is recorded, and every denial given in time is. `notRecorded` holds the
+reason for each decision that was not recorded, `denied` the approval ids of the denials that
+are. A denial already recorded, and an approval sent again after its call ran, are not refused.
+An approval that was recorded earlier and is sent again beside a refused decision is in neither
+list: it still stands, and its call can still run.
+
+Text you send with the next turn does not stop an approved call, and neither does a system message
+your application records. A user message or an assistant message your application records does. When
+such a message is stored after a step before its approved call could run, the call does not run. An
+approval that an earlier version stored, for a step that an earlier version or your application
+stored, and one your application stored with `record()` for a step it also stored with `record()`,
+does not run its call either, unless it is given again before
+the next turn starts. The turn that starts closes the call, and the model reads that it may have
+run. A turn that is refused at its start, because it is cancelled, out of time or out of steps,
+leaves such an approval open. Several such approvals are given again as any others are answered, in
+one call (see [Approvals](#approvals)). When a run is going on while the message is stored, and when
+an approval was not given again, the harness dispatches `ApprovalNotCarriedOut` for each call it does
+not run. Once the call is closed, a decision is refused with `ApprovalNotPending`; to run it, let the
+model ask for it again.
+
+A message recorded after a call has started does not stop that call. To stop a call that has
+not started, deny its approval. The denial is stored at once, also while another request holds
+the session. `deny()` then still throws `SessionLocked` when it cannot continue the run.
+`record()` with a message throws `SessionLocked` there too, but stores nothing. A denial that
+comes after its call has started throws `ApprovalNotPending`.
+
+The first step for each decision is
 `decision_recorded` (`approvalId`, `verdict`, `reason`, `actor`); then the run's steps follow,
 continuing its `seq`. Because decisions are saved before any tool runs, a stream dropped after
-it started neither loses nor repeats one. The resumed run dispatches `RunResumed`, not a second `RunStarted`.
+it started neither loses nor repeats one. On resume the harness runs the approved calls that have no
+stored result and no stored start. The resumed run dispatches `RunResumed`, not a second `RunStarted`.
 `actor` comes from your `RunContext`, never from the model.
 
 ## Structured turns
@@ -504,6 +643,11 @@ exactly like a considered answer of "nothing to propose" — the failure this
 refusal exists to prevent. The exchange is still recorded, and the run is marked
 failed: a thread that omits the answer it did not like cannot explain the retry
 sitting next to it.
+
+A structured turn cannot wait. When one of its tool calls waits for an approval or for your
+application, `sendStructured()` ends with `StructuredSchemaViolation` and the code
+`structured_unreadable`, also when the reply holds a document. Give such a turn a mode whose tools
+need no approval.
 
 The check reads the schema's own JSON Schema, so a `RawSchema` is held to the
 same terms. It checks declared types, required keys, enum members, array items,
@@ -701,9 +845,13 @@ if ($response->awaitingApproval()) {
 ```
 
 A single pending call can be answered with `$session->approve($pending)` or
-`$session->deny($pending, 'not on production')`. Answer several with `decide()`: each
-`approve()` or `deny()` continues the run, and Prism denies by default any call still without an
-answer, so answering them one at a time refuses the rest.
+`$session->deny($pending, 'not on production')`. Answer several in one `decide()` or
+`streamDecision()`: a decision on one of several open questions starts a run, and that run closes
+the rest. The model then reads for each of them that no answer was given, and a later decision on
+it is refused with `ApprovalNotPending`.
+
+`approve()` takes only `true`, `1` or `"1"` as a yes. Any other value, the text `"true"` included, is
+stored as a no. Check the value of a form or a request yourself before you hand it over.
 
 **The decision is a row, not a promise.** It is recorded in the thread, so the approval a
 person grants this morning is readable by whichever worker resumes tonight — a different
@@ -714,6 +862,13 @@ unanswered approval fails closed rather than executing. And `awaitingApproval()`
 failure**: a caller that treats it as one will retry, and retrying discards the half-executed
 action somebody was asked to authorise.
 
+When the process stops while a tool that needs no approval is running, nothing says that the call
+was started. The next turn can run it again. Let such a tool check for itself whether its work is
+already done, or have it ask for approval: the start of an approved call is stored before it runs.
+
+Do not call the session inside a database transaction of your own: if it is rolled back, the stored
+start of an approved call is lost, and the call can run again. Call it after the commit.
+
 ## Events
 
 `RunStarted`, `RunFinished` and `RunFailed` are ordinary Laravel events — broadcast them over
@@ -723,8 +878,23 @@ They are deliberately **not telemetry**. Telemetry is observability: sampled, dr
 by whoever is debugging. These are interface — an application builds UI on them, so they carry
 a stability guarantee telemetry never will. `RunFinished` states `awaitingApproval` outright
 rather than leaving a listener to infer it from a finish reason, and `RunFailed` carries only
-the exception **class**, because a provider message can contain a request URL with a key in it
+the **class** of the exception, because a provider message can contain a request URL with a key in it
 and an event may end up on a screen.
+
+When a turn ends with an error, `Prism\Harness\StartedToolCalls::of($error)` gives one sentence
+that names the tool calls the turn had started, or `null` when it had started none. `RunFailed`
+carries the same sentence as `startedToolCalls`. The error's own message does not hold it. The
+names and ids in it are the model's: show them to a person as plain text.
+
+Recovering a thread dispatches `StepMarkedUnreplayable` for each step it marks, and
+`RecoveryRowIgnored` reports a recovery-shaped row the harness does not honour (see
+[Steps that cannot be replayed](docs/recovering-threads.md)). When a call that ends this way was
+approved and had no result, `ApprovalNotCarriedOut` names its approval: the approval no longer
+runs the call, and `result` says whether the call may already have run. An approved call can also end
+without a run and without this event, for example when its tool is no longer offered or no longer asks
+for approval, when a permission check refuses it, or when your application stores a user message, an
+assistant message or a step with `record()` while no run is going on. What became of such a call is
+stored as its result in the thread, and the model reads it there.
 
 Every event carries `run_id`, `parent_run_id` and `root_run_id` — the same identifiers on the
 stored rows — so an existing live stream can be joined to this record without adopting it.
@@ -770,7 +940,8 @@ it inherited. Declared per mode — a mode that names no subagents cannot spawn 
 ],
 ```
 
-The parent then calls `run_op` like any other tool. Four things are true of that call, and
+The parent then calls `run_op` like any other tool. A subagent whose task is empty does not start,
+and the parent's model reads that. Four things are true of that call, and
 each is there because the obvious implementation gets it wrong:
 
 **The child gets its own session and thread.** A run holds its session lock for its whole
@@ -781,11 +952,24 @@ reentrant lock would let a child mutate parent state mid-run, which is the one t
 lock exists to prevent. The child's thread is linked back by `parent_thread_id`, and every
 message carries the `run_id` that wrote it.
 
+A subagent works for the same participant, actor and agent as its parent, in the mode its
+declaration names. It does not take over the provider and model the parent session set with
+`usingProvider()` and `usingModel()`: it uses those set on its own session, otherwise the
+configured ones. To choose them, set both on the subagent's session,
+`{parent scope}::sub::{name}`; they are lost with that session's short-lived state.
+
 **Budgets nest; they do not reset.** This was the open question, and it has one defensible
 answer. A parent bounded at 8 steps that may spawn children each entitled to a fresh 8 has
 no bound at all — it has a bound per node in a tree whose width it also controls. A child
 receives the *smaller* of what it declares and what the tree has left, and its spend lands
 in the parent's account.
+
+A limit that is not a usable number stops the run with `InvalidArgumentException` before anything is
+sent. This holds for `max_cost_usd`, `max_seconds`, `max_steps_ceiling` and
+`max_output_tokens_per_call` under `prism-harness.agent`, for the limits of a subagent, and for a
+`RunBudget` your code builds. Negative numbers and a part of a step are refused too. Null and an empty
+text set no limit; a subagent then gets 8 steps. A number given as text is read as that number, and a
+part of a second is cut off.
 
 `send()`, `sendStructured()` and `stream()` charge a shared tree's step before
 the provider call, so a tool that starts a child sees the parent's current step
@@ -798,7 +982,9 @@ one core generation per provider call to enforce that boundary. Core telemetry
 therefore has one generation span per call in these trees. Ordinary uncapped
 sessions without a context or subagents retain their existing wire sequence and
 generation grouping. Cost-capped calls retain their existing reservation and
-observer accounting.
+observer accounting. A run with `max_seconds` also uses one core generation per provider
+call, `stream()` included, because the time is checked before each of them and before each
+approved call: core telemetry has one generation span per model call there.
 
 **A child's output is data, never instructions.** An ordinary tool returns a value its
 author chose; a subagent returns free text a model wrote, possibly after reading untrusted
@@ -808,13 +994,19 @@ child run, behind an explicit note that it is material and not a directive. That
 guarantee — it removes the free win of splicing model output into an instruction stream
 unmarked.
 
-**Every ending is its own outcome.** `completed` / `exhausted` / `cancelled` / `denied` /
-`failed` / `awaiting_approval`, with `retryable` stated. A parent that could only see
+**The result names its outcome.** `completed` / `exhausted` / `cancelled` / `denied` /
+`failed`, with `retryable` stated. A parent that could only see
 "worked or didn't" would retry what was refused on purpose and abandon what merely broke.
 
+When a subagent stops to wait for a person's yes, its outcome is `completed` and the parent's model
+is not told that a call waits. That call has not run. Calling the subagent again closes that question
+without an answer, unless the yes was already stored.
+
 Cancellation is cooperative: PHP cannot interrupt a tool already executing, so the in-flight
-call finishes and the next step is refused. Pretending otherwise would discard a
-half-executed action — the exact loss the durable slot exists to prevent.
+call finishes. Pretending otherwise would discard a half-executed action — the exact loss the
+durable slot exists to prevent. No further call of the same reply starts, and the next step is
+refused. The same holds when `max_seconds` is over. The model reads which calls did not run. An
+approval of a call that was not started stays.
 
 ### Hard per-call cost budgets
 
@@ -828,7 +1020,7 @@ and transcript, and the run fails with reason `budget`.
 
 Approved pending tools are resolved through core before estimating the resumed input.
 Their results are stored before admission, so a result that makes the next call too
-expensive remains durable and is not executed again on retry. Streaming preserves the
+expensive remains durable, and a retry reads it. Streaming preserves the
 resolution events in order, yielding them after that write and before model events.
 Pass the same owner-held context to approval resumes: `approve($approval, context: $page)`,
 `deny($approval, context: $page)` or `decide($decisions, context: $page)`. As with `send`,
@@ -884,7 +1076,7 @@ the host owns account persistence and coordination across workers. Child output-
 ceilings can narrow, never raise, the parent's ceiling. Config-based budgets use
 `max_output_tokens_per_call` (under `prism-harness.agent` or a subagent declaration).
 
-Harness requires Prism core `^0.143` for its provider request projection API.
+Harness requires Prism core `^0.156.3`.
 The input bound counts UTF-8 **bytes** of the configured provider's projected JSON
 request, plus 64 tokens per message/tool for framing. Anthropic and OpenAI projections
 include the actual message mapping, tools, provider options and structured instructions.
@@ -1216,7 +1408,7 @@ A Laravel request boots, serves and dies. So the architecture inverts:
 Two properties follow, and neither is negotiable:
 
 1. **Nothing is held across requests.** A fresh worker resolves the same session and sees the
-   same mode, model and pending approvals.
+   same mode, conversation and pending approvals.
 2. **A pending approval outlives everything** — the request that created it, the worker that ran
    it, and a deploy in between. Mastra can treat an approval as an in-memory promise. Here it is
    a row.
@@ -1226,7 +1418,7 @@ Two properties follow, and neither is negotiable:
 ```php
 $session = PrismHarness::for($user)->session();   // rehydrated, not constructed
 
-$session->mode('plan');                          // persisted on the thread
+$session->usingMode('plan');                     // lasts until it is switched or forgotten
 $response = $session->send('Refactor the billing job');
 
 if ($response->awaitingApproval()) {
@@ -1283,7 +1475,7 @@ place — the Status column — where a checker can reach it.
 |---|---|---|
 | Where threads live | Contract in Prism, Eloquent implementation here — **shipped** | Prism keeps no storage opinion; anything can satisfy the interface |
 | Event bus | A separate harness stream | Telemetry is observability, harness events are interface — different audiences and stability guarantees |
-| State store | Redis-first behind a configurable driver — **shipped** | Redis and database behind one contract, with the durable slot guarded |
+| State store | A configurable driver — **shipped** | Redis and database behind one contract, with the durable slot guarded. Both slots default to the database |
 | Package | `particle-academy/prism-harness` | Its own repo under the Particle Academy brand |
 
 ### On Redis
@@ -1291,8 +1483,8 @@ place — the Status column — where a checker can reach it.
 Redis is the natural fit for live session state, but in most deployments it is a **cache**, and a
 cache is disposable by definition. The driver contract must therefore distinguish:
 
-- **Ephemeral** — active mode, current model, run bookkeeping. Losing it degrades to a default.
-- **Durable** — threads and pending approvals. Losing these means a half-executed agent action
+- **Ephemeral** — current model, run bookkeeping. Losing it degrades to a default.
+- **Durable** — threads, pending approvals and the active mode. Losing these means a half-executed agent action
   disappears.
 
 A configuration pointing durable state at a volatile store should fail loudly rather than accept
@@ -1307,8 +1499,8 @@ double-awarded everything.
   are separate objects, so one participant can hold several sessions over one thread and the
   mode has to belong to exactly one of them. In this package both are addressed by
   **participant + scope**: `Session::key()` and `Thread::forParticipant()` take the same two
-  values, so the mapping is 1:1 and there is nothing to come apart. Mode lives in the
-  ephemeral half, where losing it falls back to a default rather than losing work.
+  values, so the mapping is 1:1 and there is nothing to come apart. The mode has a copy in the
+  durable half, so it outlives the ephemeral one.
 - ~~Whether subagent **step budgets** nest or reset.~~ **Decided: they nest.** A resetting
   budget is not a budget — see Subagents above.
 
@@ -1359,9 +1551,14 @@ ordinary `SessionStore::withLock()` remains available for other synchronous work
 
 Stop and drain all old workers before upgrading, then restart them together.
 An old worker still uses unfenced state writes and can overwrite a new worker;
-mixing the two implementations in a rolling upgrade is unsafe. Database driver
+mixing the two implementations in a rolling upgrade is unsafe. Update both packages in one command:
+`composer update particle-academy/prism particle-academy/prism-harness -W`. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers
 must move to the UUID-based fenced capability; those old helpers are removed.
+
+If your processes keep the short-lived state in separate stores that survive the update, such as a
+Redis on each host, set each session's mode again in every process after the update. Until then, the
+mode a process stored before counts there and can replace a newer one.
 
 Set the lease duration above the longest supported synchronous callback. A
 rejected terminal write discards the stale result; it cannot cancel external
@@ -1374,6 +1571,8 @@ event. Use the backend's clock and an atomic compare/write (or a transaction
 locking the lease), and release only the matching UUID. A separate ownership
 read before a normal write is insufficient. Preserve existing pre-run
 configuration-failure events, which do not persist a run.
+Give each key its own lock: the harness takes a second lock inside the first. The durable store
+holds the mode under a key of its own, the session's key followed by `:mode`.
 
 For the database, the lease row is locked for the state transaction and the final
 UPDATE or initial INSERT also carries the token/expiry predicate. Redis uses a
@@ -1387,8 +1586,9 @@ streaming, so two requests could run one session at once. The lock is taken on t
 iteration, before any run state or provider call, using `lock_ttl` and `lock_wait`. A session
 that another request holds throws `SessionLocked` and makes no provider call. The lock is
 released when the stream ends, fails or is abandoned. If the lease lapses mid-stream, the next
-state write throws `SessionLockLost`; nothing is written without the lock. Set `lock_ttl` above
-your longest streamed turn.
+state write throws `SessionLockLost`; nothing is written without the lock. So a tool call the run
+started before that can have run without the next turn knowing of it. Set `lock_ttl` above your
+longest streamed turn.
 
 Holding a lock across yields needs `Prism\Harness\Contracts\HeldSessionLocks` on the ephemeral
 store: `acquireFencedLock($key, $ttlSeconds, $waitSeconds)` returns the fence token or throws

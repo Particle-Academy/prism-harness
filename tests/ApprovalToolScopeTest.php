@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
@@ -278,7 +279,7 @@ final class ApprovalToolScopeTest extends TestCase
                     // all scope lookup and dispatch still use production code.
                     $this->thread()->record([
                         new UserMessage('A concurrent narrowed turn.'),
-                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [])],
+                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [], 'new-call')],
                             toolApprovalRequests: [new ToolApprovalRequest('new-approval', 'new-call')]),
                         new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('new-approval', true)]),
                     ], toolNames: ['scope_safe']);
@@ -338,7 +339,7 @@ final class ApprovalToolScopeTest extends TestCase
         $sequence = Http::fakeSequence();
         // Shared streams now preserve the native approval identity at each
         // one-call boundary, including on the minimum supported core. Initial
-        // structured transcript gaps remain separately recorded in G-229.2.
+        // structured transcript gaps remain a separate gap.
         $knownGap = $initial && $surface === 'structured';
         $sequence->push($reply(1, 'scope_safe', $initial && $surface === 'stream'), 200,
             $initial && $surface === 'stream' ? ['Content-Type' => 'text/event-stream'] : []);
@@ -372,7 +373,7 @@ final class ApprovalToolScopeTest extends TestCase
         $pending = $session->thread()->storedMessages()->where('type', 'assistant')->get()
             ->last(fn ($row): bool => ($row->payload['tool_approval_requests'] ?? []) !== []);
         if ($knownGap) {
-            // G-229.2 tracks these initial-turn transcript gaps. They may be
+            // These initial-turn transcript gaps are known. They may be
             // incomplete only AFTER proving the dropped call fails closed.
             self::assertNull($pending);
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
@@ -380,12 +381,19 @@ final class ApprovalToolScopeTest extends TestCase
             self::assertNotSame($session, $fresh);
             // Structured turns lose the approval id too. Even an affirmative
             // response cannot recover a call absent from durable approval data.
-            $fresh->decide([new ToolApprovalResponse($approvalId ?? 'lost-structured-approval', true)], context: $context);
+            // It names no approval a step is waiting on, so it is refused.
+            try {
+                $fresh->decide([new ToolApprovalResponse($approvalId ?? 'lost-structured-approval', true)], context: $context);
+                self::fail('A decision for an approval no step is waiting on must be refused.');
+            } catch (ApprovalNotPending $refused) {
+                self::assertSame('approval_not_pending', $refused->code());
+            }
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
             $fresh->send('A later turn.', context: $context);
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
-            Http::assertSentCount(3);
-            self::markTestIncomplete('G-229.2: initial '.$surface.($capped ? ' capped' : ' uncapped').' approval is not recorded; zero gated calls on initial turn, fresh-worker affirmative resume and later turn.');
+            // The refused decision sent nothing.
+            Http::assertSentCount(2);
+            self::markTestIncomplete('initial '.$surface.($capped ? ' capped' : ' uncapped').' approval is not recorded; zero gated calls on initial turn, fresh-worker affirmative resume and later turn.');
         }
         self::assertNotNull($pending, 'The native surface must actually persist a pending approval.');
         self::assertSame(['scope_safe'], $pending->payload['harness_tool_names'] ?? null);
