@@ -2343,7 +2343,7 @@ final readonly class AgentRuntime
             && array_filter($message->toolCalls, static fn (ToolCall $call): bool => $call->hasMalformedArguments()) !== []);
         $isCopy = static function (Message $message) use (&$copied): bool {
             foreach ($copied as $at => $step) {
-                if ($step instanceof AssistantMessage && $message instanceof AssistantMessage && count($step->toolCalls) === count($message->toolCalls)
+                if ($message instanceof AssistantMessage && count($step->toolCalls) === count($message->toolCalls)
                     && $message == $step->withToolCalls(array_map(static fn (ToolCall $call, ToolCall $now): ToolCall => $call == $now ? $call : $call->withoutMalformedArguments(), $step->toolCalls, $message->toolCalls))) {
                     // One copy for each step: a second one came from the provider.
                     unset($copied[$at]);
