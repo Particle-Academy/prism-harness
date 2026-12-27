@@ -126,8 +126,9 @@ function haltedTurn(string $form, RunContext $run): ?string
 function haltedTold(): array
 {
     haltedSession()->send('again');
+    $sent = test()->sent;
 
-    return array_column(array_filter(json_decode((string) end(test()->sent), true)['input'], static fn (array $item): bool => ($item['type'] ?? null) === 'function_call_output'), 'output', 'call_id');
+    return array_column(array_filter(json_decode((string) end($sent), true)['input'], static fn (array $item): bool => ($item['type'] ?? null) === 'function_call_output'), 'output', 'call_id');
 }
 
 dataset('halted turns', ['send', 'send, capped', 'sendStructured', 'stream', 'stream, capped']);

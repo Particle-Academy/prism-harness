@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -96,10 +97,13 @@ it('no longer sends a stored step whose calls share an id: it is marked recovere
     })());
     expect($pending)->toHaveCount(2);
 
-    $text = match ($resume) {
-        'decide' => autoRecoveredSession()->decide(array_map(fn ($request) => new ToolApprovalResponse($request->approvalId, true), $pending))->text(),
-        'a new message' => autoRecoveredSession()->send('Never mind.')->text(),
-    };
+    if ($resume === 'decide') {
+        // An approval of a call that shares its id with another call of its
+        // step throws ApprovalNotPending. Call `send('')` to go on.
+        expect(fn () => autoRecoveredSession()->decide(array_map(fn ($request) => new ToolApprovalResponse($request->approvalId, true), $pending)))->toThrow(ApprovalNotPending::class)
+            ->and($this->ran)->toBe([]);
+    }
+    $text = autoRecoveredSession()->send($resume === 'decide' ? '' : 'Never mind.')->text();
     $next = autoRecoveredSession()->send('And tomorrow?')->text();
 
     $bodies = autoRecoveredLaterBodies();

@@ -66,8 +66,12 @@ it('never returns a document the schema refuses from a structured turn whose ste
         $raised = $e;
     }
 
+    // A structured turn cannot wait. When its reply stops for a call that waits,
+    // the code is structured_unreadable and problems() is empty, also when the
+    // document misses the schema.
     expect($returned)->toBeNull()
         ->and($raised)->toBeInstanceOf(StructuredSchemaViolation::class)
-        ->and($raised?->problems())->not->toBe([])
+        ->and($raised?->code())->toBe($stop === 'tool_use' ? 'structured_unreadable' : 'structured_schema_violation')
+        ->and($raised?->problems() === [])->toBe($stop === 'tool_use')
         ->and($this->ran)->toBe([]);
 })->with(['the step stops for the call (tool_use)' => ['tool_use'], 'the step ends its turn beside the call (end_turn)' => ['end_turn']]);

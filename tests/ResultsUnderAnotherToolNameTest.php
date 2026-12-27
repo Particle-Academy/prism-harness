@@ -966,10 +966,42 @@ it('never stores a result for an earlier call again under a later step with its 
         expect(array_slice(namedRead($this), 1))->toBe([['BOB', ['PAID BOB']], ['CAROL', [$read]]]);
     }
 })->with([
-    'the other call approved' => [true, ['CAROL'], 'PAID CAROL'],
     'the other call denied' => [false, [], 'User denied tool execution'],
     'the other call unanswered' => [null, [], null],
 ]);
+
+// The result for the first call stands behind the later step that uses its id
+// again. Core cannot tell which call each result belongs to, so it starts
+// nothing. The conversation goes on once no approved call is left.
+it('refuses the turn that would run an approved call of a step that uses an earlier id again, until the call is denied or the application stores its result', function (string $provider, string $way): void {
+    namedSetUp($this, $provider);
+    payStore('user', ['content' => 'go']);
+    namedStep(['c1', 'pay', ['to' => 'ANN']]);
+    [$bob, $carol] = namedStep(['c1', 'pay', ['to' => 'BOB']], ['c2', 'pay', ['to' => 'CAROL']]);
+    payStore('tool_result', MessageMapper::toArray(new ToolResultMessage([new ToolResult('c1', 'pay', ['to' => 'BOB'], 'PAID BOB', 'c1')])), 'run-earlier');
+    namedResult('c1', 'pay', ['to' => 'ANN']);
+    namedAnswers([$bob, true], [$carol, true]);
+
+    foreach (['next', 'again'] as $prompt) {
+        namedSend($this, $prompt);
+        expect($this->paid)->toBe([])
+            ->and($this->ended)->toBe('duplicate_tool_call_id')
+            ->and($this->requests)->toBe([]);
+        $this->ended = null;
+    }
+
+    if ($way === 'a denial') {
+        expect(payAnswer('decide()', [[$carol, false]]))->toBeNull();
+    } else {
+        expect(namedTell([new ToolResult('c2', 'pay', ['to' => 'CAROL'], 'DONE BY HAND', 'c2')]))->toBeNull();
+    }
+    namedSend($this, 'go on');
+
+    expect($this->paid)->toBe([])
+        ->and($this->ended)->toBeNull()
+        ->and($this->requests)->toHaveCount($way === 'a denial' ? 2 : 1)
+        ->and(str_contains((string) json_encode($this->requests), 'DONE BY HAND'))->toBe($way !== 'a denial');
+})->with(['gemini', 'vertex', 'ollama'])->with(['a denial', 'a result of the application']);
 
 it('stores a result under both ids of its call, or one of the harness, again when it answers another call of the step', function (string $provider, bool $harness): void {
     namedSetUp($this, $provider);
@@ -1121,8 +1153,8 @@ it('stores and sends the same for a second question under the call id as for one
         expect($this->ended)->toBeNull()->and($this->paid)->toBe([])->and($this->requests)->toHaveCount(3);
         $rows = DB::table('harness_thread_messages')->where('position', '>', $step)->orderBy('position')->get(['type', 'payload'])->all();
         $text = str_replace($approval, 'apr_first', json_encode([$rows, array_slice($this->requests, 1)], JSON_THROW_ON_ERROR));
-        // The id of a run is another one each time.
-        $seen[] = preg_replace('/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\b01[0-9a-hjkmnp-tv-z]{24}\b/i', 'run', $text);
+        // The id of a run is another one each time, and so is the moment a step was marked.
+        $seen[] = preg_replace(['/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|\b01[0-9a-hjkmnp-tv-z]{24}\b/i', '/(recovered_at\W+)[\dTZ:.-]+/'], ['run', '$1time'], $text);
     }
 
     expect($seen[1])->toBe($seen[0]);
@@ -1444,6 +1476,8 @@ it('gives a held call its text in the turn that holds it, and starts it in no la
     $row = DB::table('harness_thread_messages')->where('type', 'assistant')->orderByDesc('position')->first();
     $payload = json_decode((string) $row->payload, true);
     $payload['tool_calls'][] = [...$payload['tool_calls'][0], 'id' => 'fc_2', 'result_id' => 'call_2', 'arguments' => ['to' => 'BOB']];
+    // The tools offered with the step, which record() stores beside each question.
+    $payload['harness_tool_names'] = ['pay'];
     DB::table('harness_thread_messages')->where('position', $row->position)->update(['payload' => json_encode($payload)]);
     if ($approved) {
         namedAnswers([$ann, true]);

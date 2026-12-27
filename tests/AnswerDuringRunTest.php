@@ -452,7 +452,9 @@ it('goes on with the next message after a refused approval, and never runs the c
     payAnswer('decide()', [[$asked, true]]);
 
     if ($id === 'empty') {
-        expect(duringNext())->toBe('unreplayable_stored_content');
+        // The session is refused "with `invalid_tool_call_id` when an id is
+        // empty, until it is recovered".
+        expect(duringNext())->toBe('invalid_tool_call_id');
         app(PrismHarness::class)->recoverRepeatedIdSteps(paySession()->thread());
     }
 
@@ -474,8 +476,8 @@ it('goes on after a denial with a reason of such a call, and never runs it', fun
         $denied = $refused->code();
     }
     if ($id === 'empty') {
-        expect($denied)->toBe('unreplayable_stored_content')
-            ->and(duringNext())->toBe('unreplayable_stored_content');
+        expect($denied)->toBe('invalid_tool_call_id')
+            ->and(duringNext())->toBe('invalid_tool_call_id');
         app(PrismHarness::class)->recoverRepeatedIdSteps(paySession()->thread());
     } else {
         expect($denied)->toBe('done');
@@ -642,9 +644,11 @@ it('stores no new approval when one id asks for two calls and one of them starte
     $told = duringAnswer($by, $id, true);
 
     $yes = static fn (): array => array_values(array_filter(payStored(), static fn (array $answer): bool => $answer[1] === true));
+    // "A denial already recorded, and an approval sent again after its call
+    // ran, are not refused." A call of this id is stored as started, so the
+    // approval sent again is not refused, stores nothing and starts nothing.
     expect($second)->not->toBe($id)
-        ->and($told)->toBeInstanceOf(ApprovalNotPending::class)
-        ->and($told->notRecorded)->toEqual([$id => $started === 'the first' ? 'not_waiting' : 'call_answered'])
+        ->and($told)->toBeNull()
         ->and($yes())->toBe([[$id, true]])
         ->and($this->paid)->toBe([]);
 

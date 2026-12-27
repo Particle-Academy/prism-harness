@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -182,12 +183,17 @@ it('answers every call of a host step recorded without its tool offer', function
         $hostApproval = $id;
     }
     expect($refused)->toBe($shape === 'a copy of the resolved step' ? 'duplicate_tool_call_id' : null);
-    if ($resume === 'approve') {
+    if ($resume === 'approve' && $shape === 'a copy of the resolved step, stored by a release that accepted it') {
+        // An approval of a call that uses the id of an earlier step's call
+        // again throws ApprovalNotPending.
+        expect(fn () => hostOfferSession()->approve($hostApproval))->toThrow(ApprovalNotPending::class)
+            ->and($this->ran)->toBe(['Paris']);
+    } elseif ($resume === 'approve') {
         hostOfferSession()->approve($hostApproval);
     } else {
         hostOfferSession()->send('');
     }
-    hostOfferSession()->send('Next question.');
+    expect(hostOfferSession()->send('Next question.')->text())->toStartWith('Done');
 
     // Paris ran on its own approval. The host's call runs only when its own
     // request is approved and its tool is offered; a copy never runs again.

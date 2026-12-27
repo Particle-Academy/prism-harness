@@ -217,7 +217,7 @@ it('sends no stored result whose two ids name different calls, runs neither call
         ->and(array_slice(ridRows(), 0, count($stored)))->toBe($stored);
 })->with('rid gated');
 
-it('never sends a stored result without the call id of its call; recovery ends the gated call as not run, the ungated one as possibly run, and denies the approval as recovery', function (bool $xGated, ?string $resultId): void {
+it('never sends a stored result without the call id of its call; recovery ends the gated call as not run, the ungated one as possibly run, and keeps the approval as it was given', function (bool $xGated, ?string $resultId): void {
     ridSeedStep($xGated);
     ridInsertStored(ridHostRow($xGated, 'x', $resultId));
     $approval = $xGated ? 'apr_x' : 'apr_y';
@@ -252,14 +252,16 @@ it('never sends a stored result without the call id of its call; recovery ends t
         ->and($ended)->toBe($xGated
             ? ['x' => [RID_NOT_REPLAYABLE, 'recovered_unreplayable'], 'y' => [RID_MAY_HAVE_RUN, 'prior_run_unconfirmed']]
             : ['x' => [RID_MAY_HAVE_RUN, 'prior_run_unconfirmed'], 'y' => [RID_NOT_REPLAYABLE, 'recovered_unreplayable']])
-        ->and(array_map(fn (array $d): array => [$d['approval_id'], $d['approved'], $d['code'] ?? null], $recovery['tool_approval_responses'] ?? []))
-        ->toBe([[$approval, false, 'recovered_unreplayable']])
+        // docs/recovering-threads.md: an answer a person has given stays as it was given. No denial is recorded over it.
+        ->and($recovery['tool_approval_responses'] ?? null)->toBe([])
         // Every row stored before the recovery is unchanged, byte for byte.
         ->and(array_slice($afterRecovery, 0, count($stored)))->toBe($stored)
         ->and($sentAfter)->not->toContain('"rx"')->and($sentAfter)->not->toContain('"ry"')
         ->and(json_encode(ridEntriesAfter(3)))->not->toContain('HOST-CONTENT')
         ->and($again)->toBe('approval_not_pending')
-        ->and($againDetail)->toContain('recovered')
+        // README: "A decision can come too late: its call has started or has a result, or the conversation went
+        // on without it. `ApprovalNotPending` is then thrown", and no approval of that list is recorded.
+        ->and($againDetail)->toContain('no decision was recorded')
         ->and($this->ran)->toBe([]);
 })->with('rid gated')->with(['no call id' => [null]]);
 

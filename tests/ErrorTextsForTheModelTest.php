@@ -28,6 +28,7 @@ use Prism\Harness\Subagents\SubagentResult;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\TaskCompletionTool;
 use Prism\Harness\Tools\ToolAuthorizer;
+use Prism\Harness\Tools\ToolRefusals;
 use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -69,6 +70,11 @@ beforeEach(function (): void {
 
         return 'ran';
     }));
+});
+
+// Some tests call a subagent's tool under this run id, and no run ends that would forget what was refused.
+afterEach(function (): void {
+    ToolRefusals::forget('parent-run');
 });
 
 /** @param  list<mixed>  $replies  each a body, [body, status] or a Throwable, in order */

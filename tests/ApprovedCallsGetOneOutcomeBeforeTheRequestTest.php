@@ -214,9 +214,13 @@ it('keeps the reason a person gave for a denial as the call\'s outcome, whether 
         expect(app(ModeRegistry::class)->resolve('chat')->tools)->toBe(['ship', 'look']);
     }
 
+    // Without a reason two texts are right, and both say that the call did not
+    // run. Stored: its tool is not offered. Sent: the person's no, as the
+    // core's docs, "Human in the loop", say: "An explicit denial without a
+    // reason produces `User denied tool execution`".
     expect(missingTurn('send', '', $gone === 'not in the list' ? ['look'] : null))->toBeNull()
         ->and($this->ran)->toBe([])
-        ->and(missingRead($this))->toBe(['call_pay' => $reason ?: MISSING_TEXT])
+        ->and(missingRead($this))->toBe(['call_pay' => $reason ?: 'User denied tool execution'])
         ->and(missingStored())->toBe([$reason ?: MISSING_TEXT]);
 })->with(['not in the list', 'the mode has no such tool'])->with(['a reason' => 'Not on production.', 'no reason' => false]);
 

@@ -241,7 +241,8 @@ it('takes the stored mode, model and provider in every turn of one session objec
     }
 
     expect($this->ran)->toBe($answers ? ['pay'] : [])
-        ->and($asked)->toBe([...($answers ? ['pay'] : []), ...($meanwhile === 'narrow' ? [] : ['wipe'])])
+        // `sendStructured()` ends with `StructuredSchemaViolation` when a tool call waits for an approval, so it stores no question.
+        ->and($asked)->toBe([...($answers ? ['pay'] : []), ...($meanwhile === 'narrow' || $form === 'sendStructured' ? [] : ['wipe'])])
         ->and(array_column($sent['tools'] ?? [], 'name'))->toBe($meanwhile === 'narrow' ? ['pay'] : ['pay', 'wipe', 'narrow'])
         ->and($sent['model'])->toBe($meanwhile === 'forget()' ? 'gpt-4o' : 'gpt-4.1-mini');
 })->with(['send', 'sendStructured', 'stream', 'streamSteps', 'decide', 'streamDecision'])->with(['narrow', 'careful', 'forget()']);

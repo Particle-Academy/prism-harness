@@ -17,7 +17,10 @@ require_once __DIR__.'/Support/ResultsByName.php';
 // Two steps have a call with the same id and tool, and the application's
 // result for that id lies behind the later one, or behind one more step. The
 // result is shown only with the one call it is for. Otherwise each call keeps
-// the text it has. The rows are stored as an earlier version left them.
+// the text it has, except a later call that was replaced: it reads that it may
+// have run, because the application stored a result under its id and tool that
+// is shown with neither call. The rows are stored as an earlier version left
+// them.
 
 const LATE_NOT_RUN = 'Tool call was not run because a later step replaced it';
 
@@ -136,8 +139,11 @@ it('sends a late result only with the one call it is for', function (string $pro
         'gemini, the earlier call has its arguments' => ['gemini', [[$alice, 'replaced'], [$bob, 'ran'], ...$further], $alice, [['ALICE', ['not run']], ['BOB', ['PAID BOB']]]],
         'openai, no call has its arguments' => ['openai', [[$alice, 'replaced'], [$bob, 'ran'], ...$further], $carol, [['ALICE', ['not run']], ['BOB', ['PAID BOB']]]],
         'openai, it has no arguments' => ['openai', [[$alice, 'replaced'], [$bob, 'ran'], ...$further], [], [['ALICE', ['not run']], ['BOB', ['PAID BOB']]]],
-        'gemini, both have its arguments and the later one was replaced' => ['gemini', [[$alice, 'replaced'], [$alice, 'replaced'], ...$further], $alice, [['ALICE', ['not run']], ['ALICE', ['not run']]]],
-        'gemini, the earlier one has its arguments and the later one was replaced' => ['gemini', [[$alice, 'replaced'], [$bob, 'replaced'], ...$further], $alice, [['ALICE', ['not run']], ['BOB', ['not run']]]],
+        // The release notes: "A result that is sent with neither call stays in
+        // the thread." With it there, the harness does not say that the later
+        // call was not run.
+        'gemini, both have its arguments and the later one was replaced' => ['gemini', [[$alice, 'replaced'], [$alice, 'replaced'], ...$further], $alice, [['ALICE', ['not run']], ['ALICE', ['may have run']]]],
+        'gemini, the earlier one has its arguments and the later one was replaced' => ['gemini', [[$alice, 'replaced'], [$bob, 'replaced'], ...$further], $alice, [['ALICE', ['not run']], ['BOB', ['may have run']]]],
         'gemini, both have its arguments and the later one started' => ['gemini', [[$alice, 'replaced'], [$alice, 'started'], ...$further], $alice, [['ALICE', ['not run']], ['ALICE', ['may have run']]]],
         'openai, the only call ran' => ['openai', [[$alice, 'ran'], ...$further], $alice, [['ALICE', ['PAID ALICE']]]],
         'gemini, the only call ran' => ['gemini', [[$alice, 'ran'], ...$further], $alice, [['ALICE', ['PAID ALICE']]]],

@@ -713,10 +713,12 @@ it('sends one answer for each call, and changes no stored row', function (string
         'call_1 pay ALICE | call_1: Tool call has no stored result, it may have run'],
     'openai, asked, yes, a stored result without its tool name' => ['openai', null, ['asked', 'yes', 'a stored result without its tool name'], [], null,
         'call_1 pay ALICE | call_1: Tool call has no stored result, it may have run'],
+    // "Anything that cannot be stored or rebuilt faithfully throws
+    // `UnmappableContent`". It has no code, so its class is named here.
     'openai, asked, yes, a start of an unknown type' => ['openai', null, ['asked', 'yes', 'a start of an unknown type'], [], null,
-        'not sent: unmappable_content'],
+        'not sent: Prism\Harness\Exceptions\UnmappableContent'],
     'openai, asked, yes, a stored result of an unknown type' => ['openai', null, ['asked', 'yes', 'a stored result of an unknown type'], [], null,
-        'not sent: unmappable_content'],
+        'not sent: Prism\Harness\Exceptions\UnmappableContent'],
     'openai, asked for two, yes to both, a result beside one without its ids' => ['openai', null, ['asked for two', 'yes to both', 'a result beside one without its ids'], [], null,
         'call_1 pay ALICE | call_2 pay BOB | call_1: FROM THE APP | call_2: Tool call has no stored result, it may have run'],
     'openai, asked for two, yes to both, a result of the harness beside one without its ids' => ['openai', null, ['asked for two', 'yes to both', 'a result of the harness beside one without its ids'], [], null,
@@ -774,8 +776,11 @@ it('sends one answer for each call, and changes no stored row', function (string
     'gemini, asked, yes, started, later step, result with other arguments, what is handed on' => ['gemini', null, ['asked', 'yes', 'started', 'later step', 'result with other arguments', 'what is handed on'], [], 'stored, handed on: FROM THE APP',
         'pay ALICE | pay: FROM THE APP | look x | look: LOOKED'],
     // A no whose id names no question stops every call that waits.
+    // "A denial whose id differs from that of a question only by spaces,
+    // invisible characters or case is stored, and the calls do not run." Given
+    // before the yes, the model reads its reason.
     'openai, asked, no with a space after its id, yes' => ['openai', null, ['asked', 'no with a space after its id', 'yes'], [], null,
-        'call_1 pay ALICE | call_1: Not approved: the stored answer was not a clear yes.'],
+        'call_1 pay ALICE | call_1: Not today.'],
     'openai, asked, yes, no with a space after its id' => ['openai', null, ['asked', 'yes', 'no with a space after its id'], [], null,
         'call_1 pay ALICE | call_1: Not approved: the stored answer was not a clear yes.'],
     'openai, asked, yes, no with its id in other case' => ['openai', null, ['asked', 'yes', 'no with its id in other case'], [], null,

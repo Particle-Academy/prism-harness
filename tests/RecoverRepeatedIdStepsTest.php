@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\RecoveryRowIgnored;
 use Prism\Harness\Events\StepMarkedUnreplayable;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\ReservedRowKey;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
@@ -464,25 +465,19 @@ it('gives an earlier step the recovered step alone replaced the replaced denial,
     expect($this->ran)->toBe([]);
 })->with(['approved' => [true], 'denied' => [false]]);
 
-it('treats a stored step whose calls repeat a result id as repeating, when its approvals are answered', function (): void {
+it('refuses an approval for a stored step whose calls repeat a result id, stores nothing, and the conversation goes on', function (): void {
     // Item ids fc_1 and fc_2 differ; both calls carry the call id call_1.
     ['session' => $session, 'fixture' => $fixture] = recoverSession('v0.26.11-openai-gated-parked');
     $approvals = array_column($fixture['rows'][1]['payload']['tool_approval_requests'], 'approval_id');
+    $before = recoverRows();
 
-    try {
-        $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $approvals));
-    } catch (Throwable) {
-        // Refused or answered: either way nothing may run.
-    }
-
-    $decisions = [];
-    foreach (recoverRows() as [, $type, $payload]) {
-        foreach ($payload['tool_approval_responses'] ?? [] as $response) {
-            $decisions[] = [$response['approval_id'], $response['approved']];
-        }
-    }
-    expect($this->ran)->toBe([])
-        ->and($decisions)->toBe(array_map(fn (string $id): array => [$id, false], $approvals));
+    // An approval of a call that shares its id with another call of its step
+    // throws ApprovalNotPending. Call `send('')` to go on.
+    expect(fn () => $session->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $approvals)))->toThrow(ApprovalNotPending::class)
+        ->and(recoverRows())->toBe($before)
+        ->and($session->send('')->text())->toBe('Done.')
+        ->and($session->send('Again?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe([]);
 });
 
 it('ends a call of a recovered step that may have run as unconfirmed, and denies only the requests whose calls never started', function (): void {

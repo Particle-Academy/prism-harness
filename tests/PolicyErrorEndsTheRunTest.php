@@ -13,7 +13,6 @@ use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Exceptions\PolicyCheckFailed;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
-use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -25,6 +24,7 @@ use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Exceptions\PrismDuplicateToolCallId;
 use Prism\Prism\Exceptions\PrismException;
+use Prism\Prism\Exceptions\PrismStructuredDecodingException;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
@@ -60,8 +60,10 @@ beforeEach(function (): void {
     $test = $this;
     $answer = static function (string $ability) use ($test): bool {
         $meanwhile = $test->meanwhile[$ability] ?? null;
-        $test->meanwhile = [];
-        $meanwhile === null ?: $meanwhile();
+        if ($meanwhile !== null) {
+            unset($test->meanwhile[$ability]);
+            $meanwhile();
+        }
 
         return $test->may[$ability] instanceof Throwable ? throw $test->may[$ability] : $test->may[$ability];
     };
@@ -562,10 +564,10 @@ function policyApprove(string $way, string $alice, string $bob, ?RunContext $run
 
 dataset('policy ways', ['decide()', 'streamDecision()', 'send() with a cap', 'sendStructured() of a run']);
 
-/** Whether the turn ran to its end. The text reply is no document, which a structured turn reports then. */
+/** Whether the turn ran to its end. The text reply is no document, which core tells a structured turn then. */
 function policyFinished(string $way, ?Throwable $told): bool
 {
-    return str_starts_with($way, 'sendStructured()') ? $told instanceof StructuredSchemaViolation : $told === null;
+    return str_starts_with($way, 'sendStructured()') ? $told instanceof PrismStructuredDecodingException : $told === null;
 }
 
 it('stores no start of an approved call whose tool the mode switched to while a policy is asked does not offer', function (string $way, string $ability, bool $switched): void {

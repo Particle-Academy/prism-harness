@@ -17,6 +17,8 @@ use Tests\Fixtures\Participant;
 // call, on a provider-run tool use and on its result, when a step is
 // received and when a stored one is sent. So is a call without a visible name
 // in a reply that came whole. Nothing of a refused turn runs or is stored.
+// A received call without an id is no such call here: Prism gives it an id of
+// its own before the harness judges the step.
 // Every assertion reads the refusal code, the request bodies or the stored
 // rows.
 
@@ -61,8 +63,6 @@ function emptyIdsSend(string $prompt = 'q'): ?string
 }
 
 dataset('received steps with an empty id or name', [
-    'a call with an empty id' => [[['type' => 'tool_use', 'id' => '', 'name' => 'one', 'input' => ['q' => 'x']]], 'tool_use', 'invalid_tool_call_id'],
-    'a call whose id is only a zero-width space' => [[['type' => 'tool_use', 'id' => "\u{200B}", 'name' => 'one', 'input' => ['q' => 'x']]], 'tool_use', 'invalid_tool_call_id'],
     'a call with an empty name' => [[['type' => 'tool_use', 'id' => 'toolu_1', 'name' => '', 'input' => ['q' => 'x']]], 'tool_use', 'invalid_tool_call_id'],
     'a provider-run tool use with an empty id' => [[
         ['type' => 'server_tool_use', 'id' => '', 'name' => 'web_search', 'input' => ['query' => 'x']],
@@ -83,6 +83,36 @@ it('refuses a received step with an empty id or name with its code, and stores n
         ->and(DB::table('harness_thread_messages')->count())->toBe(0)
         ->and(emptyIdsSend('again'))->toBeNull();
 })->with('received steps with an empty id or name');
+
+it('runs a received call without an id once, under an id of its own, and the next turn is sent', function (string $id): void {
+    $ran = 0;
+    app(ToolRegistry::class)->register((new Tool)->as('one')->for('One.')->withStringParameter('q', 'Query')->using(function (string $q) use (&$ran): string {
+        $ran++;
+
+        return 'found';
+    }));
+    $this->replies = [emptyIdsReply([['type' => 'tool_use', 'id' => $id, 'name' => 'one', 'input' => ['q' => 'x']]], 'tool_use')];
+
+    // "On Anthropic and on the Chat Completions formats Prism gives such a call
+    // an id of its own before the harness sees it, and the step is kept."
+    expect(emptyIdsSend())->toBeNull()
+        ->and($ran)->toBe(1)
+        ->and($this->requests)->toHaveCount(2)
+        ->and(DB::table('harness_thread_messages')->where('type', 'assistant')->count())->toBeGreaterThan(0);
+
+    $called = [];
+    $answered = [];
+    foreach ($this->requests[1]['messages'] as $message) {
+        $blocks = is_array($message['content']) ? $message['content'] : [];
+        array_push($called, ...array_column($blocks, 'id'));
+        array_push($answered, ...array_column($blocks, 'tool_use_id'));
+    }
+    expect($called)->toHaveCount(1)
+        ->and(preg_match('/^[A-Za-z0-9_-]+$/', $called[0]))->toBe(1)
+        ->and($answered)->toBe($called)
+        ->and(emptyIdsSend('again'))->toBeNull()
+        ->and($ran)->toBe(1);
+})->with(['no characters' => [''], 'U+200B' => ["\u{200B}"]]);
 
 it('runs no call of a received step in which another call has no visible name', function (string $name, bool $first): void {
     $ran = 0;

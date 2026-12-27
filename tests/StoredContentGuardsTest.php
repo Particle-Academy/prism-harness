@@ -195,8 +195,6 @@ function guardsFallbackBlocks(array $dropped): array
 
 dataset('blocks dropped before a fallback that refuse their step', [
     'a tool_use reusing the id of one of the step\'s calls' => [['type' => 'tool_use', 'id' => 'toolu_1', 'name' => 'lookup', 'input' => ['q' => 'first model']]],
-    'a tool_use with no id' => [['type' => 'tool_use', 'name' => 'lookup', 'input' => []]],
-    'a tool_use with an empty id' => [['type' => 'tool_use', 'id' => '', 'name' => 'lookup', 'input' => []]],
     'a tool_use with no name' => [['type' => 'tool_use', 'id' => 'toolu_0', 'input' => []]],
     'a tool_use whose input is text' => [['type' => 'tool_use', 'id' => 'toolu_0', 'name' => 'lookup', 'input' => 'x']],
     'a tool_use whose input is a list' => [['type' => 'tool_use', 'id' => 'toolu_0', 'name' => 'lookup', 'input' => ['a', 'b']]],
@@ -218,6 +216,31 @@ it('refuses with a code and stores nothing for an Anthropic fallback step whose 
         ->and($this->ran)->toBe([])
         ->and(guardsSend())->toBeNull();
 })->with('blocks dropped before a fallback that refuse their step');
+
+it('keeps an Anthropic fallback step whose dropped tool_use came without an id, and never asks about, runs or sends that block', function (array $dropped): void {
+    guardsUse('anthropic');
+    $this->replies = [['id' => 'msg_f', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'stop_reason' => 'tool_use',
+        'usage' => ['input_tokens' => 1, 'output_tokens' => 1], 'content' => guardsFallbackBlocks($dropped)]];
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['lookup']);
+    Participant::query()->firstOrCreate(['name' => 'Ada']);
+
+    // On Anthropic, Prism gives a call without an id one of its own before the
+    // harness sees it, and the step is kept. A block core drops before the
+    // fallback is no call of the step and is never sent.
+    expect(guardsSend())->toBeNull()
+        ->and($this->requests)->toHaveCount(1)
+        ->and($this->ran)->toBe([]);
+
+    $step = json_decode((string) DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->value('payload'), true);
+    expect(array_column($step['tool_calls'], 'id'))->toBe(['toolu_1'])
+        ->and(array_column($step['tool_approval_requests'], 'tool_call_id'))->toBe(['toolu_1'])
+        ->and(guardsSend())->toBeNull()
+        ->and($this->ran)->toBe([])
+        ->and(array_column($this->requests[1]['messages'][1]['content'], 'type'))->toBe(['fallback', 'text', 'tool_use']);
+})->with([
+    'no id' => [['type' => 'tool_use', 'name' => 'lookup', 'input' => []]],
+    'an empty id' => [['type' => 'tool_use', 'id' => '', 'name' => 'lookup', 'input' => []]],
+]);
 
 it('refuses with a code a stored fallback step whose dropped tool_use reuses a call id of the step, and recovery marks it', function (): void {
     guardsUse('anthropic');

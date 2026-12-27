@@ -10,6 +10,7 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Schema\BooleanSchema;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
@@ -75,12 +76,16 @@ it('refuses a reply whose calls cannot each be named by their own id, runs none 
             'streamSteps' => iterator_to_array($session()->streamSteps('go'), false),
         };
     } catch (Throwable $failure) {
-        $code = $failure instanceof HasErrorCode ? $failure->code() : $failure::class.': '.$failure->getMessage();
+        $code = $failure instanceof HasErrorCode ? $failure->code() : $failure::class;
     }
     $stored = DB::table('harness_thread_messages')->where('type', '!=', 'user')->pluck('payload')->all();
 
+    // Streamed, a call with an empty call id ends the stream with an exception
+    // of Prism's own, which has no code.
+    $expected = $id === '' && in_array($turn, ['stream', 'streamSteps'], true) ? PrismException::class : $refusal;
+
     expect(['code' => $code, 'ran' => $ran, 'stored' => $stored, 'requests' => count($bodies)])
-        ->toBe(['code' => $refusal, 'ran' => 0, 'stored' => [], 'requests' => 1]);
+        ->toBe(['code' => $expected, 'ran' => 0, 'stored' => [], 'requests' => 1]);
 
     $session()->send('next');
     expect(json_encode(end($bodies)))->not->toContain('function_call');

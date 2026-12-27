@@ -6,6 +6,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -111,7 +112,11 @@ it('no longer sends a stored step whose call reuses an earlier step\'s call id; 
     ]);
     $sent = count(Http::recorded(fn (Request $request): bool => true));
 
-    $text = ReleasedSteps::turn(fn (): mixed => reusedSession()->decide([new ToolApprovalResponse('apr_reused', true)]))?->text();
+    // An approval of a call that uses the id of an earlier step's call again
+    // throws ApprovalNotPending. Call `send('')` to go on.
+    expect(fn () => reusedSession()->decide([new ToolApprovalResponse('apr_reused', true)]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe(['clock Paris']);
+    $text = reusedSession()->send('')->text();
     $next = reusedSession()->send('And tomorrow?')->text();
 
     $outputs = [];
@@ -135,7 +140,7 @@ it('no longer sends a stored step whose call reuses an earlier step\'s call id; 
         ]);
 });
 
-it('stores the denial of an approval for a call whose step reuses an earlier step\'s call id with a reason that says so', function (): void {
+it('refuses an approval for a call whose step reuses an earlier step\'s call id and stores no decision for it, and the next message is answered', function (): void {
     expect(reusedSession()->send('Time in Paris?')->text())->toBe('Done.');
     $thread = reusedSession()->thread();
     $message = reusedStep();
@@ -149,7 +154,8 @@ it('stores the denial of an approval for a call whose step reuses an earlier ste
     ]);
     $after = (int) $thread->storedMessages()->max('position');
 
-    ReleasedSteps::turn(fn (): mixed => reusedSession()->decide([new ToolApprovalResponse('apr_reused', true)]));
+    expect(fn () => reusedSession()->decide([new ToolApprovalResponse('apr_reused', true)]))->toThrow(ApprovalNotPending::class);
+    expect(reusedSession()->send('Never mind.')->text())->toBe('Done.');
 
     $reasons = [];
     foreach (DB::table('harness_thread_messages')->where('position', '>', $after)->orderBy('position')->get() as $row) {
@@ -161,7 +167,9 @@ it('stores the denial of an approval for a call whose step reuses an earlier ste
     }
 
     expect($this->ran)->toBe(['clock Paris'])
-        ->and($reasons)->toBe([[false, 'Tool call has no stored result, it may have run']]);
+        // The approval is refused, not stored as a denial. The call's result says what became of it.
+        ->and($reasons)->toBe([])
+        ->and(reusedOutcomes()['weather Oslo'] ?? null)->toBe(['Tool call has no stored result, it may have run']);
 });
 
 it('refuses a host step whose call reuses an earlier step\'s call id with its own message, and the store is byte-equal', function (): void {

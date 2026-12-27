@@ -118,6 +118,10 @@ it('does not say a call nobody was asked about was not run when its step holds t
         }
     }
 
+    // One question for two calls with the same id: nobody can say which of them
+    // was asked about, and the application may have run the other. So both read
+    // what docs/recovering-threads.md says of a call that may have run: "Tool
+    // call has no stored result, it may have run".
     expect($this->ran)->toBe([])
-        ->and($ended)->toBe(['pay' => ['Tool call was not run because another call in this step has the same id'], 'lookup' => [ELSEWHERE_TEXT]]);
+        ->and($ended)->toBe(['pay' => [ELSEWHERE_TEXT], 'lookup' => [ELSEWHERE_TEXT]]);
 });

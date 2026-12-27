@@ -95,7 +95,9 @@ uses()->beforeEach(function (): void {
         $hostRecord = false;
         foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 80) as $frame) {
             $file = isset($frame['file']) ? str_replace('/', DIRECTORY_SEPARATOR, $frame['file']) : '';
-            if ($file === __FILE__) {
+            // The model's own save() stands behind every row, also behind one
+            // a test inserts: who called it decides.
+            if ($file === __FILE__ || $file === $src.'Models'.DIRECTORY_SEPARATOR.'ThreadMessage.php') {
                 continue;
             }
             if (($frame['class'] ?? null) === Thread::class

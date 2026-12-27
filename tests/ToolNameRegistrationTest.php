@@ -15,9 +15,22 @@ use Tests\Fixtures\Participant;
 // the registry, and nothing is registered. Any other name is kept exactly
 // as given: U+180E is visible, and a padded visible name keeps its padding.
 
+/** A tool class that names itself: core refuses such a name in as(), before it reaches the registry. */
 function tnTool(string $name): Tool
 {
-    return (new Tool)->as($name)->for('A tool.')->using(fn (): string => 'output');
+    return (new class($name) extends Tool
+    {
+        public function __construct(private readonly string $named)
+        {
+            parent::__construct();
+        }
+
+        #[Override]
+        public function name(): string
+        {
+            return $this->named;
+        }
+    })->for('A tool.')->using(fn (): string => 'output');
 }
 
 function tnCode(Closure $act): ?string

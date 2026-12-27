@@ -6,6 +6,7 @@ use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -440,13 +441,19 @@ it('refuses a provider step that repeats an id within itself as that, also when 
 
     $failure = reuseFailure(fn () => reuseTurn($entry, 'And in Berlin?'));
 
-    expect($failure)->toBe(['duplicate_tool_call_id', 'A provider step gave two of its tool calls the same id, so the run ended there.'])
+    // On Responses Prism refuses the streamed step itself: "A refusal that
+    // Prism itself raises reaches you as `InvalidToolCallId` or
+    // `UnreplayableStoredContent`, with Prism's code."
+    $message = $format === 'responses'
+        ? 'Core refused to send a step of the conversation back to the provider, so the run ended there.'
+        : 'A provider step gave two of its tool calls the same id, so the run ended there.';
+    expect($failure)->toBe(['duplicate_tool_call_id', $message])
         ->and($this->ran)->toBe(['clock Paris'])
         ->and(reuseRows())->toBe($before);
     expectReuseNextSend($this);
 })->with('streamed turns');
 
-it('refuses a provider step with an empty call id, storing nothing, and the next send works', function (string $format, string $entry): void {
+it('keeps a provider step whose call has no id under an id of its own, runs nothing without an approval, and the next send works', function (string $format, string $entry): void {
     reuseFormat($format);
     $this->script = [[['x1', 'clock', 'Paris']], [], [['', 'weather', 'Berlin']], []];
     expect(reuseSession()->send('Time in Paris?')->text())->toBe('Done.');
@@ -454,10 +461,19 @@ it('refuses a provider step with an empty call id, storing nothing, and the next
 
     $failure = reuseFailure(fn () => reuseTurn($entry, 'And in Berlin?'));
 
-    expect($failure)->toBe(['invalid_tool_call_id', 'A provider step gave one of its tool calls an empty id, so the run ended there.'])
+    // "On Anthropic and on the Chat Completions formats Prism gives such a call
+    // an id of its own before the harness sees it, and the step is kept." The
+    // tool needs an approval, so the call waits.
+    expect($failure)->toBeNull()
         ->and($this->ran)->toBe(['clock Paris'])
-        ->and(reuseRows())->toBe($before);
-    expectReuseNextSend($this);
+        ->and(count(reuseRows()))->toBeGreaterThan(count($before));
+    expect(reuseSession()->send('Thanks.')->text())->toBe('Done.');
+    $ids = reuseCallIds($this->bodies[array_key_last($this->bodies)]);
+    expect($ids)->toHaveCount(2)
+        ->and($ids[0])->toBe('x1')
+        ->and(trim($ids[1]))->not->toBe('')
+        ->and($ids[1])->not->toBe('x1')
+        ->and($this->ran)->toBe(['clock Paris']);
 })->with([
     'OpenAI Chat Completions, sent' => ['chat', 'send'],
     'Anthropic, sent' => ['anthropic', 'send'],
@@ -481,7 +497,10 @@ it('recovers a stored step whose call reuses an earlier step\'s call id before i
     ]);
     $sent = count($this->bodies);
 
-    reuseSession()->decide([new ToolApprovalResponse('apr_reused', true)]);
+    // An approval of a call that uses the id of an earlier step's call again
+    // throws ApprovalNotPending.
+    expect(fn () => reuseSession()->decide([new ToolApprovalResponse('apr_reused', true)]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe(['clock Paris']);
     expect(reuseSession()->send('And tomorrow?')->text())->toBe('Done.');
 
     $after = array_slice($this->bodies, $sent);

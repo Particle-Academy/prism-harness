@@ -99,6 +99,8 @@ function questionsCost(object $test, int $steps, int $calls): array
         $add('tool_result', ['tool_results' => [['tool_call_id' => "fc_old_{$i}", 'tool_name' => 'pay', 'args' => ['to' => 'ALICE'], 'result' => 'PAID', 'tool_call_result_id' => "call_old_{$i}", 'artifacts' => []]], 'tool_approval_responses' => [], 'harness_answers_step' => ['position' => 2 * $i - 1]]);
     }
     $ids = array_map(static fn (int $i): string => "new_{$i}", range(1, $calls));
+    // The provider asks for the last step after a message of the user.
+    $add('user', ['content' => 'go', 'additional_content' => []]);
     $add('assistant', $step($ids));
     foreach (array_chunk($rows, 50) as $chunk) {
         DB::table('harness_thread_messages')->insert($chunk);

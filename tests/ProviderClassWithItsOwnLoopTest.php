@@ -249,8 +249,11 @@ dataset('ids that tell no two calls apart', ['empty ids' => ['', 'invalid_tool_c
 it('tells the next turn what each call did after a step with such ids, and runs nothing again', function (string $form, string $id, string $code): void {
     $this->provider->steps = [[new ToolCall($id, 'pay', ['to' => 'ALICE']), new ToolCall($id, 'pay', ['to' => 'BOB'])]];
 
+    // Two calls with an empty id are also two calls under one id, and a
+    // structured turn is refused with that code: "Two of the step's calls
+    // repeat an id within the step".
     expect($error = ownLoopTurn($form, 'go'))->not->toBeNull()
-        ->and(ownLoopCode($error))->toBe($code)
+        ->and(ownLoopCode($error))->toBe($form === 'sendStructured' ? 'duplicate_tool_call_id' : $code)
         ->and($this->ran)->toBe(['pay ALICE', 'pay BOB'])
         ->and(StartedToolCalls::of($error))->toContain('pay')
         ->and(ownLoopTold($this, $form))->toBe([['pay', 'ALICE', 'PAID ALICE as number 1'], ['pay', 'BOB', 'PAID BOB as number 2']])

@@ -348,9 +348,12 @@ it('runs an approved call once when only a question about another call follows i
     [$alice] = payAsk();
     payStore('assistant', ['content' => '', 'tool_calls' => [], 'additional_content' => [], 'tool_approval_requests' => [['approval_id' => 'apr_2', 'tool_call_id' => 'fc_2', 'arguments_format' => 1]]]);
 
+    // BOB's call has the question of its step and a second one. The core's
+    // docs, "Human in the loop", say that a single call that two approval
+    // requests name reads this text when no denial gives a reason.
     expect(payAnswer($way, [[$alice, true]]))->toBeNull()
         ->and($this->paid)->toBe(['ALICE'])
-        ->and(payTold($this))->toBe(['call_1' => 'PAID ALICE', 'call_2' => 'No approval response provided']);
+        ->and(payTold($this))->toBe(['call_1' => 'PAID ALICE', 'call_2' => 'Not run: this call has more than one question, so it is not clear which answer belongs to it.']);
 })->with('too late ways');
 
 it('records each answer once and runs the approved call when a held session becomes free while it waits', function (): void {

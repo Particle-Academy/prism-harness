@@ -92,7 +92,7 @@ function resumeSseCall(string $id, string $name, string $arguments): string
  * later' and 'raw later stream' resolve one (search) and weather, which needs
  * no approval, throws on the next step of the same turn.
  *
- * @return array{runs: array<string, int>, events: list<array{tool: string, at_dispatch: string, op: string|null}>, failures: list<string>, resolvedRows: list<array{results: list<string>, decisions: list<string>}>}
+ * @return array{runs: array<string, int>, events: list<array{tool: string, at_dispatch: string, op: string|null}>, failures: list<string>, resolvedRows: list<array{results: list<string>, decisions: list<string>}>, sent: array<string, mixed>}
  */
 function resumeScenario(string $route, string $path, string $listener, string $provider = 'openai', bool $unwatchable = false, bool $authorize = false): array
 {
@@ -158,7 +158,9 @@ function resumeScenario(string $route, string $path, string $listener, string $p
         $streams[] = resumeSseCall('call_l', 'weather', '{"city":"c"}');
     }
     Http::preventStrayRequests();
-    Http::fake(function (HttpRequest $request) use (&$queue, &$streams, $anthropic) {
+    $sent = [];
+    Http::fake(function (HttpRequest $request) use (&$queue, &$streams, &$sent, $anthropic) {
+        $sent = $request->data();
         if (($request->data()['stream'] ?? false) === true) {
             return Http::response(array_shift($streams) ?? resumeSse('streamed'), 200, ['Content-Type' => 'text/event-stream']);
         }
@@ -243,17 +245,32 @@ function resumeScenario(string $route, string $path, string $listener, string $p
         $failures[] = 'resume '.class_basename($e);
     }
 
-    return ['runs' => $runs, 'events' => $events, 'failures' => $failures, 'resolvedRows' => $resolvedRows];
+    return ['runs' => $runs, 'events' => $events, 'failures' => $failures, 'resolvedRows' => $resolvedRows, 'sent' => $sent];
 }
 
-it('runs each approved call once across the resolving turn and the next', function (string $route, string $path, string $listener): void {
+/**
+ * An approval stored with record() is used by the next send() or stream().
+ * The structured handler of OpenAI's chat completions does not look at
+ * approvals, so a structured turn there answers and the call does not run.
+ *
+ * @param  array{runs: array<string, int>, sent: array<string, mixed>}  $result
+ * @param  list<string>  $calls
+ */
+function resumeNotRun(array $result, array $calls): void
+{
+    expect($result['runs'])->toBe(['search' => 0, 'weather' => 0])
+        ->and(array_column(array_filter($result['sent']['messages'], static fn (array $message): bool => $message['role'] === 'tool'), 'content', 'tool_call_id'))
+        ->toBe(array_fill_keys($calls, 'Tool call was not run because a message followed its approval'));
+}
+
+it('runs each approved call once across the resolving turn and the next, and not at all behind a structured turn that does not look at approvals', function (string $route, string $path, string $listener): void {
     $result = resumeScenario($route, $path, $listener);
 
     // A tool that throws its own exception was started and has no result: it
     // reads interrupted and never runs again; every call resolved
     // before it runs once.
     $expected = str_starts_with($route, 'raw') ? ['search' => 1, 'weather' => 1] : ($route === 'decide2' ? ['search' => 1, 'weather' => 1] : ['search' => 0, 'weather' => 1]);
-    expect($result['runs'])->toBe($expected);
+    $route === 'structured' && $path === 'plain' ? resumeNotRun($result, ['call_w']) : expect($result['runs'])->toBe($expected);
 })->with(['approve', 'decide2', 'streamDecision', 'structured', 'stream', 'abandoned stream', 'raw stream'])
     ->with(['plain', 'subagents', 'capped'])
     ->with(['quiet listener' => 'quiet', 'throwing listener' => 'throw', 'telemetry off' => 'off']);
@@ -262,10 +279,10 @@ it('runs each approved call once across the resolving turn and the next', functi
 // same turn, costs no call a second run, on any path. The call that threw
 // was started and has no result: it reads interrupted and is never run
 // again.
-it('runs every call resolved before a tool\'s own exception once', function (string $route, string $provider, string $path, string $listener): void {
+it('runs every call resolved before a tool\'s own exception once, and none behind a structured turn that does not look at approvals', function (string $route, string $provider, string $path, string $listener): void {
     $result = resumeScenario($route, $path, $listener, $provider);
 
-    expect($result['runs'])->toBe(['search' => 1, 'weather' => 1]);
+    $route === 'raw structured' && $provider === 'openai' && $path === 'plain' ? resumeNotRun($result, ['call_s', 'call_w']) : expect($result['runs'])->toBe(['search' => 1, 'weather' => 1]);
 })->with([
     'decide, OpenAI' => ['raw', 'openai'],
     'decide, Anthropic' => ['raw', 'anthropic'],

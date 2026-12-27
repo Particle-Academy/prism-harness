@@ -509,7 +509,7 @@ function openCallLaterQuestion(string $provider): void
     Http::swap(new HttpFactory);
     Http::preventStrayRequests();
     Http::fake(function (Request $request) use ($test, $provider) {
-        $test->requests[] = json_decode((string) $request->body(), true);
+        $test->requests = [...$test->requests, json_decode((string) $request->body(), true)];
 
         return Http::response($provider === 'ollama'
             ? ['model' => 'm', 'message' => ['role' => 'assistant', 'content' => 'done'], 'done' => true, 'done_reason' => 'stop', 'prompt_eval_count' => 1, 'eval_count' => 1]

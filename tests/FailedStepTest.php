@@ -171,7 +171,7 @@ it('executes a valid approved call but never one from a failed step', function (
 
 // A provider class of an application's own can answer with the conversation it
 // was sent, as new messages. Those cannot be told from steps the provider made.
-it('refuses a reply that hands the conversation back as new messages, and keeps the approved call\'s one result', function (): void {
+it('refuses a reply that hands the conversation back as new messages, runs the approved call once, and stores the refused step beside it', function (): void {
     $provider = new class(callBudgetResponses('stream', true, [0.04, 0.04])) extends PrismFake
     {
         public function stream(Request $request): Generator
@@ -210,9 +210,12 @@ it('refuses a reply that hands the conversation back as new messages, and keeps 
 
     $results = $session->thread()->storedMessages()->reorder('position')->where('type', 'tool_result')->get()
         ->flatMap(fn ($row): array => array_column($row->payload['tool_results'] ?? [], 'result'))->values()->all();
+    // A tool was started, so "the turn's earlier steps are stored. The refused
+    // step is stored with them". Its result is the one the provider class
+    // handed over with it: the tool did not run for it.
     expect($refused)->toBe('duplicate_tool_call_id')
         ->and($tools)->toBe(1)
-        ->and($results)->toBe(['ticked']);
+        ->and($results)->toBe(['ticked', 'result 1']);
 });
 
 it('keeps text and structured failed results terminal and reports a failed run', function (string $shape, FinishReason $finish): void {

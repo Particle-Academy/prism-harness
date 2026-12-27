@@ -73,6 +73,7 @@ use Prism\Prism\Enums\Provider;
 use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Facades\Prism;
+use Prism\Prism\Providers\Anthropic\Handlers\StructuredStrategies\ToolStructuredStrategy;
 use Prism\Prism\Streaming\EventID;
 use Prism\Prism\Streaming\Events\ErrorEvent;
 use Prism\Prism\Streaming\Events\StreamEndEvent;
@@ -526,7 +527,7 @@ final readonly class AgentRuntime
                     ? ($stepOnly ? (new StepCalls)->structured($generation, $run,
                         function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
                             $this->refuseReusedCallIds($session, $response);
-                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId)), $runId, $tools);
+                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($tools)), $runId, $tools);
                         }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
@@ -539,7 +540,7 @@ final readonly class AgentRuntime
                     : $this->budgetedCalls($run, $provider, $model)->structured($generation, $run,
                         function (StructuredResponse $response) use ($session, &$userMessage, $runId, $tools): void {
                             $this->refuseReusedCallIds($session, $response);
-                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId)), $runId, $tools);
+                            $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($tools)), $runId, $tools);
                         }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $tools): void {
                             $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
                             $history = $messages;
@@ -548,10 +549,10 @@ final readonly class AgentRuntime
 
                 if ($budget->maxCostUsd === null && ! $stepOnly) {
                     $this->refuseReusedCallIds($session, $response);
-                    $this->recordTurn($session, $this->resolvedFirstInTranscript($response, $userMessage, $history, RunningStep::ran($runId)), $runId, $tools);
+                    $this->recordTurn($session, $this->resolvedFirstInTranscript($response, $userMessage, $history, RunningStep::ran($runId), $this->toolNames($tools)), $runId, $tools);
                 }
 
-                $violation = $this->violationIn($schema, $response);
+                $violation = $this->violationIn($schema, $response, $this->toolNames($tools));
 
                 if ($violation instanceof StructuredSchemaViolation) {
                     throw $violation;
@@ -623,10 +624,15 @@ final readonly class AgentRuntime
      *
      * A reply can hold a document and a call that waits, for a person or for
      * the client. The turn has not ended with an answer then.
+     *
+     * @param  list<string>  $offered  the names of the tools the run offered
      */
-    private function violationIn(Schema $schema, StructuredResponse $response): ?StructuredSchemaViolation
+    private function violationIn(Schema $schema, StructuredResponse $response, array $offered): ?StructuredSchemaViolation
     {
-        if ($response->finishReason === FinishReason::ToolCalls && StructuredTranscript::unanswered($response->steps->last() ?? $response) !== []) {
+        // Core's own tool hands the document over, and nobody answers it.
+        $waiting = array_filter(StructuredTranscript::unanswered($response->steps->last() ?? $response), static fn (ToolCall $call): bool => $call->name !== ToolStructuredStrategy::STRUCTURED_OUTPUT_TOOL_NAME
+            || in_array($call->name, $offered, true));
+        if ($response->finishReason === FinishReason::ToolCalls && $waiting !== []) {
             return StructuredSchemaViolation::waits($response->text);
         }
         if ($response->structured === null) {
@@ -911,10 +917,13 @@ final readonly class AgentRuntime
         $tools = [];
         $finishReason = FinishReason::Unknown;
         $streamStarted = false;
+        /** @var list<Message> $history */
+        $history = [];
         /** @var list<ToolResult> $resolvedFirst */
         $resolvedFirst = [];
 
         $ended = false;
+        $recorded = false;
         $cause = null;
         try {
             $this->endRepeatedIdStep($session, $runId);
@@ -956,9 +965,13 @@ final readonly class AgentRuntime
             $this->followingSteps($generation, $runId, $prompt, $attachments, $namedRun);
             // Core resolves a resumed run's approved calls inside the stream:
             // each one's started row is written right before it runs.
-            // A tool that cannot be watched never reaches here on a resume
-            // (see resumesUnwatchedTool()).
-            $recorder = $session->thread()->approvalToolNames() === null ? null : ResolutionRecorder::for($history);
+            // Which calls those are is read from the messages core is given,
+            // not from the table again: what was stored meanwhile is not in
+            // them. With a message behind the step by now, the harness
+            // resolves them first, as send() does. A tool that cannot be
+            // watched ends the run here, before any call starts.
+            $trailing = $session->thread()->resolutionWouldTrail($prompt !== '');
+            $recorder = $trailing ? null : ResolutionRecorder::for($history);
             $recorder?->startWith($this->starter($session, $runId, $namedRun));
             $watched = $recorder?->watch($tools);
             if ($recorder !== null && $watched === null) {
@@ -979,6 +992,16 @@ final readonly class AgentRuntime
                 : $namedRun->budget->maxOutputTokensPerCall;
             if ($maxOutput !== null) {
                 $generation->withMaxTokens($maxOutput);
+            }
+            if ($trailing) {
+                $events = (new ApprovedTools)->resolve($generation, function (array $messages) use ($session, $history, $runId, $tools, &$recorded): void {
+                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $tools);
+                    $recorded = true;
+                }, $this->starter($session, $runId, $namedRun));
+                foreach ($events as $event) {
+                    $tagger->observe($event);
+                    yield $event;
+                }
             }
 
             // The transcript is assembled by CORE, not rebuilt here.
@@ -1061,8 +1084,10 @@ final readonly class AgentRuntime
             // are recorded, after the prompt as in the request, as one tool
             // result row with only what is new. Otherwise the next resume
             // would run those calls again.
+            // Read beside the messages the run was given, as send() reads
+            // them: a step stored meanwhile would hide what they returned.
             $resolution = $collected === null && $resolvedFirst !== []
-                ? ResolvedApprovals::merged(iterator_to_array($session->thread()->messages(), false), $resolvedFirst)
+                ? ResolvedApprovals::merged($history, $resolvedFirst)
                 : null;
             $resolution = $resolution === null ? [] : [$resolution[count($resolution) - 1]];
             // Reached on completion, on an exception, AND when an abandoned
@@ -1077,7 +1102,7 @@ final readonly class AgentRuntime
                 // and honest about how far it got. An empty prompt continues
                 // the turn at the tail, as it does for send(): it records no
                 // user row, so the turn keeps its step count.
-                $messages = [...($prompt === '' ? [] : [new UserMessage($prompt, $attachments)]), ...$resolution, ...($collected['messages'] ?? [])];
+                $messages = [...($prompt === '' || $recorded ? [] : [new UserMessage($prompt, $attachments)]), ...$resolution, ...($collected['messages'] ?? [])];
 
                 try {
                     $this->recordTurn($session, $messages, $runId, $tools);
@@ -2223,11 +2248,12 @@ final readonly class AgentRuntime
      * where core put it in the request.
      *
      * @param  list<Message>  $history
+     * @param  list<string>  $offered  the names of the tools the run offered
      * @return list<Message>
      */
-    private function resolvedFirstInTranscript(StructuredResponse $response, ?UserMessage $prompt, array $history, bool $ran): array
+    private function resolvedFirstInTranscript(StructuredResponse $response, ?UserMessage $prompt, array $history, bool $ran, array $offered): array
     {
-        $transcript = StructuredTranscript::of($response, $prompt, $ran);
+        $transcript = StructuredTranscript::of($response, $prompt, $ran, $offered);
         $first = $response->steps->first();
         if (! $first instanceof StructuredStep) {
             return $transcript;
@@ -2309,9 +2335,29 @@ final readonly class AgentRuntime
             $sent[spl_object_id($message)] = true;
         }
 
+        // A call with unusable arguments can get its result inside this turn.
+        // Core then hands its step back as a copy without them (see
+        // SentHistory), and that copy is not a new message either.
+        $there = array_fill_keys(array_map(spl_object_id(...), $messages), true);
+        $copied = array_filter($history, static fn (Message $message): bool => $message instanceof AssistantMessage && ! isset($there[spl_object_id($message)])
+            && array_filter($message->toolCalls, static fn (ToolCall $call): bool => $call->hasMalformedArguments()) !== []);
+        $isCopy = static function (Message $message) use (&$copied): bool {
+            foreach ($copied as $at => $step) {
+                if ($step instanceof AssistantMessage && $message instanceof AssistantMessage && count($step->toolCalls) === count($message->toolCalls)
+                    && $message == $step->withToolCalls(array_map(static fn (ToolCall $call, ToolCall $now): ToolCall => $call == $now ? $call : $call->withoutMalformedArguments(), $step->toolCalls, $message->toolCalls))) {
+                    // One copy for each step: a second one came from the provider.
+                    unset($copied[$at]);
+
+                    return true;
+                }
+            }
+
+            return false;
+        };
+
         return array_values(array_filter(
             $messages,
-            fn (Message $message): bool => ! isset($sent[spl_object_id($message)]),
+            static fn (Message $message): bool => ! isset($sent[spl_object_id($message)]) && ! $isCopy($message),
         ));
     }
 
@@ -2412,6 +2458,9 @@ final readonly class AgentRuntime
      */
     private function endRepeatedIdStep(Session $session, string $runId): void
     {
+        // Before the first look at the rows: what is stored from here on was
+        // not read by this run, and a message among it holds the approved calls.
+        $readUpTo = (int) $session->thread()->storedMessages()->max('position');
         // The step this run answers: its result rows name it, and a
         // host row written from inside this run leaves it to the run.
         $session->thread()->readOnce(function () use ($session, $runId): void {
@@ -2420,7 +2469,7 @@ final readonly class AgentRuntime
         });
         // What the run reads: a denial recorded after this refuses a call it
         // has not started.
-        Session::rememberReadUpTo($session->key(), (int) $session->thread()->storedMessages()->max('position'), $runId);
+        Session::rememberReadUpTo($session->key(), $readUpTo, $runId);
     }
 
     /**

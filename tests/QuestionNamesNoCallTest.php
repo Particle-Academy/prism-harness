@@ -63,8 +63,9 @@ it('records a denial of a question that names no call of its step', function (st
         ->and($this->paid)->toBe([]);
 })->with(['decide()', 'streamDecision()']);
 
-// The one question about this call lies behind its step. The yes names this call and nothing speaks against it.
-it('takes an approval of a question that lies in a row of its own behind the step whose call it names, and runs the call once', function (string $way): void {
+// The one question about this call lies behind its step, in a row of its own.
+// Only a question of the step itself lets its call run.
+it('starts no call for an approval of a question that lies in a row of its own behind the step whose call it names, and the next message is answered', function (string $way): void {
     [, $bob] = payAsk();
     $step = DB::table('harness_thread_messages')->where('type', 'assistant')->orderByDesc('position')->first(['id', 'payload']);
     $payload = json_decode((string) $step->payload, true);
@@ -73,5 +74,8 @@ it('takes an approval of a question that lies in a row of its own behind the ste
     payStore('assistant', ['content' => '', 'tool_calls' => [], 'additional_content' => [], 'tool_approval_requests' => [$question]]);
 
     expect(payAnswer($way, [[$bob, true]]))->toBeNull()
-        ->and($this->paid)->toBe(['BOB']);
+        ->and($this->paid)->toBe([])
+        ->and(paySession()->send('next')->text())->toBe('done')
+        ->and($this->paid)->toBe([])
+        ->and(json_encode($this->requests))->not->toContain('PAID');
 })->with(['decide()', 'streamDecision()']);

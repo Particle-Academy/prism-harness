@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -25,8 +26,14 @@ beforeEach(function (): void {
     config()->set('prism-harness.agent.modes.chat.tools', ['weather', 'clock']);
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
 
+    $this->ran = [];
+    $ran = &$this->ran;
     app(ToolRegistry::class)->registerMany([
-        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')->using(fn (string $city): string => "Sunny in {$city}"),
+        (new Tool)->as('weather')->for('Weather.')->withStringParameter('city', 'City')->using(function (string $city) use (&$ran): string {
+            $ran[] = $city;
+
+            return "Sunny in {$city}";
+        }),
         (new Tool)->as('clock')->for('Clock.')->withStringParameter('city', 'City')->using(fn (string $city): string => "Noon in {$city}"),
     ]);
 
@@ -63,7 +70,10 @@ it('no longer sends a step whose call ids repeat, and each call keeps its one st
     replayOwnSession()->send('Weather in Paris, time in Rome and Oslo?');
     ReleasedSteps::stored();
     $pending = ReleasedSteps::pending(replayOwnSession());
-    ReleasedSteps::turn(fn (): mixed => replayOwnSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]));
+    // An approval of a call that shares its id with another call of its step
+    // throws ApprovalNotPending.
+    expect(fn () => replayOwnSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]))->toThrow(ApprovalNotPending::class);
+    expect(replayOwnSession()->send('Again?')->text())->toBe('Done.');
 
     $replayed = [];
     foreach (replayOwnSession()->thread()->messages() as $message) {
@@ -89,7 +99,8 @@ it('no longer sends a step whose call ids repeat, and each call keeps its one st
     sort($stored);
 
     expect($replayed)->toBe([])
-        ->and($stored)->toBe(['clock Oslo', 'clock Rome', 'weather Paris']);
+        ->and($stored)->toBe(['clock Oslo', 'clock Rome', 'weather Paris'])
+        ->and($this->ran)->toBe([]);
 });
 
 it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {

@@ -142,7 +142,8 @@ it('does not bring back the mode when the session is forgotten during a run', fu
         ->and($asked)->toBe(1)
         ->and($state)->not->toHaveKey('mode')
         ->and($state['run'] ?? [])->not->toHaveKey('mode')
-        ->and($state['run']['status'] ?? null)->toBe('completed')
+        // `forget()` leaves one entry in the durable store that says the mode was forgotten. After it nothing of the run is left.
+        ->and($state['run']['status'] ?? null)->toBe($moment === 'end' ? null : 'completed')
         ->and(paySession()->mode())->toBeNull()
         ->and($store->askedTwice)->toBe(0);
 })->with(['start', 'while a tool runs', 'end'])->with('switched stores');
@@ -185,8 +186,9 @@ it('lets a tool or a policy switch the mode during the run, which waits for no l
     $asked = switchedNext($this);
     $offer = $by === 'the policy for the offer';
 
-    // The call that was let through already runs, the one after it does not.
-    expect($this->paid)->toBe($offer ? [] : ['ALICE'])
+    // A call that runs already ends. One whose policy made the switch does
+    // not start, and neither does the call after it.
+    expect($this->paid)->toBe($by === 'a tool' ? ['ALICE'] : [])
         ->and([$first, $asked])->toBe([$offer ? 2 : 0, 1])
         ->and(paySession()->mode())->toBe('strict')
         ->and($store->askedTwice)->toBe(0);

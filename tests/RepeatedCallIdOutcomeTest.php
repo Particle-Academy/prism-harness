@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Steps\RunStep;
@@ -130,9 +131,21 @@ it('gives a gated call that shares its id with an ungated call that ran exactly 
     expect($pending)->toHaveCount(1)
         ->and($this->ran)->toBe(['clock Paris']);
 
-    ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeResumes()[$resume](sharedIdOutcomeSession(), [new ToolApprovalResponse($pending[0]->approvalId, true)]));
+    $approves = in_array($resume, ['decide', 'streamDecision', 'approve'], true);
+    $act = fn (): mixed => ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeResumes()[$resume](sharedIdOutcomeSession(), [new ToolApprovalResponse($pending[0]->approvalId, true)]));
+    if ($approves) {
+        // An approval of a call that shares its id with another call of its
+        // step throws ApprovalNotPending. Call `send('')` to go on.
+        expect($act)->toThrow(ApprovalNotPending::class)
+            ->and($this->ran)->toBe(['clock Paris']);
+    } else {
+        $act();
+    }
     // Resuming again over the history changes nothing.
     ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeSession()->send(''));
+    if ($approves) {
+        expect(sharedIdOutcomeSession()->send('Again?')->text())->toBe('Done.');
+    }
 
     expect($this->ran)->toBe(['clock Paris'])
         ->and(sharedIdOutcomes())->toBe([
@@ -146,7 +159,8 @@ it('matches results to calls by position when an ungated call comes first', func
 
     $pending = repeatedOutcomeReleased('Go.');
 
-    ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
+    expect(fn () => sharedIdOutcomeSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)))->toThrow(ApprovalNotPending::class);
+    expect(sharedIdOutcomeSession()->send('Again?')->text())->toBe('Done.');
 
     expect($this->ran)->toBe(['clock Rome', 'clock Oslo'])
         ->and(sharedIdOutcomes())->toBe([
@@ -157,21 +171,22 @@ it('matches results to calls by position when an ungated call comes first', func
         ]);
 });
 
-it('reports the decisions a decision stream recorded, not the ones it was sent', function (): void {
+it('reports no decision in a decision stream that refuses the approval', function (): void {
     sharedIdOutcomeFake([['w', 'weather', 'Paris'], ['w', 'clock', 'Paris']]);
 
     $pending = repeatedOutcomeReleased('Weather and time in Paris?');
 
     $recorded = [];
-    ReleasedSteps::turn(function () use ($pending, &$recorded): void {
+    expect(function () use ($pending, &$recorded): void {
         foreach (sharedIdOutcomeSession()->streamDecision([new ToolApprovalResponse($pending[0]->approvalId, true)]) as $step) {
             if ($step->type === RunStep::DECISION_RECORDED) {
                 $recorded[] = [$step->data['approvalId'], $step->data['verdict'], $step->data['reason']];
             }
         }
-    });
+    })->toThrow(ApprovalNotPending::class);
+    expect(sharedIdOutcomeSession()->send('Again?')->text())->toBe('Done.');
 
-    expect($recorded)->toBe([[$pending[0]->approvalId, 'denied', Session::REPEATED_CALL_ID_REASON]])
+    expect($recorded)->toBe([])
         ->and($this->ran)->toBe(['clock Paris']);
 });
 
@@ -215,8 +230,9 @@ it('says that both calls sharing an id may have run when neither has a result an
     if ($then === 'a recorded message') {
         sharedIdOutcomeSession()->thread()->record([new UserMessage('Never mind.')]);
     }
-    ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]));
-    ReleasedSteps::turn(fn (): mixed => sharedIdOutcomeSession()->send('Again?'));
+    expect(fn () => sharedIdOutcomeSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe(['clock Paris']);
+    expect(sharedIdOutcomeSession()->send('Again?')->text())->toBe('Done.');
 
     $unknown = ['Tool call has no stored result, it may have run'];
     expect($this->ran)->toBe(['clock Paris'])

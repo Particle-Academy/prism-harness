@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -164,9 +165,14 @@ it('runs no call of a repeated-id step when rows were recorded between the park 
 
     interleavedRecord($row);
 
-    ReleasedSteps::turn(fn (): mixed => interleavedResumes()[$resume](interleavedSession(), $pending[1]));
-    // Resuming again over the history changes nothing.
+    // A decision that comes too late for its call throws ApprovalNotPending,
+    // and so does an approval of a call that shares its id with another call
+    // of its step.
+    expect(fn () => interleavedResumes()[$resume](interleavedSession(), $pending[1]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
+    // Each call is ended once: a later turn changes nothing.
     ReleasedSteps::turn(fn (): mixed => interleavedSession()->send(''));
+    expect(interleavedSession()->send('Again?')->text())->toBe('Done.');
 
     expect($this->ran)->toBe([])
         ->and(interleavedOutcomes())->toBe([
@@ -175,11 +181,12 @@ it('runs no call of a repeated-id step when rows were recorded between the park 
         ]);
 })->with(array_keys(interleavedRows()))->with(array_keys(interleavedResumes()));
 
-it('records every decision for the step as a denial when a row was recorded between', function (string $row): void {
+it('stores no decision for the refused approvals of the step when a row was recorded between', function (string $row): void {
     $pending = interleavedReleased();
 
     interleavedRecord($row);
-    ReleasedSteps::turn(fn (): mixed => interleavedSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true), new ToolApprovalResponse($pending[1]->approvalId, true)]));
+    expect(fn () => interleavedSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true), new ToolApprovalResponse($pending[1]->approvalId, true)]))->toThrow(ApprovalNotPending::class);
+    expect(interleavedSession()->send('Again?')->text())->toBe('Done.');
 
     $decisions = [];
     foreach (interleavedSession()->thread()->storedMessages()->get() as $stored) {
@@ -188,8 +195,8 @@ it('records every decision for the step as a denial when a row was recorded betw
         }
     }
 
-    expect($decisions)->not->toBe([])
-        ->and(array_values(array_unique($decisions, SORT_REGULAR)))->toBe([[false, interleavedReason($row)]])
+    expect($decisions)->toBe([])
+        ->and(interleavedOutcomes())->toBe(['Paris' => [interleavedReason($row)], 'Rome' => [interleavedReason($row)]])
         ->and($this->ran)->toBe([]);
 })->with(array_keys(interleavedRows()));
 

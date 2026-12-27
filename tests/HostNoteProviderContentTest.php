@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -168,12 +169,15 @@ it('never sends a host row\'s copied tool calls, and sends its own text', functi
     $id = hostNoteSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     if ($when === 'while parked') {
         hostNoteRecord($shape);
-        hostNoteSession()->approve($id);
+        // `approve()` throws ApprovalNotPending when a decision comes too
+        // late for its call: the host's row stands behind the step.
+        expect(fn () => hostNoteSession()->approve($id))->toThrow(ApprovalNotPending::class)
+            ->and($this->ran)->toBe(0);
     } else {
         hostNoteSession()->approve($id);
         hostNoteRecord($shape);
     }
-    hostNoteSession()->send('Next question.');
+    expect(hostNoteSession()->send('Next question.')->text())->toStartWith('Done');
     hostNoteSession()->send('');
 
     // The row is sent from its own text (and its own call), once; the step's

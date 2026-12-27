@@ -123,7 +123,7 @@ it('supersedes a parked step with a text or user row recorded outside its run, w
         ->and($decisions)->toBe([]);
 })->with(array_keys(supersedingRows()))->with(array_keys(supersedingRunIds()));
 
-it('does not run an approved call once a structured turn has answered behind the approval, and never says a later step replaced it', function (): void {
+it('does not supersede a parked step with a structured turn\'s own answer', function (): void {
     $pending = supersedingSession()->send('Weather in Paris and Rome?')->pendingApprovals();
 
     // The decisions recorded, then a structured turn (its answer is the
@@ -133,9 +133,12 @@ it('does not run an approved call once a structured turn has answered behind the
         new ToolApprovalResponse($pending[1]->approvalId, false),
     ])], supersedingSession()->run()['id'] ?? null);
     supersedingSession()->sendStructured('', new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok']));
+    // In a step the harness stored, an approval the application records still
+    // runs its call: here in the structured turn, before its answer.
+    expect($this->ran)->toBe(['Paris']);
     supersedingSession()->send('');
 
-    expect($this->ran)->toBe([])
-        ->and(supersedingOutcomes()['Paris'])->toBe(['Tool call was not run because a message followed its approval'])
+    expect($this->ran)->toBe(['Paris'])
+        ->and(supersedingOutcomes()['Paris'])->toBe(['Sunny in Paris'])
         ->and(supersedingOutcomes()['Rome'])->not->toContain(SUPERSEDING_REPLACED);
 });

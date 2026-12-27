@@ -135,7 +135,7 @@ it('does not start a call that was denied, or that another worker started, befor
 it('does not start a call when the step the run answers is not known', function (): void {
     payAsk();
     // No run holds the session here, so none answers a step.
-    $start = (new ReflectionMethod(AgentRuntime::class, 'starter'))->invoke(app(AgentRuntime::class), paySession(), 'run_1');
+    $start = (new ReflectionMethod(AgentRuntime::class, 'starter'))->invoke(app(AgentRuntime::class), paySession(), 'run_1', null);
 
     expect($start(new ToolCall('fc_1', 'pay', ['to' => 'ALICE'], 'call_1')))->toBe(ApprovedTools::NOT_OPEN)
         ->and(startStored()['starts'])->toBe([])

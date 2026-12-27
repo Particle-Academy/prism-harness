@@ -13,8 +13,9 @@ use Prism\Prism\Tool;
 use Tests\Fixtures\Participant;
 
 // A streamed step is admitted as a whole before any of its calls runs. A
-// step with an empty name, an empty id or an id two calls share ends the
-// turn with a code. A step with a call naming a tool the turn does not offer
+// step with an empty name or an id two calls share ends the turn with a
+// code. A call without an id is given one by core, and the step is kept. A
+// step with a call naming a tool the turn does not offer
 // runs none of its calls and asks no approval for any: every call is answered
 // with a refusal paired to its id, and the run continues. Every assertion
 // reads the refusal code, the calls that ran, the request bodies or the
@@ -99,7 +100,6 @@ function admissionStream(): ?string
 dataset('streamed steps refused before any call runs', [
     'a call has an empty name' => [[admissionCall('toolu_1', 'one'), admissionCall('toolu_2', '')], 'tool_not_available'],
     'a call has a name without a visible character' => [[admissionCall('toolu_1', 'one'), admissionCall('toolu_2', "\u{200B}")], 'invalid_tool_call_id'],
-    'a call has an empty id' => [[admissionCall('toolu_1', 'one'), admissionCall('', 'two')], 'invalid_tool_call_id'],
     'two calls share an id' => [[admissionCall('toolu_1', 'one'), admissionCall('toolu_1', 'two')], 'duplicate_tool_call_id'],
 ]);
 
@@ -114,6 +114,7 @@ it('refuses a streamed step with a code before any of its calls runs, and stores
 
 // Each codepoint on its own, written out; an id made only of these is empty.
 dataset('codepoints an empty id is made of', [
+    'no character at all' => [''],
     'U+0000' => ["\u{0000}"], 'U+0009' => ["\u{0009}"], 'U+000A' => ["\u{000A}"], 'U+000B' => ["\u{000B}"],
     'U+000C' => ["\u{000C}"], 'U+000D' => ["\u{000D}"], 'U+0020' => ["\u{0020}"], 'U+0085' => ["\u{0085}"],
     'U+00A0' => ["\u{00A0}"], 'U+1680' => ["\u{1680}"], 'U+2000' => ["\u{2000}"], 'U+2001' => ["\u{2001}"],
@@ -124,12 +125,25 @@ dataset('codepoints an empty id is made of', [
     'U+3000' => ["\u{3000}"], 'U+FEFF' => ["\u{FEFF}"],
 ]);
 
-it('refuses with invalid_tool_call_id a streamed call whose id is made only of a codepoint that counts as empty, before any call runs', function (string $codepoint): void {
+it('gives a streamed call whose id is empty, or made only of a codepoint that counts as empty, an id of its own and keeps the step', function (string $codepoint): void {
     $this->replies = [admissionSse([admissionCall('toolu_1', 'one'), admissionCall($codepoint.$codepoint, 'two')], 'tool_use')];
 
-    expect(admissionStream())->toBe('invalid_tool_call_id')
-        ->and($this->ran)->toBe([])
-        ->and(DB::table('harness_thread_messages')->count())->toBe(0);
+    // On Anthropic, Prism gives a call that comes without an id one of its
+    // own before the harness sees it, and the step is kept. Neither tool
+    // needs an approval, so both run, each once.
+    expect(admissionStream())->toBeNull()
+        ->and($this->ran)->toBe(['one', 'two'])
+        ->and($this->requests)->toHaveCount(2);
+
+    $sent = array_values(array_column(array_filter($this->requests[1]['messages'][1]['content'], fn (array $block): bool => $block['type'] === 'tool_use'), 'id'));
+    $kept = json_decode((string) DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->value('payload'), true);
+
+    expect($sent)->toHaveCount(2)
+        ->and($sent[0])->toBe('toolu_1')
+        ->and($sent[1])->not->toBe('toolu_1')
+        ->and($sent[1])->toMatch('/[!-~]/')
+        ->and(array_column($this->requests[1]['messages'][2]['content'], 'tool_use_id'))->toBe($sent)
+        ->and(array_column($kept['tool_calls'], 'id'))->toBe($sent);
 })->with('codepoints an empty id is made of');
 
 it('sends an id with other content exactly as the provider gave it, and pairs its result only by that id', function (string $id): void {

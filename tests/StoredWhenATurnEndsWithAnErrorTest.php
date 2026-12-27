@@ -232,11 +232,11 @@ function endedLeftOut(): array
  */
 function endedTold(): array
 {
-    $test = test();
-    $before = count($test->sent);
+    $before = count(test()->sent);
     endedSession()->send('again');
-    expect(count($test->sent))->toBe($before + 1);
-    $body = end($test->sent);
+    $sent = test()->sent;
+    expect(count($sent))->toBe($before + 1);
+    $body = end($sent);
     expect(json_encode($body))->not->toContain('harness_left_out')->not->toContain('secret-of-the-tool');
     $calls = $results = [];
     if (isset($body['input'])) {
@@ -304,7 +304,8 @@ it('stores the steps before a reply that is refused before any of its calls runs
 
     expect(endedCode(endedTurn($form, 'go')))->toBe('duplicate_tool_call_id')
         ->and($this->ran)->toBe(['look:Paris'])
-        ->and(array_column(endedRows(), 'row'))->toBe(['user', 'assistant', 'tool_result'])
+        // A structured turn with a cost limit that ends with an error also stores a reply without text.
+        ->and(array_map(static fn (array $row): string => $row['row'].(($row['row'] === 'assistant' && ($row['tool_calls'] ?? []) === []) ? ':'.($row['content'] ?? '') : ''), endedRows()))->toBe(['user', 'assistant', 'tool_result', ...($form === 'sendStructured, capped' ? ['assistant:'] : [])])
         ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris'])
         ->and($this->ran)->toBe(['look:Paris']);
 })->with('ended forms');
@@ -353,7 +354,8 @@ it('stores the steps before a request the provider answers with an error', funct
     expect(endedTurn($form, 'go'))->not->toBeNull()
         ->and($this->sent)->toHaveCount(2)
         ->and($this->ran)->toBe(['look:Paris'])
-        ->and(array_column(endedRows(), 'row'))->toBe(['user', 'assistant', 'tool_result'])
+        // A structured turn with a cost limit that ends with an error also stores a reply without text.
+        ->and(array_map(static fn (array $row): string => $row['row'].(($row['row'] === 'assistant' && ($row['tool_calls'] ?? []) === []) ? ':'.($row['content'] ?? '') : ''), endedRows()))->toBe(['user', 'assistant', 'tool_result', ...($form === 'sendStructured, capped' ? ['assistant:'] : [])])
         ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris'])
         ->and($this->ran)->toBe(['look:Paris']);
 })->with('ended forms');

@@ -99,6 +99,27 @@ it('runs the call as often as the approvals stored for it say', function (Closur
     }, []],
 ]);
 
+it('uses an approval stored with record() in the next turn, also when that turn answers another call of the step', function (string $turn, array $paid): void {
+    $this->names = ['ALICE', 'BOB'];
+    [$alice, $bob] = payAsk();
+    recordAnswer($alice);
+
+    match ($turn) {
+        'send()' => paySession()->send(''),
+        'stream()' => iterator_to_array(paySession()->stream(''), false),
+        default => expect(payAnswer($turn, [[$bob, true]]))->toBeNull(),
+    };
+    expect($this->paid)->toBe($paid);
+
+    paySession()->send('next');
+    expect($this->paid)->toBe($paid);
+})->with([
+    'send()' => ['send()', ['ALICE']],
+    'stream()' => ['stream()', ['ALICE']],
+    'decide()' => ['decide()', ['ALICE', 'BOB']],
+    'streamDecision()' => ['streamDecision()', ['ALICE', 'BOB']],
+]);
+
 it('tells the model that a call asked for by an earlier version may have run', function (): void {
     recordAnswer(askedByEarlierVersion());
 

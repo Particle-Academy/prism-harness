@@ -198,10 +198,10 @@ it('stops the calls of the run when the run is cancelled', function (string $for
         ->and($this->sent)->toHaveCount(2);
 })->with('same name turns');
 
-/** Give the named agent the tool "wipe", and "change", which does what the application does in the run. */
+/** Give the named agent the tools of its mode. "change" does what the application does in the run. */
 function sameNameAgentTools(object $test, Closure $change): void
 {
-    foreach (['wipe' => static fn (): null => null, 'change' => $change] as $name => $does) {
+    foreach (['wipe' => static fn (): null => null, 'back' => static fn (): null => null, 'change' => $change] as $name => $does) {
         app(ToolRegistry::class)->forAgent('support')->register((new Tool)->as($name)->for($name)->using(function () use ($test, $name, $does): string {
             $test->ran[] = $name;
             $does();

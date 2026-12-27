@@ -228,11 +228,16 @@ the later one counts for the later call. With providers other than Gemini, Verte
 later step is not sent, and neither is that result. Behind one more step with tool calls, a result is
 sent with one of the two only when its arguments fit that call alone. On Gemini, Vertex and Ollama
 that has to be the later call, with all other providers the earlier one. A result that is sent with
-neither call stays in the thread. When the later call is approved and has not started, it does not
-run, and no error says so. When only the id is the same and the tools differ, the result is sent with
+neither call stays in the thread. On Gemini, Vertex and Ollama, when the later call was approved
+before your application stored that result and has not started, it does not run, and no error says so.
+When only the id is the same and the tools differ, the result is sent with
 the earlier call on Gemini, Vertex and Ollama, and the later call still runs once it is approved. With
 other providers the later step is not sent, its call does not run, and the result is not sent either.
 Record each result directly after its step, and give every call you record its own id.
+On Gemini, Vertex and Ollama, when a later step uses the id of an earlier step's call again, its call
+with that id already has a result, and a result of the earlier call is stored behind that step too,
+another approved call of the later step can be refused with `duplicate_tool_call_id` on every turn.
+Deny that call, or store its result under its own id, and the conversation goes on.
 On OpenAI's Responses format, a result recorded together with the decision about a later call that has
 the same id ends every turn with `unreplayable_stored_content`, until you recover the thread with
 `PrismHarness::recoverRepeatedIdSteps()` (see [Steps that cannot be replayed](docs/recovering-threads.md)):
@@ -253,6 +258,11 @@ call. A step whose call takes the id of an earlier step's call is refused with
 When your application has done the work of a call that still waits, deny the call and say so in the
 reason: `$session->deny($pending, 'The application has already done this.')`. The tool does not run,
 and the model reads the reason.
+In a step in which two calls share an id or two questions share an approval id, the model can miss
+the reason; so it can, except on Gemini, Vertex and Ollama, in one in which a call uses the id of an
+earlier step's call again. `record()` refuses a result there while the call waits. Do not deny such
+a call: call `send()` with a message that says what your application has done. The tool does not run,
+and the model reads that message.
 
 Whoever can write an assistant message with tool calls and approval requests decides what a
 later approval runs. Never build such a message from client input or from an imported transcript.
@@ -283,6 +293,10 @@ may read it: an admin-only conversation still needs the host's authorization che
 An agency-wide conversation already has a participant—the agency—so use
 `Thread::forParticipant($agency, 'teachers-aid')` for that address. Separate shared
 audiences can use separate scopes.
+
+A shared conversation has no session. When your application stores a step there, and later a user
+message, an assistant message or another step with tool calls, the model reads that each call of
+the first step that asked for an approval and has no result may have run.
 
 **The storage format is ours, not Prism's.** Prism's `toArray()` exists to feed telemetry and
 debug output and is free to change for presentational reasons; persistence cannot be, so it
@@ -539,6 +553,11 @@ foreach ($session->streamSteps('Refactor the billing job', context: RunContext::
   `refused`, `durationMs` and `durationExact`.
   - `refused` is true for an expected refusal: a denied approval, the mode's allowlist, tool
     authorization, or a gate. A tool that threw is `ok: false, refused: false`.
+    So is an approved call that a message held back right before its start: its code is
+    `tool_failed` too, and its `message` says that it was not run.
+    A call that may already have run is `ok: false, refused: false` with the code
+    `tool_outcome_unknown`, also when a person denied it later. Check whether the work was
+    done before you repeat it.
   - `durationExact` is false when the step made several tool calls (core runs a step's tools
     before yielding any result) or the tool ran while resuming an approval. The duration is
     then an upper bound.
@@ -569,6 +588,10 @@ reason for each decision that was not recorded, `denied` the approval ids of the
 are. A denial already recorded, and an approval sent again after its call ran, are not refused.
 An approval that was recorded earlier and is sent again beside a refused decision is in neither
 list: it still stands, and its call can still run.
+
+An approval for a step in which two calls share an id or two questions share an approval id, or,
+except on Gemini, Vertex and Ollama, in which a call uses the id of an earlier step's call again, is
+refused with `ApprovalNotPending` too. Call `send('')` to go on.
 
 Text you send with the next turn does not stop an approved call, and neither does a system message
 your application records. A user message or an assistant message your application records does. When
@@ -648,8 +671,17 @@ sitting next to it.
 
 A structured turn cannot wait. When one of its tool calls waits for an approval or for your
 application, `sendStructured()` ends with `StructuredSchemaViolation` and the code
-`structured_unreadable`, also when the reply holds a document. Give such a turn a mode whose tools
-need no approval.
+`structured_unreadable`, also when the reply holds a document. `problems()` is then empty, also when
+the document misses your schema. Give such a turn a mode whose tools need no approval.
+
+In a step that harness 0.26.12 or later stored, an approval your application stored with `record()` is
+used by the next `send('')` or `stream('')`. A `sendStructured('')` without a time limit, a cost limit
+and subagents can leave such an approval unused on Azure, DeepSeek, Groq, Ollama, OpenAI's chat
+completions, Qwen, xAI and Z: the turn then answers and the call does not run, not in a later turn
+either. The call can still run there, for example when a system message stands behind its step. Use
+`send('')` to run it. When the call did not run, the model reads
+`Tool call was not run because a message followed its approval`. To run the call, let the model
+ask for it again.
 
 The check reads the schema's own JSON Schema, so a `RawSchema` is held to the
 same terms. It checks declared types, required keys, enum members, array items,
@@ -851,6 +883,8 @@ A single pending call can be answered with `$session->approve($pending)` or
 `streamDecision()`: a decision on one of several open questions starts a run, and that run closes
 the rest. The model then reads for each of them that no answer was given, and a later decision on
 it is refused with `ApprovalNotPending`.
+When your application stored the step itself, the model reads instead that an unanswered call may have
+run, if the session's mode offers its tool without an approval.
 
 `approve()` takes only `true`, `1` or `"1"` as a yes. Any other value, the text `"true"` included, is
 stored as a no. Check the value of a form or a request yourself before you hand it over.
@@ -1382,10 +1416,13 @@ reports success having dropped the rest of its work.
 
 ## Known limits
 
-- A denial of an earlier question may not stop a later call that was approved on its own, even one
-  with the same id, tool and arguments. `deny()`, `decide()` and `streamDecision()` refuse such a
-  denial with `ApprovalNotPending`; `record()` stores it without an error. Deny the later call under
-  its own approval id.
+- A denial of an earlier question may not stop a later call that was approved on its own under another
+  approval id, even one with the same id, tool and arguments. `deny()`, `decide()` and
+  `streamDecision()` refuse such a denial with `ApprovalNotPending`; `record()` stores it without an
+  error. Deny the later call under its own approval id.
+- While a denial is stored for an approval id, a later approval with the same id does not run a call,
+  also when the step that asked is no longer in the conversation: use a new approval id when you ask
+  again.
 - An approval that an earlier version stored, for a step that an earlier version or your application
   stored, whose call has no stored result and no stored start, cannot be given again once a turn has
   started, also when that turn failed. It is refused with `ApprovalNotPending`, and the call does not
@@ -1403,9 +1440,33 @@ reports success having dropped the rest of its work.
   the run goes on while the rest of the cap covers another call. The total can then pass the cap.
 - A result that your application stores in a `system` row does not stop the call. Store results in a
   `tool_result` row.
+- Do not give `record()` the `run_id` of a run that is still going on. When your application stores a
+  step with tool calls that way, a result the run stores afterwards can be taken for a result of that
+  later step. The model then reads that the first call may have run. When a call in the later step has
+  the same id and tool, a provider that pairs results by tool name, or one the harness does not know,
+  can instead give the model the first call's result as that call's, and OpenAI's Responses format can
+  stop the conversation until you recover it. After a change of provider the result can also be read as
+  that of an earlier call with the same id and tool. Each of these can happen to a call that a person
+  refused, and a call that reads another one's result may not run although it was approved. No call
+  starts because of it without a yes or against a no. Leave the run id out, or store the step when the
+  run has ended.
 - When an approval that has to be given again is given at the same moment as another turn starts,
   `ApprovalNotCarriedOut` can name it although its call then runs. Read the call's result in the
   thread before you act on the event.
+- On Gemini, Vertex, Ollama and a provider the harness does not know, when a later step uses the id of
+  an earlier step's call again, with the same tool and another call id, and your application stores the
+  earlier call's result only after that step, the harness cannot always tell whose result it is.
+  Without a `toolCallResultId` the model reads it as the later call's, and the later call does not run.
+  With the earlier call's id as `toolCallResultId` the model can read of both calls that they may have
+  run, and the provider can refuse the conversation. On OpenAI's Responses format that second way stops
+  the conversation until you recover it (`recoverRepeatedIdSteps()`). Store the result before the later
+  step, or give the later call an id of its own.
+- When your application stores a step with tool calls while a call is running, the call's result is
+  stored behind that step. If the call's own step is then left out on one format, by recovery or at the
+  start of a turn, and a later format can send it again, the model reads
+  `Tool call has no stored result, it may have run` for that call, although its result is stored. No
+  call starts because of it, and the result stays in the thread. Tell the model the result in your next
+  message.
 
 ## What it is for
 
@@ -1616,7 +1677,8 @@ streaming, so two requests could run one session at once. The lock is taken on t
 iteration, before any run state or provider call, using `lock_ttl` and `lock_wait`. A session
 that another request holds throws `SessionLocked` and makes no provider call. The lock is
 released when the stream ends, fails or is abandoned. If the lease lapses mid-stream, the next
-state write throws `SessionLockLost`; nothing is written without the lock. So a tool call the run
+state write throws `SessionLockLost`; from then on the run stores nothing more. What it stored in the
+conversation before that stays, also what it stored after the lock had lapsed. So a tool call the run
 started before that can have run without the next turn knowing of it. Set `lock_ttl` above your
 longest streamed turn.
 

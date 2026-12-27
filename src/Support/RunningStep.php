@@ -312,6 +312,12 @@ final class RunningStep
         return self::$runs[$runId]->ran ?? false;
     }
 
+    /** Whether the run started the call with this id itself. */
+    public static function startedCall(string $runId, string $id): bool
+    {
+        return in_array($id, array_column(self::$runs[$runId]->started ?? [], 'id'), true);
+    }
+
     /** The sentence that names the calls the run started, stored or not. */
     public static function startedCalls(string $runId): ?string
     {

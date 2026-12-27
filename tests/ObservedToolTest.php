@@ -139,6 +139,21 @@ it('does not wrap a tool whose class adds public methods of its own', function (
     expect(ObservedTool::of($tool, watchedRecorder([['call_1', 'search', []]])))->toBeNull();
 });
 
+it('watches none of the tools when it cannot watch that of one approved call, and leaves such a tool alone where no approved call names it', function (): void {
+    $ran = [];
+    $plain = (new Tool)->as('other')->for('O')->using(function () use (&$ran): string {
+        return $ran[] = 'other';
+    });
+    $extra = (new ExtraApiSearch)->as('search')->for('S')->using(function () use (&$ran): string {
+        return $ran[] = 'search';
+    });
+
+    expect(watchedRecorder([['call_1', 'other', []], ['call_2', 'search', []]])->watch([$plain, $extra]))->toBeNull()
+        ->and(watchedRecorder([['call_1', 'other', []]])->watch([$plain, $extra])[0] ?? null)->toBeInstanceOf(ObservedTool::class)
+        ->and(watchedRecorder([['call_1', 'other', []]])->watch([$plain, $extra])[1] ?? null)->toBe($extra)
+        ->and($ran)->toBe([]);
+});
+
 it('wraps a tool with public state of its own without a deprecation', function (): void {
     $tool = (new PublicStateSearch)->as('search')->for('S')->withStringParameter('query', 'Q')->using(fn (string $query): string => 'r');
     set_error_handler(function (int $level, string $message): never {

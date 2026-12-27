@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -92,13 +93,17 @@ it('gives each of two identical gated calls exactly one outcome, and no resume a
     $pending = ReleasedSteps::pending(identicalSession());
     expect($pending)->toHaveCount(2);
 
-    ReleasedSteps::turn(fn (): mixed => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
-    expect(identicalCounts())->toBe(['stored' => 2, 'replayed' => 0]);
+    // An approval of a call that shares its id with another call of its step
+    // throws ApprovalNotPending. The next turn ends both calls.
+    expect(fn () => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
 
     for ($i = 0; $i < 3; $i++) {
         ReleasedSteps::turn(fn (): mixed => identicalSession()->send(''));
+        expect(identicalCounts())->toBe(['stored' => 2, 'replayed' => 0]);
     }
 
+    expect(identicalSession()->send('Again?')->text())->toBe('Done.');
     expect($this->ran)->toBe([])
         ->and(identicalCounts())->toBe(['stored' => 2, 'replayed' => 0]);
 });
@@ -110,11 +115,8 @@ it('adds no result on any resume of a run with no step left', function (): void 
     $pending = ReleasedSteps::pending(identicalSession());
 
     $counts = [];
-    try {
-        ReleasedSteps::turn(fn (): mixed => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)));
-    } catch (RunNotPermitted) {
-        // No step left: the resume is refused.
-    }
+    expect(fn () => identicalSession()->decide(array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending)))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
     for ($i = 0; $i < 4; $i++) {
         try {
             ReleasedSteps::turn(fn (): mixed => identicalSession()->send(''));
@@ -123,6 +125,7 @@ it('adds no result on any resume of a run with no step left', function (): void 
         $counts[] = identicalCounts()['stored'];
     }
 
+    expect(identicalSession()->send('Again?')->text())->toBe('Done.');
     expect($this->ran)->toBe([])
         ->and(array_values(array_unique($counts)))->toHaveCount(1)
         ->and($counts[0])->toBeLessThanOrEqual(2);

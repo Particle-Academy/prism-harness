@@ -22,8 +22,9 @@ function paySession(): Session
 
 /**
  * A tool `pay` that needs approval, and a provider whose first reply calls it
- * once per name in `$test->names` and whose later replies are a text. What
- * was paid is in `$test->paid`, the request bodies in `$test->requests`.
+ * once per name in `$test->names` and whose later replies are a text. The ids
+ * of its calls count from `$test->from`. What was paid is in `$test->paid`,
+ * the request bodies in `$test->requests`.
  * `$test->during` runs once, inside the first payment.
  */
 function paySetUp(object $test): void
@@ -38,6 +39,7 @@ function paySetUp(object $test): void
     $test->paid = [];
     $test->requests = [];
     $test->names = ['ALICE', 'BOB'];
+    $test->from = 0;
     $test->during = null;
     app(ToolRegistry::class)->register((new Tool)->as('pay')->for('Pay.')->withStringParameter('to', 'Who')->using(function (string $to) use ($test): string {
         $test->paid[] = $to;
@@ -54,7 +56,8 @@ function paySetUp(object $test): void
         if ($test->names !== []) {
             $items = [];
             foreach ($test->names as $i => $name) {
-                $items[] = ['id' => 'fc_'.($i + 1), 'type' => 'function_call', 'status' => 'completed', 'call_id' => 'call_'.($i + 1), 'name' => 'pay', 'arguments' => json_encode(['to' => $name])];
+                $n = $test->from + $i + 1;
+                $items[] = ['id' => 'fc_'.$n, 'type' => 'function_call', 'status' => 'completed', 'call_id' => 'call_'.$n, 'name' => 'pay', 'arguments' => json_encode(['to' => $name])];
             }
             $test->names = [];
         }

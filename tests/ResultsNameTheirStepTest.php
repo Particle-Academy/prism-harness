@@ -293,7 +293,9 @@ it('writes a superseding row on a shared thread, which no session holds', functi
         }
     }
 
-    expect($results)->toBe([RESULTS_NAME_REPLACED]);
+    // The application recorded the step, and the thread has no session whose
+    // mode could have held the call back: the application may have run it.
+    expect($results)->toBe(['Tool call has no stored result, it may have run']);
 });
 
 it('writes as an ordinary record when recordForRun is called outside the run holding the session', function (): void {

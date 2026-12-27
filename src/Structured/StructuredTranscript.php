@@ -9,6 +9,7 @@ use Prism\Harness\Support\RunningStep;
 use Prism\Harness\Support\StepCallIds;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
+use Prism\Prism\Providers\Anthropic\Handlers\StructuredStrategies\ToolStructuredStrategy;
 use Prism\Prism\Structured\Response;
 use Prism\Prism\Structured\Step;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
@@ -38,11 +39,15 @@ use Prism\Prism\ValueObjects\ToolResult;
  */
 final class StructuredTranscript
 {
+    /** The result of the call core's own tool hands the document over with. */
+    public const DOCUMENT_RECEIVED = 'The document was received.';
+
     /**
      * @param  bool  $ran  whether the run started any call
+     * @param  list<string>  $offered  the names of the tools the run offered
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false): array
+    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = []): array
     {
         // A step whose calls repeat an id is refused before anything of the
         // turn is stored, including a step whose calls are not written below
@@ -81,11 +86,14 @@ final class StructuredTranscript
         // model managed to produce. A call that waits did not run, and nobody
         // can answer it later: a structured turn stores no question. A step in
         // which every call waits is left out only when the run started none.
+        // The call of core's own tool does not wait: it is the document.
         if ($last instanceof Step && ($last->toolResults !== []
             || ($ran && $last->finishReason === FinishReason::ToolCalls && self::unanswered($last) !== []))) {
             $messages[] = new AssistantMessage('', $last->toolCalls, $last->additionalContent);
             $messages[] = new ToolResultMessage([...$last->toolResults, ...array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
-                $call->id, $call->name, $call->argumentsForResult(), RunningStep::NOT_STARTED, $call->resultId), self::unanswered($last))]);
+                $call->id, $call->name, $call->argumentsForResult(),
+                $call->name === ToolStructuredStrategy::STRUCTURED_OUTPUT_TOOL_NAME && ! in_array($call->name, $offered, true) ? self::DOCUMENT_RECEIVED : RunningStep::NOT_STARTED,
+                $call->resultId), self::unanswered($last))]);
         }
 
         // The answer holds no calls, so it keeps no provider content that

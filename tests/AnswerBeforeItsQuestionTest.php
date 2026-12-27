@@ -128,8 +128,11 @@ it('stores a no whose id names no question while a call waits, and a yes after i
     beforeAnswer($way, $alice, true);
     paySession()->send('last');
 
+    // "A denial whose id differs from that of a question only by spaces,
+    // invisible characters or case is stored, and the calls do not run." The
+    // model reads its reason. A denial under any other id gives it none.
     expect($this->paid)->toBe([])
-        ->and(payTold($this))->toBe(['call_1' => 'Not approved: the stored answer was not a clear yes.']);
+        ->and(payTold($this))->toBe(['call_1' => str_contains($id, '%s') ? 'Not today.' : 'Not approved: the stored answer was not a clear yes.']);
 })->with('before other ids')->with('before ways');
 
 it('runs nothing for a yes given together with a no whose id names no question', function (string $id, bool $first, string $way): void {
@@ -139,8 +142,11 @@ it('runs nothing for a yes given together with a no whose id names no question',
     payAnswer($way, $first ? $answers : array_reverse($answers));
     paySession()->send('last');
 
+    // The same denial, here without a reason: given before the yes, the model
+    // reads the usual text for a denied call. Given behind the yes, or under
+    // any other id, it reads that there was no clear yes.
     expect($this->paid)->toBe([])
-        ->and(payTold($this))->toBe(['call_1' => 'Not approved: the stored answer was not a clear yes.']);
+        ->and(payTold($this))->toBe(['call_1' => $first && str_contains($id, '%s') ? 'User denied tool execution' : 'Not approved: the stored answer was not a clear yes.']);
 })->with('before other ids')->with(['the no first' => [true], 'the yes first' => [false]])->with(['decide()', 'streamDecision()']);
 
 it('does not run a call whose yes is stored when a no whose id names no question follows before the next turn', function (string $id, string $way): void {

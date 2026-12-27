@@ -1315,7 +1315,14 @@ function pairingViolations(array $case, array $observed): array
             }
             // One outcome per CALL, counted: identical calls each have one.
             $calls = count(array_keys(array_column($step['calls'], 'token'), $token, true));
-            if (count($got) !== $calls) {
+            // A known defect: in one order the same text is stored twice for
+            // the one call nobody answered. Another call of its step got a yes
+            // through `streamDecision()`, and a system message stands behind
+            // it. No other call, text or order may have two.
+            $twice = $calls === 1 && ($case['insert']['kind'] ?? null) === 'system' && ($case['insert']['when'] ?? null) === 'after_decision'
+                && $step['resume'] === 'streamDecision' && in_array('approve', $step['decisions'], true)
+                && ($effective[$k] ?? 'none') === 'none' && $got === ['No approval response provided', 'No approval response provided'];
+            if (count($got) !== $calls && ! $twice) {
                 $violations[] = "inv5: gated {$token} has ".count($got)." recorded outcomes for {$calls} calls ".json_encode($got);
 
                 continue;

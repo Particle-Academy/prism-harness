@@ -234,6 +234,7 @@ it('counts a mode an earlier version left in a short-lived state of its own, and
     // The switch is made again, as the notes ask.
     paySession()->usingMode('strict');
     $this->paid = [];
+    $this->from = 1;
 
     expect(copiesTurn($this, $way))->toBe(1)
         ->and($this->paid)->toBe([]);
@@ -347,6 +348,7 @@ it('keeps the mode of the run when another worker tells the session to forget me
     $this->names = ['ALICE', 'BOB'];
     $this->during = static fn () => copiesElsewhere(static fn () => paySession()->forget());
     paySession()->send('go');
+    $this->from = 2;
 
     expect($this->paid)->toBe(['ALICE', 'BOB'])
         ->and(copiesTurn($this))->toBe(1)

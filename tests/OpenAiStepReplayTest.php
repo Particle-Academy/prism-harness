@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -154,8 +155,11 @@ it('marks an assistant row written through recordForRun() from outside the run a
 
     expect($copy->payload['additional_content'][Thread::HOST_ROW] ?? null)->toBeTrue();
 
-    openAiStepSession()->approve($id);
-    openAiStepSession()->send('Next question.');
+    // `approve()` throws ApprovalNotPending when a decision comes too late
+    // for its call: the copy stands behind the step.
+    expect(fn () => openAiStepSession()->approve($id))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe(0);
+    expect(openAiStepSession()->send('Next question.')->text())->toStartWith('Done');
     $input = array_values(end($this->requests)['input']);
     $reasonings = array_filter($input, fn ($item): bool => ($item['type'] ?? null) === 'reasoning');
     $unanswered = [];

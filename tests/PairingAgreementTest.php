@@ -139,6 +139,11 @@ it('sends on Chat Completions every stored step whose result answers its call, a
 // pairing rule rather than read from the harness: the key core pairs a call's
 // result by is its provider call id, or its id when the step is sent with its
 // output items; a step with no key, or a result naming another, is refused.
+// A step with a text and no output items is sent with items made from its text
+// and its calls. The release notes of the core say of such a call: "On the
+// OpenAI Responses API, a stored tool call without a call id (`resultId`) is
+// now sent with its own `id` as `call_id`, in the call and in its result." How
+// a provider answers that is not tested here.
 dataset('host rows', [
     'its own items, the call with no call id' => ['own', null, 'fc_1', false],
     'its own items, the call with a call id' => ['own', 'call_1', 'call_1', false],
@@ -147,8 +152,8 @@ dataset('host rows', [
     'items carrying reasoning, the call with no call id' => ['reasoning', null, 'fc_1', true],
     'items carrying reasoning, the call with a call id' => ['reasoning', 'call_1', 'call_1', false],
     'items naming another call, the call with a call id' => ['other', 'call_1', 'call_1', false],
-    'no items and text, the call with no call id, answered' => ['none', null, 'fc_1', true],
-    'no items and text, the call with no call id, unanswered' => ['none', null, false, true],
+    'no items and text, the call with no call id, answered' => ['none', null, 'fc_1', false],
+    'no items and text, the call with no call id, unanswered' => ['none', null, false, false],
     'no items and text, the call with a call id, answered' => ['none', 'call_1', 'call_1', false],
     'no items and text, the call with a call id, answered under another' => ['none', 'call_1', 'call_9', true],
 ]);
@@ -217,9 +222,10 @@ it('refuses a step a host recorded exactly where core will not pair it as replay
     if ($refused) {
         expect($outcome)->toBe('unreplayable_stored_content')->and($this->requests)->toBe([]);
     } else {
-        // Sent, and every call is sent with a call id its one result names.
+        // Sent, the call under its call id, or under its own id when it has
+        // none, and its one result under the same.
         expect($outcome)->toBe('sent')
-            ->and($calls)->not->toContain(null)
+            ->and($calls)->toBe([$resultId ?? 'fc_1'])
             ->and($outputs)->toBe($calls);
     }
 })->with('host rows');

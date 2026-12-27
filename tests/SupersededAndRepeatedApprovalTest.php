@@ -160,11 +160,14 @@ it('still decides the later step by its own approval', function (): void {
         ]);
 });
 
-it('runs no call of a step whose approval requests repeat an approval id', function (string $resume): void {
+it('runs no call of a step whose approval requests repeat an approval id, refuses its approval, and answers the next message', function (string $resume): void {
     supersededSession()->send('Weather in Paris and Rome?');
     supersededRecordStep([['o1', 'Oslo', 'apr_same'], ['l1', 'Lima', 'apr_same']]);
 
-    supersededResumes()[$resume](supersededSession(), [new ToolApprovalResponse('apr_same', true)]);
+    // An approval of a call that shares the approval id of its question with
+    // another call of its step throws ApprovalNotPending. send('') goes on.
+    expect(fn () => supersededResumes()[$resume](supersededSession(), [new ToolApprovalResponse('apr_same', true)]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
     supersededSession()->send('');
 
     expect($this->ran)->toBe([])
@@ -174,4 +177,12 @@ it('runs no call of a step whose approval requests repeat an approval id', funct
             'Paris' => [LATER_STEP_REPLACED_REASON],
             'Rome' => [LATER_STEP_REPLACED_REASON],
         ]);
+
+    $decisions = [];
+    foreach (supersededSession()->thread()->storedMessages()->get() as $stored) {
+        $decisions = [...$decisions, ...($stored->payload['tool_approval_responses'] ?? [])];
+    }
+    expect($decisions)->toBe([])
+        ->and(supersededSession()->send('Again?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe([]);
 })->with(array_keys(supersededResumes()));

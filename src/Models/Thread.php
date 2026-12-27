@@ -503,6 +503,13 @@ class Thread extends Model implements ThreadContract
         if ($own === [] && $other === []) {
             return [$result];
         }
+        if (count($steps) === 2 && $id === $key) {
+            // Its row names the step. When one call of that step goes by this id, as its own, and has no other call id, the result is that call's.
+            $only = array_values(array_filter(($calls['id'][$id] ?? []) + ($calls['key'][$id] ?? []), static fn (array $call): bool => $call['step'] === $steps[0]));
+            if (count($only) === 1 && [self::idText($only[0]['id'] ?? null), self::idText($only[0]['result_id'] ?? $id)] === [$id, $key] && $name !== null && ($only[0]['name'] ?? null) === $name) {
+                return [$result];
+            }
+        }
         $fit = array_filter($own, static fn (array $call): bool => self::idText($call['result_id'] ?? $call['id'] ?? null) === $key);
         $exact = $id !== $key && $fit !== [];
         [$all, $own] = [$own, $fit === [] ? $own : $fit];
@@ -1845,10 +1852,11 @@ class Thread extends Model implements ThreadContract
      * The outcomes the harness stored for a call whose result it did not
      * have, by row position and index of the result: the exact text of this
      * or an earlier version, on a row of new outcomes naming the step it answers, or
-     * the same outcome restated by a later harness row for the step. Its own
-     * "a later step replaced it" text counts too, on its replaced row of new
-     * outcomes, which names no step and answers the newest earlier step with
-     * the call. Only these may give way to the application's result: a
+     * the same outcome restated by another harness row that names the step.
+     * Its own "a later step replaced it" text counts too, on a replaced row
+     * of new outcomes and on each other harness row that repeats it for the
+     * step. A replaced row that names no step answers the newest earlier step
+     * with the call. Only these may give way to the application's result: a
      * recorded run, a person's decision, an approval not settled and the
      * "not offered" text never do. The application's record() never writes
      * those keys, so its own result is never one of these.
@@ -1868,8 +1876,9 @@ class Thread extends Model implements ThreadContract
             // The harness's own "a later step replaced it" for a call of a
             // superseded step: it says the call was not run because it had no
             // result, so the application's real result may still take its
-            // place. Written while a host's row was recorded, it names no
-            // step: it answers the newest earlier step with the call.
+            // place. One written while a host's row was recorded names no
+            // step: it answers the newest earlier step with the call. One
+            // that names its step answers that step.
             $replaced = is_array($payload) && isset($payload[self::REPLACED_MARK]) && ($payload[self::NEW_OUTCOMES] ?? null) === true;
             $row = isset($omit[$position]) || (! is_int($step) && ! $replaced) ? null : self::storedMessage($stored);
             foreach ($row instanceof ToolResultMessage ? array_values($row->toolResults) : [] as $index => $result) {
@@ -1882,13 +1891,15 @@ class Thread extends Model implements ThreadContract
                     }
                 }
                 $call = json_encode([$answers, $result->toolCallId, $result->toolCallResultId, $result->toolName], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
-                if (! in_array($result->result, $replaced ? [self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT, self::REPLACED_REASON] : [self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT], true)) {
+                if (! in_array($result->result, [self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT, self::REPLACED_REASON], true)) {
                     continue;
                 }
                 $found[$call][$position][$index] = $result;
                 // Recovery's row for the step before the ones it leaves out
                 // carries the replaced mark in place of new outcomes.
-                if (($payload[self::NEW_OUTCOMES] ?? null) === true || isset($payload[self::REPLACED_MARK])) {
+                // "A later step replaced it" gives way only where such a
+                // replaced row says it: another row of the step repeats it.
+                if ($replaced || ($result->result !== self::REPLACED_REASON && (($payload[self::NEW_OUTCOMES] ?? null) === true || isset($payload[self::REPLACED_MARK])))) {
                     $new[$call] = true;
                 }
             }
@@ -2395,7 +2406,13 @@ class Thread extends Model implements ThreadContract
                 if ($message instanceof AssistantMessage && $message->toolCalls !== [] && ! $outside) {
                     $target = $position + 1;
                 }
-                $payload = MessageMapper::toArray($message);
+                // On the format that pairs results by call id, a result that
+                // a run stores, or that ends a replaced step, names its call
+                // by call id (see withOwnCallIds()). The application's own
+                // rows are not changed here, and neither are the results of
+                // a run in a thread without a session. The row recovery
+                // writes for a step it leaves out does not pass here.
+                $payload = MessageMapper::toArray($message instanceof ToolResultMessage && (! $outside || isset($marks[$message])) ? $this->withOwnCallIds($message) : $message);
                 if ($message instanceof ToolResultMessage && isset($marks[$message])) {
                     // Harness metadata, beside the results: these calls were
                     // ended because their step was superseded, under these
@@ -2444,6 +2461,31 @@ class Thread extends Model implements ThreadContract
 
             return $this->afterRecording();
         });
+    }
+
+    /**
+     * `$row` with each result that has no call id given its own id as call
+     * id, on the format that pairs results by call id. A call without a call
+     * id is sent under its id, and only a result under that id answers it.
+     */
+    private function withOwnCallIds(ToolResultMessage $row): ToolResultMessage
+    {
+        if (! $this->pairsByResultCallId()) {
+            return $row;
+        }
+
+        return new ToolResultMessage(array_map(
+            static fn (ToolResult $result): ToolResult => $result->toolCallResultId !== null || EmptyCallId::is($result->toolCallId)
+                ? $result
+                : new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallId, $result->artifacts),
+            $row->toolResults,
+        ), $row->toolApprovalResponses);
+    }
+
+    /** The call id a result of `$call` is stored with (see withOwnCallIds()). */
+    private function ownCallId(ToolCall $call): ?string
+    {
+        return $call->resultId ?? ($this->pairsByResultCallId() && ! EmptyCallId::is($call->id) ? $call->id : null);
     }
 
     /**
@@ -2803,15 +2845,17 @@ class Thread extends Model implements ThreadContract
      * Record the write-ahead STARTED row for an approved call of the
      * step at `$position`, immediately before the call runs. A later run does
      * not start a call whose start is stored. Written only while the
-     * call is open in the step this run resolves (no result and no started
-     * row), under its own approval request, with no denial of that approval
-     * stored behind the step. Returns true when it was written, or, when `$starts`
+     * call is open in the step this run resolves (no started row, and no
+     * result with its id and tool, whatever call id that has or lacks),
+     * under its own approval request, with no denial of that approval
+     * stored, behind the step or before it. Returns true when it was written, or, when `$starts`
      * answers no (the mode or a policy refuses the call, so it will not run),
      * when it could have been. `$starts` is asked last, under the lock.
      * Otherwise the call must not run: false; the text of that denial, or
      * that its question is not clear (see askedElsewhere()); or, when a
      * message stands behind its step (see messageFollowed()), what
-     * became of the call, whose result is stored in the same transaction.
+     * became of the call, whose result is stored in the same transaction;
+     * or, when a step with calls does, what replacedBeforeStart() gives.
      *
      * @internal The harness runtime only, while its run holds the session.
      *
@@ -2827,7 +2871,7 @@ class Thread extends Model implements ThreadContract
         return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts): bool|string|ApprovalNotCarriedOut {
             $step = $this->resolvableStep();
             if ($step === null || $step['position'] !== $position) {
-                return false;
+                return $this->replacedBeforeStart($key, $runId, $position, $call);
             }
             $open = false;
             foreach (self::callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $candidate) {
@@ -2845,7 +2889,7 @@ class Thread extends Model implements ThreadContract
                     break;
                 }
             }
-            if (! $open || $approvalId === null || isset($this->approvalsToGiveAgain()[$approvalId])) {
+            if (! $open || self::startOrResultStored($step, $call) || $approvalId === null || isset($this->approvalsToGiveAgain()[$approvalId])) {
                 return false;
             }
             // Every one behind the step: a row that is not replayed can hold a denial the run has not read.
@@ -2879,6 +2923,11 @@ class Thread extends Model implements ThreadContract
 
                 return new ApprovalNotCarriedOut($key, $runId, $approvalId, $call->id, $text);
             }
+            if (($this->recordedDecisions()[$approvalId] ?? null) === false) {
+                // A denial before the step stands too, also in a row that is
+                // not sent: recovery's row, once the step it names is gone.
+                return self::DENIED_RESULT;
+            }
             if ($starts !== null && ! $starts()) {
                 return true;
             }
@@ -2893,6 +2942,71 @@ class Thread extends Model implements ThreadContract
 
             return true;
         });
+    }
+
+    /**
+     * What an approved call of the step at `$position` reads that does not
+     * start because a step with calls was stored behind its own, as the next
+     * turn reads it: a person's refusal, unless a result stands before it. One
+     * with a result reads that it may have run; nothing is stored, and the
+     * result stays the one that is sent. Any other was replaced, and the
+     * application is told. Where the application recorded the step, it may
+     * have run the call itself: the call reads that. That outcome is stored
+     * here, for this step, and gives way to a real result (see
+     * openOutcomes()). With its results the run stores again only the text
+     * that a later step replaced the call, and a row of it that names this
+     * step gives way too. False when no later step is stored,
+     * nobody was asked about the call, or a run started it. No path starts
+     * the call.
+     */
+    private function replacedBeforeStart(string $key, string $runId, int $position, ToolCall $call): false|string|ApprovalNotCarriedOut
+    {
+        $step = null;
+        $later = false;
+        foreach ($this->stepsNewestFirst() as $one) {
+            if ($one['position'] === $position) {
+                $step = $one;
+
+                break;
+            }
+            $later = true;
+        }
+        $approvalId = $step === null ? false : array_search($call->id, self::questionsOf($step['assistant']), true);
+        if ($step === null || ! $later || $approvalId === false || isset($step['started'][$call->id])) {
+            return false;
+        }
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = [];
+        foreach ($this->rows() as $stored) {
+            if (! isset($omit[(int) $stored->position])) {
+                $rows[(int) $stored->position] = $stored;
+            }
+        }
+        $answered = $this->hasOwnResult($rows, $position, $call, $omit) || $this->callsWithoutResult([$call], $step['results']) === [];
+        $settled = $this->settledCalls($omit, $this->openOutcomes($omit));
+        $refusal = $settled['texts'][$position][$call->id] ?? null;
+        $said = array_filter(array_merge([], ...array_values($settled['results'])), static fn (ToolResult|false $one): bool => $one !== false && $one->toolCallId === $call->id && $one->toolName === $call->name && $one->result === $refusal);
+        if ($refusal !== null && (! $answered || $said !== [])) {
+            return $refusal;
+        }
+        if ($answered) {
+            return self::INTERRUPTED_RESULT;
+        }
+        $text = self::recordedByHost($step['assistant']) ? self::INTERRUPTED_RESULT : self::REPLACED_REASON;
+        // The row names this step, not the newest one stored under the id of
+        // this run, which can be the later one.
+        $row = $this->withOwnCallIds(new ToolResultMessage([new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId)]));
+        $this->storedMessages()->create([
+            'position' => (int) $this->storedMessages()->max('position') + 1,
+            'type' => MessageMapper::TYPE_TOOL_RESULT,
+            'run_id' => $runId,
+            'payload' => [...MessageMapper::toArray($row), self::NEW_OUTCOMES => true,
+                ...($text === self::REPLACED_REASON ? [self::REPLACED_MARK => ['approval_ids' => [(string) $approvalId]]] : []),
+                self::ANSWERS_STEP => ['position' => $position]],
+        ]);
+        $this->afterRecording();
+
+        return new ApprovalNotCarriedOut($key, $runId, (string) $approvalId, $call->id, $text);
     }
 
     /**
@@ -2960,7 +3074,7 @@ class Thread extends Model implements ThreadContract
             }
         }
         $step = $this->resolvableStep();
-        if ($step !== null && $step['position'] === $position && in_array($call->id, $this->approvalsToGiveAgain(), true)) {
+        if ($step !== null && $step['position'] === $position && (in_array($call->id, $this->approvalsToGiveAgain(), true) || self::startOrResultStored($step, $call))) {
             return true;
         }
 
@@ -2968,6 +3082,18 @@ class Thread extends Model implements ThreadContract
             self::callsWithoutResult($step['assistant']->toolCalls, $step['results']),
             static fn (ToolCall $open): bool => $open->id === $call->id && $open->name === $call->name,
         ) === [];
+    }
+
+    /**
+     * Whether a start of this call of `$step`, or a result with its id and
+     * tool, is stored, whatever call id the result has or lacks.
+     *
+     * @param  array{results: list<ToolResult>, started: array<string, true>, ...}  $step
+     */
+    private static function startOrResultStored(array $step, ToolCall $call): bool
+    {
+        return isset($step['started'][$call->id])
+            || array_filter($step['results'], static fn (ToolResult $result): bool => $result->toolCallId === $call->id && $result->toolName === $call->name) !== [];
     }
 
     /**
@@ -3032,7 +3158,7 @@ class Thread extends Model implements ThreadContract
                 $interrupted[$at] = [
                     'step' => $position,
                     'approval_ids' => $start['approval_id'] !== '' && count($calls) === 1 ? [$start['approval_id']] : array_values(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $approvals)),
-                    'results' => [...($interrupted[$at]['results'] ?? []), ...array_values(array_map(self::interruptedResult(...), $calls))],
+                    'results' => [...($interrupted[$at]['results'] ?? []), ...array_values(array_map($this->interruptedResult(...), $calls))],
                 ];
             }
         }
@@ -3200,14 +3326,14 @@ class Thread extends Model implements ThreadContract
             || (in_array($start['tool_call_id'], ['', $call->id], true) && in_array($start['tool_name'], ['', $call->name], true)))));
     }
 
-    private static function interruptedResult(ToolCall $call): ToolResult
+    private function interruptedResult(ToolCall $call): ToolResult
     {
         return new ToolResult(
             toolCallId: $call->id,
             toolName: $call->name,
             args: $call->argumentsForResult(),
             result: self::INTERRUPTED_RESULT,
-            toolCallResultId: $call->resultId,
+            toolCallResultId: $this->ownCallId($call),
         );
     }
 
@@ -3278,7 +3404,7 @@ class Thread extends Model implements ThreadContract
                         $begun[$named->id] = true;
                         foreach (self::callsWithoutResult($message->toolCalls, $results) as $call) {
                             if ($call->id === $named->id && $call->name === $named->name) {
-                                $results[] = self::interruptedResult($call);
+                                $results[] = $this->interruptedResult($call);
 
                                 break;
                             }
@@ -3727,7 +3853,7 @@ class Thread extends Model implements ThreadContract
                 foreach ($step['assistant']->toolApprovalRequests as $request) {
                     $asked = $states[$request->approvalId] ?? [];
                     if ($request->toolCallId === $call->id && isset($again[$request->approvalId])) {
-                        $unconfirmed[] = self::interruptedResult($call);
+                        $unconfirmed[] = $this->interruptedResult($call);
 
                         break;
                     }
@@ -4743,7 +4869,9 @@ class Thread extends Model implements ThreadContract
      * (see stepReason()). Then the step, the tool result rows answering its
      * calls (after it and before the next step with tool calls, naming it,
      * or naming only its calls and approvals) and the row itself are left
-     * out. When the step can be replayed, the row is replayed as the step's
+     * out. So is a row of results behind a later step that names this one and
+     * holds results of its calls only; a denial in it still counts (`ignored`).
+     * When the step can be replayed, the row is replayed as the step's
      * results, with its calls still denied, and with `$report` a
      * {@see RecoveryRowIgnored} says its marking was not honoured. Any other
      * such row is left out, only a denial in it counts (`ignored`), and with `$report` a
@@ -4835,6 +4963,32 @@ class Thread extends Model implements ThreadContract
             }
             foreach ($this->rowsAnswering($steps[$position], $position, self::nextStep($positions, $position), $rows) as $at) {
                 $omit[$at] = true;
+            }
+        }
+        // The results of such a step are of no other one, also behind a later step.
+        foreach ($honoured === [] ? [] : $rows as $at => $stored) {
+            $payload = $stored->type === MessageMapper::TYPE_TOOL_RESULT && is_array($stored->payload) ? $stored->payload : [];
+            $of = $payload[self::ANSWERS_STEP]['position'] ?? null;
+            if (isset($omit[$at]) || ! is_int($of) || $of >= $at || ! isset($honoured[$of], $steps[$of])) {
+                continue;
+            }
+            // Under a step the application stored with the id of the run that
+            // wrote the row, it can be of the step before (see newestStepOf()).
+            // Then it stays only for calls that are sent, by the ids it was stored with.
+            $unsure = ! isset($payload[self::ANSWERS_STEP]['read']) && self::recordedByHost($steps[$of]) && isset($stored->run_id) && $stored->run_id === ($rows[$of]->run_id ?? null);
+            $key = static fn (string $id, string $name, ?string $callId): string => $id."\0".$name.($unsure ? "\0".($callId ?? $id) : '');
+            $calls = [];
+            foreach ($unsure ? array_diff_key($steps, $omit) : [$of => $steps[$of]] as $before => $step) {
+                foreach ($before < $at ? $step->toolCalls : [] as $call) {
+                    $calls[$key($call->id, $call->name, $call->resultId)] = true;
+                }
+            }
+            $row = $unsure ? MessageMapper::fromArray($stored->type, [...$payload, 'tool_results' => $payload[self::AS_STORED] ?? $payload['tool_results'] ?? []]) : self::storedMessage($stored);
+            $results = $row instanceof ToolResultMessage ? $row->toolResults : [];
+            $fits = array_filter($results, static fn (ToolResult $result): bool => ! isset($calls[$key($result->toolCallId, $result->toolName, $result->toolCallResultId)])) === [];
+            if ($results !== [] && $fits !== $unsure) {
+                // A denial in it still counts for its question.
+                $omit[$at] = $ignored[$at] = true;
             }
         }
 
@@ -5323,7 +5477,7 @@ class Thread extends Model implements ThreadContract
                         toolName: $call->name,
                         args: $call->argumentsForResult(),
                         result: $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
-                        toolCallResultId: $call->resultId,
+                        toolCallResultId: $this->ownCallId($call),
                     ))->toArray();
                     $results[] = $unconfirmed ? [...$result, 'code' => self::UNCONFIRMED_CODE] : $result;
                     $ended[spl_object_id($call)] = $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON;

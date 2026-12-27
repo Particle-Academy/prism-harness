@@ -26,9 +26,10 @@ use Tests\Fixtures\Participant;
 // which result belongs to which call. Such a step is refused when it is
 // received: nothing of the turn is stored, no gated call runs, the turn ends
 // with the code duplicate_tool_call_id, and the session's next send works.
-// Streamed, the step is refused before any of its calls runs. Sent or
-// structured, the step is only seen once core has run its ungated calls: they
-// may have run, and that is asserted on its own below.
+// Streamed, the step is refused before any of its calls runs, and so is a sent
+// or structured step whose calls share the id their results are paired by. xAI
+// numbers the calls of each reply afresh: there core gives each repeated call
+// an id of its own, and the step is kept.
 //
 // Every assertion reads the stored rows, the request bodies or what the tools
 // were given. Expected values are written out.
@@ -298,15 +299,16 @@ it('runs no call of a streamed step whose calls repeat a call id', function (arr
         ->and(count($this->requests))->toBe(1);
 })->with('repeated ids');
 
-it('ends a sent or structured turn with a code, stores nothing, and the next send works, when core refuses the step it ran', function (string $entry): void {
-    // Core runs a step's ungated calls before the harness receives the step,
-    // then refuses to send such a step back, which ends the run there.
+it('ends a sent or structured turn whose calls share a call id with a code before any of them runs, stores nothing, and the next send works', function (string $entry): void {
+    // A sent or structured step whose calls share the key their results are
+    // paired by is refused before any of its calls runs.
     $this->replies = [receiptStep([['fc_1', 'call_1', 'weather', ['city' => 'Paris']], ['fc_2', 'call_1', 'weather', ['city' => 'Rome']]])];
 
     $code = receiptFailure(fn () => receiptEntries()[$entry](receiptSession(), 'Weather?'));
 
-    expect($code)->toBe('unreplayable_stored_content')
-        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome'])
+    expect($code)->toBe('duplicate_tool_call_id')
+        ->and($this->ran)->toBe([])
+        ->and(count($this->requests))->toBe(1)
         ->and(receiptRows())->toBe([]);
 
     $this->replies = [];
@@ -369,28 +371,52 @@ function receiptXaiReplies(array $calls): array
     ];
 }
 
-it('refuses an xAI step of ungated calls that share an id with duplicate_tool_call_id, and stores nothing', function (): void {
+/** The ids of the two calls of the first stored step, each its own. @return list<string> */
+function receiptXaiIds(): array
+{
+    $ids = array_map(fn (string $call): string => explode('|', $call)[0], receiptRows()[1][2]);
+    expect($ids)->toHaveCount(2)
+        ->and(array_unique($ids))->toHaveCount(2)
+        ->and($ids)->not->toContain('');
+
+    return $ids;
+}
+
+/** Each gated call of the first stored step has a question of its own, each ungated one ran once, and nothing else ran. */
+function receiptXaiParked(array $calls, array $ran): void
+{
+    $step = json_decode((string) DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->value('payload'), true);
+    $named = array_map(null, array_column($calls, 0), receiptXaiIds());
+    expect(array_column($step['tool_approval_requests'], 'tool_call_id'))->toBe(array_column(array_filter($named, fn (array $call): bool => $call[0] === 'translate'), 1))
+        ->and($ran)->toBe(array_map(fn (array $call): string => 'weather:'.$call[1]['city'], array_values(array_filter($calls, fn (array $call): bool => $call[0] === 'weather'))));
+}
+
+it('keeps an xAI step of ungated calls that share an id, gives each call an id of its own and runs each once', function (): void {
     config()->set('prism-harness.agent.provider', 'xai');
     config()->set('prism-harness.agent.model', 'grok-test');
     $this->replies = receiptXaiReplies([['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]);
 
-    // A sent step reaches the harness after core has run its ungated calls.
-    expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBe('duplicate_tool_call_id')
-        ->and(receiptRows())->toBe([]);
+    // xAI numbers the calls of each reply afresh. Prism gives each repeated
+    // call an id of its own before the harness sees the step.
+    expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBeNull()
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome']);
+    $ids = receiptXaiIds();
+    expect(array_merge(...array_column(receiptRows(), 3)))->toBe($ids)
+        ->and(array_values(array_column($this->requests[1]['messages'], 'tool_call_id')))->toBe($ids)
+        ->and(array_slice(receiptRows(), -1))->toBe([['assistant', 'Done.', [], []]]);
 });
 
-it('refuses an xAI step that shares an id with a gated call, stores nothing, runs no gated call, and the next send works', function (array $calls): void {
+it('keeps an xAI step that shares an id with a gated call under ids of its own, runs no gated call without an approval, and the next send works', function (array $calls): void {
     config()->set('prism-harness.agent.provider', 'xai');
     config()->set('prism-harness.agent.model', 'grok-test');
     $this->replies = receiptXaiReplies($calls);
 
-    expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBe('duplicate_tool_call_id')
-        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
-        ->and(receiptRows())->toBe([]);
+    expect(receiptFailure(fn () => receiptSession()->send('Weather?')))->toBeNull();
+    receiptXaiParked($calls, $this->ran);
 
     $this->replies = [receiptXaiReplies([])[1]];
     expect(receiptSession()->send('Again?')->text())->toBe('Done.')
-        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]]);
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([]);
 })->with([
     'a gated and an ungated call' => [[['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
     'two gated calls' => [[['translate', ['text' => 'Hello']], ['translate', ['text' => 'Bye']]]],
@@ -437,28 +463,30 @@ it('keeps an OpenAI step whose output holds another call\'s output, and never se
         ->and($this->ran)->toBe([]);
 });
 
-it('refuses a streamed xAI step of ungated calls that share an id with duplicate_tool_call_id before any call runs, and stores nothing', function (): void {
+it('keeps a streamed xAI step of ungated calls that share an id, gives each call an id of its own and runs each once', function (): void {
     config()->set('prism-harness.agent.provider', 'xai');
     config()->set('prism-harness.agent.model', 'grok-test');
     $this->replies = receiptXaiReplies([['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]);
 
-    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
-        ->and($this->ran)->toBe([])
-        ->and(receiptRows())->toBe([]);
+    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBeNull()
+        ->and($this->ran)->toBe(['weather:Paris', 'weather:Rome']);
+    $ids = receiptXaiIds();
+    expect(array_merge(...array_column(receiptRows(), 3)))->toBe($ids)
+        ->and(array_values(array_column($this->requests[1]['messages'], 'tool_call_id')))->toBe($ids)
+        ->and(array_slice(receiptRows(), -1))->toBe([['assistant', 'Done.', [], []]]);
 });
 
-it('refuses a streamed xAI step that shares an id with a gated call, stores nothing, runs no gated call, and the next send works', function (array $calls): void {
+it('keeps a streamed xAI step that shares an id with a gated call under ids of its own, runs no gated call without an approval, and the next send works', function (array $calls): void {
     config()->set('prism-harness.agent.provider', 'xai');
     config()->set('prism-harness.agent.model', 'grok-test');
     $this->replies = receiptXaiReplies($calls);
 
-    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBe('duplicate_tool_call_id')
-        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([])
-        ->and(receiptRows())->toBe([]);
+    expect(receiptFailure(fn () => receiptEntries()['stream'](receiptSession(), 'Weather?')))->toBeNull();
+    receiptXaiParked($calls, $this->ran);
 
     $this->replies = [receiptXaiReplies([])[1]];
     expect(receiptSession()->send('Again?')->text())->toBe('Done.')
-        ->and(receiptRows())->toBe([['user', 'Again?', [], []], ['assistant', 'Done.', [], []]]);
+        ->and(array_values(array_filter($this->ran, fn (string $run): bool => str_starts_with($run, 'translate:'))))->toBe([]);
 })->with([
     'a gated and an ungated call' => [[['weather', ['city' => 'Paris']], ['translate', ['text' => 'Hello']]]],
     'an ungated and a gated call' => [[['translate', ['text' => 'Hello']], ['weather', ['city' => 'Paris']]]],
@@ -493,7 +521,7 @@ dataset('exemption rows', [
     'OpenAI, ungated calls sharing an id' => ['openai', [['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]]],
 ]);
 
-it('keeps at receipt exactly the steps recovery leaves alone', function (string $provider, array $calls): void {
+it('marks every stored step whose calls share an id when recovering, and keeps at receipt only one of xAI, whose calls get ids of their own', function (string $provider, array $calls): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'xai' ? 'grok-test' : 'gpt-4o');
     // At receipt.
@@ -522,7 +550,10 @@ it('keeps at receipt exactly the steps recovery leaves alone', function (string 
     }
     $left = app(PrismHarness::class)->recoverRepeatedIdSteps($session->thread(), dryRun: true) === [];
 
-    expect($left)->toBe($kept);
+    // Received, each repeated call of an xAI step has an id of its own. Stored
+    // by an earlier release, the calls still share one, and the step is marked.
+    expect($kept)->toBe($provider === 'xai')
+        ->and($left)->toBeFalse();
 })->with('exemption rows');
 
 it('takes a sent step whose OpenAI function call carries no call id under the id of its item, runs no gated call, and the next send works', function (string $entry): void {

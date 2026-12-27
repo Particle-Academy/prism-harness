@@ -12,7 +12,8 @@ use Tests\Support\ReleasedSteps;
 
 // Tests that need a stored step whose calls repeat an id seed it through
 // ReleasedSteps. Its rows must be the bytes the released 0.26.11 stored for
-// the same provider reply (Fixtures/repeated-id-steps, approval ids aside).
+// the same provider reply (Fixtures/repeated-id-steps), approval ids and the
+// mark that this version records starts aside.
 it('stores, through ReleasedSteps, the rows the released harness stored for a step whose calls repeat an id', function (string $name, bool $gated, string $provider): void {
     Http::preventStrayRequests();
     config()->set('prism.providers.openai.api_key', 'sk-test');
@@ -40,6 +41,7 @@ it('stores, through ReleasedSteps, the rows the released harness stored for a st
     $fixture = json_decode((string) file_get_contents(__DIR__.'/Fixtures/repeated-id-steps/'.$name.'.json'), true);
     $strip = function (array $rows): array {
         foreach ($rows as &$r) {
+            unset($r['payload']['harness_records_starts']);
             foreach ($r['payload']['tool_approval_requests'] ?? [] as $i => $q) {
                 $r['payload']['tool_approval_requests'][$i]['approval_id'] = 'X';
             }

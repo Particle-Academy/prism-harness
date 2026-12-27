@@ -148,6 +148,9 @@ it('runs nothing for an approval a step asked long ago, and refuses it unless it
         // It was asked, so the reason is never that no step waits for it.
         ->and($refused?->notRecorded)->toBe($since === 'answered' ? null : ['apr_old' => 'call_answered'])
         ->and($this->ran)->toBe($ran)
-        ->and(notPendingOutcome(fn () => $entry([new ToolApprovalResponse('apr_new', true)])))->toBeNull()
-        ->and($this->ran)->toBe([...$ran, 'new']);
+        // A question nobody answered is closed when the next turn starts; an approval given after that is refused with `ApprovalNotPending`. The old approval given again started a turn.
+        ->and(notPendingOutcome(fn () => $entry([new ToolApprovalResponse('apr_new', true)])))->toBe($since === 'answered' ? 'approval_not_pending' : null)
+        ->and($this->ran)->toBe($since === 'answered' ? $ran : [...$ran, 'new'])
+        ->and(notPendingOutcome(fn () => notPendingSession()->send('Three.')))->toBeNull()
+        ->and($this->ran)->toBe($since === 'answered' ? $ran : [...$ran, 'new']);
 })->with('decision entries')->with(['answered', 'two messages', 'a later step']);

@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -104,17 +105,23 @@ it('keeps one outcome per identical call after a result recorded outside its ste
         ->and($this->ran)->toBe(0);
 });
 
-it('gives the other identical call its outcome when the resume is refused for its budget', function (): void {
+it('gives each identical call its outcome when the resume is refused for its budget, and goes on once the thread is recovered', function (): void {
     outsideStepSession()->send('Go.');
     ReleasedSteps::stored();
     $pending = ReleasedSteps::pending(outsideStepSession());
     $refused = outsideStepCode(fn () => outsideStepSession()->thread()->record([new ToolResultMessage([new ToolResult('', 'gated', ['token' => 't03'], 'forged:t03')])]));
 
+    // An approval of a call that shares its id with another call of its step
+    // throws ApprovalNotPending.
+    expect(fn () => outsideStepSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]))->toThrow(ApprovalNotPending::class)
+        ->and(outsideStepOutcomes())->toBe([])
+        ->and($this->ran)->toBe(0);
+
     $refusals = 0;
     $after = [];
-    foreach ([fn () => outsideStepSession()->decide([new ToolApprovalResponse($pending[0]->approvalId, true)]), fn () => outsideStepSession()->send('')] as $turn) {
+    foreach ([1, 2] as $turn) {
         try {
-            $turn();
+            outsideStepSession()->send('');
         } catch (RunNotPermitted) {
             $refusals++;
         }
@@ -131,19 +138,33 @@ it('gives the other identical call its outcome when the resume is refused for it
         ->and($after[0])->toBe([$same, $same])
         ->and($after[1])->toBe($after[0])
         ->and($this->ran)->toBe(0);
+
+    // A session with a stored step that has an empty id is refused with
+    // `invalid_tool_call_id` until it is recovered (docs/recovering-threads.md,
+    // "Recovering a thread").
+    expect(outsideStepCode(fn () => outsideStepSession()->send('Something else.')))->toBe('invalid_tool_call_id');
+    app(PrismHarness::class)->recoverRepeatedIdSteps(outsideStepSession()->thread());
+    expect(outsideStepSession()->send('And again.')->text())->toStartWith('Done')
+        ->and($this->ran)->toBe(0);
 });
 
-it('refuses such a step when it is received: nothing is stored, no gated call runs, and the next send works', function (): void {
+it('keeps such a step when it is received, each call under an id of its own: no gated call runs, and the next send works', function (): void {
     $code = ReleasedSteps::asGiven(fn (): ?string => ReleasedSteps::failure(function (): void {
         // The fake is set in beforeEach; its ids are read when the reply is built.
         outsideStepSession()->send('Go.');
     }));
 
-    // Its calls' ids are empty, which is refused before the repeat is.
-    expect($code)->toBe('invalid_tool_call_id')
-        ->and(outsideStepSession()->thread()->storedMessages()->count())->toBe(0)
+    // On Anthropic, Prism gives a call without an id one of its own before the
+    // harness sees it, and the step is kept.
+    expect($code)->toBeNull();
+    $ids = array_column(outsideStepSession()->thread()->storedMessages()->where('type', 'assistant')->first()->payload['tool_calls'], 'id');
+    expect($ids)->toHaveCount(2)
+        ->and(array_unique($ids))->toHaveCount(2)
+        ->and($ids)->not->toContain('')
         ->and($this->ran)->toBe(0);
 
     expect(outsideStepSession()->send('Again?')->text())->toBe('Done 2.')
-        ->and(outsideStepSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
+        ->and(outsideStepOutcomes())->toHaveCount(2)
+        ->and($this->ran)->toBe(0)
+        ->and(outsideStepSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant', 'tool_result', 'user', 'assistant']);
 });

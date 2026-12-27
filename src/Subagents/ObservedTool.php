@@ -50,7 +50,8 @@ final class ObservedTool extends DelegatingTool
             $this->dropsCall();
             $this->recorder->completed($this->inner->name(), $args, $output);
 
-            return $output;
+            // As a plain text it would be told as the result of a call that ran.
+            return new ToolError($output);
         }
         $output = $this->inner->handle(...$args);
         $this->recorder->completed($this->inner->name(), $args, $output);

@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -14,9 +15,10 @@ use Tests\Support\ReleasedSteps;
 
 // Each tool call is decided by its own approval. A decision reaches a call
 // through the call id its request names, and a provider can give two calls in
-// one step the same id. A step whose call ids repeat is therefore denied: every
-// decision for it is recorded as a denial, so no gated call in it runs. A step
-// with distinct ids is decided call by call, unchanged.
+// one step the same id. An approval of a call that shares its id with another
+// call of its step therefore throws ApprovalNotPending, and no gated call of the
+// step runs; `send('')` goes on. A step with distinct ids is decided call by
+// call, unchanged.
 
 const SHARED_CALL_ID_REASON = 'Tool call was not run because another call in this step has the same id';
 
@@ -111,7 +113,7 @@ dataset('shared call id decisions', [
     'approve both' => [[true, true]],
 ]);
 
-it('runs no call of a step whose two calls share one id, and reports both denied', function (string $path, array $decisions): void {
+it('runs no call of a step whose two calls share one id, refuses an approval of it, and answers the next message', function (string $path, array $decisions): void {
     sharedCallIdFake('weather', 'weather');
 
     $pending = repeatedDecisionReleased();
@@ -119,41 +121,47 @@ it('runs no call of a step whose two calls share one id, and reports both denied
     expect($pending)->toHaveCount(2)
         ->and($pending[0]->toolCallId)->toBe($pending[1]->toolCallId);
 
-    ReleasedSteps::turn(fn (): mixed => sharedCallIdPaths()[$path](sharedCallIdSession(), sharedCallIdDecisions($pending, $decisions)));
+    expect(fn () => sharedCallIdPaths()[$path](sharedCallIdSession(), sharedCallIdDecisions($pending, $decisions)))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
 
-    expect($this->ran)->toBe([]);
+    expect(sharedCallIdSession()->send('Again?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe([]);
 })->with(['decide', 'streamDecision'])->with('shared call id decisions');
 
-it('runs no call of a repeated-id step when its approvals are answered one at a time', function (bool $first): void {
+it('runs no call of a repeated-id step when one of its approvals is given alone', function (bool $first): void {
     sharedCallIdFake('weather', 'weather');
 
     $pending = repeatedDecisionReleased();
 
-    ReleasedSteps::turn(fn (): mixed => sharedCallIdSession()->approve($pending[$first ? 0 : 1]));
+    expect(fn () => sharedCallIdSession()->approve($pending[$first ? 0 : 1]))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe([]);
 
-    expect($this->ran)->toBe([]);
+    expect(sharedCallIdSession()->send('Again?')->text())->toBe('Done.')
+        ->and($this->ran)->toBe([]);
 })->with(['the first' => [true], 'the second' => [false]]);
 
-it('records the denial reason for a repeated-id step', function (): void {
+it('stores no decision for a refused approval of a repeated-id step, and each call\'s result says why it did not run', function (): void {
     sharedCallIdFake('weather', 'weather');
 
     $pending = repeatedDecisionReleased();
 
-    ReleasedSteps::turn(fn (): mixed => sharedCallIdSession()->decide(sharedCallIdDecisions($pending, [true, true])));
+    expect(fn () => sharedCallIdSession()->decide(sharedCallIdDecisions($pending, [true, true])))->toThrow(ApprovalNotPending::class);
+    expect(sharedCallIdSession()->send('')->text())->toBe('Done.');
 
-    $reasons = [];
+    $decisions = [];
+    $results = [];
     foreach (sharedCallIdSession()->thread()->storedMessages()->get() as $stored) {
         foreach ($stored->payload['tool_approval_responses'] ?? [] as $response) {
-            $reasons[$response['approval_id'] ?? '?'][] = [$response['approved'] ?? null, $response['reason'] ?? null];
+            $decisions[] = $response;
+        }
+        foreach ($stored->payload['tool_results'] ?? [] as $result) {
+            $results[] = $result['result'] ?? null;
         }
     }
 
-    // Every stored row that carries a decision for either approval holds the
-    // denial, never the approval that was sent.
-    expect(array_keys($reasons))->toEqualCanonicalizing([$pending[0]->approvalId, $pending[1]->approvalId]);
-    foreach ($reasons as $rows) {
-        expect(array_unique($rows, SORT_REGULAR))->toBe([[false, SHARED_CALL_ID_REASON]]);
-    }
+    expect($decisions)->toBe([])
+        ->and($results)->toBe([SHARED_CALL_ID_REASON, SHARED_CALL_ID_REASON])
+        ->and($this->ran)->toBe([]);
 });
 
 it('still decides each call by its own approval when the ids are distinct', function (string $path, array $decisions): void {

@@ -47,7 +47,8 @@ it('refuses every turn until the thread is recovered when a result lies beside t
 
     Event::fake([ApprovalNotCarriedOut::class]);
     app(PrismHarness::class)->recoverRepeatedIdSteps(paySession()->thread());
-    Event::assertDispatched(ApprovalNotCarriedOut::class, static fn (ApprovalNotCarriedOut $event): bool => $event->approvalId === 'apr_bob');
+    // docs/recovering-threads.md, "Events": it is dispatched for each approved call without a result. By its id this row gives the call one.
+    Event::assertNotDispatched(ApprovalNotCarriedOut::class);
 
     foreach (['next', 'again'] as $prompt) {
         expect(besideDecisionTurn($prompt))->toBeNull()

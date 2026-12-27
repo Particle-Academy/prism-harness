@@ -148,7 +148,7 @@ it('runs nothing and stores nothing for a streamed Ollama step with a call of an
 
 it('runs the call of a later name-paired step whose id an earlier step\'s call has, and the next turn is sent', function (string $provider, bool $stream): void {
     config()->set('prism-harness.agent.provider', $provider);
-    // Gemini gives no id, and a sent call's is its name; Ollama's is given here.
+    // Gemini gives no id here; both Ollama replies give the same one.
     $reply = function () use ($provider, $stream): array {
         $replies = namePairedReplies($provider, 'single', $stream);
         if ($provider !== 'ollama') {
@@ -169,10 +169,19 @@ it('runs the call of a later name-paired step whose id an earlier step\'s call h
         ->and(namePairedTurn($stream, 'next'))->toBeNull()
         ->and($this->ran)->toBe(['lookup:a', 'lookup:a'])
         ->and($this->sent)->toBe(5);
-    // Both steps are stored, under one id.
+    // Both steps are stored, each under an id of its own: a call's id "is the
+    // provider's id or one Prism made, also on these providers".
+    // For Gemini the release notes of the core say it too: a tool call from a
+    // reply that is not streamed "now has an id of its own: the provider's, or
+    // a new one".
     $ids = DB::table('harness_thread_messages')->where('type', 'assistant')->orderBy('position')->pluck('payload')
         ->flatMap(fn (string $payload): array => array_column(json_decode($payload, true)['tool_calls'] ?? [], 'id'))->all();
-    expect($ids)->toBe($provider === 'ollama' ? ['x1', 'x1'] : ['lookup', 'lookup']);
+    expect($ids)->toHaveCount(2)
+        ->and(array_filter($ids, static fn (string $id): bool => trim($id) === ''))->toBe([])
+        ->and($ids[0])->not->toBe($ids[1]);
+    if ($provider === 'ollama') {
+        expect($ids[0])->toBe('x1');
+    }
     // And both are in the last request.
     $last = json_decode((string) Http::recorded()->last()[0]->body(), true);
     $names = $provider === 'ollama'
