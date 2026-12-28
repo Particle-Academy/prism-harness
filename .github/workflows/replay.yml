@@ -1,0 +1,43 @@
+name: Replay of generated cases
+on:
+  push:
+    branches: ["checks/replay-0.26.12"]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: 8.4
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
+          coverage: none
+      - run: sh .github/scripts/core-by-commit.sh use
+      - run: composer update --prefer-stable --prefer-dist --no-interaction --quiet
+      - name: Rounds
+        env:
+          RUN_ID: ${{ github.run_id }}
+          PART: ${{ matrix.part }}
+        run: |
+          show() { grep -aE "^ *(seed |replay|minimal|original|violations|.inv|.equality)|broken|Error|Tests:" out.txt | cut -c1-3000 | head -n 60; }
+          bad=0
+          if [ "$PART" = 0 ]; then for seed in 912485232 2236781987 304457872 4057473199; do
+            if PRISM_PROPERTY_SEED="$seed" vendor/bin/pest --colors=never tests/ApprovalPairingPropertyTest.php > out.txt 2>&1; then echo "seed $seed: pass"; else bad=$(( bad + 1 )); echo "seed $seed: RED"; show; fi
+          done; fi
+          base=$(( RUN_ID % 20000000 * 100 + PART * 10000000 )); round=0; SECONDS=0
+          while [ "$SECONDS" -lt 540 ]; do
+            seed=$(( (base + round * 1000) % 2147483647 ))
+            if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=500 vendor/bin/pest --colors=never tests/ApprovalPairingPropertyTest.php > out.txt 2>&1; then bad=$(( bad + 1 )); echo "base $seed: RED"; show; fi
+            round=$(( round + 1 ))
+          done
+          echo "rounds: $round, with a finding: $bad"
+          test "$bad" -eq 0
