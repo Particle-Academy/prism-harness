@@ -27,11 +27,18 @@ final readonly class RunBudget
         public ?float $maxCostUsd = null,
         public ?int $maxSeconds = null,
         public ?int $maxOutputTokensPerCall = null,
+        /**
+         * Tool handlers a workflow run may execute, counted apart from model
+         * steps. Null for every session run: a turn's tools are already bounded
+         * by its steps.
+         */
+        public ?int $maxToolCalls = null,
     ) {
         self::steps($maxSteps);
         self::usd($maxCostUsd);
         self::seconds($maxSeconds);
         self::outputTokens($maxOutputTokensPerCall);
+        self::toolCalls($maxToolCalls);
     }
 
     /**
@@ -81,6 +88,12 @@ final readonly class RunBudget
     public static function outputTokens(mixed $value): ?int
     {
         return self::whole($value, 1, 'Output ceilings must be positive integers or null.');
+    }
+
+    /** @internal See steps(). */
+    public static function toolCalls(mixed $value): ?int
+    {
+        return self::whole($value, 0, 'A tool call budget must be a whole, non-negative number of calls or null.');
     }
 
     private static function whole(mixed $value, int $least, string $refusal): ?int
@@ -152,7 +165,17 @@ final readonly class RunBudget
             maxOutputTokensPerCall: $parent->maxOutputTokensPerCall === null ? $this->maxOutputTokensPerCall
                 : ($this->maxOutputTokensPerCall === null ? $parent->maxOutputTokensPerCall
                     : min($parent->maxOutputTokensPerCall, $this->maxOutputTokensPerCall)),
+            // A tree total like steps: a child never widens it.
+            maxToolCalls: self::lesserCount(
+                $parent->maxToolCalls,
+                $this->maxToolCalls === null ? null : $ledger->toolCalls() + $this->maxToolCalls,
+            ),
         );
+    }
+
+    private static function lesserCount(?int $a, ?int $b): ?int
+    {
+        return $a === null ? $b : ($b === null ? $a : min($a, $b));
     }
 
     private static function lesser(?float $a, ?float $b): ?float
