@@ -159,6 +159,12 @@ final class StoredStepCheck
                 if ($entry instanceof ProviderToolCall) {
                     $entry = $list === 'anthropic' ? $entry->toArray() : $entry->data;
                 }
+                // OpenAI is never sent this field, so what Anthropic itself
+                // ran in an earlier turn does not refuse the step there.
+                if ($list === 'openai_responses' && in_array(StoredItemKinds::classify('anthropic', $entry, [$entry], static fn (): bool => false),
+                    ['provider_run_replayed', 'provider_run_not_sent'], true)) {
+                    continue;
+                }
                 // An Anthropic entry with no type is server tool use, as core reads it.
                 $kept[] = $list === 'anthropic' && $key === 'provider_tool_calls' && is_array($entry) && ! array_key_exists('type', $entry)
                     ? [...$entry, 'type' => 'server_tool_use'] : $entry;

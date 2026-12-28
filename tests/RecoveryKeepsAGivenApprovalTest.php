@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Models\Thread;
@@ -54,6 +55,7 @@ beforeEach(function (): void {
 
 function keptSession(): Session
 {
+    app()->forgetInstance(AgentRuntime::class);
     app()->forgetInstance(PrismHarness::class);
 
     return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');

@@ -5,8 +5,10 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -15,6 +17,10 @@ use Tests\Fixtures\Participant;
 /** A session of its own for every use, as another request would have. */
 function paySession(): Session
 {
+    // The runtime keeps the settings it was built with: without a new one, a
+    // provider the test sets later is not the one the request goes to.
+    app()->forgetInstance(AgentRuntime::class);
+    app()->forgetInstance(SubagentRunner::class);
     app()->forgetInstance(PrismHarness::class);
 
     return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');

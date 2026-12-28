@@ -26,10 +26,11 @@ use Prism\Prism\ValueObjects\ToolResult;
  * the failure goes on.
  *
  * A call is matched in core's order: the approved calls of the last assistant
- * step that have no result yet. Each return of a watched tool is matched to
- * the next of those calls with the same tool name and the same arguments, and
- * the first return that matches none ends the matching. A call core refused,
- * or that threw, has no return, and no result is recorded for it.
+ * step that have no result yet and arguments a tool can be given (core gives
+ * a tool no other call). Each return of a watched tool is matched to the next
+ * of those calls with the same tool name and the same arguments, and the first
+ * return that matches none ends the matching. A call core refused, or that
+ * threw, has no return, and no result is recorded for it.
  *
  * @internal
  */
@@ -113,8 +114,11 @@ final class ResolutionRecorder
                 foreach ($assistant->toolApprovalRequests as $request) {
                     $approvalOf[$request->toolCallId] = $request->approvalId;
                 }
+                // Core never gives a tool a call with unusable arguments, so
+                // such a call has no return to wait for.
                 $queue = array_values(array_filter($assistant->toolCalls, fn (ToolCall $call): bool => ! isset($done[$call->id])
-                    && isset($approvalOf[$call->id]) && ($approved[$approvalOf[$call->id]] ?? false) === true));
+                    && isset($approvalOf[$call->id]) && ($approved[$approvalOf[$call->id]] ?? false) === true
+                    && ! $call->hasMalformedArguments()));
 
                 return $queue === [] ? null : new self($queue);
             }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Support\MessageMapper;
@@ -91,6 +92,7 @@ it('runs nothing when a call recovery denied is approved after the thread moves 
 
     $later();
     $fresh = function () {
+        app()->forgetInstance(AgentRuntime::class);
         app()->forgetInstance(PrismHarness::class);
 
         return app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat');

@@ -599,7 +599,8 @@ such a message is stored after a step before its approved call could run, the ca
 approval that an earlier version stored, for a step that an earlier version or your application
 stored, and one your application stored with `record()` for a step it also stored with `record()`,
 does not run its call either, unless it is given again before
-the next turn starts. The turn that starts closes the call, and the model reads that it may have
+the next turn starts. First check that the tool has not already run. The turn that starts closes the
+call, and the model reads that it may have
 run. A turn that is refused at its start, because it is cancelled, out of time or out of steps,
 leaves such an approval open. Several such approvals are given again as any others are answered, in
 one call (see [Approvals](#approvals)). When a run is going on while the message is stored, and when
@@ -618,7 +619,8 @@ The first step for each decision is
 `decision_recorded` (`approvalId`, `verdict`, `reason`, `actor`); then the run's steps follow,
 continuing its `seq`. Because decisions are saved before any tool runs, a stream dropped after
 it started neither loses nor repeats one. On resume the harness runs the approved calls that have no
-stored result and no stored start. The resumed run dispatches `RunResumed`, not a second `RunStarted`.
+stored result and no stored start (see [Known limits](#known-limits)). The resumed run dispatches
+`RunResumed`, not a second `RunStarted`.
 `actor` comes from your `RunContext`, never from the model.
 
 ## Structured turns
@@ -1453,6 +1455,26 @@ reports success having dropped the rest of its work.
 - When an approval that has to be given again is given at the same moment as another turn starts,
   `ApprovalNotCarriedOut` can name it although its call then runs. Read the call's result in the
   thread before you act on the event.
+- When your application stores a step with questions of its own while an approved call runs, and the
+  run then ends with an answer of the model, that answer counts as a reply to your step. An approval
+  given after it is refused with `ApprovalNotPending`. One given before it is stored, but the next
+  turn closes the call: the model reads `Tool call has no stored result, it may have run`, although
+  the call did not start. The call does not run in either case. This is new in 0.26.12; 0.26.11 ran
+  the call. Store the step when the run has ended, or let the model ask for the call again and approve
+  the new question.
+- A question your application stores in a message of its own, apart from the step with its call, never
+  starts the call. An approval for it can be accepted without an error, but it has no effect: the model
+  reads `Tool call has no stored result, it may have run`. A denial still counts, and the model reads
+  its reason. Store the question in the message that holds the call.
+- When your application stores a step itself and runs one of its calls, the harness does not know that
+  the call ran, and an approval given after that can run it again. Store the result of each call your
+  application runs before you ask for an approval.
+- `recordForRun()` is internal, and the harness does not check rows your application writes into its
+  tables itself. An approval stored in one of these ways can count for a question it was not given
+  for, and the call then runs once. This also holds when the turn stored no reply of the model: the
+  model call failed or was refused, the stream was left early, or the stream ended empty. Store steps
+  and questions with `record()`, and give approvals with `approve()`, `decide()` or
+  `streamDecision()`.
 - On Gemini, Vertex, Ollama and a provider the harness does not know, when a later step uses the id of
   an earlier step's call again, with the same tool and another call id, and your application stores the
   earlier call's result only after that step, the harness cannot always tell whose result it is.
@@ -1467,6 +1489,9 @@ reports success having dropped the rest of its work.
   `Tool call has no stored result, it may have run` for that call, although its result is stored. No
   call starts because of it, and the result stays in the thread. Tell the model the result in your next
   message.
+- When some calls of a step get an answer and another one gets none, an application that lists the
+  stored messages can see `No approval response provided` twice for the call without an answer. The
+  model reads it once.
 
 ## What it is for
 

@@ -43,6 +43,11 @@ beforeEach(function (): void {
             return Http::response(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
                 'content' => [['type' => 'text', 'text' => 'ok']], 'stop_reason' => 'end_turn', 'usage' => ['input_tokens' => 1, 'output_tokens' => 1]]);
         }
+        if (str_contains($request->url(), 'chat/completions')) {
+            return Http::response(['id' => 'c_1', 'object' => 'chat.completion', 'model' => 'gpt-4o',
+                'choices' => [['index' => 0, 'message' => ['role' => 'assistant', 'content' => 'ok'], 'finish_reason' => 'stop']],
+                'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2]]);
+        }
 
         return Http::response(['id' => 'resp_n', 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
             'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2],
@@ -253,3 +258,67 @@ it('sends back as stored a kind its own turn writes', function (string $provider
     expect($outcome['code'])->toBeNull()->and($outcome['requests'])->toBe(1)
         ->and(storedItemKindsOnWire($provider, $outcome['body']))->toContain($item);
 })->with('kinds sent back whatever the shared file says');
+
+/**
+ * Send a chat to OpenAI whose last answer came from Anthropic and keeps
+ * `$calls` beside its text. Returns the refusal code, or null when it is sent.
+ *
+ * @param  list<mixed>  $calls
+ */
+function storedItemKindsMovedToOpenAi(string $format, array $calls): ?string
+{
+    config()->set('prism.providers.openai.api_format', $format);
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $session = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $blocks = [
+        ['type' => 'mcp_tool_use', 'id' => 'mcptoolu_1', 'name' => 'thermometer', 'server_name' => 's', 'input' => ['place' => 'Bonn']],
+        ['type' => 'mcp_tool_result', 'tool_use_id' => 'mcptoolu_1', 'is_error' => false, 'content' => [['type' => 'text', 'text' => 'READ BY THE TOOL']]],
+        ['type' => 'text', 'text' => 'It is 21 degrees.'],
+    ];
+    $rows = [['user', ['content' => 'q', 'additional_content' => [], 'additional_attributes' => []]],
+        ['assistant', MessageMapper::toArray(new AssistantMessage('It is 21 degrees.', [], ['content_blocks' => $blocks, 'provider_tool_calls' => $calls]))]];
+    foreach ($rows as $i => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $session->thread()->getKey(), 'position' => $i + 1, 'type' => $type,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    }
+    app()->forgetInstance(PrismHarness::class);
+    try {
+        app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session('chat')->send('e');
+    } catch (Throwable $failure) {
+        return $failure instanceof HasErrorCode ? $failure->code() : 'raw:'.$failure::class;
+    }
+
+    return null;
+}
+
+it('sends the text of an answer in which Anthropic ran a tool to OpenAI, and nothing of the tool', function (array $calls, string $format): void {
+    expect(storedItemKindsMovedToOpenAi($format, $calls))->toBeNull()
+        ->and($this->requests)->toHaveCount(1);
+
+    $sent = (string) json_encode($this->requests[0]);
+    expect($sent)->toContain('It is 21 degrees.');
+    foreach (['toolu_', 'thermometer', 'web_search', 'READ BY THE TOOL', 'mcp_tool', 'server_tool_use'] as $ofTheTool) {
+        expect($sent)->not->toContain($ofTheTool);
+    }
+})->with([
+    'a call' => [[['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_search', 'input' => '{"query":"weather"}']]],
+    'a result' => [[new ProviderToolCall('mcptoolu_1', 'mcp_tool_result', 'completed',
+        ['type' => 'mcp_tool_result', 'tool_use_id' => 'mcptoolu_1', 'is_error' => false, 'content' => [['type' => 'text', 'text' => 'READ BY THE TOOL']]])]],
+])->with(['responses', 'chat_completions']);
+
+it('sends nothing to OpenAI when what is kept beside the text is anything else', function (array $kept, string $format): void {
+    // Beside a call Anthropic ran, which alone does not stop the chat.
+    $calls = [['type' => 'server_tool_use', 'id' => 'srvtoolu_1', 'name' => 'web_search', 'input' => '{"query":"weather"}'], $kept];
+
+    expect(storedItemKindsMovedToOpenAi($format, $calls))->toBe('unreplayable_stored_content')
+        ->and($this->requests)->toBe([]);
+})->with([
+    'a kind no list names' => [['type' => 'weather_report', 'text' => 'x']],
+    'a kind no list names, shaped like a tool result' => [['type' => 'weather_tool_result', 'tool_use_id' => 'srvtoolu_1', 'content' => []]],
+    'a call for the application' => [['type' => 'tool_use', 'id' => 'toolu_9', 'name' => 'pay', 'input' => ['to' => 'ALICE']]],
+    'a result from the application' => [['type' => 'tool_result', 'tool_use_id' => 'toolu_9', 'content' => 'x']],
+    'a call for a computer the client runs' => [['type' => 'computer_call', 'id' => 'cu_9', 'call_id' => 'call_9', 'status' => 'completed']],
+    'an entry with no type' => [['id' => 'srvtoolu_2', 'name' => 'web_search', 'input' => '{}']],
+    'an entry whose type key is not plain' => [['Type' => 'server_tool_use', 'id' => 'srvtoolu_2', 'name' => 'web_search', 'input' => '{}']],
+])->with(['responses', 'chat_completions']);
