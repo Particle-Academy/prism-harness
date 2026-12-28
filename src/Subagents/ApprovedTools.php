@@ -13,21 +13,53 @@ use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Contracts\Message;
+use Prism\Prism\Enums\TelemetryOperation;
+use Prism\Prism\Events\Telemetry\GenerationStarted;
+use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Streaming\EventID;
+use Prism\Prism\Streaming\Events\ArtifactEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
+use Prism\Prism\Structured\Request as StructuredRequest;
+use Prism\Prism\Telemetry\ContextStack;
+use Prism\Prism\Telemetry\Telemetry;
 use Prism\Prism\Text\PendingRequest as TextPending;
+use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Throwable;
+use WeakMap;
 
 /**
  * Core resolves approvals before HTTP, potentially expanding input after our
  * bound. Reuse its resolver before admission and persist the merge first.
  * This protected core seam is exercised on the minimum and current versions.
+ *
+ * RECORD, THEN ANNOUNCE. Core reports each call it runs with a ToolInvoked
+ * telemetry event, synchronously, after the call ran and before anything is
+ * recorded. A listener that ends the process there (a time limit, out of
+ * memory, a killed worker) would lose the result of a call that already ran,
+ * and the next resume would run it again. So the resolution runs with no
+ * telemetry context visible to core, which then dispatches nothing; each
+ * report core would have sent is collected here instead, and sent only once
+ * the results are recorded.
+ *
+ * The reports go out under the telemetry context of the run's NEXT generation
+ * (the one the results are sent in), so a tracer that builds tool spans only
+ * inside an open generation keeps them. They are handed to that generation
+ * only for the length of the run's own call ({@see self::arm()}), never while
+ * the host has control, so no other generation (the host's own, another
+ * session's) can take them. When no generation takes them, they go out under
+ * a bare context of their own. Each is dispatched
+ * on its own: a listener that throws is reported, never thrown, and costs no
+ * other call its event.
+ *
+ * Call {@see self::arm()} immediately before the next generation call and
+ * {@see self::announce()} right after it returns or fails, in a `finally`.
  */
 final class ApprovedTools
 {
@@ -36,6 +68,7 @@ final class ApprovedTools
 
     use CallsTools {
         executeToolCall as private coreExecuteToolCall;
+        failedToolExecution as private coreFailedToolExecution;
     }
 
     /**
@@ -49,13 +82,33 @@ final class ApprovedTools
     /** The refusal of a run that stopped before one of its approved calls started. */
     private static ?RunNotPermitted $stopped = null;
 
+    /** @var list<ResolutionAnnouncement> resolutions in progress, innermost last */
+    private static array $resolving = [];
+
     /**
+     * Recorded resolutions whose run's own generation call is in progress,
+     * innermost last, each with the telemetry stack depth it was armed at.
+     *
+     * @var list<array{ResolutionAnnouncement, int}>
+     */
+    private static array $armed = [];
+
+    /** @var WeakMap<object, true>|null */
+    private static ?WeakMap $listening = null;
+
+    private ?ResolutionAnnouncement $announcement = null;
+
+    /**
+     * Resolve the approvals the request carries, record the result message
+     * core appends, and return the resolution's events.
+     *
      * @param  Closure(list<Message>):void  $record
      * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs, with what tells whether the mode and the policies let it
      * @return list<StreamEvent>
      */
     public function resolve(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): array
     {
+        $this->announce();
         $request = $generation->toRequest();
         $before = $request->messages();
         if ($request->messages() !== $before) {
@@ -70,10 +123,17 @@ final class ApprovedTools
         // results; exposing them before that merge/writeback could replay a
         // side effect if the consumer abandons the generator at that yield.
         $events = [];
+        $announcement = new ResolutionAnnouncement(
+            $request,
+            $generation instanceof StructuredPending ? [TelemetryOperation::Structured] : [TelemetryOperation::Text, TelemetryOperation::Stream],
+            $generation->providerKey(),
+            $request->model(),
+        );
+        $this->announcement = $announcement;
         $outer = self::$starter;
         self::$starter = $started;
         try {
-            self::drain($this->resolveToolApprovalsAndYieldEvents($request, EventID::generate()), $events);
+            $this->collect($request, $announcement, $events);
         } catch (Throwable $failure) {
             // A tool that throws its own exception (one built
             // withoutErrorHandling()) stops the resolution before core merges
@@ -99,6 +159,9 @@ final class ApprovedTools
                 }
             }
 
+            // No generation follows a resolution that threw.
+            $this->announce();
+
             throw $failure;
         } finally {
             self::$starter = $outer;
@@ -116,8 +179,47 @@ final class ApprovedTools
     }
 
     /**
+     * Hand the last resolution's reports to the generation the run's next
+     * call starts. Call it immediately before that call, with nothing between
+     * that could return control to the host, and {@see self::announce()}
+     * right after the call returns or throws (on a stream, at its first
+     * event). Only a generation pushed directly on the telemetry stack as it
+     * is now takes them: one something else starts while that generation
+     * starts (a listener, say) sits above it and is passed over.
+     */
+    public function arm(): void
+    {
+        $announcement = $this->announcement;
+        if ($announcement === null || ! $announcement->pending() || ! Telemetry::enabled()) {
+            return;
+        }
+        foreach (self::$armed as [$armed]) {
+            if ($armed === $announcement) {
+                return;
+            }
+        }
+        self::listen();
+        self::$armed[] = [$announcement, ContextDepth::of(Telemetry::stack())];
+    }
+
+    /**
+     * Send what the last resolution has not sent yet, under a bare context.
+     * A no-op once its generation has taken the reports.
+     */
+    public function announce(): void
+    {
+        $announcement = $this->announcement;
+        if ($announcement === null) {
+            return;
+        }
+        $this->announcement = null;
+        self::disarm($announcement);
+        $announcement->send();
+    }
+
+    /**
      * Core's call of one approved tool, after its write-ahead started row.
-     *A call no started row could be written for does not run: it
+     * A call no started row could be written for does not run: it
      * reads the outcome the starter gives it instead.
      *
      * @param  array<int, Tool>  $tools
@@ -153,7 +255,47 @@ final class ApprovedTools
                 'durationMs' => 0.0, 'failed' => true, 'failure' => 'tool_error'];
         }
 
-        return self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
+        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
+        if ($announcement === null) {
+            return self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
+        }
+        $announcement->executing++;
+        $startedAt = microtime(true);
+        try {
+            $result = self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
+        } catch (Throwable $failure) {
+            $announcement->invocations[] = ['call' => $toolCall, 'result' => null,
+                'durationMs' => (microtime(true) - $startedAt) * 1000, 'failed' => true, 'failure' => self::toolExceptionKind($failure)];
+
+            throw $failure;
+        } finally {
+            $announcement->executing--;
+        }
+        $announcement->invocations[] = ['call' => $toolCall, 'result' => $result['toolResult'],
+            'durationMs' => $result['durationMs'], 'failed' => $result['failed'], 'failure' => $result['failure']];
+
+        return $result;
+    }
+
+    /**
+     * Core's refusal of an approved call whose stored arguments cannot be run.
+     * Core reports it without its arguments, with the refusal's kind when it
+     * has one; collected the same way. A failure inside a running tool is
+     * that tool's own, and {@see self::executeToolCall()} collects it.
+     *
+     * @return array{toolResult: ToolResult, events: array<int, ToolResultEvent|ArtifactEvent>, durationMs: float, failed: bool, failure: ?string}
+     */
+    protected static function failedToolExecution(ToolCall $toolCall, PrismException $failure, string $messageId, float $startedAt): array
+    {
+        $result = self::coreFailedToolExecution($toolCall, $failure, $messageId, $startedAt);
+        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
+        if ($announcement !== null && $announcement->executing === 0) {
+            $announcement->invocations[] = ['call' => $toolCall, 'result' => $result['toolResult'],
+                'durationMs' => $result['durationMs'], 'failed' => true,
+                'failure' => self::refusalKind($announcement->request, $toolCall) ?? $result['failure']];
+        }
+
+        return $result;
     }
 
     /**
@@ -170,6 +312,99 @@ final class ApprovedTools
         $named = array_values(array_filter($tools, static fn (Tool $tool): bool => $tool->name() === $toolCall->name));
 
         return count($named) === 1 && $named[0] instanceof DelegatingTool ? $named[0] : null;
+    }
+
+    /** The kind core gives the refusal of this stored call, when it gives one. */
+    private static function refusalKind(TextRequest|StructuredRequest $request, ToolCall $refused): ?string
+    {
+        $messages = $request->messages();
+        for ($i = count($messages) - 1; $i >= 0; $i--) {
+            $message = $messages[$i];
+            if (! $message instanceof AssistantMessage || $message->toolCalls === []) {
+                continue;
+            }
+            foreach ($message->toolCalls as $call) {
+                if ($call->id !== $refused->id) {
+                    continue;
+                }
+                $approval = null;
+                foreach ($message->toolApprovalRequests as $candidate) {
+                    if ($candidate->toolCallId === $call->id) {
+                        $approval = $candidate;
+                    }
+                }
+                foreach ($request->tools() as $tool) {
+                    if ($tool->name() === $call->name) {
+                        return self::storedArgumentsRefusal($tool, $call, $approval)['kind'] ?? null;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        return null;
+    }
+
+    private static function disarm(ResolutionAnnouncement $announcement): void
+    {
+        self::$armed = array_values(array_filter(self::$armed,
+            static fn (array $armed): bool => $armed[0] !== $announcement));
+    }
+
+    /** Listen, once per dispatcher, for the generation an armed resolution's results are sent in. */
+    private static function listen(): void
+    {
+        $events = app('events');
+        self::$listening ??= new WeakMap;
+        if (isset(self::$listening[$events])) {
+            return;
+        }
+        self::$listening[$events] = true;
+        $events->listen(GenerationStarted::class, static function (GenerationStarted $event): void {
+            $stack = Telemetry::stack();
+            if ($stack->current() !== $event->context) {
+                return;
+            }
+            $depth = ContextDepth::of($stack);
+            for ($i = count(self::$armed) - 1; $i >= 0; $i--) {
+                [$announcement, $armedAt] = self::$armed[$i];
+                if ($depth === $armedAt + 1 && $announcement->belongsTo($event->context)) {
+                    self::disarm($announcement);
+                    $announcement->send($event->context);
+
+                    return;
+                }
+            }
+        });
+    }
+
+    /**
+     * Run core's resolver to the end with no telemetry context visible to it,
+     * collecting its events; the reports it would have dispatched are
+     * collected by {@see self::executeToolCall()} and
+     * {@see self::failedToolExecution()}.
+     *
+     * @param  list<StreamEvent>  $events
+     *
+     * @param-out list<StreamEvent> $events
+     */
+    private function collect(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, array &$events): void
+    {
+        $previous = Telemetry::enabled() ? app(ContextStack::class) : null;
+        if ($previous !== null) {
+            app()->instance(ContextStack::class, new ContextStack);
+        }
+        self::$resolving[] = $announcement;
+        try {
+            self::drain($this->resolveToolApprovalsAndYieldEvents($request, EventID::generate()), $events);
+        } finally {
+            self::$resolving = array_values(array_filter(self::$resolving,
+                static fn (ResolutionAnnouncement $resolving): bool => $resolving !== $announcement));
+            if ($previous !== null) {
+                app()->instance(ContextStack::class, $previous);
+            }
+        }
     }
 
     /**
