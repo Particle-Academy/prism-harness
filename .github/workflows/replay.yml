@@ -30,12 +30,12 @@ jobs:
         run: |
           show() { grep -aE "^ *(seed |replay|minimal|original|violations|.inv|.equality)|broken|Error|Tests:" out.txt | cut -c1-3000 | head -n 60; }
           bad=0
-          if [ "$PART" = 0 ]; then for seed in 128291552 912485232 2236781987 304457872 4057473199 b321067200; do
+          if [ "$PART" = 0 ]; then for seed in 128291552 912485232 2236781987 304457872 4057473199 365504846 3874437715 1272123914 1694921929 b321067200 b281060200 b301060200; do
             case "$seed" in b*) PRISM_PROPERTY_BASE_SEED="${seed#b}" PRISM_PROPERTY_EXAMPLES=2500 vendor/bin/pest --colors=never tests/ApprovalPairingPropertyTest.php > out.txt 2>&1 || tail -n 60 out.txt | cut -c1-1500; continue;; esac
             if PRISM_PROPERTY_SEED="$seed" vendor/bin/pest --colors=never tests/ApprovalPairingPropertyTest.php > out.txt 2>&1; then echo "seed $seed: pass"; else bad=$(( bad + 1 )); echo "seed $seed: RED"; show; fi
           done; fi
           base=$(( RUN_ID % 20000000 * 100 + PART * 10000000 )); round=0; SECONDS=0
-          while [ "$SECONDS" -lt 1200 ]; do
+          while [ "$SECONDS" -lt 1500 ]; do
             seed=$(( (base + round * 1000) % 2147483647 ))
             if ! PRISM_PROPERTY_BASE_SEED="$seed" PRISM_PROPERTY_EXAMPLES=2500 vendor/bin/pest --colors=never tests/ApprovalPairingPropertyTest.php > out.txt 2>&1; then bad=$(( bad + 1 )); echo "base $seed: RED"; show; fi
             round=$(( round + 1 ))

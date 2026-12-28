@@ -86,6 +86,40 @@ if (! class_exists('FancyFlow\Runtime\ExecutionContext')) {
 |
 */
 
+/**
+ * The rows the harness wrote since this was last asked that its own replay
+ * check refuses, under the configuration as it is now: a test whose threads
+ * send to different providers asks before it changes the provider.
+ *
+ * @return list<string>
+ */
+function harnessRowsRefused(): array
+{
+    $written = $GLOBALS['harnessWrittenRows'] ?? [];
+    $GLOBALS['harnessWrittenRows'] = [];
+    if ($written === [] || ! Schema::hasTable('harness_thread_messages')) {
+        return [];
+    }
+    $refusedBy = [];
+    $failures = [];
+    foreach ($written as $id => [$threadId, $position, $payload]) {
+        $row = ThreadMessage::query()->find($id);
+        if ($row === null || json_encode(is_array($row->payload) ? $row->payload : []) !== $payload) {
+            continue;
+        }
+        $thread = Thread::query()->find($threadId);
+        if ($thread === null) {
+            continue;
+        }
+        $refusedBy[$threadId] ??= $thread->replayRefusedRows();
+        if (isset($refusedBy[$threadId][$position])) {
+            $failures[] = "thread {$threadId} row {$position}: {$refusedBy[$threadId][$position]}";
+        }
+    }
+
+    return $failures;
+}
+
 uses()->beforeEach(function (): void {
     $GLOBALS['harnessWrittenRows'] = [];
     ThreadMessage::created(static function (ThreadMessage $row): void {
@@ -116,28 +150,9 @@ uses()->beforeEach(function (): void {
         $GLOBALS['harnessWrittenRows'][$row->getKey()] = [(int) $row->thread_id, (int) $row->position, json_encode($payload)];
     });
 })->afterEach(function (): void {
-    $written = $GLOBALS['harnessWrittenRows'] ?? [];
-    $GLOBALS['harnessWrittenRows'] = [];
-    if ($written === [] || ! Schema::hasTable('harness_thread_messages')) {
-        return;
+    if (($GLOBALS['harnessWrittenRows'] ?? []) !== []) {
+        expect(harnessRowsRefused())->toBe([], 'The harness wrote a row its own replay check refuses');
     }
-    $refusedBy = [];
-    $failures = [];
-    foreach ($written as $id => [$threadId, $position, $payload]) {
-        $row = ThreadMessage::query()->find($id);
-        if ($row === null || json_encode(is_array($row->payload) ? $row->payload : []) !== $payload) {
-            continue;
-        }
-        $thread = Thread::query()->find($threadId);
-        if ($thread === null) {
-            continue;
-        }
-        $refusedBy[$threadId] ??= $thread->replayRefusedRows();
-        if (isset($refusedBy[$threadId][$position])) {
-            $failures[] = "thread {$threadId} row {$position}: {$refusedBy[$threadId][$position]}";
-        }
-    }
-    expect($failures)->toBe([], 'The harness wrote a row its own replay check refuses');
 })->in(__DIR__);
 
 // A statement of its own: Pest keeps one afterEach() per uses(), the last.

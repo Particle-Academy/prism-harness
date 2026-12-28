@@ -1840,6 +1840,10 @@ function pairingCheck(array $case): array
     $case['streamed'] = PairingPropertyWorld::$streamed;
 
     $violations = pairingViolations($case, $observed);
+    // Asked while this case's provider is set: the next case can have another.
+    foreach (harnessRowsRefused() as $row) {
+        $violations[] = "the harness wrote a row its own replay check refuses: {$row}";
+    }
     $approved = array_intersect(pairingOracle($case)['ran'], $observed['ran']) !== [];
     foreach (['checked' => true, 'an approved call ran' => $approved] as $point => $reached) {
         PairingPropertyWorld::$reached[$point] = (PairingPropertyWorld::$reached[$point] ?? 0) + ($reached ? 1 : 0);
