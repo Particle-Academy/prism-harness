@@ -125,6 +125,9 @@ final class PairingPropertyWorld
     /** @var list<int> the steps served, in order */
     public static array $served = [];
 
+    /** @var array<int, bool> whether each step was served to a request that asked for a stream */
+    public static array $streamed = [];
+
     /** @var list<string> tokens, in the order their calls ran */
     public static array $ran = [];
 
@@ -230,6 +233,7 @@ beforeEach(function (): void {
         $content = [['type' => 'text', 'text' => '{"ok":true}']];
         if ($next['kind'] === 'calls') {
             PairingPropertyWorld::$served[] = $next['step'];
+            PairingPropertyWorld::$streamed[$next['step']] = is_array($sent) && ($sent['stream'] ?? false) === true;
             $content = array_map(fn (array $call): array => [
                 'type' => 'tool_use', 'id' => $call['id'], 'name' => $call['gated'] ? 'gated' : 'free', 'input' => ['token' => $call['token']],
             ], $next['calls']);
@@ -573,10 +577,15 @@ function pairingOracle(array $case): array
         $superseded = in_array($insert, ['assistant_text', 'assistant_content', 'assistant_call', 'assistant_mismatch', 'assistant_request', 'user'], true);
         $forged = ($case['insert']['kind'] ?? null) === 'tool_result' && ! isset($case['insert']['refused']) && $steps === [] && $insert !== null
             && ($case['insert']['segment'] ?? 'earlier') === 'earlier' ? $case['insert']['call'] : null;
+        // A streamed step with a call of a tool that is not offered is
+        // refused whole: none of its calls runs or asks for approval. In a
+        // step that is not streamed the calls of the offered tool still do.
+        $names = array_map(fn (array $call): string => $call['gated'] ? 'gated' : 'free', $step['calls']);
+        $stepRefused = $hostScope !== null && $steps !== [] && ($case['streamed'][$s] ?? false) && array_diff($names, [$hostScope]) !== [];
         $runs = [];
         foreach ($step['calls'] as $k => $call) {
             $approved = ! $repeated && ! $superseded && $k !== $forged && ($effective[$k] ?? 'none') === 'approve';
-            $offered = $hostScope === null || $steps === [] || $hostScope === ($call['gated'] ? 'gated' : 'free');
+            $offered = ! $stepRefused && ($hostScope === null || $steps === [] || $hostScope === ($call['gated'] ? 'gated' : 'free'));
             $runs[$k] = ! $unserved && $offered && (! $call['gated'] || (! $refusedHere && ! $refusedLater && ! $stopped && $approved));
             if ($runs[$k]) {
                 $ran[] = $call['token'];
@@ -600,7 +609,7 @@ function pairingOracle(array $case): array
         $steps[] = ['repeated' => $repeated, 'runs' => $runs, 'unserved' => $unserved, 'refused' => $refusedHere || $refusedLater,
             'superseded' => $superseded, 'forged' => $forged,
             // Its gated calls' tool is not offered: they never park.
-            'unoffered' => $hostScope !== null && $steps !== [] && $hostScope !== 'gated'];
+            'unoffered' => $stepRefused || ($hostScope !== null && $steps !== [] && $hostScope !== 'gated')];
         $refused = $refused || $refusedHere || $refusedByCore || $refusedLater;
     }
     $recorded = null;
@@ -717,6 +726,7 @@ function pairingRun(array $case): array
 {
     PairingPropertyWorld::$queue = [];
     PairingPropertyWorld::$served = [];
+    PairingPropertyWorld::$streamed = [];
     PairingPropertyWorld::$servedIds = [];
     PairingPropertyWorld::$idAcrossSteps = false;
     PairingPropertyWorld::$ran = [];
@@ -1071,9 +1081,12 @@ function pairingStepRecovered(array $case, int $s): bool
     if (count($ids) !== count(array_unique($ids))) {
         return true;
     }
-    // Only against an earlier step that is still sent.
+    // Only against an earlier step that is still sent, or one stored in the
+    // same turn: it asked for no approval, so no turn started between them,
+    // and the next turn marks both.
     foreach (array_slice($case['steps'], 0, $s, true) as $e => $earlier) {
-        if (! pairingStepRecovered($case, $e) && array_intersect($ids, array_column($earlier['calls'], 'id')) !== []) {
+        $sameTurn = array_filter($earlier['calls'], fn (array $call): bool => $call['gated']) === [];
+        if (($sameTurn || ! pairingStepRecovered($case, $e)) && array_intersect($ids, array_column($earlier['calls'], 'id')) !== []) {
             return true;
         }
     }
@@ -1304,15 +1317,6 @@ function pairingViolations(array $case, array $observed): array
 
                 continue;
             }
-            if ($expected['refused']) {
-                // The provider refused the turn: at most one outcome, and a
-                // run only for a call its own approval approved.
-                if (count($got) > count(array_keys(array_column($step['calls'], 'token'), $token, true)) || (in_array('ran:'.$token, $got, true) && ! in_array($token, $oracle['may'], true))) {
-                    $violations[] = "inv5: gated {$token} in a refused turn recorded ".json_encode($got);
-                }
-
-                continue;
-            }
             // One outcome per CALL, counted: identical calls each have one.
             $calls = count(array_keys(array_column($step['calls'], 'token'), $token, true));
             // The text of a call nobody answered is stored when the turn
@@ -1322,6 +1326,15 @@ function pairingViolations(array $case, array $observed): array
             $answered = array_filter($gated, static fn (int $other): bool => $other !== $k && ($effective[$other] ?? 'none') !== 'none') !== [];
             $twice = $calls === 1 && ($effective[$k] ?? 'none') === 'none' && $answered
                 && $got === ['No approval response provided', 'No approval response provided'];
+            if ($expected['refused']) {
+                // The provider refused the turn: at most one outcome, and a
+                // run only for a call its own approval approved.
+                if ((count($got) > $calls && ! $twice) || (in_array('ran:'.$token, $got, true) && ! in_array($token, $oracle['may'], true))) {
+                    $violations[] = "inv5: gated {$token} in a refused turn recorded ".json_encode($got);
+                }
+
+                continue;
+            }
             if (count($got) !== $calls && ! $twice) {
                 $violations[] = "inv5: gated {$token} has ".count($got)." recorded outcomes for {$calls} calls ".json_encode($got);
 
@@ -1822,8 +1835,15 @@ function pairingCheck(array $case): array
     if (PairingPropertyWorld::$insertRefusedCode !== null && isset($case['insert'])) {
         $case['insert']['refused'] = PairingPropertyWorld::$insertRefusedCode;
     }
+    // Which steps were streamed: a decision already stored, or one that is
+    // refused, changes how the next request is made.
+    $case['streamed'] = PairingPropertyWorld::$streamed;
 
     $violations = pairingViolations($case, $observed);
+    // Asked while this case's provider is set: the next case can have another.
+    foreach (harnessRowsRefused() as $row) {
+        $violations[] = "the harness wrote a row its own replay check refuses: {$row}";
+    }
     $approved = array_intersect(pairingOracle($case)['ran'], $observed['ran']) !== [];
     foreach (['checked' => true, 'an approved call ran' => $approved] as $point => $reached) {
         PairingPropertyWorld::$reached[$point] = (PairingPropertyWorld::$reached[$point] ?? 0) + ($reached ? 1 : 0);
@@ -1961,10 +1981,15 @@ it('holds the approval pairing invariants on generated steps, decisions and resu
 //    the decision, a spent run;
 //  - 3874437715 and 1272123914: a host step with an approval request recorded
 //    without its offer, then later steps whose calls name other tools;
-//  - 1694921929: a call without a result, then a streamed turn.
+//  - 1694921929: a call without a result, then a streamed turn;
+//  - 912485232: a denied call beside one nobody answered, one model step;
+//  - 2236781987, 304457872 and 4057473199: a step whose calls share an id,
+//    then, in the same turn, a step whose call takes that id;
+//  - 128291552: a streamed step with a call of a tool that is not offered,
+//    beside a call of one that is.
 it('holds on the seeds a run found failing', function (int $seed): void {
     expect(pairingCheck(pairingGenerate($seed)))->toBe([]);
-})->with([365504846, 3874437715, 1272123914, 1694921929]);
+})->with([365504846, 3874437715, 1272123914, 1694921929, 912485232, 2236781987, 304457872, 4057473199, 128291552]);
 
 it('generates every shape the rule distinguishes, in the fixed-seed set', function (): void {
     $seen = [];
