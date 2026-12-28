@@ -1,5 +1,7 @@
 # Prism Harness
 
+Install a released version. This branch is unreleased development.
+
 Durable agent sessions for Laravel — threads, modes, tool permissions and subagents on top of
 [Prism](https://github.com/Particle-Academy/prism).
 
