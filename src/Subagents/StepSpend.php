@@ -39,6 +39,10 @@ final class StepSpend
 
     public function asked(): void
     {
+        if ($this->open) {
+            // The call before this one failed and may have cost something.
+            $this->total = null;
+        }
         $this->asked = $this->open = true;
         $this->replied = false;
     }
