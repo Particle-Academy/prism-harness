@@ -170,7 +170,7 @@ it('rejects adhoc host-policy keys and expanded trace before checking', function
     $engine = new FormulaProbeEngine;
     $service = new DoMathService(new FormulaPolicy(allowAdHoc: true), $engine);
     foreach (['seed', 'clock', 'providers', 'function_policy', 'engine_factory'] as $key) {
-        expect($service->evaluate(['document' => [...mathDocument(), $key => 'attacker']])['error']['code'])->toBe('DO_MATH_REQUEST_INVALID');
+        expect($service->evaluate(['document' => [...mathDocument(), $key => 'unlisted']])['error']['code'])->toBe('DO_MATH_REQUEST_INVALID');
     }
     expect($service->evaluate(['document' => [...mathDocument(), 'trace' => 'full']])['error']['code'])->toBe('DO_MATH_POLICY_WIDENING')
         ->and($engine->checks)->toBe([]);

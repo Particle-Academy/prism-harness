@@ -10,7 +10,10 @@ use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Plans\PlanView;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Support\RunningStep;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Tools\ToolRefusals;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -77,7 +80,7 @@ final class RunStepTagger
     /** @var (Closure(): iterable<Message>)|null */
     private ?Closure $history = null;
 
-    /** @var array<string, true>|null */
+    /** @var array<string, bool>|null by the id of each call a person was asked about */
     private ?array $unapproved = null;
 
     /** Tool calls observed in the current model step. */
@@ -87,6 +90,9 @@ final class RunStepTagger
     private bool $stepProviderTool = false;
 
     private readonly bool $resuming;
+
+    /** The sentence that names the calls the run started, once the run is over. */
+    public ?string $startedCalls = null;
 
     public function __construct(
         private readonly ?string $turnId,
@@ -255,12 +261,14 @@ final class RunStepTagger
         $code = null;
         if (ToolRefusals::consume($this->claimRunId(), $name, $result)) {
             $code = 'tool_call_refused';
-        } elseif (! $event->success && $this->unapproved($id)) {
+        } elseif (! $event->success && $this->mayHaveRun($id, $result)) {
+            $code = 'tool_outcome_unknown';
+        } elseif (! $event->success && ! RunningStep::startedCall($this->claimRunId(), $id) && $this->unapproved($id)) {
             $code = 'approval_denied';
         } elseif (! $event->success && $this->offered !== null && ! in_array($name, $this->offered, true)) {
             $code = 'tool_not_available';
         }
-        $refused = $code !== null;
+        $refused = $code !== null && $code !== 'tool_outcome_unknown';
         $ok = $event->success && ! $refused;
 
         return [
@@ -278,12 +286,25 @@ final class RunStepTagger
     }
 
     /**
+     * Whether a call reads that it may have run: it was started before, and
+     * nothing says what became of it. A person's reason can stand behind that
+     * text. A call this run started itself says what its own tool returned.
+     */
+    private function mayHaveRun(string $toolCallId, string $result): bool
+    {
+        return (str_starts_with($result, ToolResultRuns::NO_RESULT) || $result === Thread::EARLIER_INTERRUPTED_RESULT)
+            && ! RunningStep::startedCall($this->claimRunId(), $toolCallId);
+    }
+
+    /**
      * Whether a call was gated on approval and not approved: denied outright,
      * or never answered (core denies by default).
+     * Not asked of a call this run started: a denial stored since did not stop it.
      */
     private function unapproved(string $toolCallId): bool
     {
-        if ($this->unapproved === null) {
+        // An approved call is looked up again: a denial can be stored while the turn goes on.
+        if ($this->unapproved === null || ($this->unapproved[$toolCallId] ?? null) === false) {
             $this->unapproved = [];
             if ($this->history !== null) {
                 $requested = [];
@@ -301,14 +322,12 @@ final class RunStepTagger
                     }
                 }
                 foreach ($requested as $approvalId => $callId) {
-                    if (($approved[$approvalId] ?? false) !== true) {
-                        $this->unapproved[$callId] = true;
-                    }
+                    $this->unapproved[$callId] = ($this->unapproved[$callId] ?? false) || ($approved[$approvalId] ?? false) !== true;
                 }
             }
         }
 
-        return isset($this->unapproved[$toolCallId]);
+        return $this->unapproved[$toolCallId] ?? false;
     }
 
     /**

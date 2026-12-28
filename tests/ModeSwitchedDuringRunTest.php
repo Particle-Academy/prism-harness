@@ -1,0 +1,490 @@
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Sessions\SessionStoreManager;
+use Prism\Harness\Subagents\RunBudget;
+use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Tools\ToolAuthorizer;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Events\Telemetry\GenerationStarted;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Schema\StringSchema;
+use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Tests\Fixtures\Participant;
+
+// The mode of a session can be switched while one of its runs is going on: by
+// another request while the model answers, or by an earlier call of the same
+// reply. Each call then runs under the mode the session has right before it.
+// The tools that ran are counted by the tools themselves.
+
+const SWITCHED_AWAY = 'Tool call was not run because its tool is not offered';
+const SWITCHED_TO_ASK = "Not run: wipe now needs a person's approval. Call the tool again if it is still needed, and the person will be asked.";
+
+function switchedSession(): Session
+{
+    app()->forgetInstance(PrismHarness::class);
+    $harness = app(PrismHarness::class);
+    $agent = test()->agent;
+
+    return ($agent === null ? $harness : $harness->forAgent($agent))->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+}
+
+beforeEach(function (): void {
+    Http::preventStrayRequests();
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism.providers.openai.api_format', 'responses');
+    config()->set('prism-harness.agent.provider', 'openai');
+    config()->set('prism-harness.agent.model', 'gpt-4o');
+    $mode = ['system_prompt' => 'x', 'skills' => [], 'max_steps' => 9, 'requires_approval' => ['pay', 'refund']];
+    $all = ['pay', 'refund', 'wipe', 'switch', 'show'];
+    $child = ['helper' => ['description' => 'Helps.', 'mode' => 'child', 'max_steps' => 2]];
+    $modes = [
+        'wide' => [...$mode, 'tools' => $all],
+        'with helper' => [...$mode, 'tools' => $all, 'subagents' => $child],
+        'also wide' => [...$mode, 'tools' => ['*']],
+        'without' => [...$mode, 'tools' => ['pay', 'switch']],
+        'asking' => [...$mode, 'tools' => $all, 'requires_approval' => ['pay', 'refund', 'wipe']],
+        'with skills' => [...$mode, 'tools' => $all, 'skills' => ['remotion']],
+        'child' => [...$mode, 'tools' => []],
+    ];
+    config()->set('prism-harness.agent.modes', $modes);
+    config()->set('prism-harness.agent.default', 'wide');
+    config()->set('prism-harness.agents.support', ['owner' => 'support', 'modes' => $modes, 'default' => 'wide', 'provider' => 'openai', 'model' => 'gpt-4o']);
+    $this->agent = null;
+    $this->ran = [];
+    // The mode the tool "switch" and an approved payment switch to.
+    $this->to = null;
+    $test = $this;
+    foreach (['pay', 'refund', 'wipe', 'switch', 'show'] as $name) {
+        $tool = (new Tool)->as($name)->for($name);
+        if ($name !== 'show') {
+            $tool->using(function () use ($test, $name): string {
+                $test->ran[] = $name;
+                if (in_array($name, ['switch', 'pay'], true) && $test->to !== null) {
+                    switchedSession()->usingMode($test->to);
+                }
+
+                return 'ok';
+            });
+        } else {
+            $tool->clientExecuted();
+        }
+        app(ToolRegistry::class)->register($tool);
+        app(ToolRegistry::class)->forAgent('support')->register(clone $tool, 'support');
+    }
+    // The tools each reply calls, none for a text reply; and what another
+    // request does while the model gives that reply.
+    $this->replies = [];
+    $this->meanwhile = [];
+    $this->sent = [];
+    Http::fake(function (Request $request) use ($test) {
+        $n = count($test->sent);
+        $test->sent[] = $request->body();
+        if (isset($test->meanwhile[$n])) {
+            ($test->meanwhile[$n])();
+        }
+        $items = [];
+        foreach ($test->replies[$n] ?? [] as $at => $name) {
+            $arguments = $name === 'helper' ? '{"task":"help"}' : ($name === 'skill_read' ? '{"skill":"remotion","path":"SKILL.md"}' : '{}');
+            $items[] = ['id' => "fc_{$n}_{$at}", 'type' => 'function_call', 'status' => 'completed', 'call_id' => "call_{$n}_{$at}", 'name' => $name, 'arguments' => $arguments];
+        }
+        $text = '{"answer":"done"}';
+        $items = $items !== [] ? $items : [['id' => 'm'.$n, 'type' => 'message', 'status' => 'completed', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => $text, 'annotations' => []]]]];
+        $response = ['id' => 'resp_'.$n, 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o', 'output' => $items,
+            'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]];
+        if ((json_decode($request->body(), true)['stream'] ?? false) !== true) {
+            return Http::response($response);
+        }
+        $events = [['type' => 'response.created', 'response' => [...$response, 'status' => 'in_progress', 'output' => []]]];
+        foreach ($items as $index => $item) {
+            $events = [...$events, ...($item['type'] === 'message' ? [['type' => 'response.output_text.delta', 'item_id' => $item['id'], 'output_index' => $index, 'content_index' => 0, 'delta' => $text]] : [
+                ['type' => 'response.output_item.added', 'output_index' => $index, 'item' => [...$item, 'status' => 'in_progress', 'arguments' => '']],
+                ['type' => 'response.function_call_arguments.delta', 'item_id' => $item['id'], 'output_index' => $index, 'delta' => $item['arguments']],
+                ['type' => 'response.function_call_arguments.done', 'item_id' => $item['id'], 'output_index' => $index, 'arguments' => $item['arguments']],
+            ]), ['type' => 'response.output_item.done', 'output_index' => $index, 'item' => $item]];
+        }
+        $events[] = ['type' => 'response.completed', 'response' => $response];
+
+        return Http::response(implode('', array_map(fn (array $event): string => "event: {$event['type']}\ndata: ".json_encode($event)."\n\n", $events)), 200, ['Content-Type' => 'text/event-stream']);
+    });
+});
+
+/** A tool class with a public method of its own. */
+final class SwitchedOwnTool extends Tool
+{
+    public function ownMethod(): string
+    {
+        return 'its own';
+    }
+}
+
+/** Puts one in the place of the tool "wipe". */
+function registerSwitchedOwnTool(object $test): void
+{
+    $tool = (new SwitchedOwnTool)->as('wipe')->for('wipe')->using(function () use ($test): string {
+        $test->ran[] = 'wipe';
+
+        return 'ok';
+    });
+    app(ToolRegistry::class)->register($tool);
+}
+
+/** Takes one turn of the given form. */
+function switchedTurn(string $form): void
+{
+    $capped = RunContext::root('capped', new RunBudget(9, 1000.0, maxOutputTokensPerCall: 100), ['openai' => ['gpt-4o' => ['inputPerMTok' => 1, 'outputPerMTok' => 1, 'toolOverheadTokens' => 300]]]);
+    match ($form) {
+        'send' => switchedSession()->send('go'),
+        'sendStructured' => switchedSession()->sendStructured('go', new ObjectSchema('reply', 'A reply', [new StringSchema('answer', 'The answer')], ['answer'])),
+        'stream' => iterator_to_array(switchedSession()->stream('go'), false),
+        'streamSteps' => iterator_to_array(switchedSession()->streamSteps('go'), false),
+        'send, capped' => switchedSession()->send('go', context: $capped),
+        'stream, capped' => iterator_to_array(switchedSession()->stream('go', context: $capped), false),
+    };
+}
+
+/** @return list<string> the approval ids the newest stored step asks about */
+function switchedQuestions(): array
+{
+    $ids = [];
+    foreach (switchedSession()->thread()->messages() as $message) {
+        if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+            $ids = array_map(fn ($request): string => $request->approvalId, $message->toolApprovalRequests);
+        }
+    }
+
+    return $ids;
+}
+
+/** @param list<string> $ids */
+function switchedYes(string $form, array $ids): void
+{
+    $answers = array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $ids);
+    $form === 'decide' ? switchedSession()->decide($answers) : iterator_to_array(switchedSession()->streamDecision($answers), false);
+}
+
+dataset('switched turns', ['send', 'sendStructured', 'stream', 'streamSteps', 'send, capped', 'stream, capped']);
+
+it('does not run a call whose tool the mode switched to while the model answered does not offer', function (string $form, ?string $to, bool $runs): void {
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => $to === null ? null : switchedSession()->usingMode($to)];
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe($runs ? ['wipe'] : [])
+        ->and(str_contains($this->sent[1], SWITCHED_AWAY))->toBe(! $runs);
+})->with('switched turns')->with([
+    'no switch' => [null, true],
+    'a mode without the tool' => ['without', false],
+    'a mode that is not configured' => ['no such mode', false],
+]);
+
+it('runs a call whose tool the mode switched to while the model answered offers too', function (): void {
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode('also wide')];
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount(2)->and($this->ran)->toBe(['wipe']);
+});
+
+it('runs no call of a tool class with methods of its own under a mode that does not offer it', function (string $form): void {
+    registerSwitchedOwnTool($this);
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode('without')];
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)->and($this->ran)->toBe([])->and($this->sent[1])->toContain(SWITCHED_AWAY);
+})->with('switched turns');
+
+it('hands policies a tool of its own class, and answers its own methods in the request', function (): void {
+    registerSwitchedOwnTool($this);
+    config()->set('prism-harness.agent.authorize_tools', true);
+    config()->set('prism.telemetry.enabled', true);
+    config()->set('prism.telemetry.capture_content', true);
+    app()->forgetInstance(ToolAuthorizer::class);
+    app()->forgetInstance(AgentRuntime::class);
+    $asked = $own = [];
+    Gate::define(ToolAuthorizer::ABILITY, function ($actor, Session $session, Tool $tool) use (&$asked): bool {
+        $asked[] = [$tool->name(), $tool instanceof SwitchedOwnTool];
+
+        return true;
+    });
+    Gate::define(ToolAuthorizer::CALL_ABILITY, function ($actor, Session $session, Tool $tool, array $arguments) use (&$asked): bool {
+        $asked[] = ['call '.$tool->name(), $tool instanceof SwitchedOwnTool];
+
+        return true;
+    });
+    Event::listen(GenerationStarted::class, function (GenerationStarted $event) use (&$own): void {
+        foreach ($event->request->tools() as $tool) {
+            if ($tool->name() === 'wipe') {
+                $own[] = $tool->ownMethod();
+            }
+        }
+    });
+    $this->replies = [['wipe']];
+    switchedTurn('send');
+
+    expect($this->ran)->toBe(['wipe'])
+        ->and($asked)->toContain(['wipe', true])
+        ->and($asked)->toContain(['call wipe', true])
+        ->and($asked)->toContain(['pay', false])
+        ->and(array_unique($own))->toBe(['its own']);
+});
+
+it('asks about a call whose tool the mode switched to while the model answered asks approval for', function (string $form): void {
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode('asking')];
+    try {
+        switchedTurn($form);
+    } catch (Throwable $failure) {
+        // A structured turn that waits for a person has no document yet.
+        expect($form)->toBe('sendStructured');
+    }
+
+    expect($this->ran)->toBe([])->and($this->sent)->toHaveCount(1);
+    if ($form === 'sendStructured') {
+        return;
+    }
+    expect(switchedQuestions())->toHaveCount(1);
+    switchedYes('decide', switchedQuestions());
+
+    expect($this->ran)->toBe(['wipe'])->and($this->sent)->toHaveCount(2);
+})->with('switched turns');
+
+it('runs each call of one reply under the mode an earlier call of it switched to', function (string $form, ?string $to, array $ran, ?string $text): void {
+    $this->replies = [['switch', 'wipe']];
+    $this->to = $to;
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe($ran)
+        ->and($text === null || str_contains($this->sent[1], $text))->toBeTrue();
+})->with('switched turns')->with([
+    'no switch' => [null, ['switch', 'wipe'], null],
+    'a mode without the tool' => ['without', ['switch'], SWITCHED_AWAY],
+    'a mode that asks' => ['asking', ['switch'], SWITCHED_TO_ASK],
+]);
+
+it('runs an approved call only when the mode an earlier approved call switched to offers its tool', function (string $form, ?string $to, array $ran): void {
+    $this->replies = [['pay', 'refund']];
+    switchedTurn('send');
+    expect(switchedQuestions())->toHaveCount(2);
+    $this->to = $to;
+    switchedYes($form, switchedQuestions());
+
+    expect($this->ran)->toBe($ran)->and($this->sent)->toHaveCount(2)
+        ->and(str_contains($this->sent[1], SWITCHED_AWAY))->toBe($to === 'without');
+})->with(['decide', 'streamDecision'])->with([
+    'no switch' => [null, ['pay', 'refund']],
+    'a mode that asks too' => ['asking', ['pay', 'refund']],
+    'a mode without the tool' => ['without', ['pay']],
+]);
+
+it('refuses an approval given again for a call the switched mode stopped', function (): void {
+    $this->replies = [['pay', 'refund']];
+    switchedTurn('send');
+    [$paid, $stopped] = switchedQuestions();
+    $this->to = 'without';
+    switchedYes('decide', [$paid, $stopped]);
+    expect($this->ran)->toBe(['pay'])->and($this->sent[1])->toContain(SWITCHED_AWAY);
+    $refused = null;
+    try {
+        switchedYes('decide', [$stopped]);
+    } catch (ApprovalNotPending $late) {
+        $refused = $late->notRecorded;
+    }
+
+    expect($refused)->toBe([$stopped => 'call_answered'])->and($this->ran)->toBe(['pay']);
+});
+
+/** The tool "wipe" asks by a condition of its own, whose answer is another one once an earlier call ran. */
+function switchedCondition(object $test, bool $asks, bool $later): void
+{
+    app(ToolRegistry::class)->register((new Tool)->as('wipe')->for('wipe')->using(function () use ($test): string {
+        $test->ran[] = 'wipe';
+
+        return 'ok';
+    })->requiresApproval(fn (): bool => $test->ran === [] ? $asks : $later));
+}
+
+it('runs a call nobody was asked about only as the mode it starts in says', function (string $form, bool $later, ?string $to, bool $runs): void {
+    switchedCondition($this, false, $later);
+    $this->replies = [['switch', 'wipe']];
+    $this->to = $to;
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe($runs ? ['switch', 'wipe'] : ['switch'])
+        ->and(str_contains($this->sent[1], SWITCHED_TO_ASK))->toBe(! $runs);
+})->with(['send', 'sendStructured', 'stream'])->with([
+    'a condition that turns to yes, a mode that asks' => [true, 'asking', false],
+    'a condition that stays no, a mode that asks' => [false, 'asking', false],
+    'a condition that stays no, a mode that does not ask' => [false, 'also wide', true],
+    'a condition that stays no, no switch' => [false, null, true],
+]);
+
+it('waits for a person when the condition of a tool asked, also when it no longer does', function (string $form, ?string $to): void {
+    switchedCondition($this, true, false);
+    $this->replies = [['switch', 'wipe']];
+    $this->to = $to;
+    try {
+        switchedTurn($form);
+    } catch (Throwable) {
+        // A structured turn that waits for a person has no document yet.
+        expect($form)->toBe('sendStructured');
+    }
+
+    expect($this->ran)->toBe(['switch'])->and($this->sent)->toHaveCount(1);
+})->with(['send', 'sendStructured', 'stream'])->with(['a mode that asks' => ['asking'], 'no switch' => [null]]);
+
+it('runs an approved call under a mode that asks, whatever the condition of its tool says since', function (string $form, bool $later, ?string $to): void {
+    switchedCondition($this, true, $later);
+    $this->replies = [['pay', 'wipe']];
+    switchedTurn('send');
+    $ids = switchedQuestions();
+    expect($ids)->toHaveCount(2);
+    $this->to = $to;
+    if ($form === 'sendStructured') {
+        switchedSession()->thread()->recordDecisions(new ToolResultMessage([], array_map(static fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $ids)));
+        switchedTurn($form);
+    } else {
+        switchedYes($form, $ids);
+    }
+
+    expect($this->ran)->toBe(['pay', 'wipe'])
+        ->and($this->sent)->toHaveCount(2)
+        ->and($this->sent[1])->not->toContain(SWITCHED_TO_ASK);
+})->with(['decide', 'streamDecision', 'sendStructured'])->with([
+    'a condition that turns to no, a mode that asks' => [false, 'asking'],
+    'a condition that stays yes, a mode that asks' => [true, 'asking'],
+    'a condition that turns to no, no switch' => [false, null],
+]);
+
+it('follows a switch made during a turn that went on after an approval', function (string $form, ?string $to, array $ran): void {
+    $this->replies = [['pay'], ['wipe']];
+    switchedTurn('send');
+    $this->meanwhile = [1 => fn () => $to === null ? null : switchedSession()->usingMode($to)];
+    try {
+        switchedYes($form, switchedQuestions());
+    } catch (Throwable) {
+        // Where the resumed turn does not offer the tool at all.
+    }
+
+    expect($this->ran)->toBe($ran);
+})->with(['decide', 'streamDecision'])->with([
+    'a mode without the tool' => ['without', ['pay']],
+    'a mode that asks' => ['asking', ['pay']],
+]);
+
+it('starts no subagent of a mode the session left', function (string $form, bool $switches): void {
+    switchedSession()->usingMode('with helper');
+    $this->replies = [['helper']];
+    $this->meanwhile = [fn () => $switches ? switchedSession()->usingMode('without') : null];
+    switchedTurn($form);
+
+    // The child's own request is the third.
+    expect($this->sent)->toHaveCount($switches ? 2 : 3);
+})->with(['send', 'stream, capped'])->with(['a switch' => [true], 'no switch' => [false]]);
+
+it('reads no skill for a mode without skills, and hands the client no call of a tool the mode lacks', function (string $tool, ?string $to, int $requests): void {
+    switchedSession()->usingMode('with skills');
+    $this->replies = [[$tool]];
+    $this->meanwhile = [fn () => $to === null ? null : switchedSession()->usingMode($to)];
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount($requests)
+        ->and($requests === 2 && str_contains($this->sent[1], SWITCHED_AWAY))->toBe($to !== null);
+})->with([
+    'the skill reader, no switch' => ['skill_read', null, 2],
+    'the skill reader, a switch' => ['skill_read', 'without', 2],
+    'a client tool, no switch' => ['show', null, 1],
+    'a client tool, a switch' => ['show', 'without', 2],
+]);
+
+it('follows a switch of a named agent\'s own session', function (?string $to, array $ran): void {
+    $this->agent = 'support';
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => $to === null ? null : switchedSession()->usingMode($to)];
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount(2)->and($this->ran)->toBe($ran);
+})->with([
+    'no switch' => [null, ['wipe']],
+    'a mode without the tool' => ['without', []],
+]);
+
+it('follows a switch only the lasting copy shows, for a subagent and for a named agent', function (string $who, bool $switches, int $requests, array $ran): void {
+    $this->agent = $who === 'a named agent' ? 'support' : null;
+    switchedSession()->usingMode($this->agent === null ? 'with helper' : 'wide');
+    $this->replies = [[$this->agent === null ? 'helper' : 'wipe']];
+    // A worker whose short-lived store is its own leaves only this here.
+    $this->meanwhile = [static function () use ($switches): void {
+        if ($switches) {
+            app(SessionStoreManager::class)->durable()->put(switchedSession()->key().':mode', ['mode' => 'without']);
+        }
+    }];
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount($requests)->and($this->ran)->toBe($ran);
+})->with([
+    'a subagent' => ['a subagent', true, 2, []],
+    'a subagent, no switch' => ['a subagent', false, 3, []],
+    'a named agent' => ['a named agent', true, 2, []],
+    'a named agent, no switch' => ['a named agent', false, 2, ['wipe']],
+]);
+
+it('gains no tool from a wider mode the session is switched to during a run', function (): void {
+    switchedSession()->usingMode('asking');
+    $this->replies = [['wipe']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode('also wide')];
+    switchedTurn('send');
+
+    // The run began in a mode that asks for the tool, and still asks.
+    expect($this->ran)->toBe([])->and(switchedQuestions())->toHaveCount(1);
+});
+
+it('follows a switch made during the run when the short-lived state is lost since', function (string $form, string $to, string $text): void {
+    $this->replies = [['wipe']];
+    $lost = false;
+    $this->meanwhile = [function () use ($to, &$lost): void {
+        switchedSession()->usingMode($to);
+        $store = app(SessionStoreManager::class)->ephemeral();
+        $store->forget(switchedSession()->key().':ephemeral');
+        $lost = $store->get(switchedSession()->key().':ephemeral') === null;
+    }];
+    switchedTurn($form);
+
+    expect($lost)->toBeTrue()
+        ->and($this->ran)->toBe([])
+        ->and($to === 'asking' ? count(switchedQuestions()) : substr_count($this->sent[1], $text))->toBe(1);
+})->with(['send', 'stream'])->with([
+    'a mode without the tool' => ['without', SWITCHED_AWAY],
+    'a mode that asks' => ['asking', ''],
+]);
+
+it('keeps its mode when its state is lost during the run and its name is that of another session followed by :mode', function (): void {
+    $this->replies = [['wipe']];
+    switchedSession()->usingMode('without');
+    $other = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat:mode');
+    $lost = false;
+    $this->meanwhile = [function () use ($other, &$lost): void {
+        $store = app(SessionStoreManager::class)->ephemeral();
+        $store->forget($other->key().':ephemeral');
+        $lost = $store->get($other->key().':ephemeral') === null;
+    }];
+    $other->send('go');
+
+    expect($lost)->toBeTrue()->and($this->ran)->toBe(['wipe']);
+});

@@ -13,9 +13,11 @@ use Prism\Harness\Exceptions\UnboundFlowTools;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Support\StepDeadline;
+use Prism\Harness\Support\SentHistory;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Throwable;
 
 /**
@@ -177,10 +179,12 @@ final class PrismLlmClient implements LlmClient
         if ($this->session instanceof Session) {
             // The durable conversation. Everything before this turn travels
             // with it, which is what a checkpointed run resumes into.
-            $pending->withThread($this->session->thread());
+            $history = SentHistory::of($this->session->thread()->historyToSend());
+            $pending->withMessages($prompt === '' ? $history : [...$history, new UserMessage($prompt)]);
+        } else {
+            $pending->withPrompt($prompt);
         }
 
-        $pending->withPrompt($prompt);
         // The app's step deadline, held to what the workflow has left (G-430).
         // A graph's node options cannot set it.
         $deadline = StepDeadline::start($this->runtime()->flowStepDeadline($this->session), $run, $pending);

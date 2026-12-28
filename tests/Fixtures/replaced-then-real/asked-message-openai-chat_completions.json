@@ -1,0 +1,44 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": "run_7f25f9d0e5939de693ac5d94",
+        "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": "run_7f25f9d0e5939de693ac5d94",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"of\\\":\\\"first\\\"}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAD9S3J624XAV5H87X59NYY4\",\"tool_call_id\":\"call_1\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\",\"other\"]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": null,
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"of\":\"first\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_replaced\":{\"approval_ids\":[\"apr_01MAD9S3J624XAV5H87X59NYY4\"]},\"harness_new_outcomes\":true}"
+    },
+    {
+        "position": 4,
+        "type": "user",
+        "run_id": null,
+        "payload": "{\"content\":\"never mind\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 5,
+        "type": "user",
+        "run_id": "run_131789683db54afff8444911",
+        "payload": "{\"content\":\"next\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 6,
+        "type": "assistant",
+        "run_id": "run_131789683db54afff8444911",
+        "payload": "{\"content\":\"done\",\"tool_calls\":[],\"additional_content\":{},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 7,
+        "type": "tool_result",
+        "run_id": null,
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"of\":\"first\"},\"result\":\"REAL\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}"
+    }
+]

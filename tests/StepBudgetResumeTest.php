@@ -23,6 +23,7 @@ const STEP_BUDGET_MAX = 3;
 const STEP_BUDGET_APPROVALS = 6;
 
 beforeEach(function (): void {
+    Http::preventStrayRequests();
     config()->set('prism.providers.openai.api_key', 'sk-test');
     config()->set('prism.providers.anthropic.api_key', 'synthetic-offline');
     config()->set('prism-harness.agent.provider', 'openai');

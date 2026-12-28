@@ -1,0 +1,20 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": "run_2d5f1ab02efd4dba0c5762be",
+        "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": "run_2d5f1ab02efd4dba0c5762be",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"pay\",\"arguments\":\"{\\\"to\\\":\\\"ALICE\\\"}\",\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"to\\\":\\\"ALICE\\\"}\"}]},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MACZAPPGAQDSHXSN4AJZEQPC\",\"tool_call_id\":\"fc_1\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\"]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": "run_2d5f1ab02efd4dba0c5762be",
+        "payload": "{\"tool_results\":[],\"tool_approval_responses\":[{\"approval_id\":\"apr_01MACZAPPGAQDSHXSN4AJZEQPC\",\"approved\":true,\"reason\":null}]}"
+    }
+]

@@ -551,7 +551,7 @@ it('refuses to extend when the run has been cancelled or is out of steps', funct
     $cancelled->cancel('the operator stopped this run');
 
     expect(fn (): TaskRecord => $tasks->extendLease($claimed, 'worker-a', $cancelled, $budget, 60))
-        ->toThrow(LeaseNotExtendable::class, 'the operator stopped this run');
+        ->toThrow(LeaseNotExtendable::class, 'may not be extended: its run was cancelled.');
 });
 
 it('extends a lease when the run declares no wall-clock budget', function (): void {

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Events;
 
 /**
- * A run parked for approval continued under its own id (G-284).
+ * A run parked for approval continued under its own id.
  *
  * Dispatched INSTEAD of a second {@see RunStarted}: the run started once, and
  * an application counting starts would otherwise see two runs where there is

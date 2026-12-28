@@ -217,6 +217,17 @@ final readonly class RunContext
         return new self(RunLedger::start($runId), $budget, pricing: $pricing, observer: $observer);
     }
 
+    /**
+     * Why no further call of this run may start, or null: it was cancelled,
+     * or its time is over.
+     *
+     * @internal
+     */
+    public function stopped(): ?string
+    {
+        return $this->ledger->exhaustion(new RunBudget(PHP_INT_MAX, maxSeconds: $this->budget->maxSeconds));
+    }
+
     public function rootRunId(): string
     {
         return $this->ledger->rootRunId;

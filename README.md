@@ -35,7 +35,8 @@ $session->lock(function (Session $session) {
 
 **Resolved, never held.** A Laravel request boots, serves and dies, so a session cannot be an
 object kept in memory the way Mastra's is. Every call rebuilds one from a store, which is what
-makes a fresh worker see the same mode, model and conversation as the request that set them.
+makes a fresh worker see the same mode and conversation as the request that set them. The chosen
+model and provider are kept with the short-lived state: see the table below.
 
 ### Named agents
 
@@ -71,7 +72,7 @@ purge expired entries, exactly as an ordinary store read does. Factories and
 tool-discovery providers run during resolution; explicit state writes refuse.
 A mode's tool list is its authority ceiling; a caller can narrow it. A named
 agent inherits no legacy tools/providers or modes. Builtins must be explicit.
-Even a same-owner duplicate in a named namespace is refused. Intentional tool replacement uses
+Even a same-owner duplicate in a named namespace is refused. In every registry a tool whose name has
 $tools->replace($replacement, 'app.support', 'app.support.v2'); mode replacement
 also names its predecessor owner.
 
@@ -88,7 +89,7 @@ remain editable by default; set prism-harness.addresses.immutable_legacy_threads
 to true to opt into the same immutability guard for those rows.
 
 Configure scalar overrides under agents.support (using your agent's id):
-provider, model, spend_ceiling, max_steps_ceiling,
+provider, model, max_steps_ceiling,
 max_output_tokens_per_call, lock_ttl, lock_wait, default_scope, default_task_list
 and ephemeral_ttl. Unset values fall back globally; a nullable field's explicit
 null clears its default. Step/output caps narrow the existing parent ledger and
@@ -108,8 +109,33 @@ State is split into named slots, because the halves have genuinely different req
 
 | Slot | Holds | Losing it means |
 |---|---|---|
-| `ephemeral` | active mode, selected model, run bookkeeping | falls back to a default |
-| `durable` | threads, pending tool approvals | work is gone |
+| `ephemeral` | selected model and provider, run bookkeeping | falls back to a default |
+| `durable` | threads, pending tool approvals, the active mode | work is gone |
+
+The mode lasts until you switch it with `usingMode()` or call `forget()`, also when the ephemeral
+state has expired. The chosen model, provider and step limit do not: the next run then uses the configured
+defaults. When the stored mode is no longer configured, or cannot be read, the turn fails before
+anything runs. It never goes on in the default mode, which could allow more. `forget()` leaves one
+entry in the durable store, so that every worker knows the mode was forgotten. The entry holds the
+session's key as the store writes it, and nothing of the conversation. Without a named agent, that
+key contains the participant's id and the scope in readable form.
+
+When your application changes a mode under the same name while a run goes on, the change counts from
+the next run. A tool that now needs approval still runs without it until then. To have it count for
+the calls that have not started, switch the session to a mode with another name that has the change,
+or cancel the run: call `$context->ledger->cancel()` on the `RunContext` you gave it, in the process
+the run is in. Switching back to the first name during the same run brings back the rules the run
+began with. Cancelling does not reach a call that was handed to another process. A switch does not
+reach the calls of a running subagent, which has a session of its own. A worker that keeps running
+has a changed configuration only after a restart.
+
+A named agent keeps its own copy of its modes, made when the agent is first used. A later change to
+the configuration or to the application's other modes does not reach it. A tool that now needs
+approval keeps running without it there. Change such a mode with `replace()` on `forAgent('<name>')`;
+that change counts from the next run.
+
+`usingMode()` throws when a store cannot write the change. The new mode can already be in use then:
+set the mode you want again before the next run.
 
 Configure them independently — Redis for the first, database for the second is the intended
 shape:
@@ -160,6 +186,18 @@ sends another message is ordinary. `lock()` takes an exclusive lock and **throws
 only thing it is for. Locks carry an expiry, so a worker that dies mid-run does not hold the
 session shut forever.
 
+The start and the end of a run, `usingMode()`, `usingModel()`, `usingProvider()`, `usingMaxSteps()`
+and `forget()` take a short lock of their own, so that a change of the mode made at the same moment
+is kept. `usingCapability()` and `forgetCapability()` take one too. If it cannot be had within five
+seconds, they throw `SessionLocked`. At the start of a run nothing has been sent then. At its end the
+messages and tool results are stored already, so do not send the same message again. When
+the run ended with an error, that error is thrown instead.
+
+A capability taken away during a run does not take away the tools that run already has: a tool built
+from it when the run started keeps what it read then until that run ends or stops for an approval.
+To stop its calls too, turn on `authorize_tools` and check the capability in the `harness.tool` or
+`harness.tool.call` policy.
+
 ## Threads
 
 The first piece, and the one everything else needs. Prism 0.113 added a `Thread` contract —
@@ -180,20 +218,59 @@ $response = Prism::text()
 $thread->record($response->messages);  // the full exchange, tool steps included
 ```
 
-`$response->messages` carries every step of a tool loop, so recording a turn is one call and
-a run interrupted mid-tool resumes exactly where it stopped.
+`$response->messages` carries every step of a tool loop, so recording a turn is one call. It is made
+after the response arrived: when the process stops or the request fails before that, the thread has
+nothing of the turn. The start of an approved call is stored only when a session runs the turn.
+
+When two steps have a call with the same id and tool, a result your application stores directly after
+the later one counts for the later call. With providers other than Gemini, Vertex and Ollama, the
+later step is not sent, and neither is that result. Behind one more step with tool calls, a result is
+sent with one of the two only when its arguments fit that call alone. On Gemini, Vertex and Ollama
+that has to be the later call, with all other providers the earlier one. A result that is sent with
+neither call stays in the thread. On Gemini, Vertex and Ollama, when the later call was approved
+before your application stored that result and has not started, it does not run, and no error says so.
+When only the id is the same and the tools differ, the result is sent with
+the earlier call on Gemini, Vertex and Ollama, and the later call still runs once it is approved. With
+other providers the later step is not sent, its call does not run, and the result is not sent either.
+Record each result directly after its step, and give every call you record its own id.
+On Gemini, Vertex and Ollama, when a later step uses the id of an earlier step's call again, its call
+with that id already has a result, and a result of the earlier call is stored behind that step too,
+another approved call of the later step can be refused with `duplicate_tool_call_id` on every turn.
+Deny that call, or store its result under its own id, and the conversation goes on.
+On OpenAI's Responses format, a result recorded together with the decision about a later call that has
+the same id ends every turn with `unreplayable_stored_content`, until you recover the thread with
+`PrismHarness::recoverRepeatedIdSteps()` (see [Steps that cannot be replayed](docs/recovering-threads.md)):
+the conversation then goes on without the later step, and its call does not run.
+
+`record()` refuses a tool result, and stores nothing of that call to `record()`, when its call waits
+for an approval or for a denial to be carried out (`approval_pending`), or when its call already has
+a result (`duplicate_tool_call_id`). It also refuses a result that belongs to no call of the
+conversation when that result is alone in its message (`unresolved_tool_result`). Record each result
+in a message of its own. Store it with the ids the call has: its `id`, its `resultId` as
+`toolCallResultId` when it has one, and the tool's name. A result stored as one that may have run counts as
+none: record the real one. On Gemini, Vertex and Ollama, record it before a later step holds a call
+with the same id. The result of an approved call is taken, and the harness then does not run that
+call. A step whose call takes the id of an earlier step's call is refused with
+`duplicate_tool_call_id`, except on Gemini, Vertex and Ollama. The codes are those of the exception's
+`code()`.
+
+When your application has done the work of a call that still waits, deny the call and say so in the
+reason: `$session->deny($pending, 'The application has already done this.')`. The tool does not run,
+and the model reads the reason.
+In a step in which two calls share an id or two questions share an approval id, the model can miss
+the reason; so it can, except on Gemini, Vertex and Ollama, in one in which a call uses the id of an
+earlier step's call again. `record()` refuses a result there while the call waits. Do not deny such
+a call: call `send()` with a message that says what your application has done. The tool does not run,
+and the model reads that message.
+
+Whoever can write an assistant message with tool calls and approval requests decides what a
+later approval runs. Never build such a message from client input or from an imported transcript.
 
 **Addressed by participant *and* scope.** One user holds several unrelated conversations at
 once — a support chat and a coding session are not the same thread — so the scope is part of
 the address, not a label hung off it. `Thread::forParticipant($user, 'coding')` resolves a
 different conversation from `'support'`, and a fresh worker asking for the same address lands
 on the same thread rather than starting a new one.
-
-**`::sub::` in a scope is reserved for subagent children.** The subagent runner addresses a
-child at `{parent scope}::sub::{name}`, and a session whose scope has a `::sub::` segment is
-treated as a child: with no step ceiling saved by the runner it gets no model steps (it acts
-on decisions, and a new message to it is refused). Do not build host scopes that can contain
-`::sub::`, from user input or otherwise.
 
 **One live conversation per address is enforced by the database.** The nullable
 `live_key` key is derived by the model and uniquely indexed. A competing first-use
@@ -215,6 +292,10 @@ may read it: an admin-only conversation still needs the host's authorization che
 An agency-wide conversation already has a participant—the agency—so use
 `Thread::forParticipant($agency, 'teachers-aid')` for that address. Separate shared
 audiences can use separate scopes.
+
+A shared conversation has no session. When your application stores a step there, and later a user
+message, an assistant message or another step with tool calls, the model reads that each call of
+the first step that asked for an approval and has no result may have run.
 
 **The storage format is ours, not Prism's.** Prism's `toArray()` exists to feed telemetry and
 debug output and is free to change for presentational reasons; persistence cannot be, so it
@@ -240,16 +321,21 @@ table is not your first problem. It matters because it sets where the boundary i
 `harness_thread_messages` as trusted storage, and never let request input write directly to
 it.
 
-### What an assistant row's additional content stores
+### Steps that cannot be replayed
 
-The provider items a step carries in `output_items`, `content_blocks` and `tool_calls` are
-stored as what ran: a tool call's arguments in those lists are stored the way the harness
-read them, and arguments it refused are stored as a marker, never as the text the model
-sent. Everything else is yours.
+A step whose tool calls repeat an id, or whose stored provider content does not match its
+calls, is refused when it is received, and the run ends. So is a step with a call
+that takes the id of an earlier step's call, or that reaches the harness with an empty id or
+without a name. Read the exception's `code()` for the reason.
 
-`additional_content` beyond `output_items`, `content_blocks` and `tool_calls` is persisted
-exactly as supplied. Do not put raw provider responses there; they can carry the
-unvalidated text of refused tool calls.
+When a run ends with an error after one of its tools was started, the turn is stored: what the
+tools returned, and for each call that was not started, that it did not run. A call that was
+started and has no result is stored as one that may have run. The text the model wrote with its
+last calls can be missing, and provider content that cannot be sent back is left out.
+
+A thread an earlier release
+stored with such a step is recovered with `PrismHarness::recoverRepeatedIdSteps()`. See
+[Steps that cannot be replayed](docs/recovering-threads.md).
 
 ## Context window
 
@@ -402,6 +488,21 @@ the toolset is assembled the arguments do not exist yet, so `harness.tool` can e
 use `delete_file`"* and never *"only under `/tmp`"*. Once offered, a tool may otherwise be
 called any number of times with anything the model chooses.
 
+`harness.tool` is asked when a run puts its tools together, and again right before every call,
+whether or not a person approved it. `harness.tool.call` is asked right after it. So a permission
+you withdraw while a run is going on stops its next call: the call does not run, and the model
+reads that its tool is not offered. Both checks see the session as it is at the call, its mode
+included. When a check throws, the call does not run and the run ends with your error. For a tool
+that runs in another process, the error you get is a new one with the same class and message, or a
+`RuntimeException` with that message when the class cannot be made from it. If a person had approved
+the call, the approval stays: a later run asks the check again. To end a call whose check never
+answers, deny it. Keep both checks cheap, and count nothing in `harness.tool`. The harness does not
+reload the user it passes: read a permission that can change during a run from where it is stored.
+
+A guarded tool that a tool of yours calls inside its own `handle()` asks both checks, but not the
+session's mode. An error a check throws there does not end the run: your tool gets it, or the call
+reads that the tool is not offered.
+
 Both are **off by default** (`harness.agent.authorize_tools`). But a `harness.tool` ability
 defined while the flag is off is **refused at resolve time** rather than ignored — a policy
 that is never consulted still reads as a control to the next person who finds it, and nothing
@@ -451,6 +552,11 @@ foreach ($session->streamSteps('Refactor the billing job', context: RunContext::
   `refused`, `durationMs` and `durationExact`.
   - `refused` is true for an expected refusal: a denied approval, the mode's allowlist, tool
     authorization, or a gate. A tool that threw is `ok: false, refused: false`.
+    So is an approved call that a message held back right before its start: its code is
+    `tool_failed` too, and its `message` says that it was not run.
+    A call that may already have run is `ok: false, refused: false` with the code
+    `tool_outcome_unknown`, also when a person denied it later. Check whether the work was
+    done before you repeat it.
   - `durationExact` is false when the step made several tool calls (core runs a step's tools
     before yielding any result) or the tool ran while resuming an approval. The duration is
     then an upper bound.
@@ -466,14 +572,54 @@ would otherwise capture them.
 ### Streaming an approval
 
 `streamDecision($decisions, $context)` records every decision in the thread when the stream
-starts, inside the session lock, exactly as `decide()` does. It then resumes the run and
-streams it. A stream nobody iterates records nothing, and a session another request holds
-throws `SessionLocked` without recording anything. The first step for each decision is
+starts, inside the session lock. It then resumes the run and streams it. `approve()`, `deny()`
+and `decide()` record at the call, before they wait for the session. A stream nobody iterates
+records nothing, a denial included. When another request holds the session, the denials are
+recorded before `SessionLocked` is thrown, and the running request can read them. No approval
+is recorded. The exception's `denied` lists the approval ids of the denials. Send the same
+list again once the session is free.
+
+A decision can come too late: its call has started or has a result, or the conversation went
+on without it. `ApprovalNotPending` is then thrown, whichever session method took the decision;
+`record()` stores a denial of an earlier question without an error. No
+approval of that list is recorded, and every denial given in time is. `notRecorded` holds the
+reason for each decision that was not recorded, `denied` the approval ids of the denials that
+are. A denial already recorded, and an approval sent again after its call ran, are not refused.
+An approval that was recorded earlier and is sent again beside a refused decision is in neither
+list: it still stands, and its call can still run.
+
+An approval for a step in which two calls share an id or two questions share an approval id, or,
+except on Gemini, Vertex and Ollama, in which a call uses the id of an earlier step's call again, is
+refused with `ApprovalNotPending` too. Call `send('')` to go on.
+
+Text you send with the next turn does not stop an approved call, and neither does a system message
+your application records. A user message or an assistant message your application records does. When
+such a message is stored after a step before its approved call could run, the call does not run. An
+approval that an earlier version stored, for a step that an earlier version or your application
+stored, and one your application stored with `record()` for a step it also stored with `record()`,
+does not run its call either, unless it is given again before
+the next turn starts. First check that the tool has not already run. The turn that starts closes the
+call, and the model reads that it may have
+run. A turn that is refused at its start, because it is cancelled, out of time or out of steps,
+leaves such an approval open. Several such approvals are given again as any others are answered, in
+one call (see [Approvals](#approvals)). When a run is going on while the message is stored, and when
+an approval was not given again, the harness dispatches `ApprovalNotCarriedOut` for each call it does
+not run; the event can also name a call that then runs (see [Known limits](#known-limits)). Once the
+call is closed, a decision is refused with `ApprovalNotPending`; to run it, let the
+model ask for it again.
+
+A message recorded after a call has started does not stop that call. To stop a call that has
+not started, deny its approval. The denial is stored at once, also while another request holds
+the session. `deny()` then still throws `SessionLocked` when it cannot continue the run.
+`record()` with a message throws `SessionLocked` there too, but stores nothing. A denial that
+comes after its call has started throws `ApprovalNotPending`.
+
+The first step for each decision is
 `decision_recorded` (`approvalId`, `verdict`, `reason`, `actor`); then the run's steps follow,
 continuing its `seq`. Because decisions are saved before any tool runs, a stream dropped after
-it started neither loses nor repeats one: streaming the same decision again is refused with
-`ApprovalNotPending`, because that approval has already been answered. The resumed run
-dispatches `RunResumed`, not a second `RunStarted`.
+it started neither loses nor repeats one. On resume the harness runs the approved calls that have no
+stored result and no stored start (see [Known limits](#known-limits)). The resumed run dispatches
+`RunResumed`, not a second `RunStarted`.
 `actor` comes from your `RunContext`, never from the model.
 
 ## Structured turns
@@ -496,17 +642,6 @@ $response->text();         // the document as the model wrote it
 
 It is the same run as `send()` — the mode's system prompt, its tools, the step
 budget, the lock, the events — asking the provider for structured output.
-
-**A structured turn can stop for a person.** When a call needs an approval, the
-turn returns with no document: `$response->awaitingApproval()` is true,
-`$response->pendingApprovals()` lists what it waits on, `structured()` is empty,
-`$response->response->structured` is null and so is every raw step's document
-(`$response->response->steps[...]->structured` is empty), and the parked step and its approval
-requests are in the thread exactly as for `send()`. A provider may write a document on
-the step that stopped; it was never checked against the schema, so it is never returned
-(read `text()` as the transcript, not as a document). It is not a schema failure, so do
-not retry it: answer the approvals with `decide()` / `approve()`, and the run continues.
-Only a turn that answers returns a document, and only once it passed the schema.
 
 **The thread keeps the text, with the parsed object beside it.** The assistant
 message is the raw document, and `structured` rides along in the message's
@@ -535,6 +670,20 @@ refusal exists to prevent. The exchange is still recorded, and the run is marked
 failed: a thread that omits the answer it did not like cannot explain the retry
 sitting next to it.
 
+A structured turn cannot wait. When one of its tool calls waits for an approval or for your
+application, `sendStructured()` ends with `StructuredSchemaViolation` and the code
+`structured_unreadable`, also when the reply holds a document. `problems()` is then empty, also when
+the document misses your schema. Give such a turn a mode whose tools need no approval.
+
+In a step that harness 0.26.12 or later stored, an approval your application stored with `record()` is
+used by the next `send('')` or `stream('')`. A `sendStructured('')` without a time limit, a cost limit
+and subagents can leave such an approval unused on Azure, DeepSeek, Groq, Ollama, OpenAI's chat
+completions, Qwen, xAI and Z: the turn then answers and the call does not run, not in a later turn
+either. The call can still run there, for example when a system message stands behind its step. Use
+`send('')` to run it. When the call did not run, the model reads
+`Tool call was not run because a message followed its approval`. To run the call, let the model
+ask for it again.
+
 The check reads the schema's own JSON Schema, so a `RawSchema` is held to the
 same terms. It checks declared types, required keys, enum members, array items,
 and — where a schema closes itself — keys nobody declared. It does not read
@@ -551,76 +700,6 @@ that failed step cannot execute on a later `approve()`.
 A run whose provider step failed now ends with `FinishReason::Error` or
 `FinishReason::Unknown` instead of `Stop`; pending approvals from that step are
 refused. Raw provider stream events and existing cost settlement remain available.
-
-## Blank end_turn: an answer with nothing in it
-
-A provider can end a step cleanly with nothing in it, most often straight after tool
-results. That means no text a person can see, no tool call, sometimes only a thinking
-block. The run used to complete as `stop` with an empty answer. Now that step is
-**blank**, and the run handles it in three ways:
-
-- **It asks again, a bounded number of times.** The harness sends a continuation and
-  takes a new step through every normal gate: steps, time, cost and cancel. A cancel
-  always wins. The continuation is `continuation_text` (default `Please continue.`), a
-  constant from config, never built from the turn.
-- **It ends `empty` when the continuations do not recover it.**
-  - `$response->isEmpty()` is true, `outcome()` is `empty`, `stopReason()` is
-    `end_turn` and `isError()` is false.
-  - The legacy finish reason never reads as a clean stop. `RunFinished::$finishReason`
-    and the run row read `empty`, and `$response->response->finishReason` is `Other`.
-  - **Read `isEmpty()` or `outcome()`.** A host that reads neither shows the person an
-    empty answer.
-- **It keeps the record honest.** The blank turn is kept in the thread, flagged
-  `harness_blank: true`. The continuation is stored as a user row with
-  `harness_origin: harness` and `harness_reason: blank_end_turn`, written by the
-  runtime, so it is never mistaken for the person's words. Only the runtime's own write
-  can set these keys.
-- **It sends the blank turn as `(no reply)`.** The request carries one assistant turn
-  holding exactly that text, then the continuation. The thread still stores the turn as
-  it was: empty, and flagged. A later turn sends that row as `(no reply)` again, so a
-  replay sends the same bytes as the live run. The placeholder keeps the harness's own
-  text from following tool results directly, which is the documented cause of a blank
-  turn. Only a row the runtime wrote is sent this way.
-
-```php
-'modes' => [
-    'chat' => [
-        'blank_continuations' => 1,          // 0 (off) to 3; default 1
-        'continuation_text' => 'Please continue.',
-    ],
-],
-
-$session->usingBlankContinuations(0);       // a run may LOWER it; asking for more is refused
-```
-
-A step is blank when all of these hold:
-
-- it ended cleanly (Anthropic `end_turn`);
-- it called no tool, client or server;
-- the document, if one was asked for, is absent;
-- its text holds only these codepoints: U+0009 to U+000D, U+0020, U+00A0, U+200B to
-  U+200D, U+2060 and U+FEFF.
-
-That set is the same one the TypeScript and Python harnesses use, never a language's
-own `trim()`. A length stop, a refusal and a pause are never blank.
-
-Every response and `RunFinished` also carry the following. `RunContinued` (reason,
-attempt, max, and no text) fires before each continuation.
-
-| field | values |
-|---|---|
-| `outcome` | `completed`, `empty`, `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`, `refusal`, `failed` |
-| `stopReason` | `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure |
-| `providerStopReason` | the provider's own stop reason, raw |
-| `blankContinuations` | continuations the run took |
-
-With step events on, the `RunStepped` for a blank step's `step_finish` has
-`$event->blank === true`. Every other step has `false`. The flag is on the event, not in
-the step's data, so the step wire contract is unchanged.
-
-A blank **structured** step currently fails the run: core raises
-`PrismStructuredDecodingException` before the step reaches the harness. That failure
-is loud, never a clean stop.
 
 ## Attachments
 
@@ -686,307 +765,6 @@ rather than running without the option you believe is on.
 
 Extended thinking survives a stored thread: the signature Anthropic needs on a later tool-use
 turn is recorded with the assistant message and replayed with it.
-
-## Provider and model per mode, subagent and agent
-
-Several agents can share one app, each on its own provider and model. A mode and a subagent
-declaration each take an optional `provider` and `model`, next to the agent's own defaults:
-
-```php
-'agents' => [
-    'planner' => [
-        'owner' => 'app',
-        'model' => 'claude-sonnet-5-5',
-        'modes' => [
-            'plan' => [
-                'model' => 'claude-opus-5-5',        // this mode only
-                'tools' => ['research', 'audit'],     // named agents offer listed subagents
-                'agents' => ['auditor'],              // agents this mode may delegate to
-                'subagents' => [
-                    'research' => ['mode' => 'research', 'model' => 'claude-haiku-5-5'],
-                    'audit' => ['mode' => 'audit', 'agent' => 'auditor'],
-                ],
-            ],
-            'research' => ['system_prompt' => 'You research and report.'],
-        ],
-    ],
-    'auditor' => [
-        'owner' => 'app',
-        'provider' => 'my-vllm',                      // any name Prism resolves, custom included
-        'model' => 'local-auditor',
-        'spend_ceiling' => 0.50,                      // USD, per root run tree
-        'max_output_tokens_per_call' => 2048,
-        'modes' => ['audit' => ['system_prompt' => 'You audit.']],
-    ],
-],
-```
-
-Provider and model resolve **separately**, so a mode naming only a model keeps the agent's
-provider. For a run:
-
-1. the session override (`usingProvider()` / `usingModel()`);
-2. the mode;
-3. the agent's default;
-4. the global `agent.provider` / `agent.model`.
-
-For a subagent's child run:
-
-1. the parent session's override, **only** if the subagent declares
-   `'inherit_session_model' => true`;
-2. the subagent declaration's `provider` / `model`;
-3. the mode the child runs in;
-4. the parent's mode, only when the child runs in the parent's agent;
-5. the child agent's default, then the global default.
-
-A parent session's override is not inherited by default. It was chosen for one session, and a
-child running on it would spend against a choice nobody made for the child. A parent mode's
-model does not cross into another agent, because that agent usually exists for its provider.
-The child session's own override slot is not read: the runner owns that address.
-
-**A child keeps its binding when it is resumed.** The runner saves the child's binding, and its
-nesting depth, in the durable half of the child's session, beside its thread and pending
-approvals, so it outlives the ephemeral TTL. A run on that session the runner did not start, such
-as the host answering an approval the child stopped on with `approve()`, `decide()` or
-`streamDecision()`, uses the same provider and model, and may not delegate past the maximum
-nesting depth from where the child sat in its tree. A session whose thread is linked beneath a
-parent but has no saved binding (a child started by a release before this one, say) is refused
-with `RunNotPermitted` (`child_binding_missing`) rather than run on the root rules. The resumed
-run continues the run tree the child was started in rather than getting a fresh root budget. The
-first time a root run starts a child, the tree's step and cost allowance is kept in the durable
-store, and the root run settles what the whole tree spent when it ends. The resumed run holds
-what the tree has left before it calls a provider and settles what it spent when it ends. The
-runner also saves the child's step ceiling: its grant, the smaller of the child's declared
-`max_steps`, what the parent had left and `max_steps_ceiling`. That ceiling is the
-delegation's lifetime budget. Every turn on the child the runner did not start, whether it
-answers an approval, sends a new message or sends an empty one, spends from one durable count
-of the steps the child has used since the runner last started it, claimed in one locked write
-when the turn begins and settled with what it took. A child declared at 2 steps that took 1
-has 1 left, however it is resumed and however many turns are sent to it. The next time the
-runner starts the child, the count starts again at 0 under the new grant. A count this
-runtime could not have written (a field that is not a whole, non-negative number, or a record
-that is gone) gives the child no model steps, and is never rewritten into a permissive one.
-A session is a subagent child when its scope has a `::sub::` segment, its thread is linked
-beneath a parent, or it saved a child record. Such a session with no saved ceiling (one
-parked by an earlier release, say), or with a ceiling that is not a whole number, gets no
-model steps: it still acts on the decisions it is answered with, and a new message to it is
-refused before anything is recorded. Any other session runs on its own mode.
-
-A spent budget, of steps or of cost, in the child, its tree or a plan, never refuses the
-person's decision: acting on an approved call makes no model call, so the call runs, its result
-is recorded, and the run then stops on its budget with no further model step. A decision the
-turn could not act on at all is refused before anything is recorded: a cancelled run tree, a
-linked child that lost its binding (`child_binding_missing`), or a run context whose run was
-cancelled or whose time or tool-call limit is spent. A denial (approved: false) under a context
-whose time or tool-call limit is spent is still recorded, because recording it runs nothing:
-the approval is closed as denied. The continuation after it is then refused the way a spent run
-ends (`RunNotPermitted`, the run marked failed), and the denial's result is written by the next
-resume that can act. A cancelled run refuses the denial too. A resume under a context whose
-time is spent acts on no recorded approval at all: the decisions stay recorded for a later
-resume that can act. A new message to a child with
-nothing left is refused before anything is recorded. A hold whose run never settled is charged
-in full once the run lock's TTL has passed, and stays charged in full on a run tree or a plan
-budget. On a child's delegation count, a run that was still live and settles later has that
-charge replaced with what it took, so it is counted once there. When the child was started by a turn that spent from a shared plan
-budget, the resumed run spends from that plan budget too (`plan_budget_exhausted`). The same holds
-for every turn on the child session the runner did not start: a new message sent with `send()`
-instead of an answer continues the tree and the plan budget exactly as an answer does, and a run
-context the host passes in can only narrow them. The host context's limits are lowered to what
-the tree and the plan budget have left; it can lower the child's saved step ceiling and never
-raise it. A turn with nothing left and no decision to act on is refused. A host
-context never replaces what the runner saved: if it carries a child binding of its own, the saved
-binding, depth, run tree and plan budget still win, and the turn runs no shallower than the saved
-depth. Only the runner's own context rewrites them. A host context cannot stand in for a binding
-a linked child has lost either: that child is refused (`child_binding_missing`) before any request
-under a host context too. On a session that was never a child, a binding on a host context is used
-for that turn only and is never saved, so the next turn without a context runs on the root rules.
-A child
-started under a run context the host built itself, rather than a run of this runtime, has no
-tree record, and is resumed on its own root budget.
-
-**Delegating to another agent is declared, never inherited.** A subagent with `'agent' => 'auditor'`
-is accepted only when the parent mode lists `auditor` in `agents`. Otherwise the mode is refused
-when it loads, before any provider request. Agent ids are checked exactly as written. A padded
-or mixed-case id (`' auditor'`, `'Auditor'`) is refused, never trimmed or case-folded, because
-folding would let a lookalike name select another agent's authority. The subagent's `mode` is
-looked up in the agent it runs in.
-
-**`spend_ceiling` caps one agent inside the shared ledger.** It is not a second account. Each
-model call by that agent must fit the tree's `max_cost_usd`, when one is set, **and** the agent's
-charged and reserved spend in the same root ledger. A call that does not fit is refused with
-`agent_spend_ceiling_exceeded` before its request. A subagent refused this way returns to its
-parent as an `exhausted` result, and the parent carries on. A ceiling puts that agent's calls on
-the priced path, so the provider/model needs a `pricing` entry and the agent needs
-`max_output_tokens_per_call`. An unpriced custom provider is refused with `budget_unpriced`.
-The ceiling applies per root run tree. Per-day windows and per-agent cost observers are not
-implemented.
-
-`SummarisingCompaction` and `VoiceExchange` take a provider name as well as the `Provider`
-enum, so a custom provider works there too.
-
-## Provider fallback
-
-A mode can name other bindings to try when its own provider is unavailable. Nothing falls back
-unless the mode lists it:
-
-```php
-'modes' => [
-    'chat' => [
-        'provider' => 'anthropic', 'model' => 'claude-sonnet-5-5',
-        'fallback' => [
-            ['provider' => 'openai', 'model' => 'gpt-5.2'],
-            ['provider' => 'mistral', 'model' => 'mistral-large-latest', 'account' => 'eu'],
-        ],
-    ],
-],
-```
-
-- **Only the list.** A run never goes to a provider or model the mode did not name. A run
-  context can narrow the list with `RunContext::withFallback([...])`. It cannot widen it: a
-  binding that is not in the mode's list is dropped. The narrowing applies to that run only: a
-  subagent it starts uses its own mode's list. To keep a subagent's data with one provider,
-  narrow that mode's list. Entries are checked exactly: up to 8, no
-  duplicates, the keys `provider`, `model` and optional `account` only, each matching
-  `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`. A trailing space, a zero-width character or an extra
-  key fails the mode when it loads.
-- **Availability only.** A step falls back on 429, 529, 5xx or a connection failure. It does
-  not fall back on a refusal, any other 4xx, a stopped run, a lost lock, or a deadline or
-  transport timeout. The per-step stream deadline (`step_deadline_exceeded`) ends the step, as
-  it does without a list.
-- **Before anything ran.** A step falls back only when none of its tool calls has started and
-  the run was not cancelled. A stream falls back only before its first event reached you. A
-  call that already ran is never sent again.
-- **One budget.** Every attempt is reserved and settled on the run's own ledger and counts as a
-  step. `agent.step_retries` (default 2) caps the fallbacks per step, and
-  `agent.fallback_backoff_ms` (default 0) waits between them. Every binding in the list needs a
-  `pricing` entry, and so does the primary. A list with an unpriced binding is refused before
-  the first call with `budget_unpriced`.
-- **Own content stays home.** Content only one provider can read back (reasoning items,
-  signatures, provider file ids) is sent only to the binding that produced it. The thread
-  records which binding answered each step (`harness_answered_by`). A step whose history holds
-  provider file ids skips bindings on another provider or account (`RunFallbackSkipped`,
-  `non_portable_content`).
-- **Credentials stay with their provider.** Each binding is resolved with its own provider
-  config. The `account` key labels a rate-limit window and selects nothing else. A fallback
-  binding on another provider is sent no provider options: options your mode sets (for example
-  OpenAI `store`) do not follow it there. List only bindings whose defaults you accept.
-- **Rate-limit windows.** A binding whose last response said it has no requests or tokens left
-  is skipped until its window resets (`limit_exhausted`). A window read empty with no reset holds
-  for 60 seconds. Windows are kept per process, keyed by `account`, provider and the provider's
-  configured base URL. A multi-tenant host whose tenants share one endpoint must set `account`
-  per tenant, or one tenant's exhausted window skips the binding for all of them.
-- **Sticky.** Once a run has fallen back, its later steps stay on that binding. A later turn on
-  any binding, with or without a fallback list, never receives another binding's own content.
-- **Tools the harness cannot count.** A tool it cannot wrap may run without the harness seeing
-  it: a `Tool` subclass with its own state, or one that overrides any of `Tool`'s methods other
-  than `handle()`; an MCP tool; and a concurrent tool, which runs in a child process. While one is offered, no
-  failure of the step falls back, a rate limit or overload included: the tool may have raised
-  it itself. This lifts once core 0.157's `beforeToolDispatch` hook counts every dispatch.
-- `fallback_backoff_ms` is capped at 5000, because the wait holds the session lock.
-
-`RunFellBack {from, to, reason, primaryMayStillBill, cacheLost}` is emitted on every switch. A
-switch always loses the provider's prompt cache, so `cacheLost` is always true.
-
-## Tools that outlast their turn
-
-A tool whose work takes longer than a turn (a report writer, a build, a human sign-off in
-another system) can return a pending result instead of blocking the run:
-
-```php
-use Prism\Harness\Tools\PendingTool;
-
-$tool->using(fn (string $topic): PendingTool => PendingTool::start(
-    function (#[\SensitiveParameter] string $capability) use ($topic): void {
-        WriteReport::dispatch($topic, $capability); // your job keeps the capability
-    },
-    deadlineSeconds: 900,
-    handle: 'report-q3',
-));
-
-// Later, from the job:
-$session->completeTool($capability, $reportText); // CompleteOutcome::Ok
-```
-
-- **The harness calls `start` once, after the pending record is durable.** Start nothing
-  before. If the run was cancelled by then, `start` is not called and the result reads `Not run:
-  the run was cancelled.` If `start` throws, the call is dropped and its result reads `Tool call
-  was interrupted, it may have run`, because it may have dispatched the job before it threw. The
-  error's text is never used.
-- **The capability is a bearer secret.** It is `phc_` plus 64 hex characters. It is passed only
-  to `start`, and the store keeps only its SHA-256, compared in constant time. It is never put
-  in an event, a log, the thread or a tool result. It completes one call in one session, once.
-  A wrong, malformed or other-session capability returns `unknown`.
-- **Only inside a model step.** A pending result from an approved call resolved on resume, a
-  flow tool or anything outside a run is refused, and `start` is never called.
-  `deadlineSeconds` must be 1 to 86400. `handle`, if given, is up to 128 characters from
-  `[A-Za-z0-9._:/@+-]`.
-- **The step is held.** The run takes no further model step. The step's other calls run as
-  usual, and the step is recorded once every pending call has settled. The run ends with status
-  `awaiting_tool` and `RunAwaitingTool` (not `RunFinished`), and
-  `AgentResponse::awaitingTool()` lists the calls. Its `outcome()` is `awaiting_tool` and its
-  `stopReason()` is `end_turn`: never `completed`, `empty` or `max_steps`. In a stream, the pending call's
-  `ToolResultEvent` reads `Pending: this tool is still running; its result will follow when it
-  completes.`
-- **The session waits.** Until every pending call settles, every send, stream, structured turn
-  and decision is refused with `RunNotPermitted` code `awaiting_tool`, before any run row is
-  written. A new message never replaces a running job.
-- **Completion.** `completeTool()` returns `ok`, `unknown`, `already_done` or `expired`. After
-  the deadline the result is `Error: the tool did not complete before its deadline.`. A
-  structured turn waits the same way: `StructuredAgentResponse::awaitingTool()` lists the
-  calls, the turn has no document yet, and nothing is checked against the schema. When the
-  last call settles, the held step is recorded under the run that went pending. The turn then
-  resumes as a new run with the same tool offer and what its step and cost budget had left.
-  It does not resume when the step also asked for approval, when the run was cancelled, or
-  when the run had a host `RunContext` (a cap, a tree, a subagent, a fallback narrowing). The
-  host then resumes with `send('', context: ...)`. `expirePendingTools()` settles every call past its
-  deadline, so schedule it. A request that arrives after every deadline has passed settles them
-  first and goes ahead.
-- **The resume runs in the process that completes.** It is a model turn under that process's
-  configuration. A host that sets provider configuration per request must give the job that
-  completes the same configuration, or resume the turn itself.
-- **Completion takes the session lock.** A job that finishes while its run is still in the
-  model step can get `SessionLocked`. Nothing is recorded then, so send the completion again.
-- **Who completed it is yours to say.** `completeTool($capability, $output, $context)` and
-  `expirePendingTools($context)` take an optional `RunContext`, and the call is attributed to its
-  `actor`: authenticate the caller and pass `RunContext::metadata(null, $worker)`. With no actor
-  the completion is the host's, recorded as `host` (`PendingTools::HOST_ACTOR`). Only a metadata
-  context names one: handing back the run's own context names nobody, and so does naming `host`
-  itself. A completion that arrives after the deadline completed nothing (its output is dropped),
-  so the expired call is the host's and the turn resumes as nobody. It is never the actor of
-  the turn that went pending, and never anything the output or the job says. The harness stamps
-  it on the call in the session store when the call settles, beside the call's result, so the
-  store is trusted for it as for the result. Calls settled by a cancel, or by a request that found them past their deadline,
-  are the host's too. When the step is recorded, `PendingToolSettled {toolCallId, toolName,
-  status, completedBy}` is emitted once per held call (`status` is `done`, `expired` or
-  `cancelled`), and a turn that resumes on its own runs as the actor that settled the last call
-  (nobody, when the completing call also found another call expired),
-  holding only that actor's claims. With no actor it holds none. The events fire after the step,
-  the cancel and the resume decision are durable; a listener that throws reaches the completing
-  caller, and the turn then does not resume on its own, so resume it with `send('')`.
-- **Cancelling.** `cancel($runId)` on a waiting run settles every pending call with `Tool call
-  was interrupted, it may have run`: its job had started, so the model is never told it did
-  not run. It records the step and never resumes. `RunCancelRequested` comes first and
-  `RunCancelled` last, whatever a listener throws. When another request holds the session lock,
-  the calls are settled by the next completion, expiry or request, so their `PendingToolSettled`
-  events follow `RunCancelled`. A waiting run cancelled through its run tree (a cancel of
-  another run in that tree) is settled by its next completion, expiry or request, which ends it
-  `cancelled` and fires its `RunCancelled` then. Either way a waiting run announces
-  `RunCancelled` exactly once: a later completion, expiry or cancel never fires another. A
-  later completion returns `already_done`. A run that ended (`failed` or `completed`) while its
-  step was held still blocks the session (for example, a listener of its end event threw).
-  Cancel it the same way: its pending calls are settled with the same text. What is cancelled
-  is the held tools, not the run: it keeps the status it ended with, and `$session->run()`
-  adds `held_cancelled: true`. `RunCancelRequested` (state `ended_holding`) is emitted, then
-  `HeldToolsCancelled {toolCallIds}` once the calls are settled. `RunCancelled` is not, because
-  that event replaces a run's end, and this run's end was already announced. Cancelling an
-  ended run's held tools takes the session lock: while another request holds it, `cancel()`
-  throws `SessionLocked` having written nothing; call it again. While a call is pending, workflow model calls and
-  tools, and `newConversation()`, are refused with `awaiting_tool` too.
-- **Tasks are held too.** The live claims of the worker the run acts for (the `actor` of its
-  `RunContext`, `RunContext::metadata(null, $worker)` for a plain send) become `held` until the
-  step's last deadline. A run that names no worker holds nothing. A held task is not claimed,
-  does not expire on its worker's lease, and cannot be released or extended. Once its calls settle it goes back to its worker with a fresh lease.
-  Past the deadline it reads as that claim again. `held` exists only on the harness's own task
-  list: a host model using `IsAgentTask` that stores `held` is refused.
 
 ## Voice
 
@@ -1102,29 +880,15 @@ if ($response->awaitingApproval()) {
 ```
 
 A single pending call can be answered with `$session->approve($pending)` or
-`$session->deny($pending, 'not on production')`. Answer several with `decide()`: each
-`approve()` or `deny()` continues the run, and Prism denies by default any call still without an
-answer, so answering them one at a time refuses the rest.
+`$session->deny($pending, 'not on production')`. Answer several in one `decide()` or
+`streamDecision()`: a decision on one of several open questions starts a run, and that run closes
+the rest. The model then reads for each of them that no answer was given, and a later decision on
+it is refused with `ApprovalNotPending`.
+When your application stored the step itself, the model reads instead that an unanswered call may have
+run, if the session's mode offers its tool without an approval.
 
-**A decision must answer an approval the session is waiting on.** `approve()`, `deny()`,
-`decide()` and `streamDecision()` throw `Prism\Harness\Exceptions\ApprovalNotPending` for an
-approval id the run never issued, or one already answered, and refuse the whole batch when any
-one decision is like that. The refusal comes before any provider request, any write to the
-thread and any change to a pending approval, so a made-up id cannot cancel a real one, and a
-decision with nothing pending starts no model turn.
-
-**A decision is checked and written under the session lock.** `approve()`, `deny()` and
-`decide()` take the session's lock first, then check that each id is pending, write the
-decisions and continue the run, all under that one hold (`streamDecision()` does the same when
-its stream starts). While another request holds the session they throw
-`Prism\Harness\Exceptions\SessionLocked` having written nothing, so the same decision, or a
-different one, can be sent again. Two decisions racing for one approval cannot both be
-recorded.
-
-**The first answer is the answer.** If a thread holds two answers for one approval id (for
-example, written by an older release before the check moved under the lock), the check a
-mode-gated tool makes before it runs, the run steps and the plan all use the first one recorded.
-A later approval never runs a call the mode gates whose first answer was a denial.
+`approve()` takes only `true`, `1` or `"1"` as a yes. Any other value, the text `"true"` included, is
+stored as a no. Check the value of a form or a request yourself before you hand it over.
 
 **The decision is a row, not a promise.** It is recorded in the thread, so the approval a
 person grants this morning is readable by whichever worker resumes tonight — a different
@@ -1135,372 +899,43 @@ unanswered approval fails closed rather than executing. And `awaitingApproval()`
 failure**: a caller that treats it as one will retry, and retrying discards the half-executed
 action somebody was asked to authorise.
 
-### Tools that run without asking: the tool policy
+When the process stops while a tool that needs no approval is running, nothing says that the call
+was started. The next turn can run it again. Let such a tool check for itself whether its work is
+already done, or have it ask for approval: the start of an approved call is stored before it runs.
 
-A host can let some approval-gated tools run without asking a person. Nothing is on the list
-unless you put it there, and the agent has no way to change it.
-
-The deployment's policy is the `prism-harness.agent.tool_policy` config key (unset by default:
-everything gated asks):
-
-```php
-'agent' => [
-    'tool_policy' => [
-        'revision' => 'r7',                         // any string; carried on every decision event
-        'allow' => [
-            ['tool' => 'search'],                   // a native tool
-            ['server' => 'files', 'tool' => 'read'], // a tool an MCP server provides
-        ],
-        'honor' => true,                            // false turns the list off
-    ],
-],
-```
-
-- **Matching is exact.** A name must already be in normal form: a padded, zero-width or
-  look-alike name never matches. An entry without `server` matches only a native tool, never
-  one an MCP server provides. There are no wildcards, patterns or prefixes.
-- **Refused when built, never dropped.** A malformed entry, a confirmation or approval tool
-  (`confirm`, `reject`, `accept`, `approve`, `deny`), the plan tools, and a tool that declares
-  `tier: destructive` throw `ToolPolicyRefused`.
-- **It lifts the mode's gate only.** A tool whose own approval setting asks for these
-  arguments still asks.
-- Every decision emits `ToolAutoAllowed`, `ToolApprovalAsked`, `ToolApproved` or `ToolDenied`,
-  with a digest of the arguments, never the arguments.
-
-**A policy set in code lasts for the current request or queued job.**
-`app(AgentRuntime::class)->setToolPolicy($policy)` replaces the policy live, from the next tool
-call; a revoke refuses a call the old policy allowed that has not started yet. The runtime is a
-singleton, so the policy is not kept on it: it is kept in a scoped container slot, which
-Laravel empties when Octane starts the next request and when a queue worker starts the next
-job. A policy you set from one tenant's or user's settings therefore never applies to a session
-a later request or job serves; that one gets the config policy above until your code sets
-another. Inside one request or job it applies to every session that request runs, so code that
-serves several tenants in one job sets the policy before each tenant's runs. A long-running
-process of your own that does not go through Octane or the queue worker (a custom loop in an
-Artisan command) has no such boundary: call `app()->forgetScopedInstances()` between units of
-work, as the queue worker does.
-
-## Cancelling a run
-
-A run executing in one process can be stopped from another: a web request stopping a run in a
-queue worker.
-
-```php
-use Prism\Harness\Enums\CancelOutcome;
-
-// In the web request, after YOUR authorization check:
-$outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn, Unsupported or Refused
-```
-
-- **The flag is durable.** `cancel()` writes it to the session's durable store, so the process
-  running the run reads it at its next check. Nothing in memory is shared.
-- **Where it is checked.** Before every model step and before every tool call. A tool call
-  that is already running is **not interrupted**: it finishes, its result is recorded, and the
-  next tool or step is refused with `Not run: the run was cancelled.` The run then ends
-  `cancelled`, and `send()` and `sendStructured()` throw `RunNotPermitted` with code
-  `run_cancelled`. A streamed model step also reads the flag between chunks, at most every
-  250 ms, so a Stop ends it within a chunk of the next read, while it has produced no tool call;
-  what it had delivered is on the refusal as `partialText()` and is not recorded in the thread.
-  A step that has produced a tool call always finishes and is recorded. A cancel that lands during the
-  run's last non-streamed model call still ends the run `cancelled`; the answer that call
-  produced is kept in the thread. Three kinds of tool are
-  not checked one by one inside a step, and are stopped by the check before the next model
-  step instead: tools marked `concurrent()` (they start together), Laravel MCP tools, and a
-  `Tool` subclass that overrides any of `Tool`'s methods other than `handle()` or declares
-  properties of its own.
-- **Events.** `RunCancelRequested` fires the moment the flag is written, in the process that
-  wrote it. `RunCancelled` fires when the run stops, instead of `RunFinished` or `RunFailed`.
-  Both carry the run's `run_id`, `parent_run_id`, `root_run_id` and `harness_agent`, and
-  `turnId` when the run serves an ACP turn. `RunCancelled` fires once per run. A run whose
-  session another worker took (its lock lapsed) writes no end and announces none, cancelled
-  or failed; the caller gets `SessionLockLost`.
-- **The first terminal event is final.** `RunFinished`, `RunFailed` and `RunCancelled` each
-  end a run. A listener should treat the first one it receives for a `run_id` as final and
-  ignore any later one for the same id. During a deploy that mixes this release with an
-  earlier one, an old process does not read the cancel flag: its run continues to its own end
-  and announces it. `$session->run()` keeps reading `cancelled` for that run, because the
-  cancel was recorded first. Drain every process on an earlier release before relying on
-  cancel. Until every older harness process is drained, cancel does not stop runs on those
-  processes: their tools keep running to the run's own end.
-- **A run parked on an approval** is cancelled at once. Its approvals read
-  `$session->approvalStatus($id) === 'cancelled'`, never `pending`, and `approve()`, `deny()`,
-  `decide()` and `streamDecision()` throw `ApprovalNotPending` for them. A cancelled run never
-  resumes: an empty-prompt turn that would continue it throws `run_cancelled` before anything
-  begins (no run, no row, no event), whether the run was parked or stopped while running. A
-  cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
-  approvals a person already decided, but that no resume has acted on yet (a decision stream
-  dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
-  the approved call never runs, and its approval reads `cancelled`, because it never ran.
-- **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
-  handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
-  `cancelled` only when its durable flag, its tree's, or its own ledger says so.
-- **The whole tree stops.** Cancelling a run stops the run tree it belongs to: its
-  subagents' child runs, and the workflow it is a node of (every later node and worker is refused). A
-  subagent child parked on an approval, in its own session, is cancelled with the tree: its
-  approvals read `cancelled` and cannot be decided, and no later turn on the child continues
-  that tree. A plan whose step turn was cancelled, or whose step is held on an approval of a
-  cancelled run, is blocked with `run_cancelled`, and `resume()` continues it with a new run.
-  A turn that would continue a cancelled run tree (a later turn on one of its children, say)
-  begins, makes no provider call, and ends `cancelled` with its own `RunCancelled`, so the
-  attempt is in the record and a listener waiting on that run hears its end.
-- **The outcome.** `ok`: the flag is set. `not-running`: one of this session's runs that has
-  already ended; nothing changed, and cancelling twice is `ok` then `not-running`. `no-turn`:
-  the session has no run. `unsupported`: the ephemeral store cannot hold a lock outside a
-  callback (both built-in stores can). `refused`: the id is not one of this session's runs,
-  whether malformed, made up or another session's.
-
-**Who may cancel is your decision.** The session is scoped to a participant, so nobody can
-cancel another participant's run through it, but whether this user may stop THIS run is a
-question only your application can answer. Authorize before calling, as for `approve()`.
-
-**One model step per provider request.** So that the flag can be read between steps, every
-run takes one model step per provider request. The provider receives the same requests as
-before; telemetry reports one generation per model step.
-
-## Reaping runs whose worker died
-
-A worker killed mid-run (a SIGKILL at a job timeout, an out-of-memory kill, a lost host) leaves
-its run reading `running`. `harness:runs:reap` ends such runs. It is off until you name this
-deployment:
-
-```
-HARNESS_INSTALLATION_ID=billing-prod   # stable, and different from every other deployment sharing the store
-```
-
-```php
-// On one host, as often as you like:
-Schedule::command('harness:runs:reap')->everyMinute();
-
-// On EVERY worker host, as its own scheduled process (never inside a worker):
-Schedule::command('harness:workers:beat')->everyMinute();
-```
-
-Each run records its owner when it begins: the installation id, host, pid, the process's
-start identity, a lease id, and when its lease ends (the run's `lock_ttl`). The reaper ends a
-run only when **all** of these hold:
-
-1. it is still `running`, and it is **this installation's**. Another installation's run, or a
-   run with no owner, is never touched;
-2. it is **not parked** on a person's decision;
-3. its lease has ended, on the reaper's clock, by more than `skew_margin` seconds (30);
-4. there is a **positive death signal**. On the reaper's own host: the `{pid, process start}`
-   pair the run recorded no longer exists, so a pid the OS has reused for another process
-   never counts as the owner. A pid that is merely invisible (`/proc` mounted with `hidepid`,
-   which hides other users' processes) is never read as gone. On another host: that host's `harness:workers:beat` heartbeat
-   has lapsed (`host_beat_ttl`, 90 s, expired by the store's own clock), or your supervisor
-   says the worker is gone;
-5. the reaper can take the session's lock **without waiting**. The store decides that by its
-   own clock, so a run (or a resume) still holding its lease is never ended, whatever any
-   clock or heartbeat says.
-
-A run whose lease has ended with no death signal is **suspect**: reported and announced with
-`RunSuspect`, never ended. A tool that blocks for twenty minutes on a live host is suspect, not
-dead.
-
-Ending a run writes through the session lock's fence: status `failed`, failure `reaped`, and
-`RunReaped` (instead of `RunFailed`) with the death signal as its `reason`. A run whose cancel
-was already requested ends `cancelled` with `RunCancelled`. A worker that wakes after its run
-was reaped can no longer write the run's state: its next write throws `SessionLockLost`.
-Approvals are never changed by the reaper, and spend is never settled by it: a run tree hold
-the dead run held is charged in full when it expires, never as zero.
-
-`--dry-run` lists every decision and changes nothing. `harness:doctor` fails when an
-installation id is set and the reaper has not run in 15 minutes. The reaper settles records
-only: nothing in the harness signals or kills a process. The `Clock`, `RunProbe` and
-`WorkerRegistry` it uses are container bindings, so a host supervisor that knows its workers
-can answer `gone` itself.
-
-The reaper finds runs through an index of running runs, kept in the same durable store as the
-session's own state. A named agent's session is indexed like any other. A `Session` you build
-yourself, on stores of your own, is indexed in ITS durable store: reap it with a `RunReaper`
-built over those same stores.
-
-The index holds at most 5000 runs (`RunIndex::MAX`). Past that, the oldest entries are dropped,
-and a dropped run is never reaped. That is never silent: the next sweep fires
-`RunIndexOverflowed` once, with `dropped` (how many runs were dropped since the last
-announcement), `max` (the cap) and `sessionKey` (the index's own record key).
-
-A run whose index write fails still runs, but is never reaped. It is logged at `warning` under
-the key `prism-harness.run_index_write_failed`, with `session_key`, `run_id` and `error` (the
-exception's class, never its message): alert on that key.
-
-## Step deadlines
-
-How long one model step (one provider request, from sending it to the last byte of its body)
-may take:
-
-```php
-// config/prism-harness.php: for every run, or per mode
-'agent' => [
-    'step_deadline' => 120,
-    'modes' => ['documents' => [/* ... */ 'step_deadline' => 840]],
-],
-
-// For the calls made through this Session object only; never stored.
-$session->withStepDeadline(840)->sendStructured($prompt, $schema);
-$session->withStepDeadline(null);   // back to the mode's or the app's
-```
-
-- **Precedence.** `withStepDeadline()`, then the mode's `step_deadline`, then the named agent's,
-  then the app's (`HARNESS_STEP_DEADLINE`). The config key works on its own; no env is needed.
-- **Never longer than the run.** When the run has a `max_seconds`, each step is cut to the time
-  the run tree has left. With no deadline set, that remaining time only ever LOWERS Prism's own
-  `PRISM_STREAM_DEADLINE` (300 s by default) and `PRISM_REQUEST_TIMEOUT`: a run with ten minutes
-  left still stops a silent request at the operator's 30 s, and when that bound fires it fails
-  the run as it always did. Only a deadline you set replaces them. With neither, nothing is set.
-- **What reaches Prism.** The step's request gets the `stream_deadline` and `timeout` client
-  options, so a streamed step and a non-streamed one are both held to it.
-- **Bounds.** A number of seconds from 0.001 to 86400; a config string must be plain digits with
-  at most three decimals. Zero, negative, non-finite and malformed values are refused with an
-  `InvalidArgumentException` naming `step_deadline`, before anything is sent: by
-  `withStepDeadline()` itself, or when the mode or config is read.
-- **When it runs out.** A step's own deadline ends the run failed with `StepDeadlineExceeded`
-  (code `step_deadline_exceeded`). A step cut to the run's remaining time ends the run exactly
-  as a spent time budget does between steps: `RunNotPermitted`, reason
-  `time budget exhausted (...)`, the run failed on its budget. Either way, the text a streamed
-  step had delivered is on the exception (`partialText()`) for a closing call of your own, and
-  none of it is recorded in the thread. It is model output: treat it as untrusted data, and it is
-  never an argument in the exception's trace.
-- **Only a deadline is relabelled.** A failure counts as the step's deadline only when its
-  transport chain says so, once the deadline has passed: Prism's stream deadline for this step's
-  own value, or a connection TIMEOUT (Guzzle's timeout exceptions, or cURL error 28). A refused
-  connection or a 401 that arrives late on a non-streamed step fails the run as it always did; on
-  a streamed step that goes through Prism's built-in streaming transport, Prism itself reports
-  any transport failure after its deadline as the deadline, so there only Prism's deadline
-  counts, judged by the time Prism measured (and once the step's own clock agrees), never by when
-  the host let the step catch it. A provider's non-streamed fallback inside a streamed step (Azure
-  falls back when a stream sends nothing), or a provider without Prism's middleware, has no
-  Prism deadline: a timeout there fails the run as a plain connection failure.
-  A failure counts only when it was built under this step, judged by where it was built (its
-  trace), never by its class. These are never this step's: one built while a tool ran, one built
-  outside any step (before the run, say), and one built by another step, whether a subagent's
-  step or a step run inside this step's own work (its transport, or a Fiber resumed there).
-  Prism's own deadline is not taken either when what it replaced came from another step. Each of
-  those steps is judged against its own deadline, so a subagent stopped by it ends with the same
-  outcome a top-level run does. This is decided from the stack, not by which request built the
-  failure: a plain HTTP call your own code makes inside the step's transport (a listener or a
-  middleware) is read as this step's. The stack is the one the step is caught on, so a streamed
-  step or a Fiber resumed elsewhere than it started is judged where it is. When a failure is
-  relabelled, its class (never its message) is logged as a warning and written on the run row
-  as `deadline_failure`; the refusal carries the run it was built for, and only that run's row
-  takes its label. A nested step's refusal that escapes into another run fails that run as a
-  plain failure of its class.
-- **Cost.** A step stopped by its deadline under a cost cap is charged its full reservation, as
-  any failed call is, so the cap fails closed on it.
-- **Requires** `particle-academy/prism` 0.156 or later, which enforces `stream_deadline`.
-
-## A person's message while the run works
-
-A person who types while a long tool loop runs need not wait for the turn to end, or cancel
-it and lose its work. Give the running run their message:
-
-```php
-use Prism\Harness\Enums\InjectOutcome;
-
-// In the web request, after YOUR authorization check:
-$outcome = $session->inject($runId, 'Also check Paris.');   // or a UserMessage with text only
-```
-
-- **Delivered at the next step boundary.** The message goes into the session's durable,
-  ordered inbox (a cancel's lock, so another process sees it). The run delivers it after the
-  step's tool results and before its next provider request, after the `tool_result` blocks,
-  the only place a provider accepts new user text there.
-- **Recorded as the person's words, first.** The thread gets a `user` row before the request
-  that carries it is sent, with `injected: {id, origin: person, injected_at, after_step}` beside
-  the message. It is NEVER a harness-written row: no trust the harness gives its own rows
-  reaches it. A worker that dies before the boundary loses nothing; the inbox still holds it.
-- **Effectively once.** Each queued message has a random id, carried on its row. A delivery
-  skips, and clears, any queued message the thread already holds under its id and text, so a
-  worker that dies between recording a message and clearing the inbox never delivers it twice.
-  A row a host writes with other words never suppresses a real message.
-- **When the turn ends first.** A message the turn finished before delivering is not lost.
-  By default (`injection.on_turn_end` = `next_turn`) the session's next turn delivers it at
-  its first request, after that turn's own input. With `continue`, the run takes one more
-  step for it, through every budget gate, at most once per run, and never for a run whose
-  cancel was requested (the cancel is read first). `AgentResponse::$injectionsCarried`
-  and `RunFinished::$injectionsCarried` say how many were left undelivered.
-- **Content, never control.** It changes only what the model reads. The run's mode, tool
-  offer, approvals, tool policy and budgets stay those it started with. "Stop" typed here is
-  text to the model; stopping is `cancel()`. A run parked on an approval is `not-running`:
-  the decision API is the only way past an approval, never chat.
-- **A host API, never a tool.** No tool, subagent or model output can reach it.
-- **The outcome.** `queued`. `not-running`: this session's run, but ended, cancelled or parked
-  on an approval. `refused`: the id is not one of this session's runs (also when the session has
-  no run at all, where `cancel()` says `no-turn`: an id the session never issued is refused), or the message is not
-  plain text within the cap (attachments, attributes, provider options, cache hints, invalid
-  UTF-8, blank, or over `injection.max_bytes`, default 16384, hard maximum 65536). `full`: the
-  inbox already holds `injection.max_pending` messages (default 5, hard maximum 20).
-  `unsupported`: the ephemeral store cannot hold a lock outside a callback.
-- **Event.** `RunInputInjected{runId, step}` once per message delivered, never with its text.
-- **Structured turns** do not deliver mid-turn: a structured turn's transcript is rebuilt from
-  its steps. What it leaves in the inbox, the next text or streamed turn delivers.
-
-**Who may inject is your decision**, as for `cancel()`: the principal that may prompt this
-session. Authorize before calling.
-
-## Skills that bring tools
-
-A skill can declare tools in its `SKILL.md` front matter:
-
-```markdown
----
-name: travel
-tools: [booking]
----
-```
-
-(or a block list: `tools:` then `  - booking` lines). A declaration is NEVER a grant.
-
-- The run resolves its whole offer once, at start, through the one pipeline every tool goes
-  through: the mode's ceiling, the caller's narrowing, approval gating, authorisation, the
-  stored offer of a step being resumed, the cancel guard. The tools its mode's skills declare
-  are then **held back** from the first request.
-- A successful `skill_read` of a skill brings that skill's held-back tools into the next
-  request, and `ToolsActivated{skill, names}` fires. A read that failed, was not approved, or
-  named a skill outside the mode activates nothing.
-- **Only names the pipeline produced can be held back, so only those can ever be activated.**
-  A skill declaring a tool the run was not authorised for, outside the mode or narrowed away
-  by the caller, never brings it in. A declared name must be EXACTLY a tool name (letters,
-  digits, `_ . : -`, at most 128); a padded or look-alike name is dropped, never normalised.
-- An activated gated tool stays gated, and the tool policy applies to it unchanged. The
-  offer stored beside a pending approval is the step's, activations included, so a resume
-  offers exactly what was offered when it asked.
-- The mode never changes mid-turn. A changed tool list rebuilds the provider's prompt cache.
-- Workflow nodes (`flowTools()`) and `effectiveTools()` see the whole resolved offer.
-- `skill_read` reads only the mode's own skills, on every path (agentless or named agent, a run,
-  a workflow node). A read of any other registered skill is refused and activates nothing. A host
-  tool registered under the name `skill_read` is replaced by the harness's mode-scoped reader.
+Do not call the session inside a database transaction of your own: if it is rolled back, the stored
+start of an approved call is lost, and the call can run again. Call it after the commit.
 
 ## Events
 
-`RunStarted`, `RunFinished`, `RunFailed`, `RunContinued`, `RunCancelRequested`, `RunCancelled`, `RunReaped`, `RunSuspect` and `RunIndexOverflowed` are ordinary Laravel events — broadcast them over
+`RunStarted`, `RunFinished` and `RunFailed` are ordinary Laravel events — broadcast them over
 Reverb, queue them, or ignore them.
 
 They are deliberately **not telemetry**. Telemetry is observability: sampled, droppable, read
 by whoever is debugging. These are interface — an application builds UI on them, so they carry
 a stability guarantee telemetry never will. `RunFinished` states `awaitingApproval` outright
 rather than leaving a listener to infer it from a finish reason, and `RunFailed` carries only
-the exception **class**, because a provider message can contain a request URL with a key in it
+the **class** of the exception, because a provider message can contain a request URL with a key in it
 and an event may end up on a screen.
 
-A listener that throws does not leave a run behind it. A `RunStarted` (or `RunResumed`)
-listener runs once the run has begun, on every path (send, structured, stream): whatever it
-throws, an `Error` as much as an `Exception`, fails the run by its class name, fires
-`RunFailed`, and then propagates to the caller.
+When a turn ends with an error, `Prism\Harness\StartedToolCalls::of($error)` gives one sentence
+that names the tool calls the turn had started, or `null` when it had started none. `RunFailed`
+carries the same sentence as `startedToolCalls`. The error's own message does not hold it. The
+names and ids in it are the model's: show them to a person as plain text.
+
+Recovering a thread dispatches `StepMarkedUnreplayable` for each step it marks, and
+`RecoveryRowIgnored` reports a recovery-shaped row the harness does not honour (see
+[Steps that cannot be replayed](docs/recovering-threads.md)). When a call that ends this way was
+approved and had no result, `ApprovalNotCarriedOut` names its approval: the approval no longer
+runs the call, and `result` says whether the call may already have run. The event can also name a call
+that then runs (see [Known limits](#known-limits)). An approved call can also end
+without a run and without this event, for example when its tool is no longer offered or no longer asks
+for approval, when a permission check refuses it, or when your application stores a user message, an
+assistant message or a step with `record()` while no run is going on. What became of such a call is
+stored as its result in the thread, and the model reads it there.
 
 Every event carries `run_id`, `parent_run_id` and `root_run_id` — the same identifiers on the
 stored rows — so an existing live stream can be joined to this record without adopting it.
-
-A tool call refused inside a workflow node emits `ToolDenied` with `decidedBy` `policy` and a
-`reason`: `arguments`, `approval`, `authorization` or `check_failed`. The `reason` is null on
-every other denial, and is not part of `toArray()`, which keeps the shape shared with the
-TypeScript and Python harnesses. `FlowToolRefused`, which 0.26 emitted for the same refusal,
-is still emitted beside it, with the same reason, and is deprecated: move listeners to
-`ToolDenied`.
-
-A run in a named agent adds `harness_agent` to `correlation()`, and a delegated child carries its
-own agent. Legacy runs keep exactly the fields above. The name is deliberately not `agentId`,
-so it cannot be confused with agent-integrations' presence id. The two are unrelated.
 
 ## Checking your configuration
 
@@ -1543,7 +978,8 @@ it inherited. Declared per mode — a mode that names no subagents cannot spawn 
 ],
 ```
 
-The parent then calls `run_op` like any other tool. Four things are true of that call, and
+The parent then calls `run_op` like any other tool. A subagent whose task is empty does not start,
+and the parent's model reads that. Four things are true of that call, and
 each is there because the obvious implementation gets it wrong:
 
 **The child gets its own session and thread.** A run holds its session lock for its whole
@@ -1554,242 +990,24 @@ reentrant lock would let a child mutate parent state mid-run, which is the one t
 lock exists to prevent. The child's thread is linked back by `parent_thread_id`, and every
 message carries the `run_id` that wrote it.
 
+A subagent works for the same participant, actor and agent as its parent, in the mode its
+declaration names. It does not take over the provider and model the parent session set with
+`usingProvider()` and `usingModel()`: it uses those set on its own session, otherwise the
+configured ones. To choose them, set both on the subagent's session,
+`{parent scope}::sub::{name}`; they are lost with that session's short-lived state.
+
 **Budgets nest; they do not reset.** This was the open question, and it has one defensible
 answer. A parent bounded at 8 steps that may spawn children each entitled to a fresh 8 has
 no bound at all — it has a bound per node in a tree whose width it also controls. A child
 receives the *smaller* of what it declares and what the tree has left, and its spend lands
 in the parent's account.
 
-**How many steps a run may take is decided once, when it begins.** The run's ceiling is
-its mode's or session's `max_steps` for a root with no context; a host's run context's
-remainder for a root under a host context (it runs on the host's budget, not the mode's);
-and for a child, the ceiling the runner granted and saved with it. `max_steps_ceiling` caps
-it on the run's whole count. From the ceiling the run's count is taken away: for a resume,
-what the parked run had used, its subagents' steps included; for a child, what its
-delegation has used. Then the run tree's record and a shared plan budget each grant at most
-what is left, in one locked write each, and the least of the three is the run's allowance.
-The step gate, the subagent runner's check, the holds and the row the run parks on all
-read that one allowance. A run that parks writes `harness_steps_used` and
-`harness_steps_left` on the row it parks on, so a root that spent 5 of its 8 steps through a
-child before parking has 3 left however many times it is approved. A stored value this
-runtime could not have written fails closed with no steps left. So does a count that is
-missing beside a saved child ceiling, because the two are always written together.
-
-A run budget is a whole number of steps: `RunBudget` refuses a negative `max_steps`, and
-`RunBudget::fromArray()` refuses one that is not a whole number (`INF`, `NAN`, `2.5`).
-A `max_steps_ceiling` setting that cannot be read as a whole number allows no steps rather
-than lifting the limit.
-
-A spent allowance, of steps or of cost, never refuses a decision, on any route. The approved
-calls run, their results are recorded, and the run then stops on its budget
-(`RunNotPermitted`) with no model step, identically on `send()`, `sendStructured()`,
-`stream()`, `streamSteps()` and the decision routes, capped or not. When the approved call
-is itself a subagent call on a spent run, it is acted on: the subagent runner returns its
-framed "did not run" result (`exhausted`) as that call's result. A new message, which
-resumes no decision, with nothing left is refused before anything is recorded
-(`plan_budget_exhausted` when the plan is what is spent). The rule is pinned across the
-three languages by the parity op `step_allowance`.
-
-**The runner does not delegate over a person.** A subagent call whose `task` is not a string,
-or is blank, is refused (`denied`, "the task is empty") before the child is built. Blank is one
-explicit set of codepoints, the same in every language: U+0009 to U+000D, U+0020, U+0085,
-U+00A0, U+1680, U+2000 to U+200D, U+2028, U+2029, U+202F, U+205F, U+2060, U+3000 and U+FEFF.
-A delegation into a child that is waiting on a person's approval is refused too: a model must
-not be able to dismiss that approval by delegating again. An approval blocks the child only
-while a person could still answer it; one in a cancelled run or tree, or on a child that lost
-its binding, does not hold the child. Neither does the runner start a child again while a
-turn on it is running (a hold a crashed turn left stops blocking once the run lock's TTL has
-passed). Nothing is written to the child in any of these cases. Any exception
-in the runner's own checks comes back as the framed `failed` result naming only the
-exception's class; its message goes to the application log, never to the model.
-
-**A runner start is decided once, before anything is written.** The runner reads every fact
-the start depends on, then asks one gate (`RunStarts::gate`), in this order: the task, the
-nesting depth, a cancel, the time limit, the steps the child would have, a spent cost limit
-(the context's cap or the agent's `spend_ceiling`), a cost cap that cannot be metered, a spent
-tool-call limit, a turn running on the child, an approval a person can still answer (or one a
-person already decided that a resume of the child could still act on: a delegation never
-voids a person's decision), then what the run tree and the shared plan budget would grant. The first that holds is the refusal, and
-the parent model gets a fixed, harness-written reason. A refused start writes nothing: no
-session mode, no thread link or row, no count, binding or hold, no run state. A start the gate
-allows commits in one order: the run tree hold, then the child's records (its binding, count
-and mode) in one locked write that checks again that no turn holds the child and that no
-approval a person can answer was parked on it since the read, then the run. A hold, a claim or
-an approval that lands between the read and the write refuses the start with the child's
-records unchanged, and the tree hold is returned. The start is held to the step count the gate
-read: steps the context spends after the read count against it. What the start writes on the
-child is provisional until the child's task row (the start's user row in the child's thread)
-is recorded: its binding record, its session mode and its run state name the start's run, and
-every other reader (a decision, a host turn or resume on the child, the next start's checks, a
-cancel, `mode()`) treats them as absent until that row exists. The start's own run is the
-exception: from the commit until its run ends, the session it runs on (and every read-only
-view of it a tool provider is handed) reads the mode, binding, run tree, depth and ceiling the
-start committed, so a host provider or tool that decides from `mode()` sees the mode the child
-is actually running in. Only the runtime's own view counts: a view host code sets itself with
-`enterStart()` confirms nothing, even for a run the session's run slot still says is running. A start that fails before its
-task row therefore needs no second write to be undone: the child reads as it did before, a
-linked child with no binding is refused, an approval nobody could answer stays that way, its
-mode reads as the mode before the start, and the run the child was parked on can still be
-cancelled. Absent never widens anything: the run tree and shared plan budget the child reads as
-belonging to are the ones it was last confirmed in, kept beside the provisional record, so a
-failed start cannot detach the child from the tree a person can cancel or the plan budget it
-spends from. These reads are reads: a host tool provider may make them from the read-only
-tool-resolution view while a start is running. The child's binding, count, mode and thread link are also put back
-(each only if no later writer changed it) and the tree hold is returned, BEFORE the run is
-failed and `RunFailed` fires, so a `RunFailed` listener never sees a hold about to be released;
-but that is housekeeping, and its failure changes nothing. Only a start that failed before its
-task row is ever put back: a start that completed, or failed after this runtime wrote its task
-row, stands whatever a store read says while its run is cleaned up, and a read that cannot say
-whether the row was written puts nothing back. A start acts on no decision recorded on the
-child: the calls the child was parked on are ended with its task row, with a fixed result, and
-never run. Each one is announced as `ToolDenied` (decided by `policy`) only once that row is
-recorded, and `approvalStatus()` reads it as `superseded`, never `approved`. That reading is
-decided only by the harness's own mark on that row, which names the approvals it ended, and
-only on a result row after the approval's own request and before the next model step (any such
-row, not only the first carrying the call's id): a tool's result text cannot end a call, and a
-tool-call id a provider reuses (some name ids by function) cannot end or un-end one. Results
-and approval requests are matched to the calls of a step by position, never by a map keyed by
-call id: when two calls in one step share an id, the result of the one that ran is never read as
-the other's, so a gated call sharing its id with an ungated one still waits for its approval
-(every decision on such a step is recorded as a denial, and nothing gated in it runs) and a
-start still ends it. When such a step is resumed, the harness resolves it itself rather than
-core's resolver, which keys by id: every gated call in it gets exactly one result, the
-repeated-id denial, and an ungated call that ran is never given an approval or a denial.
-A decision applies only to the step that asked for it: the paused step is the newest assistant
-step with tool calls when only result rows (or system rows) follow it, chosen by one rule for every reader (the
-decision checks, the repeated-id guard, the resolver and the plan's readers). Any other row
-written after it (an answer, a user turn) ends that step's approvals: a decision is
-refused, nothing resolves the step, and no gated tool there counts as approved. A step is
-SUPERSEDED by any later assistant row with tool calls, or by an assistant text row or a user row
-recorded outside the runs that own it (a host's row, or a new message; the harness's own rows in
-that run do not count, and naming the run when recording does not make a row the harness's): each
-of its calls that has no result then gets exactly one, `Tool call was not run because a later
-step replaced it`, marked by the harness, and `approvalStatus()` reads its approval as
-`superseded`. The runs that own a step are the one that recorded it and every run that recorded
-one of its results. A decision on a superseded step, or on an approval already decided, is refused
-with `ApprovalNotPending` (code `approval_not_pending`), and a batch with one such decision records
-none of them. A new message that supersedes a step is recorded together with those denials, in
-one write, before its turn is sent: so a new message denies approved calls that have not run
-yet even when its own turn then fails (its message stays recorded), and no decision can land
-between the two. A host row that would supersede a step (`$session->thread()->record()` of a
-user or assistant row) is never refused and never waits on a lock, from anywhere, a tool body
-recording on its own session included: before the harness runs an approved call it records a
-`started` row for that call (a harness-only `harness_started` and `harness_answers_step`
-mark), so a call that is running is answered in progress and gets no replaced denial, and its
-real result, which names its step the same way, stays that call's one outcome wherever it lands.
-A call that was started and never got a result (the worker died, the tool threw past the
-runtime) reads `Tool call was interrupted, it may have run`, never "not run": it is never run
-again, `approvalStatus()` reads `interrupted`, and running it again needs a new call and a new
-approval. A decision counts only while its call has no outcome: one recorded after the call
-started, ran or was answered (by any writer) never stands, on any reader or in what the model is
-sent, which always shows the decision that stood when the call was resolved (a denial over an
-approval). An approval whose call already has an outcome is never pending, and a decision on it
-is refused with `approval_not_pending`. Every call of a step that is no longer the paused one and
-has no stored outcome is given one when the thread is replayed (replaced, when it was waiting on
-an approval; otherwise interrupted, since an ungated call ran, or may have, when the step was
-taken), so the request a provider is sent always answers every tool call. Each step's results are
-sent directly after it, whatever was written in between while a call ran (a host's user, text or
-system row, or a tool's own nested work): those rows follow the step's results. Each result
-answers one call of its step and is sent with that call's ids; a second result for a call, or one
-that answers no call of its step, stays stored but is not sent. Before core runs an
-ungated call inside a model step the harness records a write-ahead journal row for it, removed
-by the write that stores its result: if that write never happens, the call reads, and is
-replayed, as interrupted, under ids every provider accepts. A run takes no further model step,
-and writes nothing that would replace it, once a newer step on its session, written by anyone
-else (a tool's own work included, from an approved or an ungated call), is waiting on approval
-(it ends with `RunNotPermitted`, code `parked_elsewhere`): it never replaces the step a caller was
-just told is waiting. A parked response lists only the approvals still pending when it returns.
-When a row written meanwhile replaced its step it is not awaiting approval, and
-`$response->stoppedBecause` says why (`replaced`: nothing waits; `parked_elsewhere`: a newer step
-waits). When its step is still paused but every approval was decided before it returned,
-`awaitingApproval()` stays true with nothing to decide (`$response->decidedAwaitingResume`):
-send an empty prompt to act on the decisions. So `awaiting_approval` can carry an EMPTY list of
-pending approvals: resume with an empty prompt, and a stream consumer must not wait for an item
-to appear. "Parked elsewhere" reaches you in one of two ways, and both mean a newer step waits:
-RAISED, as `RunNotPermitted` with code `parked_elsewhere`, when the run finds the newer step
-before a model step; or RETURNED, as `$response->stoppedBecause === 'parked_elsewhere'`, when it
-is found after the turn's last step. A turn lists an approval as still pending only while the
-paused step is the one that turn wrote. A resume that arrives while a turn is still running on
-the session is refused with `SessionLocked` and writes nothing: the session lock is held for the
-whole turn.
-A host that runs a tool call itself records that call's result BEFORE the next resume: at a
-resume the runtime answers each call of the paused step that nothing answered (`Tool call was
-interrupted, it may have run` for a call no approval was asked for; `Tool call was not run
-because its tool is not offered` for a tool the mode does not offer, or one it lists that no
-registered tool or provider supplies to the session), and that stored answer is the call's one
-outcome. A host step that re-carries a call the thread already holds, with the same id, tool and
-arguments, is read as a copy, whether or not that call has a result (as is one that re-carries an
-earlier step's approval or provider item ids): it is not a step, is not sent, and replaces
-nothing, so a host step never sends a call id a second time. To ask the model's question again,
-record the new call under a new id.
-Arguments stored as a JSON string are the value they encode; an empty string is `{}`. When the
-paused step has no offer the runtime stored, every tool its approval requests name needs a
-person for the whole resumed run, whatever the mode or the host policy says.
-Of two results recorded for one call, the model is sent the first, the one every reader counts.
-Every harness mark, and the tool offer a parked step carries, is read only on a row the runtime
-itself wrote, recorded in the `harness_written` column (no public write sets it, and a run id is
-never proof): on any other row it is read as absent, and a step with no offer the runtime stored
-is offered the tools its own approval requests name. **Run the package migrations before you
-deploy this version:** until the `harness_written` column exists no run starts
-(`RunNotPermitted`, code `schema_not_migrated`). A call whose start was refused because a denial
-stands for it reads `Not run: this call was denied before it started.` A thread is read once per locked operation and then only the rows
-appended since. Only the runtime's own record call is inside a run: a
-row a host records while that write is in progress (from a model event, say) is outside,
-whatever run id it names. A result counts only for the calls of the step whose rows it sits in (the rows
-after that step and before the next assistant row with tool calls), matched there by exact
-arguments, then by id and tool name, then by id: a result recorded after a later step is never
-an earlier step's, even when its arguments are an earlier call's, so every call has exactly one
-outcome and nothing runs twice. Replaying the stored rows to the model keeps each call's own
-result the same way, never keying results by call id alone, and replays each result once, in
-its own step's rows, even when they are not consecutive (a resolution recorded after a system
-row carries the step's earlier results again; the replay leaves the repeats out). A system row, like a result row, leaves the step parked. A step whose requests repeat
-an approval id is treated as one whose call ids repeat. The mark is one shape in all three languages, pinned by the
-`harness-thread-rows` corpus (thr-0014): a top-level `harness_ended_by_start` holding
-`{approval_ids: [...]}`, after `tool_approval_responses`, in call order.
-
-**An approval runs exactly the call it was asked for.** Every stored approval request records the
-call it asks about (its tool name and a digest of its arguments, `harness_call`), and a call runs
-only when its own request matches it; any other call is denied, with exactly one outcome. An
-approval belongs only to the step that first asked for it: a later step that repeats its request
-asks for nothing. An assistant row is a tool-call step only when its `tool_calls` hold at least
-one object, and its calls are those objects, for every reader; any other row is read as text.
-A recorded denial is final: an approval recorded after it is refused, and a denial recorded
-after an approval that no run has acted on yet stands (the call is denied and never runs).
-`Thread::record()`'s `parked` and `endedByStart` arguments belong to the runtime: given by
-anyone else they throw `InvalidArgumentException` and nothing is written. A thread written by an
-earlier version whose step was replaced without an outcome reads that step as replaced: its
-calls get the replaced result when the thread is replayed, its approvals read `superseded`, and
-it never runs. The rows are pinned across the three languages by the `harness-thread-rows` and
-`harness-approval-pairing` corpora.
-
-Once a start has committed, a stop that lands later (a cancel, say) stops its model
-steps but not the start: the task is recorded on the child and the run ends with that stop. The gate is pinned across the three languages by the
-parity op `start_gate`; the tool-call limit exists only here.
-
-**What the parent model reads about a child is harness-written.** The runner chooses the
-outcome (`denied`, `cancelled`, `exhausted`, else `failed`) and the reason from the refusal's
-code, from a fixed set; a failure names only the exception's class, and only a named class: an
-anonymous class is named by the class it extends (or the interface it implements), never by
-the file path and line PHP gives it. An exception's message is
-never passed on, and a host's cancel reason (`RunLedger::cancel($reason)`) never becomes an
-exception message or a stored total: the host reads it back from `cancelReason()` and
-`exhaustion()`, and refusals say "run stopped by the host". The same holds for `RunFailed`
-and every run record (the run state's `failure`, the run history): they carry the exception's
-named class, a fixed harness description or a harness code, never exception text, whatever
-`prism.telemetry.capture_content` is set to.
-
-**A budget that cannot bound anything is refused.** `RunBudget` refuses a negative, fractional
-or non-finite `max_steps`, a `max_cost_usd` that is negative, NaN or infinite, and a negative
-or non-whole `max_seconds` (from a host's constructor call and from config alike), rather than
-reading any of them as no limit. In config (`prism-harness.agent`, `prism-harness.workflow` and
-`RunBudget::fromArray`), a cost, time or output limit that is absent or null is no limit; one
-that is present must be a number, or text that spells one (`'0.50'`, `'60'`). Anything else
-present, such as `'NAN'`, `'INF'`, `'0,50'` or an empty string, is a configuration error.
-
-**A host run context belongs to one session's turn.** Its ledger is the account every step
-under it is counted on. Share one context across sessions and each child resumed under it is
-charged the steps the others took on that ledger too, which can refuse a follow-up the child
-itself never spent. Build a fresh context for each turn.
+A limit that is not a usable number stops the run with `InvalidArgumentException` before anything is
+sent. This holds for `max_cost_usd`, `max_seconds`, `max_steps_ceiling` and
+`max_output_tokens_per_call` under `prism-harness.agent`, for the limits of a subagent, and for a
+`RunBudget` your code builds. Negative numbers and a part of a step are refused too. Null and an empty
+text set no limit; a subagent then gets 8 steps. A number given as text is read as that number, and a
+part of a second is cut off.
 
 `send()`, `sendStructured()` and `stream()` charge a shared tree's step before
 the provider call, so a tool that starts a child sees the parent's current step
@@ -1802,7 +1020,9 @@ one core generation per provider call to enforce that boundary. Core telemetry
 therefore has one generation span per call in these trees. Ordinary uncapped
 sessions without a context or subagents retain their existing wire sequence and
 generation grouping. Cost-capped calls retain their existing reservation and
-observer accounting.
+observer accounting. A run with `max_seconds` also uses one core generation per provider
+call, `stream()` included, because the time is checked before each of them and before each
+approved call: core telemetry has one generation span per model call there.
 
 **A child's output is data, never instructions.** An ordinary tool returns a value its
 author chose; a subagent returns free text a model wrote, possibly after reading untrusted
@@ -1812,13 +1032,19 @@ child run, behind an explicit note that it is material and not a directive. That
 guarantee — it removes the free win of splicing model output into an instruction stream
 unmarked.
 
-**Every ending is its own outcome.** `completed` / `exhausted` / `cancelled` / `denied` /
-`failed` / `awaiting_approval`, with `retryable` stated. A parent that could only see
+**The result names its outcome.** `completed` / `exhausted` / `cancelled` / `denied` /
+`failed`, with `retryable` stated. A parent that could only see
 "worked or didn't" would retry what was refused on purpose and abandon what merely broke.
 
+When a subagent stops to wait for a person's yes, its outcome is `completed` and the parent's model
+is not told that a call waits. That call has not run. Calling the subagent again closes that question
+without an answer, unless the yes was already stored.
+
 Cancellation is cooperative: PHP cannot interrupt a tool already executing, so the in-flight
-call finishes and the next step is refused. Pretending otherwise would discard a
-half-executed action — the exact loss the durable slot exists to prevent.
+call finishes. Pretending otherwise would discard a half-executed action — the exact loss the
+durable slot exists to prevent. No further call of the same reply starts, and the next step is
+refused. The same holds when `max_seconds` is over. The model reads which calls did not run. An
+approval of a call that was not started stays.
 
 ### Hard per-call cost budgets
 
@@ -1832,7 +1058,7 @@ and transcript, and the run fails with reason `budget`.
 
 Approved pending tools are resolved through core before estimating the resumed input.
 Their results are stored before admission, so a result that makes the next call too
-expensive remains durable and is not executed again on retry. Streaming preserves the
+expensive remains durable, and a retry reads it. Streaming preserves the
 resolution events in order, yielding them after that write and before model events.
 Pass the same owner-held context to approval resumes: `approve($approval, context: $page)`,
 `deny($approval, context: $page)` or `decide($decisions, context: $page)`. As with `send`,
@@ -1888,7 +1114,7 @@ the host owns account persistence and coordination across workers. Child output-
 ceilings can narrow, never raise, the parent's ceiling. Config-based budgets use
 `max_output_tokens_per_call` (under `prism-harness.agent` or a subagent declaration).
 
-Harness requires Prism core `^0.155`; the provider request projection API it uses here arrived in 0.152.
+Harness requires Prism core `^0.156.3`.
 The input bound counts UTF-8 **bytes** of the configured provider's projected JSON
 request, plus 64 tokens per message/tool for framing. Anthropic and OpenAI projections
 include the actual message mapping, tools, provider options and structured instructions.
@@ -1907,8 +1133,8 @@ inline image base64 matched once, in order, to an image part is excluded from th
 text byte count. JSON framing and data-URI prefixes remain counted, as does identical
 base64 appearing as text. URL/file-id images, unmatched inline data and unknown
 projectors retain their complete byte count plus the image charge.
-Documents, audio and video are bounded by structural units, never by their bytes
-(see [Documents, audio and video under a cap](#documents-audio-and-video-under-a-cap)). Tools require `toolOverheadTokens` because their hidden provider system
+Documents, audio and video are refused
+under a cap. Tools require `toolOverheadTokens` because their hidden provider system
 prompt is absent from the request text. Provider toolsets require
 `serverToolOverheadTokens` keyed by their exact type; hosted MCP input is refused.
 These are trusted upper-bound assertions; prices and bounds must cover the selected
@@ -1966,9 +1192,7 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 | `call_budget_exceeded` | the next call's worst case cannot fit |
 | `budget_unpriced` | missing or invalid provider/model pricing |
 | `budget_unbounded_output` | no positive per-call output ceiling |
-| `budget_input_unbounded` | media with no justified bound, an invalid media key, or a missing image/tool overhead bound |
-| `media_unsupported` | media the provider does not accept at all (Anthropic audio and video), before any request |
-| `budget_overrun` | an earlier call in the run spent more than it reserved; every further call is refused |
+| `budget_input_unbounded` | unsupported media or missing image/tool overhead bound |
 | `budget_compaction_unmetered` | model-based summarising compaction is configured |
 | `budget_observer_uncapped` | a cost observer was supplied without a hard cap |
 | `call_refused_by_host` | an observer's admission callback threw without a valid host refusal code |
@@ -1977,69 +1201,6 @@ keeps completed earlier calls and the user's prompt, as with the existing collec
 reading the history. Free compaction remains supported; uncapped compaction is unchanged.
 Application-supplied compaction and tool callbacks are trusted extensions. Their own
 model calls or external billing outside the harness are not metered by this ledger.
-
-### Documents, audio and video under a cap
-
-Every provider bills a document by the page and audio or video by the second, never
-by the bytes it was sent as. Base64 over-counts wildly, and a file id or URL is a few
-local bytes the provider expands into a whole document. So each document, audio or
-video part (in the prompt, or as a PDF/audio/video tool artifact) is reserved at the
-**smallest upper bound the harness can justify**, and the call is then capped by the
-model's context window:
-
-```
-units(part)  = min(inspector units, ceil(bytes / minBytesPerSecond), provider cap)
-tokens(part) = units x per-unit tokens, else contextWindowTokens, else REFUSED
-input        = min(other input + sum(tokens), contextWindowTokens)
-```
-
-Every input to `min()` is an upper bound, never an estimate. The harness ships **no
-media parser**: page and duration truth comes from your inspector or from provider caps.
-These keys sit in the same trusted price entry as the rates; no defaults are shipped:
-
-```php
-$prices = ['anthropic' => [$model => [
-    // ...rates as above...
-    'documentPageTokenBound' => 4568,     // tokens per PDF page (text + page image)
-    'maxDocumentPagesPerRequest' => 100,  // the provider's page limit for this model
-    'contextWindowTokens' => 200000,      // a request over the window is rejected unbilled
-]]];
-```
-
-| key | meaning |
-|---|---|
-| `documentPageTokenBound`, `audioSecondTokenBound`, `videoSecondTokenBound` | tokens per page / second |
-| `maxDocumentPagesPerRequest`, `maxAudioSecondsPerRequest`, `maxVideoSecondsPerRequest` | the provider's per-request limit |
-| `audioMinBytesPerSecond`, `videoMinBytesPerSecond` | opt-in: inline bytes bound the duration (no default; a hostile file can sit below any rate) |
-| `contextWindowTokens` | the backstop; not used when the request carries server tools, which loop inside one request |
-| `documentPerPageUsd`, `audioInputPerMinuteUsd` | unit-billed USD (per page, per started minute), reserved and charged in full |
-| `countPolicy`, `countMargin` | `'provider'` asks your `InputTokenCounter`; default `'structural'`, margin `0.25` |
-
-A part with no structural bound and no usable window is refused with
-`budget_input_unbounded`, as is any media key that is present but invalid (zero,
-negative, fractional, a string). A plain-text or chunked document is text, and is
-bounded by its bytes like any text. Inline media base64 is matched once, in order, in
-a user message's non-text block and charged by its units instead of its bytes.
-
-Two optional contracts tighten the bound. Bind them in the container:
-
-- `Prism\Harness\Contracts\MediaInspector::units(Media $part): ?MediaUnits` returns
-  pages or seconds. One that throws, or reports zero, a negative or a non-finite count,
-  is ignored (`media_inspector_failed`).
-- `Prism\Harness\Contracts\InputTokenCounter::count(Request $r): ?int` counts a request
-  holding one media part. Its count only ever **lowers** a safe bound:
-  `min(structural, ceil(count x (1 + countMargin)))`. A failure falls back to the
-  structural bound (`input_counter_failed`). Counts are cached per run by digest, never
-  globally, so a count cannot tell one tenant what another sent.
-
-Settlement still uses actual usage. When actual input exceeds the reservation, an
-inspector lied or a configured rate is wrong: the call is charged in full, its
-`CallSettlement` carries `budget_overrun`, and the run's further calls are refused.
-`CallReservation` reports `inputTokenBound`, `mediaUsd` and one `MediaPartBound` per part,
-whose `source` is `inspector`, `bytes`, `provider_cap`, `context_window` or `counted`.
-
-The same bound ships as a pure function in prism-harness-ts (`mediaInputBound`) and
-prism-harness-py (`media_input_bound`), pinned by the `harness-media-bound` corpus.
 
 ### Projected image formats and diagnostics
 
@@ -2133,59 +1294,6 @@ Observers are trusted host code; their own model calls and billing are not meter
 worker cannot run `settled`, so hosts must expire or reconcile stale durable reservations.
 The observer does not turn the in-memory ledger into a distributed account by itself.
 
-## Workflow budgets
-
-A fancy-flow workflow run has one budget, on by default: 100 model calls and 100 tool
-calls per run. Every `llm_call`, every step of an `agent` node (and of its subagents),
-and every tool the workflow runs draws from it, across `for_each` items, subflow levels,
-retries, resumes and parallel workers. A refused call sends nothing and runs nothing, and
-fails its node with the code `workflow_budget_exhausted`.
-
-```php
-'workflow' => [
-    'max_steps' => 100,        // model calls per run
-    'max_tool_calls' => 100,   // tool handlers per run
-    'max_cost_usd' => null,    // null uses agent.max_cost_usd
-    'max_seconds' => null,
-    'store' => 'database',     // shared by every worker; 'memory' for one process
-],
-```
-
-Bind the Harness to the run so the budget is keyed by the engine's run key:
-
-```php
-use FancyFlow\Engine\FlowRunner;
-use FancyFlow\Registry\Builtin;
-use FancyFlow\Runtime\RunOptions;
-use Prism\Harness\Flow\HarnessFlowExecutors;
-
-$registry = Builtin::executors($deps);
-HarnessFlowExecutors::register($registry,
-    tools: $session->flowTools(),
-    limits: ['max_steps' => 20],                    // optional, this run only
-    workflow: $metadata['harness_budget'] ?? [],    // optional, from the saved workflow
-);
-
-(new FlowRunner)->run($graph, $registry, options: new RunOptions(run: $runKey));
-```
-
-The config is the ceiling. Host limits and a workflow's `harness_budget` can only lower
-it; a workflow that asks for more gets the configured value and a warning in its run log.
-The limits are fixed when a run first opens its budget, so a resume after a deploy cannot
-raise them.
-
-Workflow model calls are priced and capped like turns: `pricing`, the cost cap,
-`agent.max_output_tokens_per_call`, the `cost_observer` and a named agent's
-`spend_ceiling` all apply.
-
-A run with no run key is given one, saved for its session, so a retry or resume through
-that session continues the same budget. Two workers making the first call at once get the
-same key. To start a fresh budget for a new keyless run on
-the same session, call `app(WorkflowBudgets::class)->startSessionRun($session)`.
-
-Money reserved by a worker that died mid-call stays reserved until you reconcile the run's
-row in `harness_workflow_budgets`.
-
 ## Task lists
 
 An agent given a goal has to keep working across many requests until the goal is met. It
@@ -2235,7 +1343,6 @@ per column.
 | `claimed` is written **before** the work begins | So "started and died" is distinguishable from "never started". |
 | An expired claim returns to `todo`, **never** `failed` | A worker dying is not the task failing; conflating them burns a retry that never ran. |
 | `done` and `failed` are terminal | Re-releasing one is an error, not a silent no-op. |
-| `held` waits for a tool that outlasts its turn | The harness holds a live claim until the tool settles; see [Tools that outlast their turn](#tools-that-outlast-their-turn). |
 | Order is **insertion order** | Nothing errors when ordering changes — the agent just does the work in a different sequence. |
 
 ### The agent cannot mark its own task complete
@@ -2308,57 +1415,82 @@ session slot does. A half-finished task list that vanishes on a deploy is indist
 from a finished one: the next run resolves the same session, finds nothing to do, and
 reports success having dropped the rest of its work.
 
-## Agent plans
+## Known limits
 
-Optional, and off unless the host and the mode turn them on. An agent drafts a
-plan, a person approves it, and `$session->plan()->advance()` runs one step per
-turn. A plan step is a separate thing from a task in the list above, and a done
-plan step never closes a task. See [docs/plans.md](docs/plans.md).
-
-### Plan budgets
-
-How a plan's steps are budgeted is the app's choice, set in
-`prism-harness.plans.budget` or per plan with
-`$session->plan()->useBudget([...])`. The model and per-call options cannot
-choose it or widen it.
-
-| mode | what it means |
-|---|---|
-| `per_step` (default) | Each step's turn gets the per-turn budget, as before. |
-| `shared` | The plan's own turns also spend from one ledger: `max_steps` model steps in total (required) and optionally `max_cost_usd`. Per-turn limits still apply to each turn. When the ledger is spent, the plan is blocked with `plan_budget_exhausted` and `PlanBudgetExhausted` is dispatched once. |
-| `none` | No plan-level budget. Per-turn limits, the plan's own limits, workflow budgets and agent spend ceilings still apply. |
-
-```php
-'plans' => [
-    'budget' => ['mode' => 'shared', 'max_steps' => 40, 'max_cost_usd' => 2.00],
-],
-
-// or for one plan, in host code:
-$session->plan()->useBudget(['mode' => 'shared', 'max_steps' => 12]);
-$session->plan()->budget(); // mode, limits, and what a shared budget has spent
-```
-
-A shared ledger lives in the plan store, so it carries across approval pauses,
-restarts and workers. Each turn holds what it may spend before it starts and
-settles what it spent when it ends, in one locked write each, so two turns are
-never granted the same remainder. A hold whose turn never settled is charged in
-full once the run lock's TTL has passed. A plan's budget is fixed when it is
-first chosen or first used: after that its mode cannot change
-(`plan.budget_fixed`) and its limits can only be lowered. A step whose turn is
-handed a run tree of its own (a subagent or workflow context) is refused
-(`plan.budget_context`) rather than run outside the ledger. An invalid mode or
-limit throws when plans are used, before anything runs.
-
-The plan's own turns are the turn `advance()` runs for the step it claimed, the
-resume of an approval that step asked for, and a subagent child those turns
-started, on any turn the runner did not start: an answer, a new message, or a
-run context the host passes in, which is narrowed to what the plan has left
-rather than refused. Any other turn on the session,
-such as the person chatting while a step waits on their approval, spends
-nothing from the plan's budget and is never refused for it. A decision on an
-approval the step asked for is accepted and acted on even when the shared
-budget is spent, its steps or its cost, live holds counted: the approved call
-runs with no further model step, and the next `advance()` blocks the plan.
+- A denial of an earlier question may not stop a later call that was approved on its own under another
+  approval id, even one with the same id, tool and arguments. `deny()`, `decide()` and
+  `streamDecision()` refuse such a denial with `ApprovalNotPending`; `record()` stores it without an
+  error. Deny the later call under its own approval id.
+- While a denial is stored for an approval id, a later approval with the same id does not run a call,
+  also when the step that asked is no longer in the conversation: use a new approval id when you ask
+  again.
+- An approval that an earlier version stored, for a step that an earlier version or your application
+  stored, whose call has no stored result and no stored start, cannot be given again once a turn has
+  started, also when that turn failed. It is refused with `ApprovalNotPending`, and the call does not
+  run. Check whether the tool has already run; if the call is still wanted, let the model ask for it
+  again. The new call needs a new approval.
+- A denial of such a call is refused with `ApprovalNotPending` too once a turn has started, and it is
+  not stored. The call does not run. The model reads that the call may have run, but not the reason of
+  the denial. Check whether the tool has already run. When the model asks for the call again, deny the
+  new call.
+- Two processes that work on one session at the same moment can still get in each other's way: of two
+  runs, only the record of the later one is kept, and what one of them reads can be out of date when
+  it writes. A change of the mode, the model, the provider or a capability is kept. Do other such work
+  inside `$session->lock()`.
+- If a provider reports more usage than the harness reserved for a call, the full cost is charged, but
+  the run goes on while the rest of the cap covers another call. The total can then pass the cap.
+- A result that your application stores in a `system` row does not stop the call. Store results in a
+  `tool_result` row.
+- Do not give `record()` the `run_id` of a run that is still going on. When your application stores a
+  step with tool calls that way, a result the run stores afterwards can be taken for a result of that
+  later step. The model then reads that the first call may have run. When a call in the later step has
+  the same id and tool, a provider that pairs results by tool name, or one the harness does not know,
+  can instead give the model the first call's result as that call's, and OpenAI's Responses format can
+  stop the conversation until you recover it. After a change of provider the result can also be read as
+  that of an earlier call with the same id and tool. Each of these can happen to a call that a person
+  refused, and a call that reads another one's result may not run although it was approved. No call
+  starts because of it without a yes or against a no. Leave the run id out, or store the step when the
+  run has ended.
+- When an approval that has to be given again is given at the same moment as another turn starts,
+  `ApprovalNotCarriedOut` can name it although its call then runs. Read the call's result in the
+  thread before you act on the event.
+- When your application stores a step with questions of its own while an approved call runs, and the
+  run then ends with an answer of the model, that answer counts as a reply to your step. An approval
+  given after it is refused with `ApprovalNotPending`. One given before it is stored, but the next
+  turn closes the call: the model reads `Tool call has no stored result, it may have run`, although
+  the call did not start. The call does not run in either case. This is new in 0.26.12; 0.26.11 ran
+  the call. Store the step when the run has ended, or let the model ask for the call again and approve
+  the new question.
+- A question your application stores in a message of its own, apart from the step with its call, never
+  starts the call. An approval for it can be accepted without an error, but it has no effect: the model
+  reads `Tool call has no stored result, it may have run`. A denial still counts, and the model reads
+  its reason. Store the question in the message that holds the call.
+- When your application stores a step itself and runs one of its calls, the harness does not know that
+  the call ran, and an approval given after that can run it again. Store the result of each call your
+  application runs before you ask for an approval.
+- `recordForRun()` is internal, and the harness does not check rows your application writes into its
+  tables itself. An approval stored in one of these ways can count for a question it was not given
+  for, and the call then runs once. This also holds when the turn stored no reply of the model: the
+  model call failed or was refused, the stream was left early, or the stream ended empty. Store steps
+  and questions with `record()`, and give approvals with `approve()`, `decide()` or
+  `streamDecision()`.
+- On Gemini, Vertex, Ollama and a provider the harness does not know, when a later step uses the id of
+  an earlier step's call again, with the same tool and another call id, and your application stores the
+  earlier call's result only after that step, the harness cannot always tell whose result it is.
+  Without a `toolCallResultId` the model reads it as the later call's, and the later call does not run.
+  With the earlier call's id as `toolCallResultId` the model can read of both calls that they may have
+  run, and the provider can refuse the conversation. On OpenAI's Responses format that second way stops
+  the conversation until you recover it (`recoverRepeatedIdSteps()`). Store the result before the later
+  step, or give the later call an id of its own.
+- When your application stores a step with tool calls while a call is running, the call's result is
+  stored behind that step. If the call's own step is then left out on one format, by recovery or at the
+  start of a turn, and a later format can send it again, the model reads
+  `Tool call has no stored result, it may have run` for that call, although its result is stored. No
+  call starts because of it, and the result stays in the thread. Tell the model the result in your next
+  message.
+- When some calls of a step get an answer and another one gets none, an application that lists the
+  stored messages can see `No approval response provided` twice for the call without an answer. The
+  model reads it once.
 
 ## What it is for
 
@@ -2391,7 +1523,7 @@ A Laravel request boots, serves and dies. So the architecture inverts:
 Two properties follow, and neither is negotiable:
 
 1. **Nothing is held across requests.** A fresh worker resolves the same session and sees the
-   same mode, model and pending approvals.
+   same mode, conversation and pending approvals.
 2. **A pending approval outlives everything** — the request that created it, the worker that ran
    it, and a deploy in between. Mastra can treat an approval as an in-memory promise. Here it is
    a row.
@@ -2401,7 +1533,7 @@ Two properties follow, and neither is negotiable:
 ```php
 $session = PrismHarness::for($user)->session();   // rehydrated, not constructed
 
-$session->mode('plan');                          // persisted on the thread
+$session->usingMode('plan');                     // lasts until it is switched or forgotten
 $response = $session->send('Refactor the billing job');
 
 if ($response->awaitingApproval()) {
@@ -2458,7 +1590,7 @@ place — the Status column — where a checker can reach it.
 |---|---|---|
 | Where threads live | Contract in Prism, Eloquent implementation here — **shipped** | Prism keeps no storage opinion; anything can satisfy the interface |
 | Event bus | A separate harness stream | Telemetry is observability, harness events are interface — different audiences and stability guarantees |
-| State store | Redis-first behind a configurable driver — **shipped** | Redis and database behind one contract, with the durable slot guarded |
+| State store | A configurable driver — **shipped** | Redis and database behind one contract, with the durable slot guarded. Both slots default to the database |
 | Package | `particle-academy/prism-harness` | Its own repo under the Particle Academy brand |
 
 ### On Redis
@@ -2466,8 +1598,8 @@ place — the Status column — where a checker can reach it.
 Redis is the natural fit for live session state, but in most deployments it is a **cache**, and a
 cache is disposable by definition. The driver contract must therefore distinguish:
 
-- **Ephemeral** — active mode, current model, run bookkeeping. Losing it degrades to a default.
-- **Durable** — threads and pending approvals. Losing these means a half-executed agent action
+- **Ephemeral** — current model, run bookkeeping. Losing it degrades to a default.
+- **Durable** — threads, pending approvals and the active mode. Losing these means a half-executed agent action
   disappears.
 
 A configuration pointing durable state at a volatile store should fail loudly rather than accept
@@ -2482,8 +1614,8 @@ double-awarded everything.
   are separate objects, so one participant can hold several sessions over one thread and the
   mode has to belong to exactly one of them. In this package both are addressed by
   **participant + scope**: `Session::key()` and `Thread::forParticipant()` take the same two
-  values, so the mapping is 1:1 and there is nothing to come apart. Mode lives in the
-  ephemeral half, where losing it falls back to a default rather than losing work.
+  values, so the mapping is 1:1 and there is nothing to come apart. The mode has a copy in the
+  durable half, so it outlives the ephemeral one.
 - ~~Whether subagent **step budgets** nest or reset.~~ **Decided: they nest.** A resetting
   budget is not a budget — see Subagents above.
 
@@ -2533,27 +1665,19 @@ wrapper, implement it. A custom store without it is refused before a run starts;
 ordinary `SessionStore::withLock()` remains available for other synchronous work.
 
 Stop and drain all old workers before upgrading, then restart them together.
-Restart every worker after running the migrations as well: a worker that started before the
-`harness_written` column existed keeps checking for it, and starts runs only once it is there.
-A run's lease is also recorded in the `harness_run_leases` table, on the thread tables'
-database, and each row the runtime writes checks it in the same transaction as the write: a run
-whose lease lapsed, or that another worker took, writes nothing. No run starts until that table
-exists (`RunNotPermitted`, code `schema_not_migrated`), so run the package migrations before
-deploying. Take a session's lock through the session, never through the store's own fenced
-lock: only the session records the run lease. Checking the lease never writes the session's
-state, and the runtime writes its own keys into the state as stored at the write (in the
-store's write step, for the bundled database and Redis stores), so a model, mode or capability
-set meanwhile is kept.
 An old worker still uses unfenced state writes and can overwrite a new worker;
-mixing the two implementations in a rolling upgrade is unsafe. Database driver
+mixing the two implementations in a rolling upgrade is unsafe. Update both packages in one command:
+`composer update particle-academy/prism particle-academy/prism-harness -W`. Database driver
 subclasses that override the old protected expiry-only acquire/release helpers
 must move to the UUID-based fenced capability; those old helpers are removed.
 
+If your processes keep the short-lived state in separate stores that survive the update, such as a
+Redis on each host, set each session's mode again in every process after the update. Until then, the
+mode a process stored before counts there and can replace a newer one.
+
 Set the lease duration above the longest supported synchronous callback. A
 rejected terminal write discards the stale result; it cannot cancel external
-side effects that the callback already performed. A fenced write checks the lease and never
-extends it; a run renews its lease only before each model step and each tool call (see
-[How long a run holds the session](#how-long-a-run-holds-the-session)).
+side effects that the callback already performed. Fencing does not renew leases.
 
 Custom stores must supply `withFencedLock()` and atomic `putIfOwned()`: the latter
 writes this session's ephemeral state only while its UUID owns an unexpired lease.
@@ -2562,6 +1686,8 @@ event. Use the backend's clock and an atomic compare/write (or a transaction
 locking the lease), and release only the matching UUID. A separate ownership
 read before a normal write is insufficient. Preserve existing pre-run
 configuration-failure events, which do not persist a run.
+Give each key its own lock: the harness takes a second lock inside the first. The durable store
+holds the mode under a key of its own, the session's key followed by `:mode`.
 
 For the database, the lease row is locked for the state transaction and the final
 UPDATE or initial INSERT also carries the token/expiry predicate. Redis uses a
@@ -2575,41 +1701,10 @@ streaming, so two requests could run one session at once. The lock is taken on t
 iteration, before any run state or provider call, using `lock_ttl` and `lock_wait`. A session
 that another request holds throws `SessionLocked` and makes no provider call. The lock is
 released when the stream ends, fails or is abandoned. If the lease lapses mid-stream, the next
-state write throws `SessionLockLost`; nothing is written without the lock. See
-[How long a run holds the session](#how-long-a-run-holds-the-session) for how `lock_ttl` bounds a
-turn.
-
-### How long a run holds the session
-
-A run renews its session lease, and the store's lock with it, before each model step and each
-tool call, by `lock_ttl`. On an installation that reaps runs, the renewal also extends the lease in
-the run's owner record, so the reaper never reads a run that keeps renewing as expired. A turn of many steps can therefore run for longer than `lock_ttl` in
-total. A renewal succeeds only while the run still holds an unexpired lease; once the lease has
-lapsed, or another request has taken the session, the run throws `SessionLockLost`, makes no
-further provider call and writes nothing more. A subagent's run writes only while every run above
-it still holds its own session, and its renewals renew those runs' leases on the same terms.
-Budgets are the one asymmetry: a run that has lost its lease can still be charged for a step it started, never credited.
-
-The runtime's durable writes made on a run's behalf (its held tools, run tree, child binding,
-tasks, plan, and a settle or refund of a shared budget) check the run lease in a transaction on
-the thread tables' connection, once before the write and once after it, and hold the lease row
-locked until that transaction commits, so a worker taking the session waits for the write. Such a
-write is all-or-nothing only when its store writes on that same connection (the bundled database
-store on the thread tables' connection). On any other store (Redis, or a database on another
-connection) the write is outside that transaction: a write racing the lease's expiry by time can
-land, and the run still gets `SessionLockLost`. A takeover is still ordered after the write,
-because taking the session blocks on the locked lease row.
-
-There is no renewal during a call. **A single model call or tool call that takes longer than
-`lock_ttl` loses the session**, so set `lock_ttl` above your longest single call, and use
-[tools that outlast their turn](#tools-that-outlast-their-turn) for longer work.
-
-A custom store renews its lock by implementing `Prism\Harness\Contracts\RenewsFencedLock`:
-`renewFencedLock($key, $token, $ttlSeconds)` extends the lock only while that token holds it
-unexpired, and returns false otherwise. The built-in database and Redis stores and the
-address-index wrapper implement it. With a store that does not, the lease is checked at each step
-and call but never extended: a turn is bounded by `lock_ttl` from its start, and the first step or
-call past it fails closed with `SessionLockLost` (`session_lock_lost`).
+state write throws `SessionLockLost`; from then on the run stores nothing more. What it stored in the
+conversation before that stays, also what it stored after the lock had lapsed. So a tool call the run
+started before that can have run without the next turn knowing of it. Set `lock_ttl` above your
+longest streamed turn.
 
 Holding a lock across yields needs `Prism\Harness\Contracts\HeldSessionLocks` on the ephemeral
 store: `acquireFencedLock($key, $ttlSeconds, $waitSeconds)` returns the fence token or throws

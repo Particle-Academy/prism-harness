@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Subagents;
 
+use InvalidArgumentException;
+
 /**
  * What a run is allowed to spend.
  *
@@ -25,26 +27,11 @@ final readonly class RunBudget
         public ?float $maxCostUsd = null,
         public ?int $maxSeconds = null,
         public ?int $maxOutputTokensPerCall = null,
-        /**
-         * Tool handlers a workflow run may execute, counted apart from model
-         * steps (G-348). Null for every session run: a turn's tools are
-         * already bounded by its steps.
-         */
-        public ?int $maxToolCalls = null,
     ) {
-        // A budget that cannot bound anything is refused, never read as no
-        // limit (G-387).
-        if ($maxSteps < 0) {
-            throw new \InvalidArgumentException('A run budget\'s max_steps must be a non-negative whole number.');
-        }
-        // NaN compares false with every limit and INF never runs out: either
-        // would read as no cap. A negative one is not a budget either.
-        if ($maxCostUsd !== null && (! is_finite($maxCostUsd) || $maxCostUsd < 0)) {
-            throw new \InvalidArgumentException('A run budget\'s max_cost_usd must be a finite, non-negative number.');
-        }
-        if ($maxSeconds !== null && $maxSeconds < 0) {
-            throw new \InvalidArgumentException('A run budget\'s max_seconds must be a non-negative whole number.');
-        }
+        self::steps($maxSteps);
+        self::usd($maxCostUsd);
+        self::seconds($maxSeconds);
+        self::outputTokens($maxOutputTokensPerCall);
     }
 
     /**
@@ -52,59 +39,70 @@ final readonly class RunBudget
      */
     public static function fromArray(array $config, int $defaultSteps = 8): self
     {
-        $steps = self::wholeSteps($config['max_steps'] ?? $defaultSteps);
-
         return new self(
-            maxSteps: $steps,
-            // Present but unreadable is a configuration error, never no
-            // limit (G-387): 'NAN', 'INF', '0,50' and 1e999 are refused.
-            maxCostUsd: self::costLimit($config['max_cost_usd'] ?? null),
-            maxSeconds: self::countLimit($config['max_seconds'] ?? null, 'max_seconds'),
-            maxOutputTokensPerCall: self::countLimit($config['max_output_tokens_per_call'] ?? null, 'max_output_tokens_per_call'),
+            maxSteps: self::steps($config['max_steps'] ?? null) ?? $defaultSteps,
+            maxCostUsd: self::usd($config['max_cost_usd'] ?? null),
+            maxSeconds: self::seconds($config['max_seconds'] ?? null),
+            maxOutputTokensPerCall: self::outputTokens($config['max_output_tokens_per_call'] ?? null),
         );
     }
 
     /**
-     * A cost limit as configuration gives it (G-387): null is no limit; a
-     * number, or text that spells one, is that number when it is finite and
-     * non-negative. Anything else present (text that is not a number, such
-     * as 'NAN', 'INF' or '0,50', a boolean, a list) is refused: a cap that
-     * cannot be read is never read as no cap.
+     * A step limit as configured. A limit that is no usable number is refused
+     * here: read as "no limit", it would never stop anything. Null and an
+     * empty text (an environment variable without a value) set none.
      *
-     * @throws \InvalidArgumentException
+     * @internal
      */
-    public static function costLimit(mixed $value, string $key = 'max_cost_usd'): ?float
+    public static function steps(mixed $value): ?int
     {
-        if ($value === null) {
-            return null;
-        }
-        if (is_int($value) || is_float($value) || (is_string($value) && is_numeric($value))) {
-            $cost = (float) $value;
-            if (is_finite($cost) && $cost >= 0) {
-                return $cost;
-            }
-        }
+        return self::whole($value, 0, 'A step budget must be a whole, non-negative number of steps.');
+    }
 
-        throw new \InvalidArgumentException(sprintf('A run budget\'s %s must be a finite, non-negative number or null.', $key));
+    /** @internal See steps(). */
+    public static function usd(mixed $value): ?float
+    {
+        return self::number($value, 'A cost budget must be a finite, non-negative number of USD or null.');
     }
 
     /**
-     * A count limit (seconds, output tokens) as configuration gives it
-     * (G-387): null is no limit; a whole non-negative number, or text that
-     * spells one, is that number. Anything else present is refused.
+     * A part of a second is cut off.
      *
-     * @throws \InvalidArgumentException
+     * @internal See steps().
      */
-    public static function countLimit(mixed $value, string $key): ?int
+    public static function seconds(mixed $value): ?int
     {
-        if ($value === null) {
-            return null;
-        }
-        if (is_int($value) || is_float($value) || (is_string($value) && is_numeric($value))) {
-            return self::wholeCount($value, $key);
+        $seconds = self::number($value, 'A time budget must be a finite, non-negative number of seconds or null.');
+
+        return $seconds === null ? null : ($seconds >= PHP_INT_MAX ? PHP_INT_MAX : (int) $seconds);
+    }
+
+    /** @internal See steps(). */
+    public static function outputTokens(mixed $value): ?int
+    {
+        return self::whole($value, 1, 'Output ceilings must be positive integers or null.');
+    }
+
+    private static function whole(mixed $value, int $least, string $refusal): ?int
+    {
+        $number = self::number($value, $refusal);
+        if ($number !== null && ($number < $least || floor($number) !== $number)) {
+            throw new InvalidArgumentException($refusal);
         }
 
-        throw new \InvalidArgumentException(sprintf('A run budget\'s %s must be a non-negative whole number or null.', $key));
+        return $number === null ? null : ($number >= PHP_INT_MAX ? PHP_INT_MAX : (int) $number);
+    }
+
+    private static function number(mixed $value, string $refusal): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (! is_numeric($value) || ! is_finite((float) $value) || (float) $value < 0) {
+            throw new InvalidArgumentException($refusal);
+        }
+
+        return (float) $value;
     }
 
     /**
@@ -150,57 +148,11 @@ final readonly class RunBudget
                 $parent->maxCostUsd,
                 $this->maxCostUsd === null ? null : $ledger->costUsd() + $this->maxCostUsd,
             ),
-            maxSeconds: $seconds === null ? null : (int) ceil($seconds),
+            maxSeconds: self::seconds($seconds === null ? null : ceil($seconds)),
             maxOutputTokensPerCall: $parent->maxOutputTokensPerCall === null ? $this->maxOutputTokensPerCall
                 : ($this->maxOutputTokensPerCall === null ? $parent->maxOutputTokensPerCall
                     : min($parent->maxOutputTokensPerCall, $this->maxOutputTokensPerCall)),
-            // A tree total like steps: a child never widens it.
-            maxToolCalls: self::lesserCount(
-                $parent->maxToolCalls,
-                $this->maxToolCalls === null ? null : $ledger->toolCalls() + $this->maxToolCalls,
-            ),
         );
-    }
-
-    /**
-     * A max_steps as a whole count. A non-finite, fractional, negative or
-     * out-of-range number, or anything that is not a number, is refused:
-     * cast, INF and NAN become 0 and 1e30 becomes an arbitrary count.
-     */
-    private static function wholeSteps(mixed $steps): int
-    {
-        if (is_int($steps) && $steps >= 0) {
-            return $steps;
-        }
-        if (is_string($steps) && preg_match('/\A[0-9]{1,15}\z/', $steps) === 1) {
-            return (int) $steps;
-        }
-        if (is_float($steps) && is_finite($steps) && floor($steps) === $steps && $steps >= 0 && $steps <= 9007199254740991) {
-            return (int) $steps;
-        }
-
-        throw new \InvalidArgumentException('A run budget\'s max_steps must be a non-negative whole number.');
-    }
-
-    /** A numeric limit as a whole count; a fraction, a negative or a non-finite number is refused. */
-    private static function wholeCount(int|float|string $seconds, string $key): int
-    {
-        if (is_string($seconds)) {
-            $seconds = preg_match('/\A[0-9]{1,15}\z/', $seconds) === 1 ? (int) $seconds : (float) $seconds;
-        }
-        if (is_int($seconds) && $seconds >= 0) {
-            return $seconds;
-        }
-        if (is_float($seconds) && is_finite($seconds) && floor($seconds) === $seconds && $seconds >= 0 && $seconds <= 9007199254740991) {
-            return (int) $seconds;
-        }
-
-        throw new \InvalidArgumentException(sprintf('A run budget\'s %s must be a non-negative whole number.', $key));
-    }
-
-    private static function lesserCount(?int $a, ?int $b): ?int
-    {
-        return $a === null ? $b : ($b === null ? $a : min($a, $b));
     }
 
     private static function lesser(?float $a, ?float $b): ?float

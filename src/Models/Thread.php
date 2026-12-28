@@ -7,6 +7,7 @@ namespace Prism\Harness\Models;
 use Closure;
 use Generator;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Casts\Json;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -16,39 +17,55 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use InvalidArgumentException;
-use LogicException;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Contracts\EvictionSink;
+use Prism\Harness\Contracts\FencedSessionStore;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
+use Prism\Harness\Events\RecoveryRowIgnored;
+use Prism\Harness\Events\ResultRowIgnored;
+use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\ApprovalPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Exceptions\InvalidToolCallId;
+use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
+use Prism\Harness\Exceptions\UnresolvedToolResult;
+use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Participants\ParticipantRef;
+use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\DatabaseAddressIndex;
+use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
-use Prism\Harness\Subagents\RunBudgets;
-use Prism\Harness\Support\BlankTurns;
-use Prism\Harness\Support\HostValues;
-use Prism\Harness\Support\InjectedInput;
-use Prism\Harness\Support\InRunRecording;
+use Prism\Harness\Sessions\SessionStoreManager;
+use Prism\Harness\Support\EmptyCallId;
+use Prism\Harness\Support\FallbackCalls;
+use Prism\Harness\Support\LeftOutContent;
 use Prism\Harness\Support\MessageMapper;
-use Prism\Harness\Support\PausedStep;
-use Prism\Harness\Support\ProviderItems;
-use Prism\Harness\Support\RunLeases;
-use Prism\Harness\Support\StepRows;
-use Prism\Harness\Support\ThreadReads;
-use Prism\Harness\Support\ThreadView;
+use Prism\Harness\Support\PairingFormat;
+use Prism\Harness\Support\StepCallIds;
+use Prism\Harness\Support\StoredAnswer;
+use Prism\Harness\Support\StoredStepCheck;
 use Prism\Harness\Support\ToolResultRuns;
-use Prism\Harness\Support\UnsuppliedAtPark;
-use Prism\Harness\Tools\CanonicalJson;
+use Prism\Harness\Tools\CurrentModeTool;
+use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Contracts\Thread as ThreadContract;
+use Prism\Prism\Providers\Anthropic\Support\ContentBlocks;
+use Prism\Prism\Providers\OpenAI\Support\OutputItems;
+use Prism\Prism\Support\ReplyAfterApproval;
+use Prism\Prism\Support\StoredEntries;
+use Prism\Prism\Support\ToolCallIdText;
+use Prism\Prism\Support\UnclearQuestion;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
-use SplObjectStorage;
 use Throwable;
 
 /**
@@ -98,29 +115,6 @@ class Thread extends Model implements ThreadContract
         'metadata',
     ];
 
-    /**
-     * Whether a tool is in this thread's session's offer now (G-493): set by
-     * the session that hands the thread out, so a step's park write can
-     * record which of its calls no source supplied. A thread reached any
-     * other way has none, and every call of a step it parks counts as not
-     * supplied (fail closed).
-     *
-     * @var (Closure(string): bool)|null
-     */
-    private ?Closure $offerProbe = null;
-
-    /**
-     * @internal Set by the session that hands this thread out.
-     *
-     * @param  Closure(string): bool  $offered
-     */
-    public function withOfferProbe(Closure $offered): self
-    {
-        $this->offerProbe = $offered;
-
-        return $this;
-    }
-
     protected static function booted(): void
     {
         static::saving(function (self $thread): void {
@@ -128,9 +122,15 @@ class Thread extends Model implements ThreadContract
             $indexed = $thread->agent_id !== null || $thread->participant_ref_type !== null
                 || $thread->getOriginal('agent_id') !== null || $thread->getOriginal('participant_ref_type') !== null;
             if ($thread->exists && ($indexed || config('prism-harness.addresses.immutable_legacy_threads', false)) && $thread->isDirty($fields)) {
-                throw new LogicException('A resolved harness thread address is immutable; import into a new address explicitly.');
+                throw new \LogicException('A resolved harness thread address is immutable; import into a new address explicitly.');
             }
-            $address = $thread->address();
+            $address = new SessionAddress(
+                $thread->participant_ref_type ?? $thread->getAttribute('participant_type'),
+                $thread->participant_ref_id ?? ($thread->getAttribute('participant_id') === null ? null : (string) $thread->getAttribute('participant_id')),
+                $thread->scope,
+                $thread->agent_id,
+                $thread->participant_ref_type !== null,
+            );
             // Publish ownership before the row. All retired generations keep
             // this indexed address_key; failed row writes leave harmless entries.
             if ($address->agent !== null || $address->reference) {
@@ -148,18 +148,6 @@ class Thread extends Model implements ThreadContract
                 $thread->live_key = $thread->getOriginal('live_key');
             }
         });
-    }
-
-    /** The address this thread is resolved by: the session it belongs to. */
-    private function address(): SessionAddress
-    {
-        return new SessionAddress(
-            $this->participant_ref_type ?? $this->getAttribute('participant_type'),
-            $this->participant_ref_id ?? ($this->getAttribute('participant_id') === null ? null : (string) $this->getAttribute('participant_id')),
-            $this->scope,
-            $this->agent_id,
-            $this->participant_ref_type !== null,
-        );
     }
 
     /**
@@ -195,6 +183,395 @@ class Thread extends Model implements ThreadContract
         $relation->getQuery()->orderBy('position');
 
         return $relation;
+    }
+
+    /**
+     * The open reading: `of`, the thread and the fiber it belongs to, `at`,
+     * the writes there were when it was read, and what was read since.
+     *
+     * @var \ArrayObject<string, mixed>|null
+     */
+    private static ?\ArrayObject $reading = null;
+
+    /** How often a row was stored: a reading from before the last time is not used. */
+    private static int $written = 0;
+
+    /**
+     * What `$read` does with one reading of the stored rows and of the
+     * session's provider. A row the harness writes ends that reading, and the
+     * next question reads anew. What another process stored meanwhile is not
+     * seen: nothing is written on it (see deciding()).
+     *
+     * @internal
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $read
+     * @return T
+     */
+    public function readOnce(Closure $read): mixed
+    {
+        return $this->sharing() ? $read() : $this->withReading($read);
+    }
+
+    /**
+     * @template T
+     *
+     * @param  Closure(): T  $read
+     * @return T
+     */
+    private function withReading(Closure $read): mixed
+    {
+        $outer = self::$reading;
+        self::$reading = new \ArrayObject(['of' => [$this->getKey(), \Fiber::getCurrent()]]);
+        try {
+            return $read();
+        } finally {
+            // The reading around this one, unless another fiber opened it.
+            self::$reading = ($outer['of'][1] ?? null) === \Fiber::getCurrent() ? $outer : null;
+        }
+    }
+
+    private function sharing(): bool
+    {
+        return self::$reading !== null && self::$reading['of'] === [$this->getKey(), \Fiber::getCurrent()];
+    }
+
+    /**
+     * @template T
+     *
+     * @param  Closure(): T  $work
+     * @return T what `$work` gives, once for each reading
+     */
+    private function once(string $what, Closure $work): mixed
+    {
+        $reading = self::$reading;
+        if ($reading === null || ! $this->sharing()) {
+            return $work();
+        }
+        $written = self::$written;
+        if (($reading['at'] ?? null) !== $written) {
+            $reading->exchangeArray(['of' => $reading['of'], 'at' => $written]);
+        }
+        if (! $reading->offsetExists($what)) {
+            $value = $work();
+            if (self::$written !== $written) {
+                return $value;
+            }
+            // In the reading it was asked for, whichever is open now.
+            $reading[$what] = $value;
+        }
+
+        return $reading[$what];
+    }
+
+    /**
+     * The stored rows in order, all or those of `$types`.
+     *
+     * @param  list<string>  $types
+     * @return iterable<int, ThreadMessage|\stdClass>
+     */
+    private function rows(array $types = [], bool $newestFirst = false): iterable
+    {
+        if (! $this->sharing()) {
+            $query = $this->storedMessages()->reorder('position', $newestFirst ? 'desc' : 'asc');
+            if ($types !== []) {
+                // Asked for ids and answers only, never for the call of a result.
+                return $query->whereIn('type', $types)->cursor();
+            }
+
+            return $newestFirst ? $this->callsNamedBackwards($query->cursor()) : self::callsNamed($query->cursor());
+        }
+        $rows = $this->allRows();
+        $rows = $types === [] ? $rows : $this->once('rows '.implode(' ', $types), static fn (): array => array_filter($rows, static fn (ThreadMessage|\stdClass $row): bool => in_array($row->type, $types, true)));
+
+        return $newestFirst ? array_reverse($rows, true) : $rows;
+    }
+
+    private function rowAt(int $position): ThreadMessage|\stdClass|null
+    {
+        return $this->sharing() ? ($this->allRows()[$position] ?? null) : $this->storedMessages()->where('position', $position)->first();
+    }
+
+    /**
+     * Every stored row by position, with its payload decoded once as the
+     * model's cast does. An application that listens to the model's
+     * `retrieved` event can change a row as it is loaded: it gets models.
+     *
+     * @return array<int, ThreadMessage|\stdClass>
+     */
+    private function allRows(): array
+    {
+        return $this->once('rows', function (): array {
+            if (ThreadMessage::getEventDispatcher()?->hasListeners('eloquent.retrieved: '.ThreadMessage::class)) {
+                return iterator_to_array(self::callsNamed($this->storedMessages()->get()->keyBy('position')->all()));
+            }
+            $rows = [];
+            foreach ($this->storedMessages()->toBase()->get() as $row) {
+                $row->position = (int) $row->position;
+                $row->payload = in_array($row->payload, [null, ''], true) ? null : Json::decode($row->payload);
+                $rows[$row->position] = $row;
+            }
+
+            return iterator_to_array(self::callsNamed($rows));
+        });
+    }
+
+    /**
+     * `$rows`, oldest first, each stored result with the ids and the tool of
+     * the call it names (see entriesOf()). Nothing stored is changed.
+     *
+     * @param  iterable<int, ThreadMessage|\stdClass>  $rows
+     * @return Generator<int, ThreadMessage|\stdClass>
+     */
+    private static function callsNamed(iterable $rows): Generator
+    {
+        $calls = ['id' => [], 'key' => []];
+        $last = 0;
+        foreach ($rows as $at => $row) {
+            $payload = is_array($row->payload ?? null) ? $row->payload : [];
+            if ($row->type === MessageMapper::TYPE_ASSISTANT) {
+                foreach (is_array($payload['tool_calls'] ?? null) ? array_values($payload['tool_calls']) : [] as $index => $call) {
+                    if (! is_array($call)) {
+                        continue;
+                    }
+                    $last = (int) $row->position;
+                    $call['step'] = $last;
+                    $calls['id'][self::idText($call['id'] ?? null)][$last.':'.$index] = $call;
+                    if (isset($call['result_id'])) {
+                        $calls['key'][self::idText($call['result_id'])][$last.':'.$index] = $call;
+                    }
+                }
+            } elseif ($row->type === MessageMapper::TYPE_TOOL_RESULT) {
+                $named = self::resultsWithCalls($payload, $calls, $last);
+                if ($named !== $payload) {
+                    $row = clone $row;
+                    $row->payload = $named;
+                }
+            }
+
+            yield $at => $row;
+        }
+    }
+
+    /**
+     * The same for `$rows`, newest first. The steps before a result are read
+     * for it only when it does not fit the step it stands behind.
+     *
+     * @param  iterable<int, ThreadMessage|\stdClass>  $rows
+     * @return Generator<int, ThreadMessage|\stdClass>
+     */
+    private function callsNamedBackwards(iterable $rows): Generator
+    {
+        $held = [];
+        $results = [];
+        foreach ($rows as $row) {
+            $payload = is_array($row->payload ?? null) ? $row->payload : [];
+            if ($row->type === MessageMapper::TYPE_TOOL_RESULT) {
+                array_push($results, ...(is_array($payload['tool_results'] ?? null) ? array_values($payload['tool_results']) : []), ...(isset($payload['result']) ? [$payload] : []));
+            }
+            if ($results === []) {
+                yield $row;
+
+                continue;
+            }
+            $held[] = $row;
+            $calls = $row->type === MessageMapper::TYPE_ASSISTANT && is_array($payload['tool_calls'] ?? null) ? array_filter($payload['tool_calls'], is_array(...)) : [];
+            if ($calls === []) {
+                continue;
+            }
+            $fits = static fn (mixed $result): bool => is_array($result) && array_filter($calls, static fn (array $call): bool => isset($result['tool_call_id'], $result['tool_name'])
+                && $result['tool_call_id'] === ($call['id'] ?? null) && $result['tool_name'] === ($call['name'] ?? null)
+                && (($result['tool_call_result_id'] ?? null) === ($call['result_id'] ?? $call['id'])
+                    || (! isset($result['tool_call_result_id']) && ! in_array($result['tool_call_id'], array_column($calls, 'result_id'), true)))) !== [];
+            if (array_filter($results, static fn (mixed $result): bool => ! $fits($result)) !== []) {
+                $upTo = $this->storedMessages()->where('position', '<=', (int) $held[0]->position)->cursor();
+
+                yield from array_reverse(iterator_to_array(self::callsNamed($upTo), false));
+
+                return;
+            }
+
+            yield from $held;
+            $held = $results = [];
+        }
+
+        yield from $held;
+    }
+
+    /** The payload key of a row's results as they were stored, where they are read with other ids. Never stored. */
+    private const AS_STORED = 'as_stored';
+
+    /**
+     * The payload of a result row with each of its results as entriesOf()
+     * reads it, also one that stands beside the list. When that one can mean
+     * several calls, it says none, and holds each that waits (see
+     * unreadableResults()).
+     *
+     * @param  array<array-key, mixed>  $payload
+     * @param  array{id: array<array-key, array<string, array<array-key, mixed>>>, key: array<array-key, array<string, array<array-key, mixed>>>}  $calls  those before the row
+     * @param  int  $last  the position of the step the row stands behind
+     * @return array<array-key, mixed>
+     */
+    private static function resultsWithCalls(array $payload, array $calls, int $last): array
+    {
+        $step = is_array($payload[self::ANSWERS_STEP] ?? null) ? ($payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+        $steps = is_int($step) ? [$step, $last] : [$last];
+        $results = is_array($payload['tool_results'] ?? null) ? array_values($payload['tool_results']) : [];
+        if ($results !== [] && ($step ?? $last) === $last && ! isset($payload['result']) && array_filter($results, static fn (mixed $result): bool => ! self::namesOneBehind($result, $calls, $last)) === []) {
+            // Each stays as it is. Many calls under one id cost no more than others.
+            return $payload;
+        }
+        $named = array_merge([], ...array_map(static fn (mixed $result): array => self::entriesOf($result, $calls, $steps), $results));
+        if ($named !== $results) {
+            $payload['tool_results'] = $named;
+            // Says later which of them named their call by its call id only.
+            $payload[self::AS_STORED] = $results;
+        }
+        // A result with both ids of a call belongs to its step, also where a later one has the id.
+        $of = array_unique(array_map(static function (mixed $result) use ($calls): mixed {
+            $same = is_array($result) ? $calls['id'][self::idText($result['tool_call_id'] ?? null)] ?? [] : [];
+            $fits = array_column(array_filter($same, static fn (array $call): bool => isset($call['result_id']) && $call['result_id'] === ($result['tool_call_result_id'] ?? null)), 'step');
+
+            return count($fits) === 1 && $fits[0] < max(array_column($same, 'step')) ? $fits[0] : 0;
+        }, $named));
+        if (count($of) === 1 && $of[0] > 0 && $step === null && ! isset($payload['result']) && StoredAnswer::ofRow(MessageMapper::TYPE_TOOL_RESULT, $payload) === []) {
+            // Only read so: `read` tells it from a row the harness wrote.
+            $payload[self::ANSWERS_STEP] = ['position' => $of[0], 'read' => true];
+        }
+        if (isset($payload['result'])) {
+            $beside = self::entriesOf(array_intersect_key($payload, ['tool_call_id' => true, 'tool_name' => true, 'tool_call_result_id' => true]), $calls, $steps);
+            $payload = [...$payload, ...(count($beside) === 1 && is_array($beside[0]) ? $beside[0] : ['tool_call_id' => null, 'tool_name' => null])];
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Whether `$result` has the id and the tool of one call of the step it
+     * stands behind, and its call id or none, and no other call of that step
+     * has the id. Only the newest calls with the id are looked at.
+     *
+     * @param  array{id: array<array-key, array<string, array<array-key, mixed>>>, key: array<array-key, array<string, array<array-key, mixed>>>}  $calls  those before it, by id and by call id
+     */
+    private static function namesOneBehind(mixed $result, array $calls, int $last): bool
+    {
+        $id = is_array($result) ? ($result['tool_call_id'] ?? null) : null;
+        if (! is_string($id) || EmptyCallId::is($id)) {
+            return false;
+        }
+        $own = array_filter(array_slice($calls['id'][$id] ?? [], -2), static fn (array $call): bool => $call['step'] === $last);
+        $other = array_filter(array_slice($calls['key'][$id] ?? [], -2), static fn (array $call): bool => $call['step'] === $last && ($call['id'] ?? null) !== $id);
+        $call = $own === [] ? [] : reset($own);
+
+        return count($own) === 1 && $other === [] && isset($result['tool_name'], $call['name']) && $result['tool_name'] === $call['name']
+            && in_array($result['tool_call_result_id'] ?? null, [null, $call['result_id'] ?? $id], true);
+    }
+
+    /**
+     * A stored result as the results of the calls it names. Its id names the
+     * call that has it as its own, else the one that has it as its call id,
+     * and so does its call id. The tool name says only which step is meant
+     * where several have the id, and otherwise is that of the call. When the
+     * two ids name different calls, or one id can mean several calls of the
+     * step, each of them reads that it may have run. So does a call of these
+     * steps that has the own id of another one as its call id, and that other
+     * one too when it is of another step, unless the result has two different
+     * ids that both fit one call. A result under an id no call before it
+     * has stays as it is. Within one step, one with an empty id is for the
+     * call that has its call id as such; one that has it as its own id reads
+     * that it may have run.
+     *
+     * @param  array{id: array<array-key, array<string, array<array-key, mixed>>>, key: array<array-key, array<string, array<array-key, mixed>>>}  $calls  those before it, by id and by call id
+     * @param  list<int>  $steps  the step its row names, if it names one, and the one it stands behind
+     * @return list<mixed>
+     */
+    private static function entriesOf(mixed $result, array $calls, array $steps): array
+    {
+        if (! is_array($result)) {
+            return [$result];
+        }
+        $id = self::idText($result['tool_call_id'] ?? null);
+        $key = self::idText($result['tool_call_result_id'] ?? null);
+        $name = $result['tool_name'] ?? null;
+        $find = static function (string $one) use ($calls): array {
+            $found = $calls['id'][$one] ?? $calls['key'][$one] ?? [];
+
+            return $found === [] || EmptyCallId::is($one) ? [] : $found;
+        };
+        [$own, $other] = [$find($id), $find($key)];
+        if ($own === [] && $other === []) {
+            return [$result];
+        }
+        if (count($steps) === 2 && $id === $key) {
+            // Its row names the step. When one call of that step goes by this id, as its own, and has no other call id, the result is that call's.
+            $only = array_values(array_filter(($calls['id'][$id] ?? []) + ($calls['key'][$id] ?? []), static fn (array $call): bool => $call['step'] === $steps[0]));
+            if (count($only) === 1 && [self::idText($only[0]['id'] ?? null), self::idText($only[0]['result_id'] ?? $id)] === [$id, $key] && $name !== null && ($only[0]['name'] ?? null) === $name) {
+                return [$result];
+            }
+        }
+        $fit = array_filter($own, static fn (array $call): bool => self::idText($call['result_id'] ?? $call['id'] ?? null) === $key);
+        $exact = $id !== $key && $fit !== [];
+        [$all, $own] = [$own, $fit === [] ? $own : $fit];
+        $doubt = ! $exact && $own !== [] && $other !== [] && array_intersect_key($own, $other) === [];
+        $held = $exact ? [] : array_filter(array_diff_key($all, $own), static fn (array $call): bool => in_array($call['step'], $steps, true));
+        foreach ($exact ? [] : [$id, $key] as $one) {
+            if (isset($calls['id'][$one]) && ! EmptyCallId::is($one)) {
+                $held += array_filter($calls['key'][$one] ?? [], static fn (array $call): bool => self::idText($call['id'] ?? null) !== $one && in_array($call['step'], $steps, true));
+            }
+        }
+        $ofStep = static function (array $named) use ($name, $steps): array {
+            $all = array_column($named, 'step');
+            $fits = array_column(array_filter($named, static fn (array $call): bool => $name !== null && ($call['name'] ?? null) === $name), 'step');
+            $here = [...array_intersect($steps, $fits), ...($fits === [] ? array_intersect($steps, $all) : [max($fits)])];
+            $step = $here[0] ?? (count(array_unique($all)) === 1 ? $all[0] : 0);
+
+            return array_filter($named, static fn (array $call): bool => $call['step'] === $step);
+        };
+        $named = $doubt ? $ofStep($own) + $ofStep($other) : $ofStep($own === [] ? $other : $own);
+        $unclear = static fn (array $call): array => [
+            'tool_call_id' => $call['id'] ?? null,
+            'tool_name' => $call['name'] ?? null,
+            'args' => is_array($call['arguments'] ?? null) ? $call['arguments'] : [],
+            'result' => self::EARLIER_INTERRUPTED_RESULT,
+            'tool_call_result_id' => $call['result_id'] ?? null,
+            'artifacts' => [],
+        ];
+        $apart = array_diff(array_column($held, 'step'), array_column($named, 'step')) !== [];
+        if (! $apart && $held !== [] && EmptyCallId::is($id)) {
+            // It is for the call with that call id, as the wire pairs it. The one with that own id can have run too.
+            $of = array_map($unclear, array_values($held));
+            $read = count($of) === 1 && $name !== null ? [[...$result, ...array_intersect_key($of[0], ['tool_call_id' => true, 'tool_name' => true, 'tool_call_result_id' => true])]] : $of;
+
+            return [...$read, ...array_map($unclear, array_values($named))];
+        }
+        $held = array_map($unclear, array_values(array_diff_key($held, $named)));
+        $named = array_values($named);
+        if ($apart) {
+            // An id that calls of two steps have says neither: each keeps a result of its own only.
+            return [...array_map($unclear, $named), ...$held];
+        }
+        $byId = isset($calls['id'][$id]) && $own !== [];
+        $fits = array_filter($named, static fn (array $call): bool => $name !== null && ($call['name'] ?? null) === $name) !== [];
+        if ($named === [] || (! $doubt && $fits && ($byId || EmptyCallId::is($id)))) {
+            return [$result, ...$held];
+        }
+        if (! $doubt && count($named) === 1) {
+            $call = $named[0];
+            if ($name === null) {
+                // Without a tool it cannot be read, and holds what it can mean.
+                return [EmptyCallId::is($id) ? $result : [...$result, 'tool_call_id' => $call['id'] ?? null], ...$held];
+            }
+
+            return [[...$result, ...($byId ? [] : ['tool_call_id' => $call['id'] ?? null, 'tool_call_result_id' => $call['result_id'] ?? null]), 'tool_name' => $call['name'] ?? null], ...$held];
+        }
+
+        return [...array_map($unclear, $named), ...$held];
+    }
+
+    private static function idText(mixed $id): string
+    {
+        return is_scalar($id) ? (string) $id : '';
     }
 
     /**
@@ -273,19 +650,6 @@ class Thread extends Model implements ThreadContract
             ->orderByDesc('id');
 
         return $query;
-    }
-
-    /**
-     * The live thread at this address, or null, creating nothing.
-     *
-     * @internal Read by the subagent runner before it touches a child.
-     */
-    public static function existingAt(SessionAddress $address): ?self
-    {
-        /** @var self|null $live */
-        $live = static::lookupAddress($address)->first();
-
-        return $live;
     }
 
     public static function forAddress(SessionAddress $address): self
@@ -416,17 +780,43 @@ class Thread extends Model implements ThreadContract
     #[\Override]
     public function messages(): Generator
     {
+        yield from $this->compacted(false);
+    }
+
+    /**
+     * The conversation a run sends: messages(), with every call of the last
+     * step that no result answers and no approval request names answered with
+     * {@see ToolResultRuns::NO_RESULT}. A provider refuses a call that is not
+     * answered in the very next message. The answer is made for the request
+     * and never stored, so the application can still record the call's
+     * result, which is then the one sent.
+     *
+     * @internal
+     *
+     * @return list<Message>
+     */
+    public function historyToSend(): array
+    {
+        return $this->readOnce(fn (): array => iterator_to_array($this->compacted(true), false));
+    }
+
+    /** @return Generator<int, Message> */
+    private function compacted(bool $toSend): Generator
+    {
         $strategy = $this->compactionStrategy();
 
         if ($strategy instanceof NoCompaction) {
-            // The default: no strategy to materialise the conversation for.
-            // The rows are read once and placed with their steps (round 15).
-            yield from ToolResultRuns::fold($this->replayRows());
+            // The lazy path, kept intact for the default. Compaction has to
+            // materialise the conversation — a strategy that counts, or looks
+            // at the end, cannot work from a generator — and paying that on
+            // every thread to support a strategy nobody selected would make the
+            // common case worse to serve the uncommon one.
+            yield from $this->replayed($toSend);
 
             return;
         }
 
-        $messages = iterator_to_array(ToolResultRuns::fold($this->replayRows()), false);
+        $messages = iterator_to_array($this->replayed($toSend), false);
 
         $outcome = app(ToolPairGuard::class)->enforce($strategy->compact($messages));
 
@@ -441,13 +831,9 @@ class Thread extends Model implements ThreadContract
             // conversation for no conversation is the wrong way round.
             // Resolved OUTSIDE the try, deliberately.
             //
-            // An earlier version built the scope inside it and called a method
-            // that does not exist on this model. The catch-all turned that
-            // programming error into a silent no-op: compaction ran, the
-            // messages were evicted, NOTHING was ever stored, and the tests
-            // still passed because they asserted on the window rather than on
-            // the sink. A guard meant for a failing sink must not also swallow
-            // our own bugs.
+            // A guard meant for a failing sink must not also swallow a
+            // programming error here: that would let compaction evict messages
+            // while storing nothing.
             $sink = app(EvictionSink::class);
             $scope = (string) $this->getKey();
 
@@ -462,58 +848,374 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Every stored row as a message, oldest first and NOT folded: what a
-     * runner start reads to know which calls of a step have a result of
-     * their own (G-387 round 13). A fold keys results by call id. Placed as
-     * the replay places them ({@see self::replayRows()}): a started call is
-     * answered there, so a start never ends a call that may have run.
+     * The stored rows folded for replay, each result row the harness wrote
+     * for a step placed with that step: its `harness_answers_step`
+     * mark names the step's position. The mark itself is not replayed.
      *
-     * @internal
-     *
-     * @return list<Message>
+     * @return Generator<int, Message>
      */
-    public function storedHistory(): array
+    private function replayed(bool $toSend): Generator
     {
-        return $this->replayRows();
+        $asked = self::NOTHING_ASKED;
+        $omit = $this->unreplayableRows(report: true)['omit'];
+        $this->refuseMisPairedAnswers($omit);
+        $messages = [];
+        $positions = [];
+        $marks = [];
+        $additive = [];
+        $interrupted = $this->interruptedCalls();
+        $sentCalls = $this->replayedCallKeys($omit);
+        ['results' => $replacedOutcomes, 'denials' => $denials, 'texts' => $texts, 'outcomes' => $outcomes] = $this->replacedOpenOutcomes($omit);
+        $leftOut = $this->leftOutResults($omit, $replacedOutcomes);
+        $stepsSeen = [];
+        /** @var array<int, list<string>> $hostMayHaveRun by step position: its calls that may have run (see hostCallMayHaveRun()) */
+        $hostMayHaveRun = [];
+        $byResultCallId = ! PairingFormat::byName($this->replayProvider()) && $this->pairsByResultCallId();
+        /** @var list<ToolCall> $stepCalls */
+        $stepCalls = [];
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            $narrowed = null;
+            $asked = self::askedWith($asked, $stored, isset($omit[$position]));
+            if (isset($omit[$position])) {
+                // A step marked unreplayable, and the rows answering its
+                // calls, are never replayed (see recoverRepeatedIdSteps()).
+                continue;
+            }
+            if (isset($interrupted[$position])) {
+                // The call of a started row, or of a result that cannot be
+                // read, that has no result of its own is replayed with one
+                // result, interrupted, with the step.
+                $messages[] = new ToolResultMessage($interrupted[$position]['results']);
+                $marks[count($messages) - 1] = $interrupted[$position]['step'];
+                $additive[spl_object_id($messages[count($messages) - 1])] = true;
+            }
+            if (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT && self::startedMark($stored) !== null) {
+                // The row itself is never replayed.
+                continue;
+            }
+            if (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT) {
+                $row = MessageMapper::fromArray($stored->type, $stored->payload);
+                if ($row instanceof ToolResultMessage && ! $this->answersACall($row, $sentCalls)) {
+                    // A result that answers no call of a step that is sent
+                    // pairs with nothing: it is left out, and stays stored.
+                    event(new ResultRowIgnored($this->sessionKeyOrNull(), $position));
+
+                    continue;
+                }
+                // A result that gives way to another of its call or to a refusal
+                // (see replacedOpenOutcomes()), or whose call already has
+                // another (see leftOutResults()), is not sent, and stays stored.
+                $instead = ($replacedOutcomes[$position] ?? []) + array_fill_keys(array_keys($leftOut[$position] ?? []), false);
+                if ($row instanceof ToolResultMessage && $instead !== []) {
+                    $results = array_values(array_filter(array_replace(array_values($row->toolResults), $instead)));
+                    $narrowed = new ToolResultMessage($results, $row->toolApprovalResponses);
+                    if ($results === [] && $row->toolApprovalResponses === []) {
+                        if (isset($leftOut[$position]) || ! self::writtenByHarness($stored)) {
+                            event(new ResultRowIgnored($this->sessionKeyOrNull(), $position));
+                        }
+
+                        continue;
+                    }
+                }
+            }
+            $message = $narrowed ?? MessageMapper::fromArray($stored->type, $stored->payload);
+            if ($message instanceof AssistantMessage && ($message->additionalContent[self::HOST_ROW] ?? null) !== true) {
+                // Only the calls its raw blocks give it (see FallbackCalls).
+                $message = FallbackCalls::served($message) ?? throw UnreplayableStoredContent::stored();
+            }
+            // A row the harness wrote is sent as stored or not at all: when
+            // its provider content does not match its calls, nothing is sent
+            // until the thread is recovered. A host's row is sent from its
+            // own text and calls instead (see withOwnProviderContent()), and
+            // is held to the same rule in that form, as recovery judges it.
+            if ($message instanceof AssistantMessage && $this->unreplayableReason($message) === 'stored_content_mismatch') {
+                throw UnreplayableStoredContent::stored();
+            }
+            if ($message instanceof AssistantMessage) {
+                if (PairingFormat::byName($this->replayProvider())) {
+                    StepCallIds::assertProviderRunIdentified($message, InvalidToolCallId::stored(...));
+                    if ($this->unreplayableReason($message) === 'empty_call_id') {
+                        throw InvalidToolCallId::stored();
+                    }
+                } else {
+                    StepCallIds::assertIdentified($message, InvalidToolCallId::stored(...));
+                }
+            }
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $stepCalls = $message->toolCalls;
+                $stepsSeen[$position] = $stepCalls;
+                foreach ($message->toolApprovalRequests === [] ? [] : $stepCalls as $call) {
+                    if ($this->hostCallMayHaveRun($message, $call, forWrite: false)) {
+                        $hostMayHaveRun[$position][] = $call->id;
+                    }
+                }
+            } elseif ($message instanceof ToolResultMessage && $byResultCallId) {
+                $message = self::withBlankIdsNamed($message, $stepCalls);
+            }
+            if ($message instanceof ToolResultMessage) {
+                $message = self::withDenialsRead(self::withDenialsNamed($message, $asked), $denials);
+                $once = self::writtenByHarness($stored) && ! isset($stored->payload[self::ANSWERS_STEP]['read']) ? [] : $message->toolResults;
+                foreach ($once as $result) {
+                    if (! self::mayRepeat($result, $stored, $stepCalls, $outcomes[array_key_last($stepsSeen) ?? 0] ?? [])) {
+                        ToolResultRuns::storedOnce($result);
+                    }
+                }
+            }
+            $messages[] = self::withOwnProviderContent($message);
+            $positions[$position] = count($messages) - 1;
+            if (! $message instanceof ToolResultMessage && ($noes = self::answersOf($stored)) !== []) {
+                $messages[] = self::withDenialsRead(self::withDenialsNamed(new ToolResultMessage([], $noes), $asked), $denials);
+            }
+            if (($stored->payload[self::NEW_OUTCOMES] ?? null) === true) {
+                $additive[spl_object_id($messages[count($messages) - 1])] = true;
+            }
+            $mark = $stored->payload[self::ANSWERS_STEP]['position'] ?? null;
+            if (! is_int($mark) && $message instanceof ToolResultMessage && $message->toolApprovalResponses === []) {
+                // The application's result for a call of an earlier step,
+                // recorded after a later step: it is sent with its own step.
+                $mark = $this->earlierStepNamed($message, $stepsSeen);
+            }
+            if (is_int($mark)) {
+                $marks[count($messages) - 1] = $mark;
+            }
+        }
+        $answers = [];
+        foreach ($marks as $index => $position) {
+            if (isset($positions[$position])) {
+                $answers[$index] = $positions[$position];
+            }
+        }
+
+        $mayHaveRun = [];
+        if ($stepsSeen !== []) {
+            $calls = $this->approvalsBeforeStartedRowsByStep();
+            // The paused step's denials are still to be answered.
+            $calls[array_key_last($stepsSeen)] = $this->approvalsToGiveAgain();
+            foreach ($calls as $position => $callIds) {
+                if (isset($positions[$position])) {
+                    $mayHaveRun[$positions[$position]] = array_values($callIds);
+                }
+            }
+        }
+
+        foreach ($hostMayHaveRun as $position => $callIds) {
+            if (isset($positions[$position])) {
+                $mayHaveRun[$positions[$position]] = array_values(array_unique([...($mayHaveRun[$positions[$position]] ?? []), ...$callIds]));
+            }
+        }
+
+        $read = [];
+        foreach ($texts as $position => $ofCalls) {
+            if (isset($positions[$position])) {
+                $read[$positions[$position]] = $ofCalls;
+            }
+        }
+
+        yield from ToolResultRuns::fold($messages, $answers, $additive, $toSend, $mayHaveRun, $read, PairingFormat::byName($this->replayProvider()));
     }
 
     /**
-     * Every stored row as a Prism message, oldest first, before the fold,
-     * placed as {@see ThreadView::placed()} places them (G-387 rounds 15 and
-     * 16): started and journal rows never sent, marked rows with their step,
-     * every call of a step no longer paused answered, and every decision the
-     * one that stood.
+     * Whether a run may store a result of the application again beside those
+     * it got: it has the id, the tool and the call id of a call of the step
+     * that is answered, as it was stored, and that call has no outcome of
+     * the harness. Any other one is read from its own row only.
      *
-     * @return list<Message>
+     * @param  list<ToolCall>  $calls  the calls of the step
+     * @param  array<string, bool>  $outcomes  see settledCalls()
      */
-    private function replayRows(): array
+    private static function mayRepeat(ToolResult $result, object $stored, array $calls, array $outcomes): bool
     {
-        return array_map(static fn (array $row): Message => MessageMapper::fromArray($row['type'], $row['payload']), $this->view()->placed());
+        $named = array_filter($calls, static fn (ToolCall $call): bool => $call->id === $result->toolCallId && $call->name === $result->toolName
+            && in_array($result->toolCallResultId, [$call->resultId, $call->resultId ?? $call->id], true));
+        $entries = $stored->payload[self::AS_STORED] ?? $stored->payload['tool_results'] ?? [];
+        $same = array_filter(is_array($entries) ? $entries : [], static fn (mixed $entry): bool => is_array($entry) && ($entry['result'] ?? null) === $result->result
+            && [self::idText($entry['tool_call_id'] ?? null), $entry['tool_name'] ?? null, self::idText($entry['tool_call_result_id'] ?? null)] === [$result->toolCallId, $result->toolName, (string) $result->toolCallResultId]);
+        $outcome = $outcomes[$result->toolCallId."\0".$result->toolName] ?? null;
+
+        return $named !== [] && $same !== [] && ($outcome === null || ($outcome === false && is_string($stored->run_id ?? null)));
     }
 
     /**
-     * The rows in replay order (see {@see self::replayRows()}). Pure: the
-     * thread-rows corpus drives it through the fold (G-387 round 15).
-     *
-     * @internal
-     *
-     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows  oldest first
-     * @return list<array{type: string, payload: array<array-key, mixed>}>
+     * An assistant row, replayed with its provider content (OpenAI
+     * `output_items`, Anthropic `content_blocks`) only when that content is
+     * the row's own: its tool items are exactly the row's tool calls
+     * (ids and names, as a multiset) and its text is the row's text. Core
+     * sends the provider content in place of the row's text and calls, so a
+     * host note or an edited copy carrying another step's content would send
+     * that step's calls, unanswered, in every later request, and never send
+     * the row's own text. Otherwise the provider content is dropped, and the
+     * row is sent from its own text and tool calls. A row the harness records
+     * from a provider response matches, and is replayed unchanged. A row a
+     * host recorded (its {@see self::HOST_ROW} mark) that carries reasoning
+     * is sent without any provider content and without reasoning.
      */
-    public static function placedRows(array $rows): array
+    private static function withOwnProviderContent(Message $message): Message
     {
-        return ThreadView::of($rows)->placed();
+        if (! $message instanceof AssistantMessage) {
+            return $message;
+        }
+        $calls = array_map(static fn (ToolCall $call): string => strlen($call->id).':'.$call->id.'|'.$call->name, $message->toolCalls);
+        sort($calls);
+        $content = $message->additionalContent;
+        $toolCalls = $message->toolCalls;
+        $changed = false;
+        $host = false;
+        if (array_key_exists(LeftOutContent::MARK, $content)) {
+            unset($content[LeftOutContent::MARK]);
+            $changed = true;
+        }
+        if (array_key_exists(self::HOST_ROW, $content)) {
+            $host = $content[self::HOST_ROW] === true;
+            unset($content[self::HOST_ROW]);
+            $changed = true;
+            if ($host && self::carriesReasoning($content, $toolCalls)) {
+                // Reasoning cannot be checked against the row (a signature,
+                // an encrypted item): a host row's is another response's, and
+                // would be sent twice. Its provider content goes entirely, and
+                // its calls are sent without reasoning.
+                foreach (['output_items', 'content_blocks', 'thinking', 'thinking_signature', 'thinking_blocks'] as $key) {
+                    unset($content[$key]);
+                }
+                $toolCalls = array_map(static fn (ToolCall $call): ToolCall => new ToolCall($call->id, $call->name, $call->arguments(), $call->resultId), $toolCalls);
+            }
+        }
+
+        $items = $content['output_items'] ?? null;
+        if (is_array($items) && ! self::outputItemsAreOwn(array_values($items), $calls, $message->content)) {
+            unset($content['output_items']);
+            $changed = true;
+        }
+        $blocks = $content['content_blocks'] ?? null;
+        if (is_array($blocks) && ! self::contentBlocksAreOwn(array_values($blocks), $calls, $message->content)) {
+            unset($content['content_blocks']);
+            $changed = true;
+        }
+        if ($host && $toolCalls !== [] && $message->content !== '' && ! isset($content['output_items']) && ! isset($content['content_blocks'])) {
+            // A host row with no provider content: core sends it on OpenAI
+            // as its calls, then its text, which parts each call from its
+            // output. Its own items instead: its text, then its calls. A row
+            // the harness recorded is never rewritten.
+            $content['output_items'] = [
+                ['type' => 'message', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => $message->content]]],
+                ...array_map(static fn (ToolCall $call): array => ['type' => 'function_call', 'id' => $call->id, 'call_id' => $call->resultId,
+                    'name' => $call->name, 'arguments' => $call->argumentsAsJson()], array_values($toolCalls)),
+            ];
+            $changed = true;
+        }
+
+        return $changed ? new AssistantMessage($message->content, $toolCalls, $content, $message->toolApprovalRequests) : $message;
     }
 
     /**
-     * This thread's rows, read as {@see ThreadReads} reads them: once per
-     * locked operation, then only what was appended since.
+     * Whether provider content carries reasoning that cannot be checked
+     * against the row: OpenAI reasoning items, Anthropic thinking blocks or
+     * thinking fields, or calls naming a reasoning item.
+     *
+     * @param  array<string, mixed>  $content
+     * @param  array<array-key, ToolCall>  $toolCalls
      */
-    private function view(): ThreadView
+    private static function carriesReasoning(array $content, array $toolCalls): bool
     {
-        $key = $this->getKey();
+        foreach (['thinking', 'thinking_signature', 'thinking_blocks'] as $key) {
+            if (! empty($content[$key])) {
+                return true;
+            }
+        }
+        foreach (is_array($content['output_items'] ?? null) ? $content['output_items'] : [] as $item) {
+            if (is_array($item) && ($item['type'] ?? null) === 'reasoning') {
+                return true;
+            }
+        }
+        foreach (is_array($content['content_blocks'] ?? null) ? $content['content_blocks'] : [] as $block) {
+            if (is_array($block) && in_array($block['type'] ?? null, ContentBlocks::THINKING_TYPES, true)) {
+                return true;
+            }
+        }
+        foreach ($toolCalls as $call) {
+            if ($call->reasoningId !== null) {
+                return true;
+            }
+        }
 
-        return $key === null ? ThreadView::of([]) : ThreadReads::view($this->getConnection(), (int) $key);
+        return false;
+    }
+
+    /**
+     * Whether OpenAI output items are the row's own: their function calls
+     * are the row's calls, no item answers a call, and their text is the
+     * row's text as core reads it (the final answer, every message, or the
+     * last message).
+     *
+     * @param  list<mixed>  $items
+     * @param  list<string>  $calls  the row's calls, sorted
+     */
+    private static function outputItemsAreOwn(array $items, array $calls, string $text): bool
+    {
+        $tools = [];
+        $texts = [];
+        foreach ($items as $item) {
+            if (! is_array($item)) {
+                return false;
+            }
+            $type = $item['type'] ?? null;
+            if ($type === 'function_call_output') {
+                return false;
+            }
+            if ($type === 'function_call') {
+                $id = (string) ($item['id'] ?? '');
+                $tools[] = strlen($id).':'.$id.'|'.(string) ($item['name'] ?? '');
+            }
+            if ($type === 'message') {
+                $part = '';
+                foreach (is_array($item['content'] ?? null) ? $item['content'] : [] as $piece) {
+                    if (is_array($piece) && ($piece['type'] ?? null) === 'output_text') {
+                        $part .= (string) ($piece['text'] ?? '');
+                    }
+                }
+                $texts[] = $part;
+            }
+        }
+        sort($tools);
+        if ($tools !== $calls) {
+            return false;
+        }
+        $candidates = [implode('', $texts), OutputItems::text($items), OutputItems::finalMessageText($items)];
+
+        return in_array($text, $candidates, true);
+    }
+
+    /**
+     * Whether Anthropic content blocks are the row's own: the tool_use
+     * blocks of the model that served the response are the row's calls, no
+     * block answers a call, and the text blocks are the row's text.
+     *
+     * @param  list<mixed>  $blocks
+     * @param  list<string>  $calls  the row's calls, sorted
+     */
+    private static function contentBlocksAreOwn(array $blocks, array $calls, string $text): bool
+    {
+        $texts = '';
+        foreach ($blocks as $block) {
+            if (! is_array($block) || ($block['type'] ?? null) === 'tool_result') {
+                return false;
+            }
+            if (($block['type'] ?? null) === 'text') {
+                $texts .= (string) ($block['text'] ?? '');
+            }
+        }
+        $tools = [];
+        /** @var array<int, array<string, mixed>> $serving */
+        $serving = $blocks;
+        foreach (ContentBlocks::servingBlocks($serving) as $block) {
+            if (($block['type'] ?? null) === 'tool_use') {
+                $id = (string) ($block['id'] ?? '');
+                $tools[] = strlen($id).':'.$id.'|'.(string) ($block['name'] ?? '');
+            }
+        }
+        sort($tools);
+
+        return $tools === $calls && $texts === $text;
     }
 
     /**
@@ -540,125 +1242,1129 @@ class Thread extends Model implements ThreadContract
      * null for anything written outside a run — but without it a parent and a
      * subagent writing into the same conversation are indistinguishable after
      * the fact, which makes a tree impossible to reconstruct from storage.
-     * It is NEVER a trust signal (G-387 round 16): a row this call writes is a
-     * host row whatever run id it names, and no harness mark on it is read.
-     * Only the runtime's own write, under its private token, stores rows as
-     * the harness's (the `harness_written` column, which nothing a host
-     * passes can set).
      *
-     * A row that supersedes the paused step is NEVER refused (G-387 round
-     * 15): a call a run has started (its write-ahead started row) is
-     * answered-in-progress, so it gets no replaced denial and keeps the one
-     * outcome its real result gives it. No lock is taken here, so a host tool
-     * that records on its own session mid-run neither waits nor fails.
+     * A text or user row written HERE is written outside the run that owns
+     * a paused step, whatever `$runId` says, and so supersedes that step.
+     *The harness records its own runs' rows through
+     * recordForRun().
      *
-     * `$parked` and `$endedByStart` are the RUNTIME's: given by anyone else
-     * (no private token), record() throws InvalidArgumentException and
-     * writes nothing (PHP run17 #1).
+     * Whoever can write an assistant message with tool calls and approval
+     * requests decides what a later approval runs. Never build such a message
+     * from client input or from an imported transcript.
      *
      * @param  iterable<Message>  $messages
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked  runtime-only: stored on the row a run parks on (G-387)
-     * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart  runtime-only: the result rows a runner start ENDED calls with, never ran (G-387), each marked with the approval ids of the calls it ended
+     *
+     * @throws ApprovalNotPending when a denial names no question while the newest step waits for one
      */
-    public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
+    public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null): self
     {
-        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
-        // Each call, request, result and decision as the plain value it is
-        // stored as, before anything reads it: what is checked is what is
-        // stored. The runtime's ended rows keep pointing at their messages.
-        $given = $messages;
-        $plain = HostValues::messages($messages);
-        foreach ($endedByStart as $k => $ended) {
-            $at = array_search($ended['message'], $messages, true);
-            if ($at !== false) {
-                $endedByStart[$k]['message'] = $plain[$at];
-            }
-        }
-        $messages = $plain;
-        // The runtime's OWN record call, and only that one (G-406): claimed
-        // on entry, so a record() a host makes while this write runs (from a
-        // model event, say) is outside, whatever run id it names.
-        $context = $runId === null ? null : InRunRecording::take($runId);
-        $inRun = $context === null ? null : $runId;
-        if ($inRun === null && ($parked !== null || $endedByStart !== [])) {
-            throw new InvalidArgumentException('Only the harness runtime records a parked count or the rows a runner start ended calls with.');
-        }
-        if ($inRun === null) {
-            HostValues::assertSerialisable($messages);
-        }
-        $answers = $context['answers'] ?? null;
-        $journal = array_values(array_filter(is_array($context['journal'] ?? null) ? $context['journal'] : [], 'is_int'));
-        // The harness's own marks (G-391.3: a blank turn, a continuation it
-        // wrote): only the runtime's record call carries them, so no host
-        // write can make a row read as harness-authored.
-        $marks = ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null;
-        // The marks name the messages the runtime built; the write stores
-        // their plain copies, so each mark follows its message, as the ended
-        // rows do above.
-        $marked = null;
-        if ($marks !== null) {
-            /** @var \WeakMap<Message, array<string, mixed>> $marked */
-            $marked = new \WeakMap;
-            foreach ($given as $at => $message) {
-                $row = $marks->rowFor($message);
-                if ($row !== null) {
-                    $marked[$plain[$at]] = $row;
-                }
-            }
-        }
-        // A person's injected messages in this write (G-391.4): handed by the
-        // runtime's own call only, never by a public one.
-        $person = [];
-        foreach (is_array($context['person'] ?? null) ? $context['person'] : [] as $entry) {
-            if (is_array($entry) && ($entry['message'] ?? null) instanceof UserMessage && is_array($entry['meta'] ?? null)) {
-                $person[] = ['message' => $entry['message'], 'meta' => $entry['meta']];
-            }
-        }
+        $messages = $this->readOnce(function () use ($messages): array {
+            $messages = $this->withCallIdsGiven($this->withResultsNamed($this->withCallsNamed(self::markedAsHost($messages))));
+            $this->refuseUnansweringResults($messages);
+            $this->refuseDenialsOfNoQuestion($messages);
 
-        return $this->recordRows($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, is_int($answers) ? $answers : null, $journal, self::leaseOf($context), $person, $marked);
+            return $messages;
+        });
+
+        return $this->recordRows($messages, $runId, $toolNames, outside: true);
     }
 
     /**
-     * Record `$messages` as {@see self::record()} records a host's rows, but
-     * only while `$lease` still holds its session's run lease, checked inside
-     * the write's own transaction (G-472): a person's decisions, written by a
-     * resumer under the session's fenced lock. A resumer whose lease lapsed
-     * after its pending check writes nothing (SessionLockLost), so another
-     * worker's decision for the same approval is the only one stored.
-     * Passing a lease only adds a refusal; the rows are a host's rows.
-     *
-     * @internal Called by the session when it records decisions.
+     * `$messages` with each result under the ids and the tool of the one call
+     * it names, as a stored one is read (see entriesOf()). One that can mean
+     * several calls stays as it is, and is refused as before.
      *
      * @param  list<Message>  $messages
-     * @param  array{key: string, token: string}  $lease
+     * @return list<Message>
      */
-    public function recordUnderLease(array $messages, ?string $runId, array $lease): self
+    private function withCallsNamed(array $messages): array
     {
-        $messages = HostValues::messages($messages);
-        HostValues::assertSerialisable($messages);
+        $given = array_filter($messages, static fn (Message $message): bool => $message instanceof ToolResultMessage && $message->toolResults !== []);
+        if ($given === []) {
+            return $messages;
+        }
+        $rows = $this->allRows();
+        $first = max([0, ...array_keys($rows)]) + 1;
+        foreach ($messages as $index => $message) {
+            if ($message instanceof AssistantMessage || isset($given[$index])) {
+                $rows[$first + $index] = (object) ['position' => $first + $index, 'type' => MessageMapper::typeOf($message), 'payload' => MessageMapper::toArray($message)];
+            }
+        }
+        $named = iterator_to_array(self::callsNamed($rows));
+        foreach ($messages as $index => $message) {
+            if (! $message instanceof ToolResultMessage || ! isset($given[$index])) {
+                continue;
+            }
+            $results = array_values($message->toolResults);
+            $entries = $named[$first + $index]->payload['tool_results'];
+            if (count($entries) !== count($results)) {
+                continue;
+            }
+            foreach ($results as $at => $result) {
+                $entry = $entries[$at];
+                if ($entry['result'] === $result->result && [$entry['tool_call_id'], $entry['tool_name'], $entry['tool_call_result_id']] !== [$result->toolCallId, $result->toolName, $result->toolCallResultId]) {
+                    $results[$at] = new ToolResult((string) $entry['tool_call_id'], (string) $entry['tool_name'], $result->args, $result->result, $entry['tool_call_result_id'], $result->artifacts);
+                }
+            }
+            if ($results !== array_values($message->toolResults)) {
+                $messages[$index] = new ToolResultMessage($results, $message->toolApprovalResponses);
+            }
+        }
 
-        return $this->recordRows($messages, $runId, null, null, [], null, null, [], self::leaseOf(['lease' => $lease]));
+        return $messages;
+    }
+
+    /**
+     * Refuse a denial whose id names no question of the conversation or of
+     * `$messages`, with nothing written, while the newest step waits for an
+     * answer: it would stop every call that waits (see denied()). One whose
+     * id differs from that of a question only by characters nobody sees or by
+     * case is taken and does. One that names a call by its call id is taken
+     * and stops the calls that have it.
+     *
+     * @param  list<Message>  $messages
+     *
+     * @throws ApprovalNotPending
+     */
+    private function refuseDenialsOfNoQuestion(array $messages): void
+    {
+        $noes = $known = [];
+        foreach ($messages as $message) {
+            $known += $message instanceof AssistantMessage ? self::questionsOf($message) : [];
+            foreach ($message instanceof ToolResultMessage ? $message->toolApprovalResponses : [] as $response) {
+                $noes += $response->approved || EmptyCallId::is($response->approvalId) ? [] : [$response->approvalId => 'not_waiting'];
+            }
+        }
+        if (($noes = array_diff_key($noes, $known)) === []) {
+            return;
+        }
+        $asked = $this->questionsAsked($this->unreplayableRows()['omit']);
+        // As the core compares the id of a no.
+        $plain = static fn (int|string $id): string => strtolower(preg_replace('/['.ToolCallIdText::ENDS.']+/u', '', (string) $id) ?? (string) $id);
+        $asks = array_map($plain, array_keys($asked['now']));
+        $noes = array_filter(array_diff_key($noes, $asked['now'], $asked['before'], array_flip($asked['now']), array_flip(array_filter($asked['calls'], is_string(...)))),
+            static fn (int|string $id): bool => ! in_array($plain($id), $asks, true) && self::alikeAsNumbers((string) $id, $asked['now']) === [], ARRAY_FILTER_USE_KEY);
+        if ($noes !== [] && array_filter($this->approvalStates(), static fn (array $states): bool => $states[count($states) - 1]['last'] && in_array($states[count($states) - 1]['state'], ['open', 'partly_started'], true)) !== []) {
+            throw ApprovalNotPending::refused($noes, []);
+        }
+    }
+
+    /**
+     * `$messages` with each result whose id names no call given the id of the
+     * one call it can be for, on formats that pair results by tool name. That
+     * is the one open call of its tool in the newest step that nobody
+     * refused. One of several, or none in the conversation, is refused, as
+     * the approved call would run beside it.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     *
+     * @throws UnresolvedToolResult
+     */
+    private function withResultsNamed(array $messages): array
+    {
+        if (! PairingFormat::byName($this->replayProvider()) || array_filter($messages, static fn (Message $message): bool => $message instanceof AssistantMessage && $message->toolCalls !== []) !== []) {
+            return $messages;
+        }
+        $steps = null;
+        // One of these results takes a call: a second one cannot.
+        $taken = [];
+        foreach ($messages as $message) {
+            foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
+                $taken[$result->toolCallId] = true;
+            }
+        }
+        foreach ($messages as $at => $message) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
+            }
+            $results = array_values($message->toolResults);
+            foreach ($results as $index => $result) {
+                $steps ??= iterator_to_array($this->stepsNewestFirst(), false);
+                $known = array_merge(...array_map(static fn (array $step): array => array_map(static fn (ToolCall|ToolResult $one): string => $one instanceof ToolCall ? $one->id : $one->toolCallId, [...$step['assistant']->toolCalls, ...$step['results']]), $steps));
+                $ofTool = static fn (ToolCall $call): bool => $call->name === $result->toolName;
+                if (in_array($result->toolCallId, $known, true) || array_filter($steps, static fn (array $step): bool => array_filter($step['assistant']->toolCalls, $ofTool) !== []) === []) {
+                    continue;
+                }
+                // A call that holds only the harness's own text can still take it,
+                // one a person refused cannot.
+                $standing = $this->recordedDecisions();
+                $asked = static fn (array $step, ToolCall $call): array => array_keys(self::questionsOf($step['assistant']), $call->id, true);
+                $open = array_map(fn (array $step): array => array_values(array_filter(
+                    $this->callsWithoutResult($step['assistant']->toolCalls, array_filter($step['results'], static fn (ToolResult $one): bool => ! in_array($one->result, [self::REPLACED_REASON, self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT], true))),
+                    static fn (ToolCall $call): bool => $ofTool($call) && array_intersect($asked($step, $call), array_keys($standing, false, true)) === [],
+                )), $steps);
+                $takes = $open[0];
+                if (array_filter($takes, static fn (ToolCall $call): bool => array_diff($asked($steps[0], $call), array_keys($standing)) !== []) !== []) {
+                    // Refused as one that is still waiting (see refuseResultsNamingNoOpenCall()).
+                    continue;
+                }
+                $open = array_map(static fn (array $calls): array => array_values(array_filter($calls, static fn (ToolCall $call): bool => ! isset($taken[$call->id]))), $open);
+                $takes = $open[0];
+                if (count($takes) > 1 || array_filter($open) === []) {
+                    throw UnresolvedToolResult::recorded();
+                }
+                if (count($takes) === 1) {
+                    $taken[$takes[0]->id] = true;
+                    $results[$index] = new ToolResult($takes[0]->id, $result->toolName, $result->args, $result->result, $takes[0]->resultId, $result->artifacts);
+                    $messages[$at] = new ToolResultMessage($results, $message->toolApprovalResponses);
+                }
+            }
+        }
+
+        return $messages;
+    }
+
+    /**
+     * `$messages` with each result that has no call id given that of its
+     * call, on the format that pairs results by call id: of the one stored
+     * call that has the result's id as its own. Where several calls have the
+     * id, one of them as its call id or not, or where the call has no call
+     * id or is of a step that is left out (see unreplayableRows()), the
+     * result stays as it is, and is treated as before.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     */
+    private function withCallIdsGiven(array $messages): array
+    {
+        if (! $this->pairsByResultCallId() || array_filter($messages, static fn (Message $message): bool => $message instanceof AssistantMessage && $message->toolCalls !== []) !== []) {
+            return $messages;
+        }
+        $calls = null;
+        foreach ($messages as $at => $message) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
+            }
+            $results = array_values($message->toolResults);
+            foreach ($results as $index => $result) {
+                if ($result->toolCallResultId !== null || EmptyCallId::is($result->toolCallId)) {
+                    continue;
+                }
+                if ($calls === null) {
+                    $calls = [];
+                    $omit = $this->unreplayableRows()['omit'];
+                    foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+                        $step = self::storedMessage($stored);
+                        foreach ($step instanceof AssistantMessage ? $step->toolCalls : [] as $call) {
+                            $calls[] = [$call, isset($omit[(int) $stored->position])];
+                        }
+                    }
+                }
+                $named = array_values(array_filter($calls, static fn (array $one): bool => in_array($result->toolCallId, [$one[0]->id, $one[0]->resultId], true)));
+                if (count($named) !== 1 || $named[0][1] || $named[0][0]->id !== $result->toolCallId || EmptyCallId::is($named[0][0]->resultId)) {
+                    continue;
+                }
+                $results[$index] = new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $named[0][0]->resultId, $result->artifacts);
+            }
+            if ($results !== array_values($message->toolResults)) {
+                $messages[$at] = new ToolResultMessage($results, $message->toolApprovalResponses);
+            }
+        }
+
+        return $messages;
+    }
+
+    /**
+     * Record the decisions a person gave through the session, marked as the
+     * harness's own (see approvalsBeforeStartedRows()).
+     *
+     * @internal The session's decide() and approve() only.
+     */
+    public function recordDecisions(ToolResultMessage $decisions, ?string $runId = null): self
+    {
+        return $this->recordRows([$decisions], $runId, null, outside: true, decisions: true);
+    }
+
+    /**
+     * Refuse rows to record when a tool result row among them answers no
+     * call of the conversation (see answersACall()), with nothing written.
+     *
+     * @param  list<Message>  $messages
+     *
+     * @throws UnresolvedToolResult
+     * @throws DuplicateToolCallId
+     */
+    private function refuseUnansweringResults(array $messages): void
+    {
+        $calls = null;
+        $reused = null;
+        foreach ($messages as $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls !== [] && ! PairingFormat::byName($this->replayProvider())) {
+                $keys = array_map(fn (ToolCall $call): string => $this->pairingKey($call), $message->toolCalls);
+                $session = $this->sessionKeyOrNull();
+                if ($session !== null && array_intersect_key(array_flip($keys), Session::runningCalls($session)) !== []) {
+                    throw DuplicateToolCallId::reusedRunningCall();
+                }
+                $reused ??= $this->sentCallKeys();
+                if (array_intersect_key(array_flip($keys), $reused) !== []) {
+                    throw DuplicateToolCallId::reusedAcrossSteps();
+                }
+                $reused += array_fill_keys($keys, true);
+            }
+            if ($message instanceof AssistantMessage) {
+                $calls ??= $this->replayedCallKeys($this->unreplayableRows()['omit']);
+                $calls = self::withCallKeys($calls, $message);
+            }
+            if ($message instanceof ToolResultMessage) {
+                $this->refuseResultsNamingNoOpenCall($message);
+            }
+            if ($message instanceof ToolResultMessage && ! $this->answersACall($message, $calls ??= $this->replayedCallKeys($this->unreplayableRows()['omit']))) {
+                throw UnresolvedToolResult::recorded();
+            }
+        }
+    }
+
+    /**
+     * Refuse a host result, writing nothing, when on OpenAI's Responses
+     * format its two ids name different calls or it has no call id
+     * (unresolved_tool_result); when it names a call whose approval is still
+     * pending, whatever its ids (approval_pending); or when it names a call
+     * that already has an outcome (duplicate_tool_call_id). The result of an
+     * approved call is taken: the application may have run it itself.
+     *
+     * @throws UnresolvedToolResult
+     * @throws ApprovalPending
+     * @throws DuplicateToolCallId
+     */
+    private function refuseResultsNamingNoOpenCall(ToolResultMessage $message): void
+    {
+        if ($message->toolResults === []) {
+            return;
+        }
+        $omit = $this->unreplayableRows()['omit'];
+        $byResultCallId = $this->pairsByResultCallId();
+        $byName = PairingFormat::byName($this->replayProvider());
+        $calls = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            $step = isset($omit[(int) $stored->position]) ? null : self::storedMessage($stored);
+            if ($step instanceof AssistantMessage) {
+                foreach ($step->toolCalls as $call) {
+                    $calls[$call->id] ??= $call;
+                }
+            }
+        }
+        if ($byResultCallId) {
+            foreach ($message->toolResults as $result) {
+                $named = EmptyCallId::is($result->toolCallId) ? null : ($calls[$result->toolCallId] ?? null);
+                if ($named !== null && $result->toolCallResultId !== null && $result->toolCallResultId !== ($named->resultId ?? $named->id)) {
+                    throw UnresolvedToolResult::recorded();
+                }
+            }
+        }
+        $step = $this->resolvableStep();
+        if ($step !== null) {
+            $decided = array_fill_keys($this->answeredApprovalIds(), true);
+            $open = $this->callsWithoutResult($step['assistant']->toolCalls, $step['results']);
+            // Where the step's ids do not say which call is meant, a yes
+            // settles none of them.
+            $clear = ! StepCallIds::repeat($step['assistant']) && ! $this->stepHasEmptyCallId($step['assistant']);
+            $standing = $clear ? $this->recordedDecisions() : [];
+            foreach ($step['assistant']->toolApprovalRequests as $request) {
+                if (isset($decided[$request->approvalId]) || ($standing[$request->approvalId] ?? false)) {
+                    continue;
+                }
+                foreach ($open as $call) {
+                    if ($call->id !== $request->toolCallId) {
+                        continue;
+                    }
+                    foreach ($message->toolResults as $result) {
+                        if ($result->toolCallId === $call->id
+                            || ($result->toolCallResultId !== null && $result->toolCallResultId === ($call->resultId ?? $call->id))
+                            || ($byName && $result->toolName === $call->name)) {
+                            throw ApprovalPending::forCall($call->name);
+                        }
+                    }
+                }
+            }
+        }
+        if ($byResultCallId) {
+            foreach ($message->toolResults as $result) {
+                if ($result->toolCallResultId === null && ! EmptyCallId::is($result->toolCallId) && isset($calls[$result->toolCallId])) {
+                    throw UnresolvedToolResult::recorded();
+                }
+            }
+        }
+        $answered = [];
+        $open = $this->openOutcomes($omit);
+        // Where results pair by name a later step may reuse a call id: a
+        // result given now answers the newest step with its id, and only that
+        // step's results make it a second answer.
+        $steps = $byName ? $this->stepsByCallId($omit) : [];
+        foreach ($this->rows([MessageMapper::TYPE_TOOL_RESULT]) as $stored) {
+            $row = isset($omit[(int) $stored->position]) ? null : self::storedMessage($stored);
+            foreach ($row instanceof ToolResultMessage ? array_values($row->toolResults) : [] as $index => $result) {
+                if (isset($open[(int) $stored->position][$index])) {
+                    // No outcome: an earlier version stored it for a call
+                    // whose result it did not have.
+                    continue;
+                }
+                $answers = $stored->payload[self::ANSWERS_STEP]['position'] ?? (int) $stored->position;
+                if ($answers < max([0, ...($steps[$result->toolCallId] ?? [])])) {
+                    continue;
+                }
+                if (! EmptyCallId::is($result->toolCallId)) {
+                    $answered['id:'.$result->toolCallId] = true;
+                }
+                if ($result->toolCallResultId !== null && ! EmptyCallId::is($result->toolCallResultId)) {
+                    $answered['key:'.$result->toolCallResultId] = true;
+                }
+            }
+        }
+        foreach ($message->toolResults as $result) {
+            if ((! EmptyCallId::is($result->toolCallId) && isset($answered['id:'.$result->toolCallId]))
+                || ($result->toolCallResultId !== null && isset($answered['key:'.$result->toolCallResultId]))) {
+                throw DuplicateToolCallId::answeredTwice();
+            }
+        }
+    }
+
+    /**
+     * The key the conversation's format pairs a call's result by: its call
+     * id (its result id when it has one) where results pair across the whole
+     * request (see PairingFormat::byCallIdAcrossRequest()), its id otherwise.
+     *
+     * @internal
+     */
+    public function pairingKey(ToolCall $call): string
+    {
+        return 'id:'.(PairingFormat::byCallIdAcrossRequest($this->replayProvider()) ? ($call->resultId ?? $call->id) : $call->id);
+    }
+
+    /**
+     * The pairing keys (see pairingKey()) of the calls of every stored step
+     * a request sends. None on a format that pairs results by name.
+     *
+     * @internal
+     *
+     * @return array<string, true>
+     */
+    public function sentCallKeys(): array
+    {
+        if (! $this->sharing()) {
+            return $this->readOnce($this->sentCallKeys(...));
+        }
+        if (PairingFormat::byName($this->replayProvider())) {
+            return [];
+        }
+        $omit = $this->unreplayableRows()['omit'];
+        $keys = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            $message = isset($omit[(int) $stored->position]) ? null : self::storedMessage($stored);
+            foreach ($message instanceof AssistantMessage ? self::sentForm($message)->toolCalls : [] as $call) {
+                $keys[$this->pairingKey($call)] = true;
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Every id a stored call or result has, also in a row no request replays.
+     *
+     * @internal
+     *
+     * @return list<string>
+     */
+    public function heldCallIds(): array
+    {
+        $ids = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT, MessageMapper::TYPE_TOOL_RESULT]) as $stored) {
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            foreach (['tool_calls' => ['id', 'result_id'], 'tool_results' => ['tool_call_id', 'tool_call_result_id']] as $list => $keys) {
+                foreach (is_array($payload[$list] ?? null) ? $payload[$list] : [] as $entry) {
+                    foreach ($keys as $key) {
+                        if (is_array($entry) && is_string($entry[$key] ?? null)) {
+                            $ids[] = $entry[$key];
+                        }
+                    }
+                }
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Refuse a provider's steps, before any of their rows is written, when
+     * one of their calls reuses the call id of an earlier step's call: of a
+     * step the conversation holds, or of one before it in `$messages`.
+     *
+     * @internal
+     *
+     * @param  list<mixed>  $messages
+     *
+     * @throws DuplicateToolCallId
+     */
+    public function refuseReusedCallIds(array $messages): void
+    {
+        $steps = array_filter($messages, static fn (mixed $message): bool => $message instanceof AssistantMessage && $message->toolCalls !== []);
+        if ($steps === [] || PairingFormat::byName($this->replayProvider())) {
+            return;
+        }
+        $earlier = $this->sentCallKeys();
+        foreach ($steps as $step) {
+            $keys = array_fill_keys(array_map(fn (ToolCall $call): string => $this->pairingKey($call), $step->toolCalls), true);
+            if (array_intersect_key($keys, $earlier) !== []) {
+                throw DuplicateToolCallId::reusedByProviderStep();
+            }
+            $earlier += $keys;
+        }
+    }
+
+    /**
+     * The keys a result can answer a call of a sent step by: on formats that
+     * pair results by name, each call's name; otherwise each call's id and
+     * result id.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @return array<string, true>
+     */
+    private function replayedCallKeys(array $omit): array
+    {
+        $keys = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage) {
+                $served = ($message->additionalContent[self::HOST_ROW] ?? null) === true ? $message : (FallbackCalls::served($message) ?? $message);
+                $keys = self::withCallKeys($keys, $served);
+            }
+        }
+
+        return $keys;
+    }
+
+    /**
+     * @param  array<string, true>  $keys
+     * @return array<string, true>
+     */
+    private static function withCallKeys(array $keys, AssistantMessage $step): array
+    {
+        foreach ($step->toolCalls as $call) {
+            $keys['name:'.$call->name] = true;
+            $keys['id:'.$call->id] = true;
+            if ($call->resultId !== null) {
+                $keys['id:'.$call->resultId] = true;
+            }
+            // The call's own pair, for formats that pair results by result id
+            // (see resultNamesCall()): its pairing key, and that key with its id.
+            $key = $call->resultId ?? $call->id;
+            $keys['key:'.strlen($key).':'.$key] = true;
+            $keys['pair:'.strlen($key).':'.$key.'|'.$call->id] = true;
+        }
+
+        return $keys;
+    }
+
+    /**
+     * Whether a tool result row answers a call: it carries a decision, has
+     * no results, or one of its results names a call by the key the format
+     * pairs results by.
+     *
+     * @param  array<string, true>  $keys  see replayedCallKeys()
+     */
+    private function answersACall(ToolResultMessage $row, array $keys): bool
+    {
+        if ($row->toolResults === [] || $row->toolApprovalResponses !== []) {
+            return true;
+        }
+        $byName = PairingFormat::byName($this->replayProvider());
+        $byResultCallId = ! $byName && $this->pairsByResultCallId();
+        foreach ($row->toolResults as $result) {
+            if ($byResultCallId) {
+                // Both ids must name the same call, or the call id is blank
+                // and the result id names it (see resultNamesCall()).
+                $rid = $result->toolCallResultId;
+                if ($rid !== null && (isset($keys['pair:'.strlen($rid).':'.$rid.'|'.$result->toolCallId])
+                    || (EmptyCallId::is($result->toolCallId) && isset($keys['key:'.strlen($rid).':'.$rid])))) {
+                    return true;
+                }
+
+                continue;
+            }
+            if ($byName ? isset($keys['name:'.$result->toolName])
+                : (isset($keys['id:'.$result->toolCallId]) || ($result->toolCallResultId !== null && isset($keys['id:'.$result->toolCallResultId])))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * `$messages`, each assistant row carrying the host mark beside its
+     * provider content, so its replay can tell it from a row the harness
+     * recorded from a provider response.
+     *
+     * @param  iterable<Message>  $messages
+     * @return list<Message>
+     */
+    private static function markedAsHost(iterable $messages): array
+    {
+        return array_map(
+            static fn (Message $message): Message => $message instanceof AssistantMessage
+                ? new AssistantMessage($message->content, $message->toolCalls, [...$message->additionalContent, self::HOST_ROW => true], $message->toolApprovalRequests)
+                : $message,
+            is_array($messages) ? array_values($messages) : iterator_to_array($messages, false),
+        );
+    }
+
+    /** The additional-content key marking an assistant row a host recorded through record(). Never sent. */
+    public const HOST_ROW = 'harness_host_row';
+
+    /**
+     * Append the rows a harness run wrote, attributed to `$runId`. Its text
+     * and user rows never supersede a paused step: the run that resolves a
+     * step writes them. A later tool-call step always does.
+     * Called from inside a tool that is running, it writes as that run, and
+     * its result rows carry the harness's own mark.
+     *
+     * @internal The harness's own turns only.
+     *
+     * @param  iterable<Message>  $messages
+     * @param  list<string>|null  $toolNames
+     */
+    public function recordForRun(iterable $messages, string $runId, ?array $toolNames = null, ?int $answers = null): self
+    {
+        // Only the run that holds this thread's session writes as a run: from
+        // anywhere else this is an ordinary record(), with its lock and its
+        // replaced denials.
+        $key = $this->sessionKeyOrNull();
+        if ($key === null) {
+            // A shared thread has no session, so no run holds it: the
+            // harness's own runs write it here, unmarked.
+            return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: true);
+        }
+        if (! Session::holdsLock($key)) {
+            // Not the run that holds the session: a host's write, marked as
+            // record() marks it.
+            return $this->recordRows(self::markedAsHost($messages), $runId, $toolNames, outside: true);
+        }
+
+        return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: false, answers: $answers);
+    }
+
+    /**
+     * The outcomes the harness stored for a call whose result it did not
+     * have, by row position and index of the result: the exact text of this
+     * or an earlier version, on a row of new outcomes naming the step it answers, or
+     * the same outcome restated by another harness row that names the step.
+     * Its own "a later step replaced it" text counts too, on a replaced row
+     * of new outcomes and on each other harness row that repeats it for the
+     * step. A replaced row that names no step answers the newest earlier step
+     * with the call. Only these may give way to the application's result: a
+     * recorded run, a person's decision, an approval not settled and the
+     * "not offered" text never do. The application's record() never writes
+     * those keys, so its own result is never one of these.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @return array<int, array<int, ToolResult>>
+     */
+    private function openOutcomes(array $omit): array
+    {
+        $found = [];
+        $new = [];
+        $steps = null;
+        foreach ($this->rows([MessageMapper::TYPE_TOOL_RESULT]) as $stored) {
+            $position = (int) $stored->position;
+            $payload = $stored->payload ?? null;
+            $step = is_array($payload) ? ($payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+            // The harness's own "a later step replaced it" for a call of a
+            // superseded step: it says the call was not run because it had no
+            // result, so the application's real result may still take its
+            // place. One written while a host's row was recorded names no
+            // step: it answers the newest earlier step with the call. One
+            // that names its step answers that step.
+            $replaced = is_array($payload) && isset($payload[self::REPLACED_MARK]) && ($payload[self::NEW_OUTCOMES] ?? null) === true;
+            $row = isset($omit[$position]) || (! is_int($step) && ! $replaced) ? null : self::storedMessage($stored);
+            foreach ($row instanceof ToolResultMessage ? array_values($row->toolResults) : [] as $index => $result) {
+                $answers = $step;
+                if (! is_int($answers)) {
+                    $steps ??= $this->stepsByCallId($omit);
+                    $answers = max([0, ...array_filter($steps[$result->toolCallId] ?? [], static fn (int $at): bool => $at < $position)]);
+                    if ($answers === 0) {
+                        continue;
+                    }
+                }
+                $call = json_encode([$answers, $result->toolCallId, $result->toolCallResultId, $result->toolName], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE);
+                if (! in_array($result->result, [self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT, self::REPLACED_REASON], true)) {
+                    continue;
+                }
+                $found[$call][$position][$index] = $result;
+                // Recovery's row for the step before the ones it leaves out
+                // carries the replaced mark in place of new outcomes.
+                // "A later step replaced it" gives way only where such a
+                // replaced row says it: another row of the step repeats it.
+                if ($replaced || ($result->result !== self::REPLACED_REASON && (($payload[self::NEW_OUTCOMES] ?? null) === true || isset($payload[self::REPLACED_MARK])))) {
+                    $new[$call] = true;
+                }
+            }
+        }
+        $open = [];
+        foreach (array_intersect_key($found, $new) as $rows) {
+            foreach ($rows as $position => $results) {
+                $open[$position] = ($open[$position] ?? []) + $results;
+            }
+        }
+
+        return $open;
+    }
+
+    /**
+     * The positions of the steps with a call of each id, ascending.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @return array<string, list<int>>
+     */
+    private function stepsByCallId(array $omit): array
+    {
+        $steps = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            $position = (int) $stored->position;
+            $step = isset($omit[$position]) ? null : self::storedMessage($stored);
+            foreach ($step instanceof AssistantMessage ? $step->toolCalls : [] as $call) {
+                $steps[$call->id][] = $position;
+            }
+        }
+
+        return $steps;
+    }
+
+    /**
+     * The open outcomes (see openOutcomes()) of calls the application has
+     * since recorded a result for: they are not sent, and stay stored. They
+     * are added to what settledCalls() gives.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @return array{results: array<int, array<int, ToolResult|false>>, denials: array<array-key, string>, texts: array<int, array<array-key, string>>, outcomes: array<int, array<string, bool>>}
+     */
+    private function replacedOpenOutcomes(array $omit): array
+    {
+        $open = $this->openOutcomes($omit);
+        $settled = $this->settledCalls($omit, $open);
+        if ($open === []) {
+            return $settled;
+        }
+        $recorded = [];
+        $first = min(array_keys($open));
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            if ($position <= $first || $stored->type !== MessageMapper::TYPE_TOOL_RESULT) {
+                continue;
+            }
+            $payload = $stored->payload ?? null;
+            $row = isset($omit[$position]) || (is_array($payload) && array_key_exists(self::ANSWERS_STEP, $payload)) ? null : self::storedMessage($stored);
+            foreach (array_diff_key($row instanceof ToolResultMessage ? array_values($row->toolResults) : [], $settled['results'][$position] ?? []) as $result) {
+                $recorded[] = [$position, $result];
+            }
+        }
+        $byResultCallId = $this->pairsByResultCallId();
+        $steps = $this->stepsByCallId($omit);
+        $kept = null;
+        foreach ($open as $position => $results) {
+            foreach (array_diff_key($results, $settled['results'][$position] ?? []) as $index => $outcome) {
+                // Up to the next step that reuses the call's id, if one does.
+                $next = min([PHP_INT_MAX, ...array_filter($steps[$outcome->toolCallId] ?? [], static fn (int $step): bool => $step > $position)]);
+                foreach ($recorded as [$at, $result]) {
+                    if ($at > $position && $at < $next && $result->toolName === $outcome->toolName
+                        && self::resultNamesCall($result, new ToolCall($outcome->toolCallId, $outcome->toolName, [], $outcome->toolCallResultId), $byResultCallId)) {
+                        $settled['results'][$position][$index] = false;
+
+                        break;
+                    }
+                }
+                if ($outcome->result === self::REPLACED_REASON && ! isset($settled['results'][$position][$index]) && (($kept ??= $this->resultsKept())[$position][$outcome->toolCallId."\0".$outcome->toolName] ?? false)) {
+                    $settled['results'][$position][$index] = new ToolResult($outcome->toolCallId, $outcome->toolName, $outcome->args, self::INTERRUPTED_RESULT, $outcome->toolCallResultId);
+                }
+            }
+        }
+
+        return $settled;
+    }
+
+    /**
+     * By the position of a row, and by the id and tool of each of its calls or
+     * results: whether the next row with both holds the application's result.
+     * Not when that row is a step with such a call: then the result can be for
+     * that one. Read once, however many outcomes ask.
+     *
+     * @return array<int, array<string, bool>>
+     */
+    private function resultsKept(): array
+    {
+        return $this->once('results kept', function (): array {
+            $kept = $next = [];
+            foreach ($this->rows(newestFirst: true) as $stored) {
+                $row = self::storedMessage($stored);
+                $names = match (true) {
+                    $row instanceof AssistantMessage => array_map(static fn (ToolCall $call): string => $call->id."\0".$call->name, $row->toolCalls),
+                    $row instanceof ToolResultMessage => array_map(static fn (ToolResult $result): string => $result->toolCallId."\0".$result->toolName, $row->toolResults),
+                    default => [],
+                };
+                $outcome = $row instanceof ToolResultMessage && self::writtenByHarness($stored);
+                foreach ($names as $name) {
+                    $kept[(int) $stored->position][$name] = $next[$name] ?? false;
+                }
+                foreach ($outcome ? [] : $names as $name) {
+                    $next[$name] = $row instanceof ToolResultMessage;
+                }
+            }
+
+            return $kept;
+        });
+    }
+
+    /** Whether the harness wrote this row for a step: no public record() path writes these keys. */
+    private static function writtenByHarness(mixed $stored): bool
+    {
+        $payload = is_object($stored) ? ($stored->payload ?? null) : null;
+
+        return is_array($payload) && (is_int($payload[self::ANSWERS_STEP]['position'] ?? null) || isset($payload[self::REPLACED_MARK]));
+    }
+
+    /**
+     * What a request says of the calls whose outcome the stored rows settle.
+     *
+     * A call a person refused before it could start reads the refusal. A
+     * result the application stored after the refusal is not sent; one stored
+     * before it stays. When an earlier version stored an approval before the
+     * refusal, and nothing shows whether the call started, the application's
+     * result is sent; without one, the call reads that it may have run, with
+     * the person's reason. A result the harness stored for a call it ran is
+     * the call's only one. A result belongs to the step its row names, else to
+     * the newest step before it with a call of its id and tool, unless it is
+     * left out (see withoutUnplacedResults()). Nothing stored is changed.
+     *
+     * `results` holds what is sent for a stored result, by its row's position
+     * and its index, or false for nothing; `denials` what a denial reads, by
+     * approval id; `texts` what a call without a result reads, by its step's
+     * position and its id; `outcomes` the calls with a result the harness
+     * stored, by their step's position, their id and their tool, or false
+     * where only a run is named, as 0.26.9 stored it.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @param  array<int, array<int, ToolResult>>  $open  see openOutcomes()
+     * @return array{results: array<int, array<int, ToolResult|false>>, denials: array<array-key, string>, texts: array<int, array<array-key, string>>, outcomes: array<int, array<string, bool>>}
+     */
+    private function settledCalls(array $omit, array $open): array
+    {
+        $settled = ['results' => [], 'denials' => [], 'texts' => [], 'outcomes' => []];
+        $steps = $newest = $given = $questions = $answers = $started = $last = [];
+        $asked = self::NOTHING_ASKED;
+        $byResultCallId = $this->pairsByResultCallId();
+        $at = 0;
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            $asked = self::askedWith($asked, $stored, isset($omit[$position]));
+            if (isset($omit[$position])) {
+                continue;
+            }
+            foreach (self::startedMarks($stored) as $start) {
+                $of = $start['step'] ?: $at;
+                foreach (isset($steps[$of]) ? self::startedCalls($start, $steps[$of][2]) : [] as $call) {
+                    $started[$of][$call->id] = true;
+                }
+            }
+            if (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT && self::startedMark($stored) !== null) {
+                continue;
+            }
+            $row = self::storedMessage($stored);
+            $records = ($stored->payload[self::RECORDS_STARTS] ?? null) === true;
+            if ($row instanceof AssistantMessage) {
+                $row = self::recordedByHost($row) ? $row : (FallbackCalls::served($row) ?? $row);
+                if ($row->toolCalls !== []) {
+                    [$at, $last] = [$position, array_values($row->toolCalls)];
+                    $steps[$at] = [$records, [], $row];
+                    foreach ($last as $call) {
+                        $steps[$at][1][$call->id."\0".$call->name][] = $call;
+                        $newest[$call->id."\0".$call->name] = $at;
+                    }
+                }
+                foreach ($row->toolApprovalRequests as $request) {
+                    $questions[$at][$request->toolCallId][] = $request->approvalId;
+                }
+            }
+            foreach (self::withDenialsNamed($row instanceof ToolResultMessage ? $row : new ToolResultMessage([], self::answersOf($stored)), $asked)->toolApprovalResponses as $answer) {
+                $answers[$answer->approvalId][] = [$position, $answer, $records];
+            }
+            if (! $row instanceof ToolResultMessage) {
+                continue;
+            }
+            $harness = self::writtenByHarness($stored) && ! isset($stored->payload[self::ANSWERS_STEP]['read']);
+            $ids = isset($stored->payload[self::AS_STORED]) ? array_map(self::idText(...), array_column($stored->payload[self::AS_STORED], 'tool_call_id')) : array_map(static fn (ToolResult $one): string => $one->toolCallId, $row->toolResults);
+            foreach (array_values(($byResultCallId ? self::withBlankIdsNamed($row, $last) : $row)->toolResults) as $index => $result) {
+                $key = $result->toolCallId."\0".$result->toolName;
+                $step = $stored->payload[self::ANSWERS_STEP]['position'] ?? null;
+                $step = is_int($step) ? $step : ($newest[$key] ?? 0);
+                if (isset($steps[$step][1][$key]) && self::resultNamesCall($result, $steps[$step][1][$key][0], $byResultCallId)) {
+                    $given[$step][$key][] = [$position, $index, $result, $harness, in_array($result->toolCallId, $ids, true) && ! isset($stored->payload[self::ANSWERS_STEP]['read'])];
+                    if ($harness || is_string($stored->run_id ?? null)) {
+                        $settled['outcomes'][$step][$key] = $harness || ($settled['outcomes'][$step][$key] ?? false);
+                    }
+                }
+            }
+        }
+        foreach ($steps as $at => [$records, $byKey]) {
+            $sharing = array_count_values(array_map(static fn (ToolCall $call): string => $call->id, array_merge(...array_values($byKey))));
+            foreach ($byKey as $key => $calls) {
+                $call = $calls[0];
+                $results = $given[$at][$key] ?? [];
+                $recorded = array_filter($results, static fn (array $one): bool => ! $one[3]);
+                $own = array_diff_key($results, $recorded);
+                $real = array_filter($own, static fn (array $one): bool => ! isset($open[$one[0]][$one[1]]));
+                $refused = isset($started[$at][$call->id]) ? null : self::refusal($questions[$at][$call->id] ?? [], $answers, $at, $records, $sharing[$call->id]);
+                if ($refused !== null && $refused['unknown'] === null) {
+                    // That a later step replaced it is not known of a call approved before.
+                    $refused = array_filter(array_diff_key($own, $real), static fn (array $one): bool => $one[0] > $refused['at'] && $one[2]->result === self::REPLACED_REASON) === [] ? null : ['unknown' => true] + $refused;
+                }
+                if ($refused !== null) {
+                    ['at' => $no, 'reason' => $reason, 'unknown' => $unknown] = $refused;
+                    $text = $unknown ? implode('. ', array_filter([self::INTERRUPTED_RESULT, $reason], is_string(...))) : ($reason ?? self::DENIED_RESULT);
+                    $settled['texts'][$at][$call->id] = $text;
+                    $said = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId);
+                    if ($unknown) {
+                        $settled['denials'] += array_fill_keys($questions[$at][$call->id], $text);
+                        // What was stored for the refusal does not say that the call did not run.
+                        $real = array_filter($real, static fn (array $one): bool => ! in_array($one[2]->result, [self::DENIED_RESULT, $reason, self::NOT_OFFERED_RESULT, self::NOT_GATED_RESULT, self::PASSED_RESULT], true));
+                    } else {
+                        // Whatever kept it from running before, the person refused it.
+                        $real = array_filter($real, static fn (array $one): bool => ! is_string($one[2]->result) || preg_match(self::NOT_RUN, $one[2]->result) !== 1);
+                    }
+                }
+                if ($refused !== null && count($real) < count($calls)) {
+                    $late = $unknown ? [] : array_filter($recorded, static fn (array $one): bool => $one[0] > $no);
+                    // Its own text for a call no one had an answer for says the refusal,
+                    // unless a result of the application stands in its place.
+                    $left = count($calls) - count($real) - count($recorded) + count($late);
+                    foreach (array_diff_key($own, $real) as [$position, $index]) {
+                        $settled['results'][$position][$index] = $left-- > 0 ? $said : false;
+                    }
+                    $held = count($results) - count($late);
+                    foreach ($late as [$position, $index]) {
+                        $settled['results'][$position][$index] = $held++ < count($calls) ? $said : false;
+                    }
+                } elseif (count(array_filter($real, static fn (array $one): bool => $one[2]->result !== Session::REPEATED_CALL_ID_REASON)) >= count($calls)) {
+                    foreach ($recorded as [$position, $index, $result]) {
+                        if (array_filter($real, static fn (array $one): bool => $one[2]->result === $result->result && $one[2]->args === $result->args) === []) {
+                            $settled['results'][$position][$index] = false;
+                        }
+                    }
+                }
+                // A result that names the call by its call id only never takes the place of one under its own id.
+                $named = array_filter($recorded, static fn (array $one): bool => $one[4] && $one[2]->result !== self::EARLIER_INTERRUPTED_RESULT);
+                foreach (count($named) >= count($calls) ? array_filter($recorded, static fn (array $one): bool => ! $one[4]) : [] as [$position, $index]) {
+                    $settled['results'][$position][$index] ??= false;
+                }
+                // An outcome stored without a result gives way to the application's result.
+                foreach ($refused === null && $recorded !== [] && count($calls) === 1 ? array_diff_key($own, $real) : [] as [$position, $index]) {
+                    $settled['results'][$position][$index] ??= false;
+                }
+                // A result that can mean this call or another one (see entriesOf()).
+                $unsure = array_filter($recorded, static fn (array $one): bool => $one[2]->result === self::EARLIER_INTERRUPTED_RESULT);
+                if ($unsure !== []) {
+                    $settled['texts'][$at][$call->id] ??= self::EARLIER_INTERRUPTED_RESULT;
+                    $certain = array_filter(array_diff_key($results, $unsure), static fn (array $one): bool => ! isset($open[$one[0]][$one[1]])) !== [];
+                    foreach ($certain ? $unsure : [] as [$position, $index]) {
+                        $settled['results'][$position][$index] ??= false;
+                    }
+                }
+            }
+        }
+
+        return $settled;
+    }
+
+    /**
+     * The refusal that stands for a call: where it is stored, the person's
+     * reason, and whether an earlier version stored an approval before it with
+     * no record of a start. Where `$sharing` calls have the call's id, each of
+     * them must be refused. An answer in which 0.26.11 wrote its own text for
+     * a call it did not run is no person's refusal.
+     *
+     * @param  list<string>  $approvals
+     * @param  array<array-key, list<array{int, ToolApprovalResponse, bool}>>  $answers  by approval id, each with its position and whether its row records starts
+     * @return array{at: int, reason: ?string, unknown: ?bool}|null `unknown` is null for such an approval that nobody refused
+     */
+    private static function refusal(array $approvals, array $answers, int $step, bool $records, int $sharing): ?array
+    {
+        $refusals = [];
+        foreach ($approvals as $approval) {
+            $known = $records;
+            $unknown = false;
+            foreach ($answers[$approval] ?? [] as [$position, $answer, $marked]) {
+                if ($answer->approved) {
+                    $known = $known || ($marked && $position > $step);
+                    $unknown = ! $known && ($unknown || $position > $step);
+                    $yes = $unknown ? ($yes ?? $position) : null;
+
+                    continue;
+                }
+                $written = $answer->reason === self::REPLACED_REASON || ($sharing > 1 && $answer->reason === Session::REPEATED_CALL_ID_REASON);
+                if ($written && ! $marked && ! $unknown) {
+                    continue;
+                }
+                $none = $written || trim((string) $answer->reason) === '' || in_array($answer->reason, [self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT], true);
+                $refusals[$position] ??= ['at' => $position, 'reason' => $none ? null : $answer->reason, 'unknown' => $unknown];
+                $count = ($count ?? 0) + 1;
+
+                break;
+            }
+        }
+        if (($count ?? 0) < $sharing) {
+            return $sharing === 1 && isset($yes) ? ['at' => $yes, 'reason' => null, 'unknown' => null] : null;
+        }
+
+        return $sharing > 1 ? $refusals[max(array_keys($refusals))] : $refusals[min(array_keys($refusals))];
+    }
+
+    /**
+     * `$row` with each denial that `$denials` names saying the text it holds.
+     *
+     * @param  array<array-key, string>  $denials  see settledCalls()
+     */
+    private static function withDenialsRead(ToolResultMessage $row, array $denials): ToolResultMessage
+    {
+        $read = array_map(static fn (ToolApprovalResponse $answer): ToolApprovalResponse => ! $answer->approved && isset($denials[$answer->approvalId])
+            ? new ToolApprovalResponse($answer->approvalId, false, $denials[$answer->approvalId]) : $answer, $row->toolApprovalResponses);
+
+        return $read === $row->toolApprovalResponses ? $row : new ToolResultMessage($row->toolResults, $read);
+    }
+
+    /**
+     * The position of the step a result row the application recorded answers
+     * when that is not the step it follows: the newest earlier step with a
+     * call of each of its results. Null when it answers the step it follows,
+     * or none. Which of them is sent is decided in withoutUnplacedResults().
+     *
+     * @param  array<int, list<ToolCall>>  $steps  the calls of the steps before the row, by position
+     */
+    private function earlierStepNamed(ToolResultMessage $row, array $steps): ?int
+    {
+        $last = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id."\0".$call->name, $steps === [] ? [] : $steps[array_key_last($steps)]), true);
+        if ($row->toolResults === [] || array_filter($row->toolResults, static fn (ToolResult $result): bool => isset($last[$result->toolCallId."\0".$result->toolName])) !== []) {
+            return null;
+        }
+        foreach (array_reverse($steps, true) as $position => $calls) {
+            $names = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id."\0".$call->name, $calls), true);
+            $named = array_filter($row->toolResults, static fn (ToolResult $result): bool => isset($names[$result->toolCallId."\0".$result->toolName]));
+            if ($position === array_key_last($steps)) {
+                if ($named !== []) {
+                    return null;
+                }
+
+                continue;
+            }
+            if (count($named) === count($row->toolResults)) {
+                return $position;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  iterable<Message>  $messages
+     * @param  list<string>|null  $toolNames
+     */
+    private function recordRows(iterable $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $decisions = false): self
+    {
+        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // A shared thread (no participant) has no session, so no run holds it.
+        $key = $this->sessionKeyOrNull();
+        if ($key === null || ! $outside || ! $this->wouldSupersedeOpenStep($messages)) {
+            return $this->writeRows($messages, $runId, $toolNames, $outside, $answers, decisions: $decisions);
+        }
+        if (Session::holdsLock($key)) {
+            // Written from inside the run that holds the session (a host tool
+            // or listener): waiting for the lock would wait on itself, and the
+            // host is never refused. When that run is answering the paused
+            // step, its own result rows name that step, so nothing is
+            // ended here; otherwise the step is superseded as usual.
+            $step = $this->resolvableStep();
+            $answering = $step !== null && $step['position'] === Session::answering($key);
+
+            return $this->writeRows($messages, $runId, $toolNames, true, null, ! $answering);
+        }
+        // From outside the run (another worker or process): SERIALISED with
+        // the run that may be acting on the step. It takes the
+        // session's own lock and waits as a turn does, or throws SessionLocked
+        // having written nothing. A run that has begun and not finished is
+        // still acting on the step even if its lock lease lapsed (a call that
+        // outlives lock_ttl): its calls are then left to it, never denied.
+        $store = app(SessionStoreManager::class)->ephemeral();
+        if (! $store instanceof FencedSessionStore) {
+            return $this->writeRows($messages, $runId, $toolNames, true);
+        }
+
+        return $store->withFencedLock($key, function (Closure $owned) use ($messages, $runId, $toolNames, $key, $store): self {
+            $owned();
+
+            return $this->writeRows($messages, $runId, $toolNames, true, null, ! self::runInFlight($store, $key));
+        }, max(1, (int) config('prism-harness.agent.lock_ttl', 300)), max(0, (int) config('prism-harness.agent.lock_wait', 0)));
+    }
+
+    /** Whether the session at `$key` has a run that began and has not finished. */
+    private static function runInFlight(FencedSessionStore $store, string $key): bool
+    {
+        $state = $store->get($key.':ephemeral') ?? $store->get($key);
+
+        return is_array($state) && is_array($state['run'] ?? null) && ($state['run']['status'] ?? null) === 'running';
+    }
+
+    /** The key of the session this thread belongs to, or null for a shared thread (no participant). */
+    public function sessionKey(): ?string
+    {
+        return $this->sessionKeyOrNull();
+    }
+
+    /** This thread's session key, or null for a shared thread (no participant). */
+    private function sessionKeyOrNull(): ?string
+    {
+        $address = $this->sessionAddress();
+
+        return $address->participantType === null ? null : $address->sessionKey();
+    }
+
+    /**
+     * Whether recording `$messages` outside a run would supersede the
+     * paused step while it still has a call with no result.
+     *
+     * @param  list<Message>  $messages
+     */
+    private function wouldSupersedeOpenStep(array $messages): bool
+    {
+        $supersedes = array_filter($messages, static fn (Message $message): bool => $message instanceof AssistantMessage || $message instanceof UserMessage);
+        if ($supersedes === []) {
+            return false;
+        }
+        $step = $this->resolvableStep();
+
+        return $step !== null && $step['assistant']->toolApprovalRequests !== []
+            && self::callsWithoutResult($step['assistant']->toolCalls, $step['results']) !== [];
+    }
+
+    /** The session address this thread belongs to, as its saving hook builds it. */
+    private function sessionAddress(): SessionAddress
+    {
+        return new SessionAddress(
+            $this->participant_ref_type ?? $this->getAttribute('participant_type'),
+            $this->participant_ref_id ?? ($this->getAttribute('participant_id') === null ? null : (string) $this->getAttribute('participant_id')),
+            $this->scope,
+            $this->agent_id,
+            $this->participant_ref_type !== null,
+        );
     }
 
     /**
      * @param  list<Message>  $messages
      * @param  list<string>|null  $toolNames
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked
-     * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart
-     * @param  int|null  $answers  the step the run's result rows answer before it writes a step of its own
-     * @param  list<int>  $journal  the run's journal rows this write answers, removed with it (round 16)
-     * @param  array{key: string, token: string}|null  $lease  the runtime's run lease, checked inside this write's transaction (G-472)
-     * @param  list<array{message: UserMessage, meta: array<string, mixed>}>  $person  a person's injected messages in this write (G-391.4)
-     * @param  \WeakMap<Message, array<string, mixed>>|null  $marks  the run's blank-turn marks (G-391.3), by stored message, runtime-only
      */
-    private function recordRows(array $messages, ?string $runId, ?array $toolNames, ?array $parked, array $endedByStart, ?string $inRun, ?int $answers = null, array $journal = [], ?array $lease = null, array $person = [], ?\WeakMap $marks = null): self
+    private function writeRows(array $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $endSteps = true, bool $newOutcomes = false, bool $decisions = false): self
     {
-        // Which calls of each step this write parks no source supplies now
-        // (G-493), decided before the write and stored with it, so the flag
-        // lands only with the park row, under the same lease check.
-        $unsupplied = $this->unsuppliedAtPark($messages, $inRun !== null);
-
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
         // Reading the high-water mark and then inserting is a read-modify-write:
@@ -676,503 +2382,562 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return DB::transaction(function () use ($messages, $runId, $toolNames, $parked, $endedByStart, $inRun, $answers, $journal, $lease, $unsupplied, $person, $marks): self {
-            self::assertLease($lease);
-            // Locks the thread ROW so a concurrent recorder waits instead of
-            // reading the same max. A no-op on SQLite, which is why the suite
-            // cannot exercise this and why the guarantee lives in the database.
-            static::query()->whereKey($this->getKey())->lockForUpdate()->first();
-
-            if ($inRun !== null && $journal !== []) {
-                // The journal rows of the calls whose results this write
-                // stores (round 16): removed in the same write, so a call is
-                // journaled until its result is durable, and never after.
-                $owned = $this->storedMessages()->whereIn('id', $journal)->where('run_id', $inRun);
-                if (ThreadMessage::hasTrustColumn($this->getConnectionName())) {
-                    $owned->where('harness_written', true);
-                }
-                $gone = array_map('intval', $owned->pluck('id')->all());
-                $owned->delete();
-                ThreadReads::removed((int) $this->getKey(), $gone);
-            }
-
+        return $this->deciding(function () use ($messages, $runId, $toolNames, $outside, $answers, $endSteps, $newOutcomes, $decisions): self {
             $position = (int) $this->storedMessages()->max('position');
 
-            // DECISION B (G-387 round 13): a row that supersedes the paused
-            // step (an assistant row or a user row) is recorded after ONE
-            // denial for each of that step's gated calls that has no result,
-            // in this batch or before it. A runner start ends them itself.
-            if ($endedByStart === []) {
-                $messages = $this->withSupersededDenials($messages, $inRun);
+            [$messages, $marks, $replacedStep] = $endSteps ? $this->withReplacedStepsEnded($messages, $outside) : [$messages, new \WeakMap, null];
+            $deferred = null;
+            if (! $endSteps && $outside) {
+                $paused = $this->resolvableStep();
+                $deferred = $paused === null ? null : array_values(array_unique(array_map(
+                    static fn (ToolApprovalRequest $request): string => $request->approvalId,
+                    $paused['assistant']->toolApprovalRequests,
+                )));
             }
-
-            // The step the run's own result rows answer (round 15): the step it
-            // resolves, until it writes a step of its own in this write.
-            $target = $inRun === null ? null : $answers;
+            // The step each result row the HARNESS writes answers: the
+            // step before it in this write, else the step this run answers.
+            // Rows a host writes carry no mark.
+            $own = $outside ? null : $this->newestStepOf($runId);
+            $target = $outside ? null : ($answers === null ? $own : max($answers, $own ?? 0));
             foreach ($messages as $message) {
-                $endedApprovals = null;
-                foreach ($endedByStart as $ended) {
-                    if ($message instanceof ToolResultMessage && $ended['message'] === $message) {
-                        $endedApprovals = $ended['approvals'];
-                    }
+                // Re-read: a write nested inside this one (a host listener)
+                // may have taken the next position.
+                $position = max($position, (int) $this->storedMessages()->max('position'));
+                if ($message instanceof AssistantMessage && $message->toolCalls !== [] && ! $outside) {
+                    $target = $position + 1;
                 }
-                $denials = $message instanceof ToolResultMessage && $this->supersededRows !== null && isset($this->supersededRows[$message]);
-                $marked = $inRun !== null && $target !== null && ! $denials && $message instanceof ToolResultMessage && $message->toolResults !== [];
-                if ($marked) {
-                    // Exactly one stored outcome per call: what the step
-                    // already holds an outcome for (a result, or the denial
-                    // a superseding write gave a call that had not started)
-                    // is not written again.
-                    $kept = $this->withoutAnswered($message, $target);
-                    if ($kept === null) {
-                        continue;
-                    }
-                    $message = $kept;
-                    $marked = $message->toolResults !== [];
+                // On the format that pairs results by call id, a result that
+                // a run stores, or that ends a replaced step, names its call
+                // by call id (see withOwnCallIds()). The application's own
+                // rows are not changed here, and neither are the results of
+                // a run in a thread without a session. The row recovery
+                // writes for a step it leaves out does not pass here.
+                $payload = MessageMapper::toArray($message instanceof ToolResultMessage && (! $outside || isset($marks[$message])) ? $this->withOwnCallIds($message) : $message);
+                if ($message instanceof ToolResultMessage && isset($marks[$message])) {
+                    // Harness metadata, beside the results: these calls were
+                    // ended because their step was superseded, under these
+                    // approvals. MessageMapper does not send it back.
+                    $payload[self::REPLACED_MARK] = ['approval_ids' => $marks[$message]];
                 }
-                $payload = $denials
-                    ? self::supersededPayload($message, $this->supersededRows[$message])
-                    : self::rowPayload($message, $toolNames, $parked, $endedApprovals);
+                if ($message instanceof ToolResultMessage && ($newOutcomes || isset($marks[$message]))) {
+                    // Only new outcomes, for calls with none: the replay
+                    // adds them to the results held, never in their place,
+                    // even for a call identical to one answered.
+                    $payload[self::NEW_OUTCOMES] = true;
+                }
                 if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
-                    // Each request bound to the exact call it asks about (round 15).
-                    $payload = StepRows::withBoundRequests($payload);
-                    // The harness's own reading of the offer at the park,
-                    // never anything the writer passed (G-493).
-                    $payload[self::UNSUPPLIED_AT_PARK] = $unsupplied[$message] ?? self::unsuppliedEntries($message, array_values($message->toolCalls));
+                    // Harness metadata on the same durable approval record.
+                    // MessageMapper does not send it back to the provider. A
+                    // step recorded without its offer is offered the tools its
+                    // own approval requests name, so the next turn
+                    // resolves it instead of sending its calls unanswered.
+                    $payload['harness_tool_names'] = array_values(array_unique($toolNames ?? self::requestedToolNames($message)));
                 }
-                // G-391.3: a blank turn kept for audit (`harness_blank`), or
-                // a continuation the harness wrote (`harness_origin`,
-                // `harness_reason`), beside the message, never inside it.
-                $mark = $inRun === null ? null : ($marks[$message] ?? null);
-                if ($mark !== null) {
-                    $payload = [...$payload, ...$mark];
+                if ($decisions || (! $outside && $message instanceof AssistantMessage && $this->asksFirst($message))) {
+                    // Written by a version that records a call's start: with
+                    // no started row, an approved call has not run (see
+                    // approvalsBeforeStartedRows()).
+                    $payload[self::RECORDS_STARTS] = true;
                 }
-                if ($marked) {
-                    // Harness metadata, beside the results: the step they
-                    // answer, wherever the row lands (round 15).
-                    $payload[StepRows::ANSWERS_STEP] = ['position' => $target];
+                if ($deferred !== null && $deferred !== [] && ($message instanceof UserMessage || $message instanceof AssistantMessage)) {
+                    // Superseded while a run answers it: the row names the
+                    // step's approvals, so no later decision for it runs.
+                    $payload[self::REPLACED_MARK] = ['approval_ids' => $deferred];
+                    $deferred = null;
                 }
-                // A person's injected message (G-391.4) is the PERSON'S row,
-                // even inside the run's own write: never harness-written, so
-                // no trust the harness gives its own rows reaches it.
-                $injected = null;
-                foreach ($person as $entry) {
-                    if ($entry['message'] === $message) {
-                        $injected = $entry['meta'];
-                    }
+                $answered = $message instanceof ToolResultMessage && isset($marks[$message]) ? $replacedStep : $target;
+                if ($message instanceof ToolResultMessage && $message->toolResults !== [] && ! $outside && $answered !== null) {
+                    // Harness metadata, beside the results: the step these
+                    // results answer, wherever the row lands.
+                    $payload[self::ANSWERS_STEP] = ['position' => $answered];
                 }
-                if ($injected !== null) {
-                    $payload[InjectedInput::ROW_KEY] = $injected;
-                }
-                // The harness's own row: the runtime's write, or a denial the
-                // harness itself gave a superseded step (round 16).
-                $this->store(++$position, MessageMapper::typeOf($message), $runId, $payload, $injected === null && ($inRun !== null || $denials));
-                if ($inRun !== null && $message instanceof AssistantMessage && $message->toolCalls !== []) {
-                    $target = $position;
-                }
+                $this->storedMessages()->create([
+                    'position' => ++$position,
+                    'type' => MessageMapper::typeOf($message),
+                    'run_id' => $runId,
+                    'payload' => $payload,
+                ]);
             }
-            // Again just before the write commits (G-472).
-            self::assertLease($lease);
 
             return $this->afterRecording();
         });
     }
 
     /**
-     * The user rows that name one of these injection ids (G-391.4), as
-     * {@see InjectedInput::alreadyRecorded()} reads them.
-     *
-     * @internal
-     *
-     * @param  list<string>  $ids
-     * @return list<array{type: mixed, run_id: mixed, payload: mixed}>
+     * `$row` with each result that has no call id given its own id as call
+     * id, on the format that pairs results by call id. A call without a call
+     * id is sent under its id, and only a result under that id answers it.
      */
-    public function injectedRows(array $ids): array
+    private function withOwnCallIds(ToolResultMessage $row): ToolResultMessage
     {
-        if ($ids === []) {
+        if (! $this->pairsByResultCallId()) {
+            return $row;
+        }
+
+        return new ToolResultMessage(array_map(
+            static fn (ToolResult $result): ToolResult => $result->toolCallResultId !== null || EmptyCallId::is($result->toolCallId)
+                ? $result
+                : new ToolResult($result->toolCallId, $result->toolName, $result->args, $result->result, $result->toolCallId, $result->artifacts),
+            $row->toolResults,
+        ), $row->toolApprovalResponses);
+    }
+
+    /** The call id a result of `$call` is stored with (see withOwnCallIds()). */
+    private function ownCallId(ToolCall $call): ?string
+    {
+        return $call->resultId ?? ($this->pairsByResultCallId() && ! EmptyCallId::is($call->id) ? $call->id : null);
+    }
+
+    /**
+     * The decision standing for every approval a decision has been recorded
+     * for, in any row: false when any of them is a denial, true when
+     * all of them are approvals. An approval stored before any row asked for
+     * it counts for nothing; a denial there counts. Rows marked unreplayable
+     * count: a denial recovery recorded stands like any other.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return array<string, bool>
+     */
+    public function recordedDecisions(): array
+    {
+        $standing = [];
+        ['omit' => $omit, 'recovery' => $recovery, 'ignored' => $ignored] = $this->unreplayableRows();
+        $everAsked = [];
+        $asked = self::NOTHING_ASKED;
+        foreach ($this->rows() as $stored) {
+            $at = (int) $stored->position;
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            $questions = $stored->type === MessageMapper::TYPE_ASSISTANT ? array_column(StoredAnswer::questions($payload['tool_approval_requests'] ?? null), 'tool_call_id', 'approval_id') : [];
+            $everAsked += $questions;
+            // Of a row that only looks like recovery's, and of recovery's
+            // own, the denials count and nothing else.
+            $leftOut = isset($omit[$at]) && ! isset($recovery[$at]);
+            $asked = self::askedWith($asked, $stored, $leftOut);
+            if ($leftOut && ! isset($ignored[$at])) {
+                continue;
+            }
+            foreach (StoredAnswer::ofRow((string) $stored->type, $payload) as $response) {
+                if ($response['approved'] && ($leftOut || ! isset($everAsked[$response['approval_id']]))) {
+                    continue;
+                }
+                foreach (array_keys($response['approved'] ? [$response['approval_id'] => null] : self::denied($response['approval_id'], null, $asked)) as $id) {
+                    $standing[$id] = ! isset($recovery[$at]) && ($standing[$id] ?? true) && $response['approved'];
+                }
+            }
+        }
+
+        return $standing;
+    }
+
+    /** The result a call of a step superseded before it was resolved is recorded with. */
+    public const REPLACED_REASON = 'Tool call was not run because a later step replaced it';
+
+    /**
+     * Whether the paused step repeats a call id, among its tool calls or
+     * among its approval requests. A decision reaches a call through the
+     * call id its request names, so a repeated id cannot say which call a
+     * decision belongs to.
+     *
+     * The paused step is chosen by CORE's rule, the one that decides what
+     * runs: the newest assistant row that carries tool calls, wherever it
+     * sits. Rows recorded after it (an assistant note, a user message, a
+     * system or tool result row) do not move it.
+     *
+     * @internal Read when decisions are recorded.
+     */
+    public function pausedStepRepeatsCallIds(): bool
+    {
+        $step = $this->resolvableStep();
+
+        return $step !== null && $this->stepRepeatsCallIds($step['assistant'], $step['position']);
+    }
+
+    /**
+     * The approval ids of every step in this thread whose call ids or
+     * request call ids repeat, wherever the step sits. An approval of one of
+     * them is refused, and a denial stored, so no transcript shape can make it
+     * run a call.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function repeatedIdApprovalIds(): array
+    {
+        $ids = [];
+        foreach ($this->stepsWithRows() as $position => [$message, $rows]) {
+            if ($message->toolApprovalRequests !== [] && ($this->stepRepeatsCallIds($message) || $this->reusesEarlierCallId($message, $position, $rows))) {
+                foreach ($message->toolApprovalRequests as $request) {
+                    $ids[] = $request->approvalId;
+                }
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * Give every call still without a result, in the paused step when its
+     * call ids repeat, the denial `$reason` as its result, recorded as one
+     * tool result row. Returns the approved calls among them, each with the
+     * result it was given.
+     *
+     * A result names its call only by id, so in such a step a result of one
+     * call reads as the result of every call sharing its id: an ungated call
+     * that ran would make a gated call with the same id look done, and that
+     * call would end with no outcome at all. Results are matched to calls BY
+     * POSITION here instead (each result is used once, by the first call it
+     * fits), so every gated call of the step gets exactly one outcome, and
+     * none of them runs.
+     *
+     * The step is the one core resolves (see pausedStepRepeatsCallIds()),
+     * and only a step that asked for approval is touched; calling it again
+     * writes nothing.
+     *
+     * @internal Called by every turn before it reads the conversation.
+     *
+     * @return list<array{approval_id: string, tool_call_id: string, result: string}>
+     */
+    public function endRepeatedIdStep(string $reason, ?string $runId = null, bool $locked = false): array
+    {
+        $step = $this->resolvableStep();
+        if ($step === null || ! $this->stepRepeatsCallIds($step['assistant'], $step['position'])) {
+            return [];
+        }
+        $assistant = $step['assistant'];
+        $results = $step['results'];
+        if ($assistant->toolApprovalRequests === []) {
             return [];
         }
 
-        $rows = [];
-        $query = (new ThreadMessage)->setConnection($this->getConnectionName())->newQuery()->where('thread_id', $this->getKey())->where('type', 'user')
-            ->whereNotNull('run_id')->whereIn('payload->'.InjectedInput::ROW_KEY.'->id', $ids);
-        foreach ($query->get() as $row) {
-            $rows[] = ['type' => $row->type, 'run_id' => $row->run_id, 'payload' => $row->payload];
+        $open = self::callsWithoutResult($assistant->toolCalls, $results);
+        if ($open === []) {
+            return [];
         }
 
-        return $rows;
+        if (! $locked) {
+            return $this->deciding(fn (): array => $this->endRepeatedIdStep($reason, $runId, true));
+        }
+
+        $reason = match (true) {
+            $this->stepHasEmptyCallId($assistant) => Session::EMPTY_CALL_ID_REASON,
+            StepCallIds::repeat($assistant) => $reason,
+            // The application recorded this step: it may have run the call
+            // itself, so the call is never said not to have run.
+            self::recordedByHost($assistant) => self::INTERRUPTED_RESULT,
+            default => Session::REUSED_CALL_ID_REASON,
+        };
+        // One that may have run is never recorded as not run.
+        $mayHaveRun = array_fill_keys($this->approvalsBeforeStartedRowsByStep()[$step['position']] ?? [], true);
+        // Nor is one that needed no approval, or may be such a call.
+        $gated = self::askedCalls($assistant, $open);
+        // Nor one the application may have run, its tool taking no approval now.
+        $hostMayHaveRun = [];
+        foreach ($open as $call) {
+            if ($this->hostCallMayHaveRun($assistant, $call)) {
+                $hostMayHaveRun[spl_object_id($call)] = true;
+            }
+        }
+        $text = static fn (ToolCall $call): string => isset($mayHaveRun[$call->id]) || ! in_array($call, $gated, true) || isset($hostMayHaveRun[spl_object_id($call)]) ? self::INTERRUPTED_RESULT : $reason;
+        $approved = self::approvedCalls($assistant, array_combine(array_map(spl_object_id(...), $open), array_map($text, $open)), $this->recordedDecisions());
+        $this->writeRows([new ToolResultMessage(array_map(
+            static fn (ToolCall $call): ToolResult => new ToolResult(
+                toolCallId: $call->id,
+                toolName: $call->name,
+                args: $call->argumentsForResult(),
+                result: $text($call),
+                toolCallResultId: $call->resultId,
+            ),
+            $open,
+        ))], $runId, null, false, $step['position'], false, true);
+
+        return $approved;
     }
 
     /**
-     * For each step in `$messages` that parks (asks for approval), its calls
-     * whose tool no source supplies now (G-493), by this thread's session's
-     * offer, each named by its IDENTITY (never its position: a reader drops
-     * a copied call from a step, which moves every later call). With no
-     * offer to ask, every call.
+     * The calls of `$step` being ended that an approval stands for, each call
+     * matched to its own request by position.
      *
-     * Only the calls of the step AS IT WILL BE READ are named: a copy of an
-     * earlier call is dropped by every reader ({@see ProviderItems::withoutCopiedCalls()}),
-     * so naming it would name no call of the step, and the reader would
-     * fail closed for the step's other calls too.
-     *
-     * @param  list<Message>  $messages
-     * @param  bool  $harness  whether the rows are the harness's own (a runtime write)
-     * @return SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>>
+     * @param  array<int, string>  $ended  the result each call is given, by the call's object id
+     * @param  array<string, bool>  $decided  see recordedDecisions()
+     * @return list<array{approval_id: string, tool_call_id: string, result: string}>
      */
-    private function unsuppliedAtPark(array $messages, bool $harness): SplObjectStorage
+    private static function approvedCalls(AssistantMessage $step, array $ended, array $decided): array
     {
-        /** @var SplObjectStorage<AssistantMessage, list<array{tool_call_id: string, approval_id: string|null}>> $unsupplied */
-        $unsupplied = new SplObjectStorage;
-        $offered = [];
-        $read = null;
-        foreach ($messages as $message) {
-            if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
-                continue;
-            }
-            $read ??= $this->callsAsRead($messages, $harness);
-            $calls = [];
-            foreach ($read->contains($message) ? $read[$message] : [] as $call) {
-                $offered[$call->name] ??= $this->offerProbe !== null && ($this->offerProbe)($call->name);
-                if (! $offered[$call->name]) {
-                    $calls[] = $call;
-                }
-            }
-            $unsupplied[$message] = self::unsuppliedEntries($message, $calls);
-        }
-
-        return $unsupplied;
-    }
-
-    /**
-     * Each assistant message's calls that a reader keeps once `$messages`
-     * are stored after this thread's rows: its copied calls dropped, and
-     * none at all for a row read as no row.
-     *
-     * @param  list<Message>  $messages
-     * @return SplObjectStorage<AssistantMessage, list<ToolCall>>
-     */
-    private function callsAsRead(array $messages, bool $harness): SplObjectStorage
-    {
-        $rows = $this->view()->rows;
-        $position = $rows === [] ? 0 : (int) $rows[array_key_last($rows)]['position'];
-        $at = [];
-        foreach ($messages as $message) {
-            $at[++$position] = $message;
-            // As it would be stored and read back: plain arrays, never the
-            // JSON-object wrappers the mapper writes with.
-            $rows[] = ['position' => $position, 'type' => MessageMapper::typeOf($message), 'run_id' => null, 'harness' => $harness,
-                'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
-        }
-        $stored = [];
-        foreach ($rows as $row) {
-            $stored[$row['position']] = $row['payload'];
-        }
-        /** @var SplObjectStorage<AssistantMessage, list<ToolCall>> $read */
-        $read = new SplObjectStorage;
-        foreach (ProviderItems::withoutCopiedCalls($rows) as $row) {
-            $message = $at[$row['position']] ?? null;
-            if (! $message instanceof AssistantMessage) {
-                continue;
-            }
-            // The kept calls are the stored calls in order, less the copies:
-            // matched in order, each kept call is the stored call at its index.
-            $all = array_values(is_array($stored[$row['position']]['tool_calls'] ?? null) ? $stored[$row['position']]['tool_calls'] : []);
-            $kept = array_values(is_array($row['payload']['tool_calls'] ?? null) ? $row['payload']['tool_calls'] : []);
-            $calls = array_values($message->toolCalls);
-            $keep = [];
-            $j = 0;
-            foreach ($all as $i => $call) {
-                if ($j < count($kept) && $kept[$j] === $call) {
-                    $keep[] = $calls[$i];
-                    $j++;
-                }
-            }
-            $read[$message] = $keep;
-        }
-
-        return $read;
-    }
-
-    /**
-     * `$calls` of `$message` as {@see self::UNSUPPLIED_AT_PARK} names them:
-     * the call's id, and the approval asked for it where there is one.
-     *
-     * @param  list<ToolCall>  $calls
-     * @return list<array{tool_call_id: string, approval_id: string|null}>
-     */
-    private static function unsuppliedEntries(AssistantMessage $message, array $calls): array
-    {
-        $entries = [];
-        foreach ($calls as $call) {
-            $approval = null;
-            foreach ($message->toolApprovalRequests as $request) {
+        $approved = [];
+        $requests = $step->toolApprovalRequests;
+        foreach ($step->toolCalls as $call) {
+            foreach ($requests as $index => $request) {
                 if ($request->toolCallId === $call->id) {
-                    $approval = $request->approvalId;
+                    unset($requests[$index]);
+                    $result = $ended[spl_object_id($call)] ?? null;
+                    if ($result !== null && ($decided[$request->approvalId] ?? false)) {
+                        $approved[] = ['approval_id' => $request->approvalId, 'tool_call_id' => $call->id, 'result' => $result];
+                    }
 
                     break;
                 }
             }
-            $entries[] = ['tool_call_id' => $call->id, 'approval_id' => $approval];
         }
 
-        return $entries;
+        return $approved;
     }
 
     /**
-     * The run lease the runtime handed its record call, if any (G-472).
+     * The approval ids of stored steps a call of which has an empty id (see
+     * stepHasEmptyCallId()); a subset of repeatedIdApprovalIds().
      *
-     * @param  array<string, mixed>|null  $context
-     * @return array{key: string, token: string}|null
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
      */
-    private static function leaseOf(?array $context): ?array
+    public function emptyIdApprovalIds(): array
     {
-        $lease = $context['lease'] ?? null;
-
-        return is_array($lease) && is_string($lease['key'] ?? null) && is_string($lease['token'] ?? null)
-            ? ['key' => $lease['key'], 'token' => $lease['token']] : null;
-    }
-
-    /**
-     * Inside a write's transaction: refuse the write unless the runtime's run
-     * lease still holds (G-472, W2b). No lease: not a fenced write.
-     *
-     * @param  array{key: string, token: string}|null  $lease
-     */
-    private static function assertLease(?array $lease): void
-    {
-        if ($lease !== null) {
-            RunLeases::assertHeld($lease);
-        }
-    }
-
-    /**
-     * Store one row. `$harness`: the runtime wrote it (the trust column no
-     * public write sets, G-387 round 16).
-     *
-     * @param  array<array-key, mixed>  $payload
-     */
-    private function store(int $position, string $type, ?string $runId, array $payload, bool $harness): ThreadMessage
-    {
-        $row = $this->storedMessages()->make(['position' => $position, 'type' => $type, 'run_id' => $runId, 'payload' => $payload]);
-        if (ThreadMessage::hasTrustColumn($this->getConnectionName())) {
-            $row->forceFill(['harness_written' => $harness]);
-        }
-        $row->save();
-
-        return $row;
-    }
-
-    /**
-     * The payload {@see self::record()} stores for one message: what
-     * MessageMapper writes, then the harness's own metadata, each key only
-     * on the row it belongs to. Pure, so the cross-language thread-rows
-     * corpus pins the stored shape by driving this rather than a copy of it.
-     *
-     * The ended mark (G-387) is the reference shape every port writes: a
-     * top-level `harness_ended_by_start` AFTER `tool_approval_responses`,
-     * holding `{approval_ids: [...]}` in the order given.
-     *
-     * @internal
-     *
-     * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
-     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked  stored on the row a run parks on
-     * @param  list<string>|null  $endedApprovals  set when this is the row a runner start ENDED calls with: the approvals those calls were asked under
-     * @return array<string, mixed>
-     */
-    public static function rowPayload(Message $message, ?array $toolNames = null, ?array $parked = null, ?array $endedApprovals = null): array
-    {
-        $payload = MessageMapper::toArray($message);
-        if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== [] && $toolNames !== null) {
-            // Harness metadata on the same durable approval record.
-            // MessageMapper does not send it back to the provider.
-            $payload['harness_tool_names'] = array_values(array_unique($toolNames));
-        }
-        if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== [] && $parked !== null) {
-            // The steps the parked run used, its children included, and
-            // what it had left: the count its resume continues (G-387).
-            $payload['harness_steps_used'] = $parked['harness_steps_used'];
-            $payload['harness_steps_left'] = $parked['harness_steps_left'];
-        }
-        if ($message instanceof ToolResultMessage && $endedApprovals !== null) {
-            // Harness metadata, beside (never inside) the results: these
-            // calls were ended, never run, and these are the approvals they
-            // were asked under. A tool controls only its result text, never
-            // this key.
-            $payload[self::ENDED_BY_START] = ['approval_ids' => array_values(array_filter($endedApprovals, 'is_string'))];
-        }
-
-        return $payload;
-    }
-
-    /**
-     * `$message` without the results whose call in the step at `$position`
-     * already has an outcome; null when nothing is left to write.
-     */
-    private function withoutAnswered(ToolResultMessage $message, int $position): ?ToolResultMessage
-    {
-        $view = $this->view();
-        $index = $view->at[$position] ?? null;
-        if ($index === null || ! StepRows::isStep($view->rows[$index]['type'], $view->rows[$index]['payload'])) {
-            return $message;
-        }
-        $kept = self::newResults($view->ownedPayloads($index), $message->toolResults);
-        if (count($kept) === count($message->toolResults)) {
-            return $message;
-        }
-
-        return $kept === [] && $message->toolApprovalResponses === [] ? null : new ToolResultMessage($kept, $message->toolApprovalResponses);
-    }
-
-    /**
-     * Of `$results`, the ones a step's rows do not already hold (round 15;
-     * pinned by the corpus in round 16). A result is the same as one the
-     * step holds when its call id, tool name and arguments are (the fold's
-     * key), occurrence by occurrence: what any ONE row of the step holds of a
-     * key is already written, and only results beyond that are new. So a
-     * result answers the first call that has no outcome, and an answer row
-     * writes ONLY the new results.
-     *
-     * @param  list<array<array-key, mixed>>  $owned  the step's result payloads (honoured)
-     * @param  list<ToolResult>  $results
-     * @return list<ToolResult>
-     */
-    public static function newResults(array $owned, array $results): array
-    {
-        $key = static fn (mixed $id, mixed $name, mixed $args): string => (string) json_encode([is_scalar($id) ? (string) $id : '', is_string($name) ? $name : '', StepRows::argsDigest($args)]);
-        $held = [];
-        foreach ($owned as $payload) {
-            $inRow = [];
-            foreach (is_array($payload['tool_results'] ?? null) ? $payload['tool_results'] : [] as $entry) {
-                $k = is_array($entry) ? $key($entry['tool_call_id'] ?? null, $entry['tool_name'] ?? null, $entry['args'] ?? []) : '';
-                $inRow[$k] = ($inRow[$k] ?? 0) + 1;
+        $omit = $this->unreplayableRows()['omit'];
+        $ids = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
             }
-            foreach ($inRow as $k => $count) {
-                $held[$k] = max($held[$k] ?? 0, $count);
-            }
-        }
-        $kept = [];
-        $here = [];
-        foreach ($results as $result) {
-            $k = $key($result->toolCallId, $result->toolName, $result->args);
-            $here[$k] = ($here[$k] ?? 0) + 1;
-            if ($here[$k] > ($held[$k] ?? 0)) {
-                $kept[] = $result;
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage && $this->stepHasEmptyCallId($message)) {
+                foreach ($message->toolApprovalRequests as $request) {
+                    $ids[] = $request->approvalId;
+                }
             }
         }
 
-        return $kept;
+        return array_values(array_unique($ids));
     }
 
     /**
-     * The row the runtime stores when it answers the step at `$position` of
-     * `$rows` with `$message` (G-387 round 16): only the new results
-     * ({@see self::newResults()}), its decisions, and the step mark last; null
-     * when nothing is left to write. Pure: the thread-rows corpus pins it.
+     * The approval ids of stored steps that repeat no id of their own but
+     * reuse the call id of an earlier step's call (see
+     * reusesEarlierCallId()); a subset of repeatedIdApprovalIds(). With
+     * $recordedByHost, only those of steps the application recorded.
      *
-     * @internal
+     * @internal Read when decisions are recorded.
      *
-     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows
-     * @return array<string, mixed>|null
+     * @return list<string>
      */
-    public static function answerPayload(array $rows, int $position, ToolResultMessage $message): ?array
+    public function reusedIdApprovalIds(bool $recordedByHost = false): array
     {
-        $view = ThreadView::of($rows);
-        $index = $view->at[$position] ?? null;
-        $kept = $index === null ? $message->toolResults : self::newResults($view->ownedPayloads($index), $message->toolResults);
-        if ($kept === [] && $message->toolApprovalResponses === []) {
-            return null;
-        }
-        $payload = MessageMapper::toArray(new ToolResultMessage($kept, $message->toolApprovalResponses));
-        if ($kept !== []) {
-            $payload[StepRows::ANSWERS_STEP] = ['position' => $position];
-        }
-
-        return $payload;
-    }
-
-    /** Why the last {@see self::recordStarted()} refused, when it can say: {@see self::START_DENIED}, else null. */
-    public function startRefusal(): ?string
-    {
-        return $this->startRefusal;
-    }
-
-    /**
-     * Record the write-ahead STARTED row (G-387 round 15) for the call of the
-     * step at `$position` that the runtime is about to run, under the
-     * runtime's private single-use token. True: recorded, run it. False: the
-     * call is no longer open (it has a result, a started row, or the denial
-     * of a superseding write), or the decision that stands for it is no
-     * longer an approval, and it must NOT run.
-     *
-     * @internal Called by the runtime, inside its own token window.
-     *
-     * @param  mixed  $arguments  the call's arguments, as the resolver holds them
-     */
-    public function recordStarted(string $runId, int $position, string $callId, string $toolName, mixed $arguments): bool
-    {
-        $context = InRunRecording::take($runId);
-        if ($context === null) {
-            throw new LogicException('Only the harness runtime records a started row.');
-        }
-        $lease = self::leaseOf($context);
-
-        $this->startRefusal = null;
-
-        return DB::transaction(function () use ($runId, $position, $callId, $toolName, $arguments, $lease): bool {
-            self::assertLease($lease);
-            static::query()->whereKey($this->getKey())->lockForUpdate()->first();
-            // The start gate decides on the STORE (round 17, PHP run19 Info
-            // 5b): what this operation kept of the step's rows is checked
-            // first, so a row changed in place in the same second as the
-            // latest update (invisible to the kept rows' fingerprint) is read
-            // as it now is.
-            ThreadReads::verifyFrom($this->getConnection(), (int) $this->getKey(), $position);
-            $view = $this->view();
-            $index = $view->at[$position] ?? null;
-            if ($index === null || ! StepRows::isStep($view->rows[$index]['type'], $view->rows[$index]['payload'])) {
-                return false;
+        $ids = [];
+        foreach ($this->stepsWithRows() as $position => [$message, $rows]) {
+            if ($message->toolApprovalRequests !== []
+                && ! StepCallIds::repeat($message) && $this->reusesEarlierCallId($message, $position, $rows)
+                && (! $recordedByHost || self::recordedByHost($message))) {
+                foreach ($message->toolApprovalRequests as $request) {
+                    $ids[] = $request->approvalId;
+                }
             }
-            $paired = self::pairedStep($view->step($index), $view->ownedPayloads($index));
-            $digest = is_array($arguments) ? CanonicalJson::digest($arguments) : null;
-            $at = null;
-            foreach ([true, false] as $byArguments) {
-                foreach ($paired['calls'] as $i => $call) {
-                    $stored = is_array($call) ? ($call['arguments'] ?? []) : [];
-                    $stored = is_string($stored) ? json_decode($stored, true) : $stored;
-                    if ($at === null && ! $paired['answered'][$i] && is_array($call) && ($call['id'] ?? null) === $callId && ($call['name'] ?? null) === $toolName
-                        && (! $byArguments || ($digest !== null && is_array($stored) && CanonicalJson::digest($stored) === $digest))) {
-                        $at = $i;
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * Whether the application recorded this step (its {@see self::HOST_ROW}
+     * mark). The harness cannot know whether the application ran such a
+     * step's calls itself.
+     */
+    private static function recordedByHost(AssistantMessage $step): bool
+    {
+        return ($step->additionalContent[self::HOST_ROW] ?? null) === true;
+    }
+
+    /**
+     * Whether `$call` of `$step` may have run with no trace here: the
+     * application recorded the step, so it may have run the call itself, and
+     * the tool takes no approval in the session's current mode, so nothing
+     * here held it back. Such a call is never said not to have run.
+     *
+     * The session's current mode decides. A thread with no session reads
+     * every such call as possibly run. When the session's mode cannot be
+     * resolved, a write fails with the mode's own error and writes nothing,
+     * and a read takes the call as possibly run.
+     */
+    private function hostCallMayHaveRun(AssistantMessage $step, ToolCall $call, bool $forWrite = true): bool
+    {
+        if (! self::recordedByHost($step)) {
+            return false;
+        }
+        $key = $this->sessionKeyOrNull();
+        if ($key === null) {
+            return true;
+        }
+        $state = Session::stateAt(app(SessionStoreManager::class)->ephemeral(), $key);
+        try {
+            $name = Session::modeIn($state, app(SessionStoreManager::class)->durable(), $key);
+            $mode = app(ModeRegistry::class)->forAgent($this->agent_id)->resolve($name);
+        } catch (\InvalidArgumentException|\RuntimeException $failure) {
+            if ($forWrite) {
+                throw $failure;
+            }
+
+            return true;
+        }
+
+        return AgentRuntime::takesNoApproval($mode, app(ToolRegistry::class)->forAgent($this->agent_id), $call->name);
+    }
+
+    /**
+     * The approval ids of this thread's calls that {@see self::hostCallMayHaveRun()}.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function hostApprovalIdsThatMayHaveRun(): array
+    {
+        $ids = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            $step = self::storedMessage($stored);
+            if (! $step instanceof AssistantMessage || $step->toolApprovalRequests === [] || ! self::recordedByHost($step)) {
+                continue;
+            }
+            foreach ($step->toolApprovalRequests as $request) {
+                foreach ($step->toolCalls as $call) {
+                    if ($call->id === $request->toolCallId && $this->hostCallMayHaveRun($step, $call)) {
+                        $ids[] = $request->approvalId;
+
+                        break;
                     }
                 }
             }
-            if ($at === null) {
-                return false;
+        }
+
+        return $ids;
+    }
+
+    /** The payload key of a write-ahead started row. */
+    public const STARTED = 'harness_started';
+
+    /** What a call that was started and never got a result reads. */
+    public const INTERRUPTED_RESULT = ToolResultRuns::NO_RESULT;
+
+    /**
+     * The same outcome as 0.26.10 and 0.26.11 wrote it. Still read, never
+     * written. A call reads it too when a stored result can mean it or
+     * another one (see entriesOf()).
+     */
+    public const EARLIER_INTERRUPTED_RESULT = 'Tool call was interrupted, it may have run';
+
+    /**
+     * The stored payload of a started row: an empty result row, the
+     * call about to run and the approval it runs under, then the step it
+     * answers as the LAST key. Pure.
+     *
+     * @return array<string, mixed>
+     */
+    public static function startedPayload(string $callId, string $toolName, string $approvalId, int $position): array
+    {
+        return [
+            'tool_results' => [],
+            'tool_approval_responses' => [],
+            self::STARTED => ['tool_call_id' => $callId, 'tool_name' => $toolName, 'approval_id' => $approvalId],
+            self::ANSWERS_STEP => ['position' => $position],
+        ];
+    }
+
+    /**
+     * Record the write-ahead STARTED row for an approved call of the
+     * step at `$position`, immediately before the call runs. A later run does
+     * not start a call whose start is stored. Written only while the
+     * call is open in the step this run resolves (no started row, and no
+     * result with its id and tool, whatever call id that has or lacks),
+     * under its own approval request, with no denial of that approval
+     * stored, behind the step or before it. Returns true when it was written, or, when `$starts`
+     * answers no (the mode or a policy refuses the call, so it will not run),
+     * when it could have been. `$starts` is asked last, under the lock.
+     * Otherwise the call must not run: false; the text of that denial, or
+     * that its question is not clear (see askedElsewhere()); or, when a
+     * message stands behind its step (see messageFollowed()), what
+     * became of the call, whose result is stored in the same transaction;
+     * or, when a step with calls does, what replacedBeforeStart() gives.
+     *
+     * @internal The harness runtime only, while its run holds the session.
+     *
+     * @param  (Closure(): bool)|null  $starts
+     */
+    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null): bool|string|ApprovalNotCarriedOut
+    {
+        $key = $this->sessionKeyOrNull();
+        if ($runId === '' || $key === null || ! Session::holdsLock($key)) {
+            throw new \LogicException('Only the harness runtime records a started row, inside its run.');
+        }
+
+        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts): bool|string|ApprovalNotCarriedOut {
+            $step = $this->resolvableStep();
+            if ($step === null || $step['position'] !== $position) {
+                return $this->replacedBeforeStart($key, $runId, $position, $call);
             }
-            // The call runs only under its OWN request, bound to exactly this
-            // call: id, tool and the digest of the arguments the person was
-            // shown (round 15). One approval never runs more than one call.
-            $approval = null;
-            foreach ($paired['requests'] as ['request' => $request, 'call' => $call]) {
-                if ($call === $at && is_string($request['approval_id'] ?? null) && ($request['tool_call_id'] ?? null) === $callId) {
-                    $approval = StepRows::binds($request, $paired['calls'][$at])
-                        && ($digest === null || StepRows::argsDigest($paired['calls'][$at]['arguments'] ?? []) === $digest) ? $request['approval_id'] : false;
+            $open = false;
+            foreach (self::callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $candidate) {
+                if ($candidate->id === $call->id && $candidate->name === $call->name) {
+                    $open = true;
+
+                    break;
                 }
             }
-            // The decision that STANDS for it, read now, by the one rule
-            // (round 16): a denial recorded since the run read its history,
-            // while the call had no outcome, stops the call (G-401).
-            if (! is_string($approval) || (($paired['standing'][$approval] ?? null)['approved'] ?? false) !== true) {
-                // Said precisely (round 17, Py run21 I3): a denial that
-                // stands for it is not the same as a call no longer open.
-                $this->startRefusal = is_string($approval) && is_array($paired['standing'][$approval] ?? null) ? self::START_DENIED : null;
+            $approvalId = null;
+            foreach ($step['assistant']->toolApprovalRequests as $request) {
+                if ($request->toolCallId === $call->id) {
+                    $approvalId = $request->approvalId;
 
+                    break;
+                }
+            }
+            if (! $open || self::startOrResultStored($step, $call) || $approvalId === null || isset($this->approvalsToGiveAgain()[$approvalId])) {
                 return false;
             }
-            $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
-                self::startedPayload($callId, $toolName, $approval, $position), true);
-            // Again just before the write commits (G-472): a started row
-            // that lands is the call's licence to run.
-            self::assertLease($lease);
+            // Every one behind the step: a row that is not replayed can hold a denial the run has not read.
+            $after = $this->storedMessages()->where('position', '>', $position);
+            ['omit' => $omit, 'recovery' => $recovery, 'ignored' => $ignored] = $this->unreplayableRows();
+            $denied = [];
+            $asked = null;
+            foreach ($after->cursor() as $stored) {
+                if (isset($omit[(int) $stored->position]) && ! isset($recovery[(int) $stored->position]) && ! isset($ignored[(int) $stored->position])) {
+                    continue;
+                }
+                foreach (StoredAnswer::ofRow((string) $stored->type, $stored->payload) as $response) {
+                    $no = $response['approved'] ? [] : self::denied($response['approval_id'], $response['reason'], $asked ??= $this->questionsAsked($omit));
+                    if (array_key_exists($approvalId, $no)) {
+                        $denied[$response['approval_id']] ??= $no[$approvalId] ?? self::DENIED_RESULT;
+                    }
+                }
+            }
+            if ($denied !== []) {
+                // One that names the question goes before one that names none.
+                return $denied[$approvalId] ?? $denied[$call->id] ?? $denied[$call->resultId ?? $call->id] ?? reset($denied);
+            }
+            $unclear = $this->askedElsewhere($step, $approvalId, $call->id);
+            if ($unclear !== null) {
+                return $unclear;
+            }
+            if ($this->messageFollowed($runId, $position, $approvalId, $readUpTo ?? 0, $omit)) {
+                $text = $step['records'] && ! self::recordedByHost($step['assistant']) ? self::PASSED_RESULT : self::INTERRUPTED_RESULT;
+                $result = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId);
+                $this->writeRows([new ToolResultMessage([$result])], $runId, null, false, $position, false, true);
+
+                return new ApprovalNotCarriedOut($key, $runId, $approvalId, $call->id, $text);
+            }
+            if (($this->recordedDecisions()[$approvalId] ?? null) === false) {
+                // A denial before the step stands too, also in a row that is
+                // not sent: recovery's row, once the step it names is gone.
+                return self::DENIED_RESULT;
+            }
+            if ($starts !== null && ! $starts()) {
+                return true;
+            }
+
+            $this->storedMessages()->create([
+                'position' => (int) $this->storedMessages()->max('position') + 1,
+                'type' => MessageMapper::TYPE_TOOL_RESULT,
+                'run_id' => $runId,
+                'payload' => self::startedPayload($call->id, $call->name, $approvalId, $position),
+            ]);
             $this->afterRecording();
 
             return true;
@@ -1180,189 +2945,2818 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * The stored payload of a started row (G-387 round 15). Pure: the
-     * cross-language thread-rows corpus pins it.
-     *
-     * @internal
-     *
-     * @return array<string, mixed>
+     * What an approved call of the step at `$position` reads that does not
+     * start because a step with calls was stored behind its own, as the next
+     * turn reads it: a person's refusal, unless a result stands before it. One
+     * with a result reads that it may have run; nothing is stored, and the
+     * result stays the one that is sent. Any other was replaced, and the
+     * application is told. Where the application recorded the step, it may
+     * have run the call itself: the call reads that. That outcome is stored
+     * here, for this step, and gives way to a real result (see
+     * openOutcomes()). With its results the run stores again only the text
+     * that a later step replaced the call, and a row of it that names this
+     * step gives way too. False when no later step is stored,
+     * nobody was asked about the call, or a run started it. No path starts
+     * the call.
      */
-    public static function startedPayload(string $callId, string $toolName, string $approvalId, int $position): array
+    private function replacedBeforeStart(string $key, string $runId, int $position, ToolCall $call): false|string|ApprovalNotCarriedOut
     {
-        return [
-            ...MessageMapper::toArray(new ToolResultMessage([])),
-            StepRows::STARTED => ['tool_call_id' => $callId, 'tool_name' => $toolName, 'approval_id' => $approvalId],
-            StepRows::ANSWERS_STEP => ['position' => $position],
-        ];
+        $step = null;
+        $later = false;
+        foreach ($this->stepsNewestFirst() as $one) {
+            if ($one['position'] === $position) {
+                $step = $one;
+
+                break;
+            }
+            $later = true;
+        }
+        $approvalId = $step === null ? false : array_search($call->id, self::questionsOf($step['assistant']), true);
+        if ($step === null || ! $later || $approvalId === false || isset($step['started'][$call->id])) {
+            return false;
+        }
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = [];
+        foreach ($this->rows() as $stored) {
+            if (! isset($omit[(int) $stored->position])) {
+                $rows[(int) $stored->position] = $stored;
+            }
+        }
+        $answered = $this->hasOwnResult($rows, $position, $call, $omit) || $this->callsWithoutResult([$call], $step['results']) === [];
+        $settled = $this->settledCalls($omit, $this->openOutcomes($omit));
+        $refusal = $settled['texts'][$position][$call->id] ?? null;
+        $said = array_filter(array_merge([], ...array_values($settled['results'])), static fn (ToolResult|false $one): bool => $one !== false && $one->toolCallId === $call->id && $one->toolName === $call->name && $one->result === $refusal);
+        if ($refusal !== null && (! $answered || $said !== [])) {
+            return $refusal;
+        }
+        if ($answered) {
+            return self::INTERRUPTED_RESULT;
+        }
+        $text = self::recordedByHost($step['assistant']) ? self::INTERRUPTED_RESULT : self::REPLACED_REASON;
+        // The row names this step, not the newest one stored under the id of
+        // this run, which can be the later one.
+        $row = $this->withOwnCallIds(new ToolResultMessage([new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId)]));
+        $this->storedMessages()->create([
+            'position' => (int) $this->storedMessages()->max('position') + 1,
+            'type' => MessageMapper::TYPE_TOOL_RESULT,
+            'run_id' => $runId,
+            'payload' => [...MessageMapper::toArray($row), self::NEW_OUTCOMES => true,
+                ...($text === self::REPLACED_REASON ? [self::REPLACED_MARK => ['approval_ids' => [(string) $approvalId]]] : []),
+                self::ANSWERS_STEP => ['position' => $position]],
+        ]);
+        $this->afterRecording();
+
+        return new ApprovalNotCarriedOut($key, $runId, (string) $approvalId, $call->id, $text);
     }
 
     /**
-     * Record the write-ahead JOURNAL row (G-387 round 16) for an ungated call
-     * the runtime is about to run inside a model step, under its private
-     * single-use token: the call's step is not stored yet, so the row names
-     * the call itself. The write that stores the call's result removes it;
-     * one left standing reads (and replays) as interrupted. The row's id.
+     * The questions of the newest step, and the ids asked or answered under
+     * before it (see askedWith()).
      *
-     * @internal Called by the runtime, inside its own token window.
-     *
-     * @param  array<array-key, mixed>  $arguments
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @return array{now: array<array-key, string>, before: array<array-key, mixed>, answered: array<array-key, true>, calls: array<array-key, string>, earlier: array<array-key, string>}
      */
-    public function recordJournal(string $runId, string $toolName, array $arguments): int
+    private function questionsAsked(array $omit): array
     {
-        $context = InRunRecording::take($runId);
-        if ($context === null) {
-            throw new LogicException('Only the harness runtime records a journal row.');
+        $asked = self::NOTHING_ASKED;
+        foreach ($this->rows() as $stored) {
+            $asked = self::askedWith($asked, $stored, isset($omit[(int) $stored->position]));
         }
-        $lease = self::leaseOf($context);
 
-        return DB::transaction(function () use ($runId, $toolName, $arguments, $lease): int {
-            self::assertLease($lease);
-            static::query()->whereKey($this->getKey())->lockForUpdate()->first();
-            $row = $this->store((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
-                self::journalPayload($toolName, $arguments), true);
-            self::assertLease($lease);
-            $this->afterRecording();
+        return $asked;
+    }
 
-            return (int) $row->getKey();
+    /**
+     * Whether the conversation went on behind the step at `$position` without
+     * the run `$runId`: a user message or a reply (see ReplyAfterApproval)
+     * was stored after the run read it, or one stored while a run answered
+     * the step names this approval (see REPLACED_MARK). The run's own rows,
+     * system messages and tool result rows do not count.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     */
+    private function messageFollowed(string $runId, int $position, string $approvalId, int $readUpTo, array $omit): bool
+    {
+        foreach ($this->storedMessages()->whereIn('type', [MessageMapper::TYPE_USER, MessageMapper::TYPE_ASSISTANT])->where('position', '>', $position)->cursor() as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            $names = $payload[self::REPLACED_MARK]['approval_ids'] ?? null;
+            if (is_array($names) && in_array($approvalId, $names, true)) {
+                return true;
+            }
+            if ((int) $stored->position <= $readUpTo || $stored->run_id === $runId) {
+                continue;
+            }
+            if ($stored->type === MessageMapper::TYPE_USER || ReplyAfterApproval::isReply(self::storedMessage($stored))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a run started this call of the step at `$position`, or it has a
+     * result: another worker can have done so after this run read the
+     * conversation. So does one an earlier version approved: it may have
+     * run then. Read when recordStarted() wrote nothing.
+     *
+     * @internal The harness runtime only.
+     */
+    public function startedOrAnswered(int $position, ToolCall $call): bool
+    {
+        foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_TOOL_RESULT)->where('position', '>', $position)->cursor() as $stored) {
+            $start = self::startedMark($stored);
+            if ($start !== null && $start['step'] === $position && $start['tool_call_id'] === $call->id && $start['tool_name'] === $call->name) {
+                return true;
+            }
+        }
+        $step = $this->resolvableStep();
+        if ($step !== null && $step['position'] === $position && (in_array($call->id, $this->approvalsToGiveAgain(), true) || self::startOrResultStored($step, $call))) {
+            return true;
+        }
+
+        return $step !== null && $step['position'] === $position && array_filter(
+            self::callsWithoutResult($step['assistant']->toolCalls, $step['results']),
+            static fn (ToolCall $open): bool => $open->id === $call->id && $open->name === $call->name,
+        ) === [];
+    }
+
+    /**
+     * Whether a start of this call of `$step`, or a result with its id and
+     * tool, is stored, whatever call id the result has or lacks.
+     *
+     * @param  array{results: list<ToolResult>, started: array<string, true>, ...}  $step
+     */
+    private static function startOrResultStored(array $step, ToolCall $call): bool
+    {
+        return isset($step['started'][$call->id])
+            || array_filter($step['results'], static fn (ToolResult $result): bool => $result->toolCallId === $call->id && $result->toolName === $call->name) !== [];
+    }
+
+    /**
+     * Whether the call this approval was asked for was started and has no
+     * result of its own: it was interrupted, and it may have run.
+     */
+    public function interrupted(string $approvalId): bool
+    {
+        foreach ($this->interruptedCalls() as $call) {
+            if (in_array($approvalId, $call['approval_ids'], true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The started rows the harness wrote whose call has no result of its
+     * own, other than the running run's, by the started row's position: the step it answers, the approvals
+     * of the calls it names, and the interrupted results they are replayed with.
+     *
+     * @return array<int, array{step: int, approval_ids: list<string>, results: non-empty-list<ToolResult>}>
+     */
+    private function interruptedCalls(): array
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        // The run that started a call still reads it as awaiting its result
+        // while it runs: what it records for the call is that result.
+        $key = $this->sessionKeyOrNull();
+        $running = $key === null ? null : Session::heldRun($key);
+        $rows = [];
+        foreach ($this->rows() as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $rows[(int) $stored->position] = $stored;
+        }
+        $interrupted = $begun = [];
+        $newest = 0;
+        foreach ($rows as $at => $stored) {
+            if (($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT && ($stored->payload['tool_calls'] ?? []) !== []) {
+                $newest = $at;
+            }
+            foreach (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT ? self::startedMarks($stored) : [] as $start) {
+                // A mark that does not say its step means the newest one before it.
+                $position = $start['step'] ?: $newest;
+                if ($position >= $at || ! isset($rows[$position]) || ($running !== null && $stored->run_id === $running)) {
+                    continue;
+                }
+                $step = self::storedMessage($rows[$position]);
+                if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
+                    continue;
+                }
+                $calls = array_filter(self::startedCalls($start, $step), fn (ToolCall $call): bool => ! $this->hasOwnResult($rows, $position, $call, $omit)
+                    && (! isset($begun[$position][$call->id]) || ($call->id === $start['tool_call_id'] && $call->name === $start['tool_name'])));
+                if ($calls === []) {
+                    continue;
+                }
+                $begun[$position] = ($begun[$position] ?? []) + array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id, $calls), true);
+                $approvals = array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => isset($begun[$position][$request->toolCallId]));
+                $interrupted[$at] = [
+                    'step' => $position,
+                    'approval_ids' => $start['approval_id'] !== '' && count($calls) === 1 ? [$start['approval_id']] : array_values(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $approvals)),
+                    'results' => [...($interrupted[$at]['results'] ?? []), ...array_values(array_map($this->interruptedResult(...), $calls))],
+                ];
+            }
+        }
+
+        return $interrupted;
+    }
+
+    /**
+     * Whether `$call` of the step at `$position` has a result of its own: a
+     * result row after the step whose valid mark names the step, or one with
+     * no mark in the step's own segment, or one the application recorded for
+     * it after a later step (see earlierStepNamed()).
+     *
+     * @param  array<int, mixed>  $rows
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     */
+    private function hasOwnResult(array $rows, int $position, ToolCall $call, array $omit): bool
+    {
+        $steps = [];
+        foreach ($rows as $at => $stored) {
+            if ($at < $position) {
+                continue;
+            }
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[$at] = array_values($message->toolCalls);
+
+                continue;
+            }
+            if (! $message instanceof ToolResultMessage || self::startedMark($stored) !== null) {
+                continue;
+            }
+            $mark = $stored->payload[self::ANSWERS_STEP]['position'] ?? null;
+            $mine = match (true) {
+                is_int($mark) => $mark === $position && $this->answersStep($message, $mark, $at, $omit),
+                count($steps) === 1 => true,
+                default => $message->toolApprovalResponses === [] && $this->earlierStepNamed($message, $steps) === $position,
+            };
+            if (! $mine) {
+                continue;
+            }
+            foreach ($message->toolResults as $result) {
+                if ($result->toolCallId === $call->id && $result->toolName === $call->name) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The started mark of a row the harness wrote, or null. Honoured only on
+     * a row with a run id (no public record() path writes the key) whose
+     * payload holds no result and no answer; any other row carrying the key
+     * is read as if it were absent. What cannot be read of it is empty, or 0
+     * for the step: the call it may name does not run (see startedCalls()).
+     *
+     * @return array{tool_call_id: string, tool_name: string, approval_id: string, step: int, denied: list<string>}|null
+     */
+    private static function startedMark(mixed $stored): ?array
+    {
+        $payload = is_object($stored) ? ($stored->payload ?? null) : null;
+        $unread = self::unreadableResults($stored);
+        if (is_array($payload) && $unread !== []) {
+            // Nothing else in the row: it is a mark, and no result row.
+            $results = $payload['tool_results'] ?? [];
+
+            return (! is_array($results) || array_filter($results, MessageMapper::isReadableResult(...)) === []) && StoredAnswer::ofRow(MessageMapper::TYPE_TOOL_RESULT, $payload) === [] ? $unread[0] : null;
+        }
+        $runId = is_object($stored) ? ($stored->run_id ?? null) : null;
+        if (! is_string($runId) || $runId === '' || ! is_array($payload)) {
+            return null;
+        }
+        foreach (['tool_results', 'tool_approval_responses'] as $list) {
+            if (! array_key_exists(self::STARTED, $payload) || (is_array($payload[$list] ?? null) && $payload[$list] !== [])) {
+                return null;
+            }
+        }
+        $start = is_array($payload[self::STARTED]) ? $payload[self::STARTED] : [];
+        $step = is_array($payload[self::ANSWERS_STEP] ?? null) ? ($payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+        $text = static fn (string $key): string => is_string($start[$key] ?? null) ? $start[$key] : '';
+
+        return ['tool_call_id' => $text('tool_call_id'), 'tool_name' => $text('tool_name'), 'approval_id' => $text('approval_id'), 'step' => is_numeric($step) ? (int) $step : 0, 'denied' => []];
+    }
+
+    /**
+     * The results of a row that cannot be read, each as a mark of the calls
+     * it may name (see startedCalls()): they do not run. `denied` holds the
+     * approval ids the same row says no to; those calls read the refusal.
+     *
+     * @return list<array{tool_call_id: string, tool_name: string, approval_id: string, step: int, denied: list<string>}>
+     */
+    private static function unreadableResults(mixed $stored): array
+    {
+        $payload = is_object($stored) ? ($stored->payload ?? null) : null;
+        if (! is_array($payload) || ($stored->type ?? null) !== MessageMapper::TYPE_TOOL_RESULT) {
+            return [];
+        }
+        $results = $payload['tool_results'] ?? [];
+        if (array_key_exists(self::STARTED, $payload) && ! is_array($results) && ! isset($payload['result'])) {
+            // A started row whose list is damaged: its mark says which call.
+            return [];
+        }
+        $entries = is_array($results) ? array_filter($results, static fn (mixed $entry): bool => ! MessageMapper::isReadableResult($entry)) : [[]];
+        if (isset($payload['result'])) {
+            // A result beside the list is one more entry that cannot be read.
+            $entries[] = $payload;
+        }
+        if ($entries === []) {
+            return [];
+        }
+        if (is_array($payload[self::STARTED] ?? null) && is_string($stored->run_id ?? null) && $stored->run_id !== '') {
+            // The call its start names is held beside those of its results.
+            $entries[] = $payload[self::STARTED];
+        }
+        $step = is_array($payload[self::ANSWERS_STEP] ?? null) ? ($payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+        $denied = array_column(array_filter(StoredAnswer::ofRow(MessageMapper::TYPE_TOOL_RESULT, $payload), static fn (array $answer): bool => ! $answer['approved']), 'approval_id');
+        $text = static fn (mixed $value): string => is_string($value) ? $value : '';
+
+        return array_values(array_map(static fn (array $entry): array => ['tool_call_id' => $text($entry['tool_call_id'] ?? null), 'tool_name' => $text($entry['tool_name'] ?? null), 'approval_id' => '', 'step' => is_int($step) ? $step : 0, 'denied' => $denied], $entries));
+    }
+
+    /**
+     * Every mark of a row: its start entry, or one for each of its results
+     * that cannot be read. The rest of such a row counts (see startedMark()).
+     *
+     * @return list<array{tool_call_id: string, tool_name: string, approval_id: string, step: int, denied: list<string>}>
+     */
+    private static function startedMarks(mixed $stored): array
+    {
+        $unread = self::unreadableResults($stored);
+        $start = $unread === [] ? self::startedMark($stored) : null;
+
+        return $start === null ? $unread : [$start];
+    }
+
+    /**
+     * The calls of `$step` a started mark names: the one with its id and
+     * tool and, when its approval was asked for another, that one too; else
+     * those its approval was asked for. Where its id or its tool cannot be
+     * read, those that what is left can mean.
+     *
+     * @param  array{tool_call_id: string, tool_name: string, approval_id: string, step: int, denied: list<string>}  $start
+     * @return list<ToolCall>
+     */
+    private static function startedCalls(array $start, AssistantMessage $step): array
+    {
+        $approved = array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => $start['approval_id'] !== '' && $request->approvalId === $start['approval_id']);
+        foreach ($step->toolCalls as $call) {
+            if ($call->id === $start['tool_call_id'] && $call->name === $start['tool_name']) {
+                $others = array_diff(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $approved), [$call->id]);
+
+                return [$call, ...array_values(array_filter($step->toolCalls, static fn (ToolCall $other): bool => in_array($other->id, $others, true)))];
+            }
+        }
+        if ($approved === [] && $start['tool_call_id'] !== '' && $start['tool_name'] !== '') {
+            return [];
+        }
+
+        $refused = array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => in_array($request->approvalId, $start['denied'], true) || in_array('', $start['denied'], true));
+        $refused = array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $refused);
+
+        return array_values(array_filter(self::requestedCalls($approved === [] ? $step : new AssistantMessage('', [], [], $approved), $step->toolCalls), static fn (ToolCall $call): bool => ! in_array($call->id, $refused, true) && ($approved !== []
+            || (in_array($start['tool_call_id'], ['', $call->id], true) && in_array($start['tool_name'], ['', $call->name], true)))));
+    }
+
+    private function interruptedResult(ToolCall $call): ToolResult
+    {
+        return new ToolResult(
+            toolCallId: $call->id,
+            toolName: $call->name,
+            args: $call->argumentsForResult(),
+            result: self::INTERRUPTED_RESULT,
+            toolCallResultId: $this->ownCallId($call),
+        );
+    }
+
+    /**
+     * The step core resolves approvals for: the newest assistant row with
+     * tool calls, not stopping at user, system or text-only assistant rows,
+     * and every tool result recorded after it, in order.
+     *
+     * @return array{assistant: AssistantMessage, results: list<ToolResult>, position: int, unnamed: array<string, true>, started: array<string, true>, replied: ?int, asked: list<ToolApprovalRequest>, decided: array<string, int>, records: bool}|null
+     */
+    private function resolvableStep(): ?array
+    {
+        foreach ($this->stepsNewestFirst() as $step) {
+            return $step;
+        }
+
+        return null;
+    }
+
+    /**
+     * Every stored step with calls, the newest first, each with the tool
+     * results that answer it. `unnamed` holds the call ids of results that do
+     * not name their step, `started` those of the calls that started,
+     * `replied` the position of the last reply after the step, `asked` the
+     * questions stored after it in rows without calls, `decided` where each
+     * approval id was first decided after it, and `records` whether the step
+     * was stored by a version that records starts.
+     *
+     * @return Generator<int, array{assistant: AssistantMessage, results: list<ToolResult>, position: int, unnamed: array<string, true>, started: array<string, true>, replied: ?int, asked: list<ToolApprovalRequest>, decided: array<string, int>, records: bool}>
+     */
+    private function stepsNewestFirst(): Generator
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = $started = $asked = $decided = [];
+        $replied = null;
+        foreach ($this->rows(newestFirst: true) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage && ($message->additionalContent[self::HOST_ROW] ?? null) !== true) {
+                // Only the calls its raw blocks give it (see FallbackCalls).
+                $message = FallbackCalls::served($message) ?? $message;
+            }
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $position = (int) $stored->position;
+                $results = $others = $unnamed = $begun = [];
+                foreach (array_reverse($rows) as [$row, $mark, $at]) {
+                    // A harness row naming another step answers that step,
+                    // not this one, when its mark is valid.
+                    if ($mark !== null && $mark !== $position && $this->answersStep($row, $mark, $at, $omit)) {
+                        $others[] = [$row, $mark, $at];
+
+                        continue;
+                    }
+                    $results = [...$results, ...$row->toolResults];
+                    foreach ($mark === $position ? [] : $row->toolResults as $result) {
+                        $unnamed[$result->toolCallId] = true;
+                    }
+                }
+                // A call this step's run started is answered: in
+                // progress, or interrupted when it has no result of its own.
+                foreach ($started as $index => $start) {
+                    $started[$index]['step'] = $start['step'] ?: $position;
+                }
+                foreach (array_reverse($started) as $start) {
+                    foreach ($start['step'] === $position ? self::startedCalls($start, $message) : [] as $named) {
+                        $begun[$named->id] = true;
+                        foreach (self::callsWithoutResult($message->toolCalls, $results) as $call) {
+                            if ($call->id === $named->id && $call->name === $named->name) {
+                                $results[] = $this->interruptedResult($call);
+
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                yield ['assistant' => $message, 'results' => $results, 'position' => $position, 'unnamed' => $unnamed, 'started' => $begun,
+                    'replied' => $replied, 'asked' => $asked, 'decided' => $decided, 'records' => ($stored->payload[self::RECORDS_STARTS] ?? null) === true];
+                $rows = array_reverse($others);
+                $asked = $decided = [];
+                $replied = null;
+
+                continue;
+            }
+            if ($message instanceof AssistantMessage) {
+                $asked = [...array_values($message->toolApprovalRequests), ...$asked];
+                // A row that holds a question and nothing the model said is no reply.
+                $replied ??= ReplyAfterApproval::isReply($message) ? (int) $stored->position : null;
+            }
+            if (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT) {
+                array_push($started, ...self::startedMarks($stored));
+                if (self::startedMark($stored) !== null) {
+                    // A started row the harness wrote carries no result. On any
+                    // other row the key is read as if it were absent.
+                    continue;
+                }
+            }
+            if ($message instanceof ToolResultMessage) {
+                $mark = is_array($stored->payload ?? null) ? ($stored->payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+                $rows[] = [$message, is_int($mark) ? $mark : null, (int) $stored->position];
+                foreach ($message->toolApprovalResponses as $response) {
+                    $decided[$response->approvalId] = (int) $stored->position;
+                }
+            }
+        }
+    }
+
+    /**
+     * The approval ids the paused step asked for, answered or not: the only
+     * approvals a decision can name.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function requestedApprovalIds(): array
+    {
+        $step = $this->resolvableStep();
+
+        return $step === null ? [] : array_values(array_unique(array_map(
+            static fn (ToolApprovalRequest $request): string => $request->approvalId,
+            $step['assistant']->toolApprovalRequests,
+        )));
+    }
+
+    /**
+     * The approvals a recovery row denied: their step was recovered, and no
+     * decision for them can be recorded.
+     *
+     * @return list<string>
+     */
+    public function recoveredApprovalIds(): array
+    {
+        $ids = [];
+        $recovery = $this->unreplayableRows()['recovery'];
+        if ($recovery === []) {
+            return [];
+        }
+        foreach ($this->storedMessages()->whereIn('position', array_keys($recovery))->cursor() as $stored) {
+            foreach (is_array($stored->payload['tool_approval_responses'] ?? null) ? $stored->payload['tool_approval_responses'] : [] as $response) {
+                if (is_array($response) && is_string($response['approval_id'] ?? null)) {
+                    $ids[$response['approval_id']] = true;
+                }
+            }
+        }
+
+        return array_keys($ids);
+    }
+
+    /**
+     * The payload key of a step that asks for approval, or of a decision,
+     * written by a version that records when an approved call starts. A host
+     * may rewrite or delete such a row, as it may any other.
+     */
+    public const RECORDS_STARTS = 'harness_records_starts';
+
+    /**
+     * Whether the step asks for approval, and no stored step asked for any of
+     * its approvals before. A copy of an earlier step asks for nothing new,
+     * so it says nothing about whether the earlier step's calls ran.
+     */
+    private function asksFirst(AssistantMessage $step): bool
+    {
+        if ($step->toolApprovalRequests === []) {
+            return false;
+        }
+        $asked = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests), true);
+        foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->cursor() as $row) {
+            foreach (is_array($row->payload['tool_approval_requests'] ?? null) ? $row->payload['tool_approval_requests'] : [] as $request) {
+                if (is_array($request) && ($id = StoredAnswer::approvalId($request['approval_id'] ?? null)) !== null && isset($asked[$id])) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The approvals of the step at `$position` that stand and whose call may
+     * have run without a trace. Versions before 0.26.10 recorded nothing
+     * when an approved call started, and marked neither the step nor the
+     * decision. When both are unmarked and the call has no result and no
+     * started row (which the caller reads), it cannot be told from one that
+     * ran, so it is not run. A person's new approval is marked, and runs it.
+     *
+     * @return array<string, true>
+     */
+    private function approvalsBeforeStartedRows(AssistantMessage $step, int $position): array
+    {
+        if ($step->toolApprovalRequests === []) {
+            return [];
+        }
+        $stored = $this->rowAt($position);
+        if (($stored->payload[self::RECORDS_STARTS] ?? null) === true) {
+            return [];
+        }
+        $standing = array_filter($this->recordedDecisions());
+        $approvals = [];
+        foreach ($step->toolApprovalRequests as $request) {
+            if (isset($standing[$request->approvalId])) {
+                $approvals[$request->approvalId] = true;
+            }
+        }
+        if ($approvals === []) {
+            return [];
+        }
+        foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_TOOL_RESULT)->where('position', '>', $position)->reorder('position')->cursor() as $row) {
+            if (($row->payload[self::RECORDS_STARTS] ?? null) !== true) {
+                continue;
+            }
+            foreach (is_array($row->payload['tool_approval_responses'] ?? null) ? $row->payload['tool_approval_responses'] : [] as $decision) {
+                if (is_array($decision) && ($id = StoredAnswer::approvalId($decision['approval_id'] ?? null)) !== null) {
+                    unset($approvals[$id]);
+                }
+            }
+        }
+
+        return $approvals;
+    }
+
+    /**
+     * The calls of every stored step whose approval an earlier version
+     * recorded with no record of the call's start, each read as possibly run (see
+     * approvalsBeforeStartedRows()), by the step's position: approval id =>
+     * call id. A denial recorded since says nothing about whether the call
+     * ran before it.
+     *
+     * @return array<int, array<string, string>>
+     */
+    private function approvalsBeforeStartedRowsByStep(): array
+    {
+        $steps = [];
+        $marked = [];
+        $approved = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT, MessageMapper::TYPE_TOOL_RESULT]) as $row) {
+            $payload = is_array($row->payload) ? $row->payload : [];
+            $records = ($payload[self::RECORDS_STARTS] ?? null) === true;
+            $requests = is_array($payload['tool_approval_requests'] ?? null) ? $payload['tool_approval_requests'] : [];
+            if (! $records && $requests !== []) {
+                $steps[(int) $row->position] = $requests;
+            }
+            foreach (is_array($payload['tool_approval_responses'] ?? null) ? $payload['tool_approval_responses'] : [] as $decision) {
+                $id = is_array($decision) ? StoredAnswer::approvalId($decision['approval_id'] ?? null) : null;
+                if ($id === null || ! StoredAnswer::isYes($decision['approved'] ?? null)) {
+                    continue;
+                }
+                if ($records) {
+                    $marked[$id] = (int) $row->position;
+                } else {
+                    $approved[$id] = (int) $row->position;
+                }
+            }
+        }
+        $calls = [];
+        foreach ($steps as $position => $requests) {
+            foreach ($requests as $request) {
+                $id = is_array($request) ? StoredAnswer::approvalId($request['approval_id'] ?? null) : null;
+                if ($id !== null && is_string($request['tool_call_id'] ?? null)
+                    && ($approved[$id] ?? 0) > $position && ($marked[$id] ?? 0) <= $position) {
+                    $calls[$position][$id] = $request['tool_call_id'];
+                }
+            }
+        }
+
+        return $calls;
+    }
+
+    /**
+     * The approvals an earlier version recorded that cannot be given again:
+     * the conversation went on after their step, which has told the model
+     * that the call may have run.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function approvalsNoLongerPending(): array
+    {
+        $calls = $this->approvalsBeforeStartedRowsByStep();
+        if ($calls === []) {
+            return [];
+        }
+        $step = $this->resolvableStep();
+        $paused = $step['position'] ?? 0;
+        if ($step !== null && isset($calls[$paused])
+            && ! $this->storedMessages()->where('position', '>', $paused)->where('type', '!=', MessageMapper::TYPE_TOOL_RESULT)->exists()) {
+            unset($calls[$paused]);
+        }
+
+        return array_values(array_unique(array_merge(...array_values(array_map(array_keys(...), $calls)))));
+    }
+
+    /**
+     * The approval ids whose call may have run: a run started it, or an
+     * earlier version recorded its approval and nothing about its start.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function approvalsThatMayHaveRun(): array
+    {
+        $ids = array_merge(...array_values(array_map(array_keys(...), $this->approvalsBeforeStartedRowsByStep())));
+        foreach ($this->rows([MessageMapper::TYPE_TOOL_RESULT]) as $row) {
+            if (($start = self::startedMark($row)) !== null) {
+                $ids[] = $start['approval_id'];
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * The paused step's approvals to be given again before their calls run
+     * (see approvalsBeforeStartedRows()), by approval id, with the call id
+     * each names.
+     *
+     * @internal Read when decisions are recorded and when a run reads the conversation.
+     *
+     * @return array<string, string>
+     */
+    public function approvalsToGiveAgain(): array
+    {
+        $step = $this->resolvableStep();
+        if ($step === null) {
+            return [];
+        }
+        $approvals = $this->approvalsBeforeStartedRows($step['assistant'], $step['position']);
+        $open = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id,
+            $approvals === [] ? [] : $this->callsWithoutResult($step['assistant']->toolCalls, $step['results'])), true);
+        $again = [];
+        foreach ($step['assistant']->toolApprovalRequests as $request) {
+            if (isset($approvals[$request->approvalId], $open[$request->toolCallId])) {
+                $again[$request->approvalId] = $request->toolCallId;
+            }
+        }
+
+        return $again;
+    }
+
+    /**
+     * The approval ids of the paused step whose call already has an outcome:
+     * a result, or a started row. Each request is paired with its own call
+     * as the unresolved reader pairs them (the first call with the request's
+     * tool call id not taken by an earlier request), and an answered call's
+     * approval is no longer pending, so no decision for it is recorded.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function answeredApprovalIds(): array
+    {
+        $step = $this->resolvableStep();
+        if ($step === null || $step['assistant']->toolApprovalRequests === []) {
+            return [];
+        }
+        $open = self::callsWithoutResult($step['assistant']->toolCalls, $step['results']);
+        $taken = [];
+        $answered = [];
+        foreach ($step['assistant']->toolApprovalRequests as $request) {
+            foreach ($step['assistant']->toolCalls as $index => $call) {
+                if (isset($taken[$index]) || $call->id !== $request->toolCallId) {
+                    continue;
+                }
+                $taken[$index] = true;
+                if (! in_array($call, $open, true)) {
+                    $answered[] = $request->approvalId;
+                }
+
+                break;
+            }
+        }
+
+        return array_values(array_unique($answered));
+    }
+
+    /**
+     * Whether core, resolving the paused step, would append its results
+     * after a row that is not a tool result: the step has a call a
+     * request names with no result, and a user, assistant or system row follows it, or the
+     * turn adds a new message (`$withPrompt`). Core puts the resolution at
+     * the end of the request, so then the harness resolves the step itself
+     * and places the results directly after it.
+     *
+     * @internal Read before a run hands its history to core.
+     */
+    public function resolutionWouldTrail(bool $withPrompt): bool
+    {
+        if (! $this->sharing()) {
+            return $this->readOnce(fn (): bool => $this->resolutionWouldTrail($withPrompt));
+        }
+        $step = $this->resolvableStep();
+        if ($step === null) {
+            return false;
+        }
+        $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step['assistant']->toolApprovalRequests), true);
+        if (array_filter($this->callsWithoutResult($step['assistant']->toolCalls, $step['results']), static fn (ToolCall $call): bool => isset($requested[$call->id])) === []) {
+            return false;
+        }
+
+        return $withPrompt || $this->storedMessages()->where('position', '>', $step['position'])
+            ->where('type', '!=', MessageMapper::TYPE_TOOL_RESULT)->exists();
+    }
+
+    /**
+     * The tool names `$step`'s approval requests name, through the calls they
+     * ask for. Names a stored offer cannot hold ('' and '*') are left out.
+     *
+     * @return list<string>
+     */
+    private static function requestedToolNames(AssistantMessage $step): array
+    {
+        $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step->toolApprovalRequests), true);
+        $names = [];
+        foreach ($step->toolCalls as $call) {
+            if (isset($requested[$call->id]) && $call->name !== '' && $call->name !== '*') {
+                $names[] = $call->name;
+            }
+        }
+
+        return array_values(array_unique($names));
+    }
+
+    /**
+     * Give each call of the paused step that a request names and no result
+     * answers the outcome `$outcome` names for its tool, as its one stored
+     * outcome: a tool the run cannot offer, or one that takes no
+     * approval. No resolution answers such a call (core resolves a requested
+     * call only for a tool it is offered that asks for approval), so every
+     * later request would send it unanswered. A person who denied the call
+     * and gave a reason is quoted instead. Returns whether a row was written.
+     *
+     * @internal Called before a run reads the conversation.
+     *
+     * @param  Closure(string): ?string  $outcome  the outcome a requested call of this tool name gets, or null to leave it to the resolution
+     */
+    public function endRequestedCallsNotOffered(Closure $outcome, ?string $runId = null, bool $locked = false): bool
+    {
+        $step = $this->resolvableStep();
+        if ($step === null || $step['assistant']->toolApprovalRequests === []) {
+            return false;
+        }
+        $requested = array_diff_key(
+            array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step['assistant']->toolApprovalRequests), true),
+            array_flip($this->approvalsToGiveAgain()),
+        );
+        $denials = null;
+        $results = [];
+        foreach (self::callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
+            $reason = isset($requested[$call->id]) ? $named[$call->name] = $outcome($call->name) : null;
+            if ($reason === self::NOT_GATED_RESULT && self::recordedByHost($step['assistant'])) {
+                // The application recorded the step: it may have run the call.
+                $reason = self::INTERRUPTED_RESULT;
+            }
+            if ($reason !== null) {
+                $denials ??= $this->denialReasons($step['assistant']);
+                $reason = $denials[$call->id] ?? $reason;
+                $results[] = new ToolResult(
+                    toolCallId: $call->id,
+                    toolName: $call->name,
+                    args: $call->argumentsForResult(),
+                    result: $reason,
+                    toolCallResultId: $call->resultId,
+                );
+            }
+        }
+        if ($results === []) {
+            return false;
+        }
+
+        if (! $locked) {
+            return $this->deciding(fn (): bool => $this->endRequestedCallsNotOffered(static fn (string $name): ?string => $named[$name] ?? null, $runId, true));
+        }
+        $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $step['position'], false, true);
+
+        return true;
+    }
+
+    /** What a requested call is answered with that nobody decided before a run read the conversation. */
+    public const NO_ANSWER_RESULT = 'No approval response provided';
+
+    /**
+     * Store the result of each requested call of the paused step that nobody
+     * decided, for a tool `$asks` names. Decided and written under the lock
+     * the session's decisions take: a decision stored before counts, and a
+     * later one is refused with an error. A call whose approval has to be
+     * given again (see approvalsToGiveAgain()) may have run, and its result
+     * says so. A call whose question is not clear is left to the resolution,
+     * unless only a question that names no call of the step makes it so.
+     * Before that, under the same lock, each call `$outcome` gives a text for
+     * is ended with it (see endRequestedCallsNotOffered()).
+     *
+     * @internal Called by a run before it reads the conversation.
+     *
+     * @param  Closure(string): bool  $asks
+     * @param  Closure(string): ?string  $outcome
+     * @return list<ToolResult> the results of the calls nobody decided
+     */
+    public function endUnansweredCalls(Closure $asks, Closure $outcome, string $runId): array
+    {
+        return $this->deciding(function () use ($asks, $outcome, $runId): array {
+            $this->endRequestedCallsNotOffered($outcome, $runId, true);
+            $step = $this->resolvableStep();
+            $open = $step === null || $step['assistant']->toolApprovalRequests === [] ? [] : $this->callsWithoutResult($step['assistant']->toolCalls, $step['results']);
+            if ($step === null || $open === []) {
+                return [];
+            }
+            $standing = $this->recordedDecisions();
+            $again = $this->approvalsToGiveAgain();
+            $states = $this->approvalStates();
+            $results = $unconfirmed = [];
+            foreach ($open as $call) {
+                foreach ($step['assistant']->toolApprovalRequests as $request) {
+                    $asked = $states[$request->approvalId] ?? [];
+                    if ($request->toolCallId === $call->id && isset($again[$request->approvalId])) {
+                        $unconfirmed[] = $this->interruptedResult($call);
+
+                        break;
+                    }
+                    if ($request->toolCallId === $call->id && ! isset($standing[$request->approvalId]) && count($asked) === 1 && $asks($call->name)
+                        && (! $asked[0]['several'] || $this->askedElsewhere($step, $request->approvalId, $call->id) === UnclearQuestion::NAMES_NO_CALL)) {
+                        $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), self::NO_ANSWER_RESULT, $call->resultId);
+
+                        break;
+                    }
+                }
+            }
+            if ($results !== [] || $unconfirmed !== []) {
+                $this->writeRows([new ToolResultMessage([...$results, ...$unconfirmed])], $runId, null, false, $step['position'], false, true);
+            }
+
+            return $results;
         });
     }
 
     /**
-     * The stored payload of a journal row (G-387 round 16). Pure.
+     * The reasons people gave when they denied calls of this step, by call id.
+     * The first denial of an approval stands. Where the call may have run, that
+     * is said too (see settledCalls()).
      *
-     * @internal
-     *
-     * @param  array<array-key, mixed>  $arguments
-     * @return array<string, mixed>
+     * @return array<string, string>
      */
-    public static function journalPayload(string $toolName, array $arguments): array
+    private function denialReasons(AssistantMessage $step): array
     {
-        return [...MessageMapper::toArray(new ToolResultMessage([])), StepRows::JOURNAL => ['tool_name' => $toolName, 'args' => $arguments]];
-    }
-
-    /**
-     * Whether the call this approval was asked for has a started row and no
-     * result of its own: it was interrupted, and it may have run (G-387
-     * round 15). Never run again; running it again needs a fresh approval.
-     *
-     * @internal
-     */
-    public function interrupted(string $approvalId): bool
-    {
-        $found = $this->stepOf($approvalId);
-        if ($found === null) {
-            return false;
+        $omit = $this->unreplayableRows()['omit'];
+        $denied = [];
+        foreach ($this->rows([MessageMapper::TYPE_TOOL_RESULT]) as $stored) {
+            $row = isset($omit[(int) $stored->position]) ? null : self::storedMessage($stored);
+            foreach ($row instanceof ToolResultMessage ? $row->toolApprovalResponses : [] as $decision) {
+                if (! $decision->approved) {
+                    $denied[$decision->approvalId] ??= (string) $decision->reason;
+                }
+            }
         }
-        $step = self::pairedStep($found['assistant'], $found['results']);
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if (($request['approval_id'] ?? null) === $approvalId && $at !== null && $step['interrupted'][$at]) {
-                return true;
+        $denied = $this->settledCalls($omit, [])['denials'] + $denied;
+        $reasons = [];
+        foreach ($step->toolApprovalRequests as $request) {
+            if (($denied[$request->approvalId] ?? '') !== '') {
+                $reasons[$request->toolCallId] = $denied[$request->approvalId];
             }
         }
 
-        return false;
+        return $reasons;
+    }
+
+    /** What a requested call of a tool the run does not offer is answered with. */
+    public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
+
+    /** What a requested call of a tool that takes no approval is answered with. */
+    public const NOT_GATED_RESULT = 'Tool call was not run because its tool does not take approval requests';
+
+    private const NOTHING_ASKED = ['now' => [], 'before' => [], 'answered' => [], 'calls' => [], 'earlier' => []];
+
+    /**
+     * `$asked` with the questions and answers of a stored row. `now` holds the
+     * newest step's questions, each with the call it is about, or an empty
+     * text where the step has no such call; `before` the ids asked or answered
+     * under before that step, whose answers count for nothing else; `answered`
+     * those answered under since; `calls` that step's calls, each id with its
+     * call id; `earlier` both ids of the calls of the steps before it, which a
+     * question can name too. An answer from before the step under an id of its
+     * calls counts for none. A row that is left out asks nothing now.
+     *
+     * @param  array{now: array<array-key, string>, before: array<array-key, mixed>, answered: array<array-key, true>, calls: array<array-key, string>, earlier: array<array-key, string>}  $asked
+     * @return array{now: array<array-key, string>, before: array<array-key, mixed>, answered: array<array-key, true>, calls: array<array-key, string>, earlier: array<array-key, string>}
+     */
+    private static function askedWith(array $asked, mixed $stored, bool $leftOut): array
+    {
+        $payload = is_object($stored) && is_array($stored->payload ?? null) ? $stored->payload : [];
+        $type = is_object($stored) ? (string) ($stored->type ?? '') : '';
+        $questions = $type === MessageMapper::TYPE_ASSISTANT ? array_column(StoredAnswer::questions($payload['tool_approval_requests'] ?? null), 'tool_call_id', 'approval_id') : [];
+        if ($leftOut) {
+            return ['before' => $asked['before'] + $questions] + $asked;
+        }
+        if ($type === MessageMapper::TYPE_ASSISTANT && ($payload['tool_calls'] ?? []) !== []) {
+            $calls = [];
+            foreach ((array) $payload['tool_calls'] as $call) {
+                if (is_array($call) && is_string($call['id'] ?? null)) {
+                    $calls[$call['id']] = self::idText($call['result_id'] ?? null);
+                }
+            }
+            $ids = self::bothIds($calls);
+            $asked['earlier'] += self::bothIds($asked['calls']);
+            $asked['before'] = array_filter($asked['before'] + $asked['now'] + $asked['answered'],
+                static fn (mixed $about, int|string $id): bool => $about !== true || ! isset($ids[$id]), ARRAY_FILTER_USE_BOTH);
+            // One that names no call here and was asked before is the earlier one.
+            $questions = array_filter($questions, static fn (string $call, int|string $id): bool => isset($ids[$call]) || ! isset($asked['before'][$id]), ARRAY_FILTER_USE_BOTH);
+            $asked = ['now' => [], 'answered' => [], 'calls' => $calls] + $asked;
+        } else {
+            $questions = array_diff_key($questions, $asked['before']);
+        }
+        $known = $asked['calls'] + $asked['earlier'];
+        $asked['now'] += array_map(static function (string $call) use ($asked, $known): string {
+            // The call id of one call of the step says the same as its own id.
+            $named = $call === '' || isset($asked['calls'][$call]) ? [] : array_keys($asked['calls'], $call, true);
+
+            return $named === [] ? (isset($known[$call]) ? $call : '') : (count($named) === 1 ? (string) $named[0] : '');
+        }, $questions);
+        $asked['answered'] += array_fill_keys(array_column(StoredAnswer::ofRow($type, $payload), 'approval_id'), true);
+
+        return $asked;
     }
 
     /**
-     * Whether the call this approval was asked for can never get an outcome
-     * of its own: its step is no longer the paused one (something replaced
-     * it), and no result, started row or denial answers the call. A thread an
-     * earlier version wrote can hold such a step; it reads replaced (the
-     * replay gives the call the replaced denial) and it never runs.
-     *
-     * @internal
+     * @param  array<array-key, string>  $calls  the call ids, by id
+     * @return array<array-key, string> with each call id as a key too
      */
-    public function replacedWithoutOutcome(string $approvalId): bool
+    private static function bothIds(array $calls): array
     {
-        $view = $this->view();
-        $index = $view->askerOf($approvalId);
-        if ($index === null || $index === $view->paused) {
-            return false;
+        return $calls + array_fill_keys(array_filter($calls, static fn (string $id): bool => $id !== ''), '');
+    }
+
+    /** @return array<array-key, string> the call each question of `$row` is about, by approval id */
+    private static function questionsOf(AssistantMessage $row): array
+    {
+        return array_column(array_map(static fn (ToolApprovalRequest $request): array => [$request->approvalId, $request->toolCallId], $row->toolApprovalRequests), 1, 0);
+    }
+
+    /**
+     * What each question reads that a denial of `$id` counts for: the one it
+     * names, else those of a call it names, and every one of the newest step
+     * when it names nothing or a question about no call of the step. Then it
+     * reads that the answer was not clear, or the person's reason when the
+     * denial has no id. So does the question of a call that has the own id of
+     * the named one as its call id. An id that no call of the step has as its
+     * own names the call that has it as its call id. When several questions
+     * can be meant then, each reads that the answer was not clear.
+     *
+     * @param  array{now: array<array-key, string>, before: array<array-key, mixed>, answered: array<array-key, true>, calls: array<array-key, string>, earlier: array<array-key, string>}  $asked  see askedWith()
+     * @return array<array-key, ?string> by approval id
+     */
+    private static function denied(string $id, ?string $reason, array $asked): array
+    {
+        $about = $asked['now'][$id] ?? (isset($asked['before'][$id]) ? $id : '');
+        $named = $id === '' ? array_keys($asked['now']) : ($about === '' ? array_keys($asked['now'], $id, true) : [$id]);
+
+        if ($id !== '' && $named === []) {
+            $byCallId = isset($asked['now'][$id]) || isset($asked['calls'][$id]) ? [] : array_filter($asked['now'], static fn (string $call): bool => ($asked['calls'][$call] ?? '') === $id);
+            if ($byCallId !== []) {
+                return array_fill_keys(array_keys($byCallId), count($byCallId) === 1 ? $reason : StoredAnswer::UNCLEAR) + array_fill_keys(array_keys(self::alikeAsNumbers($id, $asked['now'])), StoredAnswer::UNCLEAR);
+            }
+
+            return [$id => $reason] + array_fill_keys(array_keys($asked['now']), StoredAnswer::UNCLEAR);
         }
-        $step = self::pairedStep($view->step($index), $view->ownedPayloads($index));
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if (($request['approval_id'] ?? null) === $approvalId) {
-                return $at !== null && ! $step['answered'][$at];
+        $also = $id === '' || $about !== '' ? [] : array_filter($asked['now'], static fn (string $call): bool => ($asked['calls'][$call] ?? '') === $id);
+
+        return array_fill_keys($named, $reason) + array_fill_keys(array_keys($also + self::alikeAsNumbers($id, $asked['now'])), StoredAnswer::UNCLEAR);
+    }
+
+    /**
+     * @param  array<array-key, string>  $questions  by approval id
+     * @return array<array-key, string> those whose id is `$id` (see alike())
+     */
+    private static function alikeAsNumbers(string $id, array $questions): array
+    {
+        return array_filter($questions, static fn (int|string $asked): bool => self::alike($id, (string) $asked), ARRAY_FILTER_USE_KEY);
+    }
+
+    /** Whether two approval ids can be one, also once one of them was stored as a number. */
+    private static function alike(string $one, string $other): bool
+    {
+        return $one === $other || StoredEntries::rounded($one) === $other || $one === StoredEntries::rounded($other);
+    }
+
+    /**
+     * The answers a row that holds no results has (see StoredAnswer::ofRow()).
+     *
+     * @return list<ToolApprovalResponse>
+     */
+    private static function answersOf(mixed $stored): array
+    {
+        return array_map(static fn (array $answer): ToolApprovalResponse => new ToolApprovalResponse($answer['approval_id'], false, $answer['reason']), is_object($stored) ? StoredAnswer::ofRow((string) ($stored->type ?? ''), $stored->payload ?? null) : []);
+    }
+
+    /**
+     * `$row` with each denial given to the questions it counts for (see denied()).
+     *
+     * @param  array{now: array<array-key, string>, before: array<array-key, mixed>, answered: array<array-key, true>, calls: array<array-key, string>, earlier: array<array-key, string>}  $asked  see askedWith()
+     */
+    private static function withDenialsNamed(ToolResultMessage $row, array $asked): ToolResultMessage
+    {
+        $named = [];
+        foreach ($row->toolApprovalResponses as $response) {
+            foreach ($response->approved ? [$response->approvalId => null] : self::denied($response->approvalId, $response->reason, $asked) as $id => $reason) {
+                $named[] = (string) $id === $response->approvalId ? $response : new ToolApprovalResponse((string) $id, false, $reason);
             }
         }
 
-        return false;
+        return $named === array_values($row->toolApprovalResponses) ? $row : new ToolResultMessage($row->toolResults, $named);
+    }
+
+    /** The texts Prism gives a call it did not run. */
+    private const NOT_RUN = '/\A(?:Not run: |Tool call was not run |No approval response provided\z|Not approved: the stored answer|Tool call arguments for tool \S+ (?:are not|cannot be used))/';
+
+    /** What a denied call reads when the person gave no reason, as core says it. */
+    public const DENIED_RESULT = 'User denied tool execution';
+
+    /** What an approved call reads when a message was stored after its step before it started. */
+    public const PASSED_RESULT = 'Tool call was not run because a message followed its approval';
+
+    /**
+     * Run `$decide` with this thread's row locked, in one transaction: a
+     * call's started row takes the same lock (see recordStarted()), so what
+     * `$decide` reads still holds when it writes.
+     *
+     * @internal The session's decisions only.
+     *
+     * @template T
+     *
+     * @param  Closure(): T  $decide
+     * @return T
+     */
+    public function deciding(Closure $decide): mixed
+    {
+        return $this->getConnection()->transaction(function () use ($decide): mixed {
+            // Locks the thread ROW so a concurrent recorder waits instead of
+            // reading the same max. A no-op on SQLite, which is why the suite
+            // cannot exercise this and why the guarantee lives in the database.
+            $this->newQuery()->whereKey($this->getKey())->lockForUpdate()->first();
+            try {
+                return $this->withReading($decide);
+            } finally {
+                self::$written++;
+            }
+        });
     }
 
     /**
-     * The position of the step a run beginning now resolves: the paused step,
-     * or null when nothing is paused (G-387 round 15).
+     * How far each approval's call is, by approval id, in the order of the
+     * steps that asked for it. `state` is:
+     *  - `open`: a call it can mean has no result, and none has started;
+     *  - `partly_started`: one it can mean has started, and one has not;
+     *  - `started`: every call it can mean has started;
+     *  - `answered`: they have a result, and no start is recorded;
+     *  - `ended`: the same, and the result is one the harness gave.
+     * `passed` says a reply without calls follows the step, `last` that no
+     * later step with calls does, and `several` that a question stored in a
+     * row of its own can mean the same call, or holds the same approval id
+     * (see askedElsewhere()): then no approval runs it. `named` says that the
+     * question names a call of its step. A
+     * result the application recorded under an id an earlier step used too is
+     * not counted: it can be the earlier call's.
      *
-     * @internal Read by the runtime once, when a run reads its history.
+     * @internal The session's decisions only.
+     *
+     * @return array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>
      */
+    public function approvalStates(): array
+    {
+        $states = $seen = [];
+        $steps = array_reverse(iterator_to_array($this->stepsNewestFirst(), false));
+        foreach ($steps as $index => $step) {
+            ['assistant' => $assistant, 'asked' => $asked, 'started' => $started] = $step;
+            $open = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id, $this->callsWithoutResult($assistant->toolCalls, $step['results'])), true);
+            $open += array_diff_key(array_intersect_key($step['unnamed'], $seen), $started);
+            $named = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id, $assistant->toolCalls), true);
+            $seen += $named;
+            $ended = [];
+            foreach ($step['results'] as $result) {
+                if (in_array($result->result, [self::NOT_OFFERED_RESULT, self::NOT_GATED_RESULT, self::REPLACED_REASON, self::PASSED_RESULT, self::INTERRUPTED_RESULT, self::EARLIER_INTERRUPTED_RESULT], true)) {
+                    $ended[$result->toolCallId] = true;
+                }
+                // A call the current mode stopped right before it ran did not
+                // start, though its started row is written.
+                if (in_array($result->result, [self::NOT_OFFERED_RESULT, sprintf(CurrentModeTool::ASKS_NOW, $result->toolName)], true)) {
+                    $ended[$result->toolCallId] = true;
+                    unset($started[$result->toolCallId]);
+                }
+            }
+            $questions = [...$assistant->toolApprovalRequests, ...$asked];
+            $own = array_column(array_map(static fn (ToolApprovalRequest $request): array => [$request->approvalId, $request->toolCallId], $assistant->toolApprovalRequests), 1, 0);
+            $elsewhere = array_filter($own, fn (string $call, int|string $approval): bool => $index === count($steps) - 1 && $this->askedElsewhere($step, (string) $approval, $call) !== null, ARRAY_FILTER_USE_BOTH);
+            foreach ($questions as $request) {
+                $id = $request->toolCallId;
+                $apart = in_array($request, $asked, true);
+                $states[$request->approvalId][] = [
+                    'state' => match (true) {
+                        ! isset($named[$id]) || isset($open[$id]) => isset($started[$id]) ? 'partly_started' : 'open',
+                        isset($started[$id]) => 'started',
+                        isset($ended[$id]) => 'ended',
+                        default => 'answered',
+                    },
+                    'passed' => $step['replied'] !== null,
+                    'last' => $index === count($steps) - 1,
+                    'named' => isset($named[$id]),
+                    'several' => isset($elsewhere[$request->approvalId]) || array_filter($questions, static fn (ToolApprovalRequest $other): bool => $other->approvalId !== $request->approvalId
+                        && ($apart || in_array($other, $asked, true))
+                        && ($other->toolCallId === $id || EmptyCallId::is($other->toolCallId))) !== [],
+                ];
+            }
+        }
+
+        return $states;
+    }
+
+    /**
+     * Whether a question in a row without calls leaves open what an answer to
+     * `$approvalId` means for this call of `$step`. Behind the step it holds
+     * the same approval id for another call, or another approval id for this
+     * call, by either of its ids, or for no call of the step. Before the
+     * step it holds the same approval id, in a row without calls or in a step
+     * that is left out. No approval starts the call then; a denial stands. The
+     * table is read, so a history shortened for the request hides no question.
+     * Two approval ids that can be one count as the same here (see alike()).
+     *
+     * A question of the step itself that names none of its calls does the
+     * same. Neither does when an earlier step asked under its approval id, and
+     * one about a call of an earlier step only until it is answered, or when a
+     * user message stands between the step and that answer.
+     *
+     * @param  array{assistant: AssistantMessage, position: int, asked: list<ToolApprovalRequest>, decided: array<string, int>, ...}  $step
+     * @return ?string what the call reads then, or null when nothing leaves it open
+     */
+    private function askedElsewhere(array $step, string $approvalId, string $callId): ?string
+    {
+        $calls = $step['assistant']->toolCalls;
+        $names = static fn (ToolApprovalRequest $question, ToolCall $call): bool => in_array($question->toolCallId, [$call->id, $call->resultId], true);
+        foreach ($step['asked'] as $other) {
+            if (($other->toolCallId !== $callId && self::alike($other->approvalId, $approvalId))
+                || ($other->approvalId !== $approvalId && (EmptyCallId::is($other->toolCallId) || array_filter($calls, static fn (ToolCall $call): bool => $call->id === $callId && $names($other, $call)) !== []))) {
+                return UnclearQuestion::TEXT;
+            }
+        }
+        $own = array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step['assistant']->toolApprovalRequests);
+        $before = null;
+        foreach ([[false, $step['assistant']->toolApprovalRequests], [true, $step['asked']]] as [$later, $questions]) {
+            foreach ($questions as $other) {
+                $id = $other->approvalId;
+                if (($later ? in_array($id, $own, true) : $id === $approvalId) || array_filter($calls, static fn (ToolCall $call): bool => $names($other, $call)) !== []) {
+                    continue;
+                }
+                $before ??= $this->standsBefore($step['position']);
+                $answered = $step['decided'][$id] ?? null;
+                $holds = match (true) {
+                    ! isset($before['calls'][$other->toolCallId]) => ! isset($before['asked'][$id]),
+                    $answered === null => ! isset($before['answered'][$id]),
+                    default => $this->storedMessages()->where('type', MessageMapper::TYPE_USER)->where('position', '>', $step['position'])->where('position', '<', $answered)->exists(),
+                };
+                if ($holds) {
+                    return UnclearQuestion::NAMES_NO_CALL;
+                }
+            }
+        }
+        $omit = $this->unreplayableRows()['omit'];
+        foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->where('position', '<', $step['position'])->cursor() as $stored) {
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            if ((($payload['tool_calls'] ?? []) === [] || isset($omit[(int) $stored->position]))
+                && array_filter(array_column(StoredAnswer::questions($payload['tool_approval_requests'] ?? null), 'approval_id'), static fn (string $id): bool => self::alike($id, $approvalId)) !== []) {
+                return UnclearQuestion::TEXT;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * What is stored before the step at `$position`: both ids of each call,
+     * the approval ids a step asked under, and those that were answered.
+     *
+     * @return array{calls: array<array-key, true>, asked: array<array-key, true>, answered: array<array-key, true>}
+     */
+    private function standsBefore(int $position): array
+    {
+        $before = ['calls' => [], 'asked' => [], 'answered' => []];
+        foreach ($this->rows() as $stored) {
+            if ((int) $stored->position >= $position) {
+                break;
+            }
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            $calls = is_array($payload['tool_calls'] ?? null) ? array_filter($payload['tool_calls'], is_array(...)) : [];
+            $ids = array_filter([...array_column($calls, 'id'), ...array_column($calls, 'result_id')], static fn (mixed $id): bool => is_string($id) && ! EmptyCallId::is($id));
+            $before['calls'] += array_fill_keys($ids, true);
+            if ($calls !== []) {
+                $before['asked'] += array_fill_keys(array_column(StoredAnswer::questions($payload['tool_approval_requests'] ?? null), 'approval_id'), true);
+            }
+            $before['answered'] += array_fill_keys(array_column(StoredAnswer::ofRow((string) $stored->type, $payload), 'approval_id'), true);
+        }
+
+        return $before;
+    }
+
+    /**
+     * Give each approved call of the paused step that an assistant message
+     * followed before it started its one stored outcome: it does not run. It
+     * reads PASSED_RESULT where the reply stands after the approval and this
+     * thread records starts and shows none, and INTERRUPTED_RESULT elsewhere.
+     *
+     * @internal Called by every turn before it reads the conversation.
+     *
+     * @return list<array{approval_id: string, tool_call_id: string, result: string}>
+     */
+    public function endCallsAMessageFollowed(string $runId, bool $locked = false): array
+    {
+        $step = $this->resolvableStep();
+        if ($step === null || $step['replied'] === null) {
+            return [];
+        }
+        $records = $step['records'] && ! self::recordedByHost($step['assistant']);
+        // endUnansweredCalls() closes a call whose approval has to be given again.
+        $standing = array_diff_key($this->recordedDecisions(), $this->approvalsToGiveAgain());
+        $ended = $results = [];
+        foreach ($this->callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
+            foreach ($step['assistant']->toolApprovalRequests as $request) {
+                if ($request->toolCallId === $call->id && ($standing[$request->approvalId] ?? false)) {
+                    $text = $records && ($step['decided'][$request->approvalId] ?? $step['replied']) < $step['replied'] ? self::PASSED_RESULT : self::INTERRUPTED_RESULT;
+                    $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId);
+                    $ended[] = ['approval_id' => $request->approvalId, 'tool_call_id' => $call->id, 'result' => $text];
+
+                    break;
+                }
+            }
+        }
+        if ($results !== [] && ! $locked) {
+            return $this->deciding(fn (): array => $this->endCallsAMessageFollowed($runId, true));
+        }
+        if ($results !== []) {
+            $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $step['position'], false, true);
+        }
+
+        return $ended;
+    }
+
+    /** The position of the step a run would resolve, or null. @internal */
     public function pausedStepPosition(): ?int
     {
-        $view = $this->view();
-
-        return $view->paused === null ? null : $view->rows[$view->paused]['position'];
+        return $this->resolvableStep()['position'] ?? null;
     }
 
-    /**
-     * The run that wrote the paused step, when the runtime wrote it (null for
-     * a host step, or when nothing is paused). A turn lists its requests as
-     * still pending only while this is its own run (round 18, A6): an
-     * approval id alone never ties a later step to the turn.
-     *
-     * @internal Read by the runtime after a parked turn's end events.
-     */
-    public function pausedStepRunId(): ?string
-    {
-        return self::pausedOf($this->view())['run_id'] ?? null;
-    }
+    /** The payload key marking a harness row of new outcomes only: it restates no earlier result. */
+    public const NEW_OUTCOMES = 'harness_new_outcomes';
+
+    /** The payload key naming the step a harness result row answers. */
+    public const ANSWERS_STEP = 'harness_answers_step';
 
     /**
-     * The highest stored position (0 for an empty thread).
+     * Whether `$row`, stored at `$at`, validly answers the step at `$position`:
+     * an earlier tool-call step with a call of each result's id and tool name,
+     * and not one of the rows left out.
      *
-     * @internal Read by the runtime when a run reads its history (round 16).
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
      */
-    public function lastPosition(): int
+    private function answersStep(ToolResultMessage $row, int $position, int $at, array $omit): bool
     {
-        $rows = $this->view()->rows;
-
-        return $rows === [] ? 0 : (int) $rows[array_key_last($rows)]['position'];
-    }
-
-    /**
-     * Whether a step NEWER than `$position` that the run `$runId` did not
-     * write is now the paused step and waits on approval: another run (a
-     * tool's own nested send) or the host parked this session after the run
-     * read it (G-387 round 16) and anything of it is unresolved. The run then
-     * takes no further model step: its answer would replace the step a
-     * caller was just told is waiting, or one a person already decided.
-     *
-     * @internal Read by the runtime before each model step.
-     */
-    public function parkedAfter(int $position, string $runId): bool
-    {
-        $view = $this->view();
-        if ($view->paused === null) {
+        if ($position >= $at || isset($omit[$position])) {
             return false;
         }
-        $row = $view->rows[$view->paused];
-        if ($row['position'] <= $position || (($row['harness'] ?? false) === true && ($row['run_id'] ?? null) === $runId)) {
+        $stored = $this->rowAt($position);
+        $step = $stored === null ? null : self::storedMessage($stored);
+        if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
             return false;
         }
+        $calls = array_map(static fn (ToolCall $call): string => $call->id."\0".$call->name, $step->toolCalls);
+        foreach ($row->toolResults as $result) {
+            if (! in_array($result->toolCallId."\0".$result->toolName, $calls, true)) {
+                return false;
+            }
+        }
 
-        // Any approval of it still unresolved stops the run (round 18, A16 /
-        // A18): pending, or DECIDED but not yet acted on (an approved call
-        // awaiting its run, a denial awaiting its record: a request whose
-        // call has no outcome). Its next model step would otherwise replace
-        // the newer step and void a person's decision on it. An open call no
-        // person was asked about does not stop it: the run's next step
-        // replaces it, as for any superseded step (round 15).
-        $step = self::pairedStep($view->step($view->paused), $view->ownedPayloads($view->paused));
-        foreach ($step['requests'] as ['call' => $at]) {
-            if ($at !== null && ! $step['answered'][$at]) {
+        return true;
+    }
+
+    /** The position of the newest tool-call step `$runId` recorded, or null. */
+    private function newestStepOf(?string $runId): ?int
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        if ($runId === null) {
+            return null;
+        }
+        foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->where('run_id', $runId)->reorder('position', 'desc')->cursor() as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                return (int) $stored->position;
+            }
+        }
+
+        return null;
+    }
+
+    /** A stored row as a Prism message, or null when the row cannot be read. */
+    private static function storedMessage(mixed $stored): ?Message
+    {
+        $type = is_object($stored) ? ($stored->type ?? null) : null;
+        $payload = is_object($stored) ? ($stored->payload ?? null) : null;
+
+        if (! is_object($stored) || ! is_string($type) || ! is_array($payload)) {
+            return null;
+        }
+        if (self::$reading === null) {
+            return MessageMapper::fromArray($type, $payload);
+        }
+        /** @var \WeakMap<object, Message> $messages */
+        $messages = self::$reading['messages'] ??= new \WeakMap;
+
+        return $messages[$stored] ??= MessageMapper::fromArray($type, $payload);
+    }
+
+    /**
+     * The steps not left out, by position, each with the rows that matter to
+     * it (see rowsOfSteps()) among the assistant rows, read once.
+     *
+     * @return array<int, array{AssistantMessage, array<int, mixed>}>
+     */
+    private function stepsWithRows(): array
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = $steps = [];
+        foreach ($this->rows([MessageMapper::TYPE_ASSISTANT]) as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = self::storedMessage($stored);
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[$position] = $message;
+            }
+        }
+        $of = $this->rowsOfSteps($steps, $rows);
+
+        $with = [];
+        foreach ($steps as $position => $step) {
+            $with[$position] = [$step, $of[$position]];
+        }
+
+        return $with;
+    }
+
+    /**
+     * For each step, the rows stepReason(), misPairedRows() and
+     * rowsAnswering() can find something in: the rows up to the next step,
+     * the tool result rows that name it, and the first row using each of its
+     * calls' ids. Asked with these instead of all rows, a conversation does
+     * not cost the square of its length.
+     *
+     * @param  array<int, AssistantMessage>  $steps  by position
+     * @param  array<int, mixed>  $rows  stored rows by position, ascending
+     * @return array<int, array<int, mixed>> by the step's position
+     */
+    private function rowsOfSteps(array $steps, array $rows): array
+    {
+        $across = PairingFormat::byCallIdAcrossRequest($this->replayProvider());
+        $of = $first = [];
+        $current = null;
+        foreach ($rows as $at => $row) {
+            $type = $row->type ?? null;
+            foreach ($type === MessageMapper::TYPE_ASSISTANT ? self::sentCalls($row) : [] as $call) {
+                $first[$across ? ($call->resultId ?? $call->id) : $call->id] ??= $at;
+            }
+            $current = isset($steps[$at]) ? $at : $current;
+            $payload = $type === MessageMapper::TYPE_TOOL_RESULT ? ($row->payload ?? null) : null;
+            $named = is_array($payload) ? ($payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+            foreach ([$current, $named] as $step) {
+                if (is_int($step) && isset($steps[$step])) {
+                    $of[$step][$at] = $row;
+                }
+            }
+        }
+        foreach ($steps as $position => $step) {
+            foreach ($step->toolCalls as $call) {
+                $at = $first[$across ? ($call->resultId ?? $call->id) : $call->id] ?? $position;
+                $of[$position][$at] = $rows[$at];
+            }
+        }
+
+        return $of;
+    }
+
+    /**
+     * Whether a step repeats an id within the step (a call's id, a call's
+     * result id, the call id a request names, or a request's approval id,
+     * {@see StepCallIds::repeat()}), has a call with an empty id, or, given
+     * its position, reuses the call id of a step stored before it
+     * ({@see reusesEarlierCallId()}). An empty id is an id.
+     */
+    private function stepRepeatsCallIds(AssistantMessage $step, ?int $position = null): bool
+    {
+        return StepCallIds::repeat($step) || $this->stepHasEmptyCallId($step)
+            || ($position !== null && $this->reusesEarlierCallId($step, $position, null));
+    }
+
+    /**
+     * Whether a call of the step reuses the call id of a step stored before
+     * it, on a format that pairs results by call id (see pairingKey()): the
+     * later step is not sent with the earlier one. The earlier step stays as stored.
+     *
+     * @param  array<int, mixed>|null  $rows  stored rows by position, or null to read the rows not left out
+     */
+    private function reusesEarlierCallId(AssistantMessage $step, int $position, ?array $rows): bool
+    {
+        if (PairingFormat::byName($this->replayProvider())) {
+            return false;
+        }
+        $across = PairingFormat::byCallIdAcrossRequest($this->replayProvider());
+        $mine = [];
+        foreach ($step->toolCalls as $call) {
+            $mine[$across ? ($call->resultId ?? $call->id) : $call->id] = true;
+        }
+        if ($rows === null) {
+            $omit = $this->unreplayableRows()['omit'];
+            $rows = [];
+            foreach ($this->storedMessages()->where('type', MessageMapper::TYPE_ASSISTANT)->where('position', '<', $position)->reorder('position')->cursor() as $stored) {
+                if (! isset($omit[(int) $stored->position])) {
+                    $rows[(int) $stored->position] = $stored;
+                }
+            }
+        }
+        foreach ($rows as $at => $row) {
+            if ($at >= $position || ($row->type ?? null) !== MessageMapper::TYPE_ASSISTANT) {
+                continue;
+            }
+            foreach (self::sentCalls($row) as $call) {
+                if (isset($mine[$across ? ($call->resultId ?? $call->id) : $call->id])) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The calls of a stored assistant row as replay sends it, read once per
+     * row: every later step of a conversation asks for them.
+     *
+     * @return array<array-key, ToolCall>
+     */
+    private static function sentCalls(object $row): array
+    {
+        /** @var \WeakMap<object, array<array-key, ToolCall>>|null $read */
+        static $read = null;
+        $read ??= new \WeakMap;
+        if (! isset($read[$row])) {
+            $message = self::storedMessage($row);
+            $read[$row] = $message instanceof AssistantMessage ? self::sentForm($message)->toolCalls : [];
+        }
+
+        return $read[$row];
+    }
+
+    /**
+     * Whether a call of the step has an empty id (see EmptyCallId), on a
+     * format that pairs results by call id: no result can name such a call,
+     * so its step is ended as one whose ids repeat is.
+     */
+    private function stepHasEmptyCallId(AssistantMessage $step): bool
+    {
+        if (PairingFormat::byName($this->replayProvider())) {
+            return false;
+        }
+        foreach ($step->toolCalls as $call) {
+            if (EmptyCallId::is($call->id)) {
                 return true;
             }
         }
 
-        return $this->pendingApprovalIds() !== [];
+        return false;
+    }
+
+    /** The payload key of a recovery row naming the step it marks unreplayable (see recoverRepeatedIdSteps()). */
+    public const UNREPLAYABLE = 'unreplayable';
+
+    /** The payload key carrying the code of a denial recovery recorded. */
+    public const RECOVERY_DENIAL = 'recovery_denial';
+
+    /** The payload key marking a row the harness itself wrote. */
+    public const HARNESS = 'harness';
+
+    /** The code recovery records on each call it ends and each request it denies. */
+    public const RECOVERED_CODE = 'recovered_unreplayable';
+
+    /** The code recovery records on a call that may have run: one a run started, or one no request asked approval for, with no result. */
+    public const UNCONFIRMED_CODE = 'prior_run_unconfirmed';
+
+    /** The result and denial reason of a call whose step was marked unreplayable because two of its calls shared an id. */
+    public const RECOVERED_REASON = 'Tool call was not run because its step cannot be replayed: two of its calls shared an id';
+
+    /** The result and denial reason of a call whose step was marked unreplayable because a call of it reuses an id of an earlier step's call. */
+    public const RECOVERED_REUSED_REASON = 'Tool call was not run because its step cannot be replayed: it reuses an id of an earlier step\'s call';
+
+    /** The result and denial reason of a call whose step was marked unreplayable because core refuses its stored content. */
+    public const RECOVERED_MISMATCH_REASON = 'Tool call was not run because its step cannot be replayed: its stored content does not match its calls';
+
+    /** The result and denial reason of a call whose step was marked unreplayable because it holds an empty id. */
+    public const RECOVERED_EMPTY_ID_REASON = 'Tool call was not run because its step cannot be replayed: it holds an empty tool call id';
+
+    /** @var array<string, string> */
+    private const RECOVERY_REASONS = [
+        'repeated_call_id' => self::RECOVERED_REASON,
+        'stored_content_mismatch' => self::RECOVERED_MISMATCH_REASON,
+        'empty_call_id' => self::RECOVERED_EMPTY_ID_REASON,
+    ];
+
+    /**
+     * Why a stored step cannot be replayed, asked as a received step is
+     * ({@see StepCallIds::unreplayable()}), for the provider this thread's
+     * session sends to, of the step as replay sends it (see sentForm()).
+     * Null when it can be.
+     */
+    private function unreplayableReason(AssistantMessage $step): ?string
+    {
+        if (($step->additionalContent[self::HOST_ROW] ?? null) !== true && FallbackCalls::served($step) === null) {
+            return 'stored_content_mismatch';
+        }
+
+        return StepCallIds::unreplayable(self::sentForm($step), $this->replayProvider());
+    }
+
+    /**
+     * A stored step as replay sends it: a row the harness recorded as
+     * stored, a row a host recorded from its own text and calls (see
+     * withOwnProviderContent()).
+     */
+    private static function sentForm(AssistantMessage $step): AssistantMessage
+    {
+        if (($step->additionalContent[self::HOST_ROW] ?? null) !== true) {
+            return FallbackCalls::served($step) ?? $step;
+        }
+        $sent = self::withOwnProviderContent($step);
+
+        return $sent instanceof AssistantMessage ? $sent : $step;
+    }
+
+    /**
+     * Why the stored step at `$position` cannot be replayed with the rows
+     * answering it (before `$next`): its own reason, else a result row
+     * answering one of its calls under another key than core pairs that
+     * call's result by (`stored_content_mismatch`). Null when it can be.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     */
+    private function stepReason(AssistantMessage $step, int $position, int $next, array $rows): ?string
+    {
+        return $this->unreplayableReason($step)
+            ?? ($this->reusesEarlierCallId($step, $position, $rows) ? 'repeated_call_id' : null)
+            ?? ($this->misPairedRows($step, $position, $next, $rows) !== [] ? 'stored_content_mismatch' : null);
+    }
+
+    /**
+     * The stored results a request leaves out because their call already has
+     * another result, by row position: the index of each result left out and
+     * the key of the call it names (its result id, else its id). A call has one
+     * outcome. Of the results naming a call (see resultNamesCall()) whose
+     * content differs, one is sent: a result the harness wrote for the step
+     * (its answers-step mark) over a host's, and between results of the same
+     * kind the first in store order. The others stay stored, unchanged, and
+     * recoverRepeatedIdSteps() reports them. The same result stored again is
+     * one result. Formats that pair results by tool name cannot tell such
+     * results apart and are not judged, nor is a step whose calls share an
+     * id or hold an empty one, or that recovery would mark: those are judged
+     * by stepReason().
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     * @param  array<int, array<int, ToolResult|false>>|null  $replacedOutcomes  the results of replacedOpenOutcomes()
+     * @return array<int, array<int, string>>
+     */
+    private function leftOutResults(array $omit, ?array $replacedOutcomes = null): array
+    {
+        if (PairingFormat::byName($this->replayProvider())) {
+            return [];
+        }
+        $rows = [];
+        $steps = [];
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[$position] = $message;
+            }
+        }
+        $byResultCallId = $this->pairsByResultCallId();
+        $positions = array_keys($steps);
+        $replacedOutcomes ??= $this->replacedOpenOutcomes($omit)['results'];
+        $left = [];
+        $of = $this->rowsOfSteps($steps, $rows);
+        foreach ($positions as $number => $position) {
+            $step = $steps[$position];
+            $next = $positions[$number + 1] ?? PHP_INT_MAX;
+            if ($this->stepReason($step, $position, $next, $of[$position]) !== null) {
+                continue;
+            }
+            $ids = [];
+            foreach ($step->toolCalls as $call) {
+                $key = $byResultCallId ? ($call->resultId ?? $call->id) : $call->id;
+                if (EmptyCallId::is($call->id) || EmptyCallId::is($key) || isset($ids[$key])) {
+                    continue 2;
+                }
+                $ids[$key] = true;
+            }
+            /** @var array<int, list<array{int, int, string, bool}>> $named */
+            $named = [];
+            foreach ($this->rowsAnswering($step, $position, $next, $of[$position]) as $at) {
+                if (self::startedMark($rows[$at]) !== null) {
+                    continue;
+                }
+                $message = self::storedMessage($rows[$at]);
+                if (! $message instanceof ToolResultMessage) {
+                    continue;
+                }
+                $payload = $rows[$at]->payload;
+                $harness = is_array($payload) && is_int($payload[self::ANSWERS_STEP]['position'] ?? null);
+                foreach (array_values($message->toolResults) as $index => $result) {
+                    if (isset($replacedOutcomes[$at][$index]) && (self::writtenByHarness($rows[$at]) || $result->result === self::EARLIER_INTERRUPTED_RESULT)) {
+                        continue;
+                    }
+                    foreach (array_values($step->toolCalls) as $callIndex => $call) {
+                        if (self::resultNamesCall($result, $call, $byResultCallId)) {
+                            $content = (string) json_encode([$result->result, $result->artifacts], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
+                            $named[$callIndex][] = [$at, $index, $content, $harness];
+
+                            break;
+                        }
+                    }
+                }
+            }
+            $calls = array_values($step->toolCalls);
+            foreach ($named as $callIndex => $results) {
+                $kept = array_values(array_filter($results, static fn (array $one): bool => ($replacedOutcomes[$one[0]][$one[1]] ?? null) !== false))[0] ?? $results[0];
+                foreach ($results as $result) {
+                    if ($result[3]) {
+                        $kept = $result;
+
+                        break;
+                    }
+                }
+                foreach ($results as [$at, $index, $content]) {
+                    if ($content !== $kept[2]) {
+                        $left[$at][$index] = $calls[$callIndex]->resultId ?? $calls[$callIndex]->id;
+                    }
+                }
+            }
+        }
+        ksort($left);
+
+        return $left;
+    }
+
+    /**
+     * Each stored row holding a result a request leaves out because its call
+     * already has another (see leftOutResults()), with the calls it names.
+     * Nothing is written for them.
+     *
+     * @return list<array{position: int, call_ids: list<string>, reason: string}>
+     */
+    private function leftOutResultReport(): array
+    {
+        $report = [];
+        foreach ($this->leftOutResults($this->unreplayableRows()['omit']) as $at => $calls) {
+            $report[] = ['position' => $at, 'call_ids' => array_values(array_unique($calls)), 'reason' => 'duplicate_tool_result'];
+        }
+
+        return $report;
+    }
+
+    /**
+     * The rows that keep a call of the step from pairing with its result on
+     * OpenAI's Responses format, by position: the step's own when it sends a
+     * call with no call id, answered or not, else each result row naming
+     * another call id. The step is read as replay sends it (see
+     * sentForm()). There a call is sent with its call id (with output
+     * items, the item's call id, which core requires to be the call's call
+     * id, else its id) and its result with the result's call id, so the two
+     * pair only when those are the same and not null. Chat Completions and
+     * other providers pair a result by the call's id, as the rows answering
+     * the step already do.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     * @return list<int>
+     */
+    private function misPairedRows(AssistantMessage $step, int $position, int $next, array $rows): array
+    {
+        if ($step->toolCalls === [] || $this->replayProvider() !== 'openai'
+            || (config('prism.providers.openai.api_format') ?? 'responses') !== 'responses') {
+            return [];
+        }
+        $sent = self::sentForm($step);
+        $items = $sent->additionalContent['output_items'] ?? null;
+        $sentAsItems = is_array($items) && $items !== [];
+        $keys = [];
+        $culprits = [];
+        foreach ($sent->toolCalls as $call) {
+            $keys[$call->id] = $sentAsItems ? ($call->resultId ?? $call->id) : $call->resultId;
+            if ($keys[$call->id] === null) {
+                $culprits[] = $position;
+            }
+        }
+        // Replay places a result row by its answers-step key wherever it
+        // sits, so a row after the next step naming this one answers it too.
+        $answering = $this->rowsAnswering($step, $position, $next, $rows);
+        foreach ($rows as $at => $row) {
+            $payload = $row->payload ?? null;
+            if ($at >= $next && $row->type === MessageMapper::TYPE_TOOL_RESULT && is_array($payload)
+                && ! array_key_exists(self::UNREPLAYABLE, $payload) && ! array_key_exists(self::RECOVERY_DENIAL, $payload)
+                && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $position) {
+                $answering[] = $at;
+            }
+        }
+        foreach ($answering as $at) {
+            $message = self::storedMessage($rows[$at]);
+            foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
+                $key = $keys[$result->toolCallId] ?? null;
+                if ($key !== null && $result->toolCallResultId !== $key) {
+                    $culprits[] = $at;
+                }
+            }
+        }
+
+        return array_values(array_unique($culprits));
+    }
+
+    /**
+     * Every stored row the replay check refuses, by position, with why: an
+     * assistant row that cannot be replayed (see unreplayableReason()), and a
+     * row keeping a result from pairing with its call (see misPairedRows()).
+     * Rows a recovery leaves out are not checked.
+     *
+     * @internal The suite's check that every row the harness writes passes
+     *     its own replay check.
+     *
+     * @return array<int, string>
+     */
+    public function replayRefusedRows(): array
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = [];
+        $steps = [];
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && ($message->toolCalls !== [] || self::carriesProviderContent($message))) {
+                $steps[$position] = $message;
+            }
+        }
+        $refused = [];
+        $positions = array_keys(array_filter($steps, static fn (AssistantMessage $step): bool => $step->toolCalls !== []));
+        foreach ($steps as $position => $step) {
+            $reason = $this->unreplayableReason($step);
+            if ($reason !== null) {
+                $refused[$position] = $reason;
+
+                continue;
+            }
+            foreach ($this->misPairedRows($step, $position, self::nextStep($positions, $position), $rows) as $at) {
+                $refused[$at] = 'stored_content_mismatch';
+            }
+        }
+        ksort($refused);
+
+        return $refused;
+    }
+
+    /** Whether a stored assistant row carries any provider content beside the harness's own marks. */
+    private static function carriesProviderContent(AssistantMessage $message): bool
+    {
+        // Any stored provider content at all: replay asks every row whether
+        // it can be sent, so recovery asks the same rows.
+        return array_diff_key($message->additionalContent, [self::HOST_ROW => true, LeftOutContent::MARK => true]) !== [];
+    }
+
+    /**
+     * The provider this thread's session sends to: the one the session was
+     * set to use, else its agent's, else the harness's. Null when none is
+     * configured.
+     */
+    private function replayProvider(): ?string
+    {
+        return $this->once('provider', $this->configuredProvider(...));
+    }
+
+    private function configuredProvider(): ?string
+    {
+        $key = $this->sessionKeyOrNull();
+        if ($key !== null) {
+            $store = app(SessionStoreManager::class)->ephemeral();
+            $state = $store->get($key.':ephemeral') ?? $store->get($key);
+            if (is_array($state) && is_string($state['provider'] ?? null) && $state['provider'] !== '') {
+                return $state['provider'];
+            }
+        }
+        $agents = config('prism-harness.agents', []);
+        $agent = is_string($this->agent_id) && is_array($agents) ? ($agents[$this->agent_id] ?? null) : null;
+        $provider = is_array($agent) && array_key_exists('provider', $agent) ? $agent['provider'] : config('prism-harness.agent.provider');
+
+        return is_string($provider) && $provider !== '' ? $provider : null;
+    }
+
+    /**
+     * The stored rows no request replays, by position (`omit`), and the
+     * recovery rows whose denials stand (`recovery`).
+     *
+     * A row carrying a recovery key stands as a denial when it is a tool
+     * result row the harness wrote (`harness: true`) that names one earlier
+     * step, at the same position in its mark and in its answers-step key,
+     * and no earlier recovery row named that step. Its denials then count
+     * wherever it sits and whatever the thread is later sent with: a call
+     * recovery recorded as denied never runs.
+     *
+     * Its marking is honoured only while that step still cannot be replayed
+     * (see stepReason()). Then the step, the tool result rows answering its
+     * calls (after it and before the next step with tool calls, naming it,
+     * or naming only its calls and approvals) and the row itself are left
+     * out. So is a row of results behind a later step that names this one and
+     * holds results of its calls only; a denial in it still counts (`ignored`).
+     * When the step can be replayed, the row is replayed as the step's
+     * results, with its calls still denied, and with `$report` a
+     * {@see RecoveryRowIgnored} says its marking was not honoured. Any other
+     * such row is left out, only a denial in it counts (`ignored`), and with `$report` a
+     * {@see RecoveryRowIgnored} says so.
+     * A result row that does not say which call it is for is left out too
+     * (see withoutUnplacedResults()).
+     *
+     * @return array{omit: array<int, true>, recovery: array<int, true>, ignored: array<int, true>}
+     */
+    private function unreplayableRows(bool $report = false): array
+    {
+        return $report ? $this->readUnreplayableRows(true) : $this->once('left out', $this->readUnreplayableRows(...));
+    }
+
+    /** @return array{omit: array<int, true>, recovery: array<int, true>, ignored: array<int, true>} */
+    private function readUnreplayableRows(bool $report = false): array
+    {
+        $rows = [];
+        $candidates = [];
+        foreach ($this->rows() as $stored) {
+            $rows[(int) $stored->position] = $stored;
+            $payload = $stored->payload ?? null;
+            if (is_array($payload) && (array_key_exists(self::UNREPLAYABLE, $payload) || array_key_exists(self::RECOVERY_DENIAL, $payload))) {
+                $candidates[] = (int) $stored->position;
+            }
+        }
+        if ($candidates === []) {
+            return ['omit' => $this->withoutUnplacedResults($rows, [], $report), 'recovery' => [], 'ignored' => []];
+        }
+        $steps = [];
+        $answers = [];
+        foreach ($rows as $position => $stored) {
+            if (($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT) {
+                $message = self::storedMessage($stored);
+                if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                    $steps[$position] = $message;
+                } elseif ($message instanceof AssistantMessage && self::carriesProviderContent($message)) {
+                    $answers[$position] = $message;
+                }
+            }
+        }
+        $omit = $ignored = [];
+        $recovery = [];
+        $honoured = [];
+        $named = [];
+        foreach ($candidates as $at) {
+            $payload = $rows[$at]->payload;
+            $claimed = is_array($payload[self::UNREPLAYABLE] ?? null) ? ($payload[self::UNREPLAYABLE]['position'] ?? null) : null;
+            $claimed = is_int($claimed) ? $claimed : null;
+            $stands = $claimed !== null
+                && $rows[$at]->type === MessageMapper::TYPE_TOOL_RESULT
+                && ($payload[self::HARNESS] ?? null) === true
+                && ($payload[self::ANSWERS_STEP]['position'] ?? null) === $claimed
+                && isset(self::RECOVERY_REASONS[$payload[self::UNREPLAYABLE]['reason'] ?? ''])
+                && $claimed < $at
+                && (isset($steps[$claimed]) || isset($answers[$claimed]))
+                && ! isset($named[$claimed]);
+            if (! $stands) {
+                $omit[$at] = $ignored[$at] = true;
+                if ($report) {
+                    event(new RecoveryRowIgnored($this->sessionKeyOrNull(), $at, $claimed));
+                }
+
+                continue;
+            }
+            // Its denials stand from here on, whatever the step reads as now.
+            $named[$claimed] = true;
+            $recovery[$at] = true;
+            $unreplayable = (isset($steps[$claimed])
+                ? $this->stepReason($steps[$claimed], $claimed, self::nextStep(array_keys($steps), $claimed), $rows)
+                : $this->unreplayableReason($answers[$claimed])) !== null;
+            if ($unreplayable) {
+                $honoured[$claimed] = true;
+            }
+            if ($unreplayable || ! isset($steps[$claimed])) {
+                // A row with no calls has no results to replay this with.
+                $omit[$at] = true;
+            }
+            if (! $unreplayable && $report) {
+                event(new RecoveryRowIgnored($this->sessionKeyOrNull(), $at, $claimed));
+            }
+        }
+        $positions = array_keys($steps);
+        foreach (array_keys($honoured) as $position) {
+            $omit[$position] = true;
+            if (! isset($steps[$position])) {
+                // A row with no calls has no rows answering it.
+                continue;
+            }
+            foreach ($this->rowsAnswering($steps[$position], $position, self::nextStep($positions, $position), $rows) as $at) {
+                $omit[$at] = true;
+            }
+        }
+        // The results of such a step are of no other one, also behind a later step.
+        foreach ($honoured === [] ? [] : $rows as $at => $stored) {
+            $payload = $stored->type === MessageMapper::TYPE_TOOL_RESULT && is_array($stored->payload) ? $stored->payload : [];
+            $of = $payload[self::ANSWERS_STEP]['position'] ?? null;
+            if (isset($omit[$at]) || ! is_int($of) || $of >= $at || ! isset($honoured[$of], $steps[$of])) {
+                continue;
+            }
+            // Under a step the application stored with the id of the run that
+            // wrote the row, it can be of the step before (see newestStepOf()).
+            // Then it stays only for calls that are sent, by the ids it was stored with.
+            $unsure = ! isset($payload[self::ANSWERS_STEP]['read']) && self::recordedByHost($steps[$of]) && isset($stored->run_id) && $stored->run_id === ($rows[$of]->run_id ?? null);
+            $key = static fn (string $id, string $name, ?string $callId): string => $id."\0".$name.($unsure ? "\0".($callId ?? $id) : '');
+            $calls = [];
+            foreach ($unsure ? array_diff_key($steps, $omit) : [$of => $steps[$of]] as $before => $step) {
+                foreach ($before < $at ? $step->toolCalls : [] as $call) {
+                    $calls[$key($call->id, $call->name, $call->resultId)] = true;
+                }
+            }
+            $row = $unsure ? MessageMapper::fromArray($stored->type, [...$payload, 'tool_results' => $payload[self::AS_STORED] ?? $payload['tool_results'] ?? []]) : self::storedMessage($stored);
+            $results = $row instanceof ToolResultMessage ? $row->toolResults : [];
+            $fits = array_filter($results, static fn (ToolResult $result): bool => ! isset($calls[$key($result->toolCallId, $result->toolName, $result->toolCallResultId)])) === [];
+            if ($results !== [] && $fits !== $unsure) {
+                // A denial in it still counts for its question.
+                $omit[$at] = $ignored[$at] = true;
+            }
+        }
+
+        return ['omit' => $this->withoutUnplacedResults($rows, $omit, $report), 'recovery' => $recovery, 'ignored' => $ignored];
+    }
+
+    /**
+     * `$omit` with each result row the application recorded behind a later
+     * step that does not say which call it is for (see stepTaking()). With
+     * `$report` a {@see ResultRowIgnored} says so.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position, ascending
+     * @param  array<int, true>  $omit
+     * @return array<int, true>
+     */
+    private function withoutUnplacedResults(array $rows, array $omit, bool $report): array
+    {
+        $steps = $given = [];
+        foreach ($rows as $at => $stored) {
+            foreach ($stored->type === MessageMapper::TYPE_ASSISTANT ? self::sentCalls($stored) : [] as $call) {
+                $steps[$at][$call->id."\0".$call->name][] = $call;
+            }
+            $row = $stored->type !== MessageMapper::TYPE_TOOL_RESULT || isset($omit[$at]) || self::writtenByHarness($stored) ? null : self::storedMessage($stored);
+            if (! $row instanceof ToolResultMessage || $row->toolResults === []) {
+                continue;
+            }
+            $of = self::stepTaking($row->toolResults, $steps, $given, $omit);
+            if ($of === null && StoredAnswer::ofRow($stored->type, $stored->payload) === [] && self::startedMarks($stored) === []) {
+                $omit[$at] = true;
+                if ($report) {
+                    event(new ResultRowIgnored($this->sessionKeyOrNull(), $at));
+                }
+            }
+            foreach ($of === null ? [] : $row->toolResults as $result) {
+                $key = $result->toolCallId."\0".$result->toolName;
+                $given[$of][$key] = ($given[$of][$key] ?? 0) + 1;
+            }
+        }
+
+        return $omit;
+    }
+
+    /**
+     * The step whose calls `$results`, one row of the application, are for.
+     * Directly behind a step with one of the calls it is that step. Behind a
+     * later one, when two or more steps have a call with the id and tool, the
+     * arguments have to fit one alone, and that has to be the newest that is
+     * sent. Null when no one step can be told, when it is left out, or when
+     * its call has a result of such a row already.
+     *
+     * @param  array<array-key, ToolResult>  $results
+     * @param  array<int, array<string, non-empty-list<ToolCall>>>  $steps  those before the row, by position and by id and tool
+     * @param  array<int, array<string, int>>  $given  how many results of such rows each call has
+     * @param  array<int, true>  $omit  the rows left out
+     */
+    private static function stepTaking(array $results, array $steps, array $given, array $omit): ?int
+    {
+        $key = static fn (ToolResult $result): string => $result->toolCallId."\0".$result->toolName;
+        $last = array_key_last($steps) ?? 0;
+        $here = array_filter($results, static fn (ToolResult $result): bool => isset($steps[$last][$key($result)]));
+        if ($here !== [] && (! isset($omit[$last]) || count($here) === count($results))) {
+            return isset($omit[$last]) ? null : $last;
+        }
+        $asStored = static fn (array $arguments): string => StoredStepCheck::canonical(json_decode((string) json_encode($arguments), true));
+        $of = [];
+        foreach ($results as $result) {
+            $holding = array_filter($steps, static fn (array $calls): bool => isset($calls[$key($result)]));
+            $newest = array_key_last(array_diff_key($holding, $omit)) ?? 0;
+            $fits = count($holding) < 2 ? $holding : array_filter($holding, static fn (array $calls): bool => $result->args !== []
+                && array_filter($calls[$key($result)], static fn (ToolCall $call): bool => $asStored($call->argumentsForResult()) === $asStored($result->args)) !== []);
+            $open = array_keys($fits) === [$newest] && ($given[$newest][$key($result)] ?? 0) < count($steps[$newest][$key($result)]);
+            $of[$holding === [] ? 'unknown' : ($open ? $newest : 'none')] = true;
+        }
+        $one = count($of) === 1 ? array_key_first($of) : null;
+
+        // Under an id no call has, it stays where it is.
+        return $one === 'unknown' ? $last : (is_int($one) ? $one : null);
+    }
+
+    /**
+     * Refuse to send the thread while a stored step has a result row
+     * answering one of its calls under another key than core pairs it by
+     * (see misPairedRows()), until the thread is recovered.
+     *
+     * @param  array<int, true>  $omit  the rows left out (see unreplayableRows())
+     *
+     * @throws UnreplayableStoredContent
+     */
+    private function refuseMisPairedAnswers(array $omit): void
+    {
+        if ($this->replayProvider() !== 'openai') {
+            return;
+        }
+        $rows = [];
+        $steps = [];
+        foreach ($this->rows() as $stored) {
+            $position = (int) $stored->position;
+            if (isset($omit[$position])) {
+                continue;
+            }
+            $rows[$position] = $stored;
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[$position] = $message;
+            }
+        }
+        $positions = array_keys($steps);
+        $of = $this->rowsOfSteps($steps, $rows);
+        foreach ($positions as $number => $position) {
+            if ($this->misPairedRows($steps[$position], $position, $positions[$number + 1] ?? PHP_INT_MAX, $of[$position]) !== []) {
+                throw UnreplayableStoredContent::stored();
+            }
+        }
+    }
+
+    /**
+     * The first of `$positions` after `$position`, or PHP_INT_MAX.
+     *
+     * @param  list<int>  $positions  ascending
+     */
+    private static function nextStep(array $positions, int $position): int
+    {
+        foreach ($positions as $candidate) {
+            if ($candidate > $position) {
+                return $candidate;
+            }
+        }
+
+        return PHP_INT_MAX;
+    }
+
+    /**
+     * The positions of the tool result rows answering the calls of the step
+     * at `$position`: after it and before `$next`, naming it in their
+     * answers-step key, or (with no such key) naming only its calls and
+     * approvals.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position
+     * @return list<int>
+     */
+    private function rowsAnswering(AssistantMessage $step, int $position, int $next, array $rows): array
+    {
+        $callIds = [];
+        foreach ($step->toolCalls as $call) {
+            $callIds[$call->id] = true;
+            if ($call->resultId !== null) {
+                $callIds[$call->resultId] = true;
+            }
+        }
+        $approvalIds = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests), true);
+        $own = [];
+        foreach ($rows as $at => $row) {
+            if ($at <= $position || $at >= $next || $row->type !== MessageMapper::TYPE_TOOL_RESULT) {
+                continue;
+            }
+            $payload = $row->payload;
+            if (! is_array($payload) || array_key_exists(self::UNREPLAYABLE, $payload) || array_key_exists(self::RECOVERY_DENIAL, $payload)) {
+                continue;
+            }
+            $mark = $payload[self::ANSWERS_STEP]['position'] ?? null;
+            if (is_int($mark)) {
+                if ($mark === $position) {
+                    $own[] = $at;
+                }
+
+                continue;
+            }
+            $message = self::storedMessage($row);
+            if (! $message instanceof ToolResultMessage || ($message->toolResults === [] && $message->toolApprovalResponses === [])) {
+                continue;
+            }
+            $named = array_filter($message->toolResults, static fn (ToolResult $result): bool => ! isset($callIds[$result->toolCallId])
+                && ($result->toolCallResultId === null || ! isset($callIds[$result->toolCallResultId]))) === []
+                && array_filter($message->toolApprovalResponses, static fn (ToolApprovalResponse $response): bool => ! isset($approvalIds[$response->approvalId])) === [];
+            if ($named) {
+                $own[] = $at;
+            }
+        }
+
+        return $own;
+    }
+
+    /**
+     * Mark every stored step that cannot be replayed unreplayable: a step
+     * whose tool calls repeat an id within the step ({@see StepCallIds}: an
+     * id, a result id, a request's call id or an approval id; reason
+     * `repeated_call_id`), or one whose stored content core refuses to send
+     * back (reason `stored_content_mismatch`).
+     *
+     * No stored row is rewritten. For each step ONE tool result row is
+     * appended, written by the harness (`harness: true`) and naming the step
+     * (`unreplayable: {reason, recovered_at, position}`, the answers-step key
+     * at the same position, `recovery_denial: {code}`). It ends each call of
+     * the step that no result answers as not run, and denies each request of
+     * the step whose call has none, each with the reason and the code
+     * `recovered_unreplayable`. A request a person has answered already is
+     * not denied: the answer stays as stored. The step, the rows answering its calls and
+     * this row are never replayed, and nothing in the row answers a call in
+     * any later request: it is a record. When the steps marked were the only
+     * ones after an earlier step that asked for approval, that step's calls
+     * without a result are ended as replaced, as a later step ends them,
+     * so none of them runs.
+     *
+     * Holds the session as a turn does: throws SessionLocked, having changed
+     * nothing, while a run holds it or has begun and not finished. The rows
+     * are written in one transaction. A dry run returns the same list and
+     * writes nothing. A step already marked is not marked again.
+     *
+     * A stored result a request leaves out because its call already has
+     * another (see leftOutResults()) is reported too, by its row's position,
+     * with the calls it names and the reason `duplicate_tool_result`. Nothing
+     * is written for it: the store is unchanged, and it is reported again
+     * while it stays stored.
+     *
+     * @internal Called through {@see PrismHarness::recoverRepeatedIdSteps()}.
+     *
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     *
+     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved  the approved calls that had no result and were ended
+     *
+     * @return list<array{position: int, call_ids: list<string>, reason?: string}> the steps marked (or that would be) and the results left out, by position
+     */
+    public function recoverRepeatedIdSteps(bool $dryRun = false, ?array &$approved = null): array
+    {
+        $marked = $this->markUnreplayableSteps($dryRun, $approved);
+        $report = [...$marked, ...$this->leftOutResultReport()];
+        usort($report, static fn (array $a, array $b): int => $a['position'] <=> $b['position']);
+
+        return $report;
+    }
+
+    /**
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     *
+     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
+     *
+     * @return list<array{position: int, call_ids: list<string>}>
+     */
+    private function markUnreplayableSteps(bool $dryRun, ?array &$approved): array
+    {
+        $approved = [];
+        $key = $this->sessionKeyOrNull();
+        if ($key === null || $dryRun) {
+            return $this->recoverSteps($dryRun, $approved);
+        }
+        $wait = max(0, (int) config('prism-harness.agent.lock_wait', 0));
+        if (Session::holdsLock($key)) {
+            throw SessionLocked::forKey($key, $wait);
+        }
+        $store = app(SessionStoreManager::class)->ephemeral();
+        if (! $store instanceof FencedSessionStore) {
+            throw new \LogicException('Recovering a session thread requires the ephemeral store to implement FencedSessionStore.');
+        }
+
+        return $store->withFencedLock($key, function (Closure $owned) use ($store, $key, $wait, &$approved): array {
+            $owned();
+            if (self::runInFlight($store, $key)) {
+                throw SessionLocked::forKey($key, $wait);
+            }
+
+            return $this->recoverSteps(false, $approved);
+        }, max(1, (int) config('prism-harness.agent.lock_ttl', 300)), $wait);
+    }
+
+    /**
+     * Mark, as recoverRepeatedIdSteps() does, each stored step whose calls
+     * share an id, from inside a run that already holds the session: such a
+     * step is no longer sent, and the conversation continues without it.
+     *
+     * @internal Called before a turn reads the conversation.
+     *
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     *
+     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
+     *
+     * @return list<array{position: int, call_ids: list<string>}> the steps marked, oldest first
+     */
+    public function recoverRepeatedIdStepsInRun(?array &$approved = null): array
+    {
+        return $this->recoverSteps(false, $approved, ['repeated_call_id']);
+    }
+
+    /**
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     * @param  list<string>|null  $only  the reasons to mark; null marks every one
+     *
+     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
+     *
+     * @return list<array{position: int, call_ids: list<string>}>
+     */
+    private function recoverSteps(bool $dryRun, ?array &$approved, ?array $only = null, bool $locked = false): array
+    {
+        $approved = [];
+        $omit = $this->unreplayableRows()['omit'];
+        $rows = [];
+        foreach ($this->rows() as $row) {
+            if (! isset($omit[(int) $row->position])) {
+                $rows[(int) $row->position] = $row;
+            }
+        }
+        $steps = [];
+        foreach ($rows as $position => $row) {
+            $message = $row->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($row) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[] = [$position, $message];
+            }
+        }
+        $of = $this->rowsOfSteps(array_column($steps, 1, 0), $rows);
+        $marked = [];
+        $kept = null;
+        $unmarked = [];
+        foreach ($steps as $index => [$position, $step]) {
+            $reason = $this->stepReason($step, $position, $steps[$index + 1][0] ?? PHP_INT_MAX, $of[$position]);
+            if ($reason === null) {
+                $kept = [$position, $step, $steps[$index + 1][0] ?? PHP_INT_MAX];
+
+                continue;
+            }
+            if ($only !== null && ! in_array($reason, $only, true)) {
+                $unmarked[$position] = true;
+
+                continue;
+            }
+            $results = [];
+            $started = [];
+            foreach ($this->rowsAnswering($step, $position, $steps[$index + 1][0] ?? PHP_INT_MAX, $rows) as $at) {
+                $message = self::storedMessage($rows[$at]);
+                $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
+                // Any started mark counts, however it was written: a call it
+                // names may have run.
+                $mark = is_array($rows[$at]->payload) ? ($rows[$at]->payload[self::STARTED] ?? null) : null;
+                if (is_array($mark) && is_string($mark['approval_id'] ?? null)) {
+                    $started[$mark['approval_id']] = true;
+                }
+            }
+            $marked[] = [
+                'started' => $started + $this->approvalsBeforeStartedRows($step, $position),
+                'position' => $position,
+                'call_ids' => array_map(static fn (ToolCall $call): string => $call->resultId ?? $call->id, array_values($step->toolCalls)),
+                'reason' => $reason,
+                // The one code names both cases; the text says which.
+                'text' => $reason === 'repeated_call_id' && $this->unreplayableReason($step) !== 'repeated_call_id' ? self::RECOVERED_REUSED_REASON : self::RECOVERY_REASONS[$reason],
+                'step' => $step,
+                'open' => self::callsWithoutResult($step->toolCalls, $results),
+            ];
+        }
+        // A row with no calls whose provider content cannot be replayed is
+        // marked too, with no calls to end.
+        foreach ($rows as $position => $row) {
+            $message = $row->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($row) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls === [] && self::carriesProviderContent($message)
+                && ($reason = $this->unreplayableReason($message)) !== null && ($only === null || in_array($reason, $only, true))) {
+                $marked[] = ['started' => [], 'position' => $position, 'call_ids' => [], 'reason' => $reason, 'text' => self::RECOVERY_REASONS[$reason], 'step' => $message, 'open' => []];
+            }
+        }
+        usort($marked, static fn (array $a, array $b): int => $a['position'] <=> $b['position']);
+        $list = array_map(static fn (array $step): array => ['position' => $step['position'], 'call_ids' => $step['call_ids']], $marked);
+        if ($dryRun || $marked === []) {
+            return $list;
+        }
+        if (! $locked) {
+            return $this->deciding(function () use (&$approved, $only): array {
+                return $this->recoverSteps(false, $approved, $only, true);
+            });
+        }
+
+        // The newest step that can be replayed, when every step after it is
+        // one marked now: those were what ended it, and once they are left
+        // out nothing does. Its calls without a result end as replaced.
+        $replaced = null;
+        if ($kept !== null && $kept[1]->toolApprovalRequests !== [] && $kept[2] !== PHP_INT_MAX
+            && array_filter($steps, static fn (array $step): bool => $step[0] > $kept[0]) !== []
+            && array_filter($steps, static fn (array $step): bool => $step[0] > $kept[0] && isset($unmarked[$step[0]])) === []) {
+            $results = [];
+            foreach ($this->rowsAnswering($kept[1], $kept[0], $kept[2], $rows) as $at) {
+                $message = self::storedMessage($rows[$at]);
+                $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
+            }
+            // Results recorded after the steps marked still answer it.
+            foreach ($rows as $at => $row) {
+                $mark = is_array($row->payload) ? ($row->payload[self::ANSWERS_STEP]['position'] ?? null) : null;
+                if ($at > $kept[2] && $mark === $kept[0]) {
+                    $message = self::storedMessage($row);
+                    $results = [...$results, ...($message instanceof ToolResultMessage ? $message->toolResults : [])];
+                }
+            }
+            // Only the calls an approval was asked for: any other is the
+            // application's, which can still record its result.
+            $open = self::requestedCalls($kept[1], $this->callsWithoutResult($kept[1]->toolCalls, $results));
+            // Any started mark counts, however it was written: a call it
+            // names may have run.
+            $started = [];
+            foreach ($rows as $row) {
+                $mark = is_array($row->payload) ? ($row->payload[self::STARTED] ?? null) : null;
+                if (is_array($mark) && is_string($mark['approval_id'] ?? null)) {
+                    $started[$mark['approval_id']] = true;
+                }
+            }
+            if ($open !== []) {
+                $replaced = [$kept[0], $kept[1], $open, $started + $this->approvalsBeforeStartedRows($kept[1], $kept[0])];
+            }
+        }
+
+        $at = Carbon::now('UTC')->toIso8601ZuluString('microsecond');
+        $decided = $this->recordedDecisions();
+        $approved = DB::connection($this->getConnectionName())->transaction(function () use ($marked, $replaced, $at, $decided): array {
+            $approved = [];
+            $position = (int) $this->storedMessages()->max('position');
+            foreach ($marked as $step) {
+                $reason = $step['text'];
+                // Each call is matched to its own request by position, so
+                // calls that share an id keep their own requests.
+                $requests = array_values($step['step']->toolApprovalRequests);
+                $asked = self::askedCalls($step['step'], $step['open']);
+                $results = [];
+                $denied = [];
+                $ended = [];
+                foreach ($step['open'] as $call) {
+                    $request = null;
+                    foreach ($requests as $i => $candidate) {
+                        if ($candidate->toolCallId === $call->id) {
+                            $request = $candidate;
+                            unset($requests[$i]);
+
+                            break;
+                        }
+                    }
+                    // A call a run started, or one no request asked
+                    // approval for, may have run: it is never recorded
+                    // as not run, and its approval is not denied.
+                    $unconfirmed = $request === null || isset($step['started'][$request->approvalId]);
+                    // A step the application recorded that reuses an earlier
+                    // step's call id: the application may have run its call.
+                    $hostCopy = $step['text'] === self::RECOVERED_REUSED_REASON && self::recordedByHost($step['step']);
+                    // Nor one the application may have run, its tool taking no approval now.
+                    $hostCopy = $hostCopy || $this->hostCallMayHaveRun($step['step'], $call);
+                    $mayHaveRun = $unconfirmed || $hostCopy || ! in_array($call, $asked, true);
+                    $results[] = [...(new ToolResult(
+                        toolCallId: $call->id,
+                        toolName: $call->name,
+                        args: $call->argumentsForResult(),
+                        result: $mayHaveRun ? self::INTERRUPTED_RESULT : $reason,
+                        toolCallResultId: $call->resultId,
+                    ))->toArray(), 'code' => $mayHaveRun ? self::UNCONFIRMED_CODE : self::RECOVERED_CODE];
+                    // The person's own answer stays the one stored.
+                    if (! $unconfirmed && ! isset($decided[$request->approvalId])) {
+                        $denied[] = [...(new ToolApprovalResponse($request->approvalId, false, $hostCopy ? self::INTERRUPTED_RESULT : $reason))->toArray(), 'code' => self::RECOVERED_CODE];
+                    }
+                    $ended[spl_object_id($call)] = $mayHaveRun ? self::INTERRUPTED_RESULT : $reason;
+                }
+                $approved = [...$approved, ...self::approvedCalls($step['step'], $ended, $decided)];
+                ThreadMessage::createRecoveryRow($this, [
+                    'position' => ++$position,
+                    'type' => MessageMapper::TYPE_TOOL_RESULT,
+                    'payload' => [
+                        'tool_results' => $results,
+                        'tool_approval_responses' => $denied,
+                        self::ANSWERS_STEP => ['position' => $step['position']],
+                        self::RECOVERY_DENIAL => ['code' => self::RECOVERED_CODE],
+                        self::UNREPLAYABLE => ['reason' => $step['reason'], 'recovered_at' => $at, 'position' => $step['position']],
+                        self::HARNESS => true,
+                    ],
+                ]);
+            }
+            if ($replaced !== null) {
+                [$stepAt, $step, $open, $started] = $replaced;
+                $requests = array_values($step->toolApprovalRequests);
+                $asked = self::askedCalls($step, $open);
+                $results = [];
+                $ended = [];
+                foreach ($open as $call) {
+                    $request = null;
+                    foreach ($requests as $i => $candidate) {
+                        if ($candidate->toolCallId === $call->id) {
+                            $request = $candidate;
+                            unset($requests[$i]);
+
+                            break;
+                        }
+                    }
+                    // As for a marked step: a call a run started may have
+                    // run, so it is never recorded as not run.
+                    $unconfirmed = $request === null || isset($started[$request->approvalId]) || ! in_array($call, $asked, true) || $this->hostCallMayHaveRun($step, $call) || ($this->resultsKept()[$stepAt][$call->id."\0".$call->name] ?? false);
+                    $result = (new ToolResult(
+                        toolCallId: $call->id,
+                        toolName: $call->name,
+                        args: $call->argumentsForResult(),
+                        result: $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
+                        toolCallResultId: $this->ownCallId($call),
+                    ))->toArray();
+                    $results[] = $unconfirmed ? [...$result, 'code' => self::UNCONFIRMED_CODE] : $result;
+                    $ended[spl_object_id($call)] = $unconfirmed ? self::INTERRUPTED_RESULT : self::REPLACED_REASON;
+                }
+                $approved = [...$approved, ...self::approvedCalls($step, $ended, $decided)];
+                $this->storedMessages()->create([
+                    'position' => ++$position,
+                    'type' => MessageMapper::TYPE_TOOL_RESULT,
+                    'payload' => [
+                        'tool_results' => $results,
+                        'tool_approval_responses' => [],
+                        self::REPLACED_MARK => ['approval_ids' => array_values(array_unique(array_map(
+                            static fn (ToolApprovalRequest $request): string => $request->approvalId, $step->toolApprovalRequests)))],
+                        self::ANSWERS_STEP => ['position' => $stepAt],
+                    ],
+                ]);
+            }
+
+            return $approved;
+        });
+        $this->afterRecording();
+
+        return $list;
+    }
+
+    /**
+     * The approval ids of every step that asked for approval and was
+     * SUPERSEDED: a later assistant row with tool calls was recorded after
+     * it, or a text or user row recorded outside its run ended it (the
+     * {@see self::REPLACED_MARK} on the row that did). An approval of one of
+     * them is refused, so it runs nothing.
+     *
+     * @internal Read when decisions are recorded.
+     *
+     * @return list<string>
+     */
+    public function replacedApprovalIds(): array
+    {
+        $omit = $this->unreplayableRows()['omit'];
+        $ids = [];
+        $steps = [];
+        foreach ($this->rows() as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            $payload = $stored->payload ?? null;
+            $mark = is_array($payload) ? ($payload[self::REPLACED_MARK]['approval_ids'] ?? null) : null;
+            if (is_array($mark)) {
+                $ids = [...$ids, ...array_filter($mark, 'is_string')];
+            }
+            $message = ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $steps[] = $message;
+            }
+        }
+        array_pop($steps);
+        foreach ($steps as $step) {
+            foreach ($step->toolApprovalRequests as $request) {
+                $ids[] = $request->approvalId;
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /** The payload key marking a row that ended a superseded step's calls. */
+    public const REPLACED_MARK = 'harness_replaced';
+
+    /**
+     * `$messages`, with a result row ending the calls of a step that is
+     * superseded before it was resolved, and those rows' approval ids.
+     *
+     * A later assistant row WITH TOOL CALLS always supersedes the step that
+     * asked for approval: core resolves only the newest. A later assistant
+     * text row or user row supersedes it when written outside the run that
+     * owns it (`$outside`): a host's note, or the user's follow-up. A call of
+     * that step with no result of its own gets the denial
+     * {@see self::REPLACED_REASON}, recorded immediately before the row that
+     * supersedes it, and so exactly once; a result for it later in the same
+     * write counts as its result. Results are matched to calls by position,
+     * as in endRepeatedIdStep(). System and tool result rows supersede
+     * nothing.
+     *
+     * @param  iterable<Message>  $messages
+     * @return array{0: list<Message>, 1: \WeakMap<ToolResultMessage, list<string>>, 2: ?int}
+     */
+    private function withReplacedStepsEnded(iterable $messages, bool $outside): array
+    {
+        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        /** @var \WeakMap<ToolResultMessage, list<string>> $marks */
+        $marks = new \WeakMap;
+        $supersedes = static fn (Message $message): bool => ($message instanceof AssistantMessage && $message->toolCalls !== [])
+            || ($outside && ($message instanceof AssistantMessage || $message instanceof UserMessage));
+        if (array_filter($messages, $supersedes) === []) {
+            return [$messages, $marks, null];
+        }
+
+        $step = $this->resolvableStep();
+        $current = $step['assistant'] ?? null;
+        $results = $step['results'] ?? [];
+        $replacedStep = $step['position'] ?? null;
+        $out = [];
+        foreach ($messages as $index => $message) {
+            if ($supersedes($message) && $current instanceof AssistantMessage && $current->toolApprovalRequests !== []) {
+                // Results this write records for the step, after this row.
+                $ahead = [];
+                for ($i = $index + 1, $n = count($messages); $i < $n; $i++) {
+                    if ($messages[$i] instanceof AssistantMessage && $messages[$i]->toolCalls !== []) {
+                        break;
+                    }
+                    if ($messages[$i] instanceof ToolResultMessage) {
+                        $ahead = [...$ahead, ...$messages[$i]->toolResults];
+                    }
+                }
+                // Only the calls an approval was asked for: any other is the
+                // application's, which can still record its result.
+                $open = self::requestedCalls($current, $this->callsWithoutResult($current->toolCalls, [...$results, ...$ahead]));
+                if ($open !== []) {
+                    // One that may have run is never recorded as not run.
+                    $mayHaveRun = $current === ($step['assistant'] ?? null) ? array_flip($this->approvalsToGiveAgain()) : [];
+                    $asked = self::askedCalls($current, $open);
+                    // Nor one the application may have run, its tool taking no
+                    // approval now: decided before anything is written.
+                    $hostMayHaveRun = [];
+                    foreach ($open as $call) {
+                        if ($this->hostCallMayHaveRun($current, $call)) {
+                            $hostMayHaveRun[spl_object_id($call)] = true;
+                        }
+                    }
+                    $ended = array_map(
+                        static fn (ToolCall $call): ToolResult => new ToolResult(
+                            toolCallId: $call->id,
+                            toolName: $call->name,
+                            args: $call->argumentsForResult(),
+                            result: isset($mayHaveRun[$call->id]) || ! in_array($call, $asked, true) || isset($hostMayHaveRun[spl_object_id($call)]) ? self::INTERRUPTED_RESULT : self::REPLACED_REASON,
+                            toolCallResultId: $call->resultId,
+                        ),
+                        $open,
+                    );
+                    $row = new ToolResultMessage($ended);
+                    $marks[$row] = array_values(array_unique(array_map(
+                        static fn (ToolApprovalRequest $request): string => $request->approvalId,
+                        $current->toolApprovalRequests,
+                    )));
+                    $out[] = $row;
+                    $results = [...$results, ...$ended];
+                }
+            }
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $current = $message;
+                $results = [];
+            } elseif ($message instanceof ToolResultMessage) {
+                $results = [...$results, ...$message->toolResults];
+            }
+            $out[] = $message;
+        }
+
+        return [$out, $marks, $replacedStep];
+    }
+
+    /**
+     * Those of `$open`, the calls of `$step` without a result, that a person
+     * was certainly asked about. A request names its call by id only. When
+     * calls share an id, a call nobody was asked about ran at once and has
+     * its result. With more open calls under an id than requests for it,
+     * nothing tells which of them ran and lost its result, so none of them
+     * is one.
+     *
+     * @param  list<ToolCall>  $open
+     * @return list<ToolCall>
+     */
+    private static function askedCalls(AssistantMessage $step, array $open): array
+    {
+        $requests = array_count_values(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step->toolApprovalRequests));
+        $calls = array_count_values(array_map(static fn (ToolCall $call): string => $call->id, $open));
+
+        return array_values(array_filter($open, static fn (ToolCall $call): bool => ($requests[$call->id] ?? 0) >= $calls[$call->id]));
+    }
+
+    /**
+     * Those of `$calls` that an approval request of `$step` names.
+     *
+     * @param  list<ToolCall>  $calls
+     * @return list<ToolCall>
+     */
+    private static function requestedCalls(AssistantMessage $step, array $calls): array
+    {
+        $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step->toolApprovalRequests), true);
+
+        return array_values(array_filter($calls, static fn (ToolCall $call): bool => isset($requested[$call->id])));
+    }
+
+    /**
+     * The calls no result answers, results matched to calls by position: a
+     * result is used once, by the first call with its id, name and arguments,
+     * then by the first with its id and name.
+     *
+     * @param  list<ToolCall>  $calls
+     * @param  list<ToolResult>  $results
+     * @return list<ToolCall>
+     */
+    private function callsWithoutResult(array $calls, array $results): array
+    {
+        $byResultCallId = $this->pairsByResultCallId();
+        // As the database gives them back: 1.0 is 1 there, and "1" is not "01".
+        $asStored = static fn (array $arguments): string => StoredStepCheck::canonical(json_decode((string) json_encode($arguments), true));
+        $answered = [];
+        foreach ([true, false] as $exact) {
+            foreach ($calls as $index => $call) {
+                if (isset($answered[$index])) {
+                    continue;
+                }
+                foreach ($results as $position => $result) {
+                    if (self::resultNamesCall($result, $call, $byResultCallId) && $result->toolName === $call->name
+                        && (! $exact || $asStored($result->args) === $asStored($call->argumentsForResult()))) {
+                        $answered[$index] = true;
+                        unset($results[$position]);
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_filter($calls, static fn (int $index): bool => ! isset($answered[$index]), ARRAY_FILTER_USE_KEY));
+    }
+
+    /**
+     * Whether `$result` answers `$call`. On OpenAI's Responses format a
+     * result answers a call only when both its ids name that call: its call
+     * id is the call's pairing key, and its id is the call's id or empty or
+     * invisible (the wire pairs it by its call id). A result whose two ids
+     * name different calls, or that has no call id, answers no call.
+     * Elsewhere a result answers the call its id names.
+     */
+    private static function resultNamesCall(ToolResult $result, ToolCall $call, bool $byResultCallId): bool
+    {
+        if (! $byResultCallId) {
+            return $result->toolCallId === $call->id;
+        }
+
+        return $result->toolCallResultId !== null && $result->toolCallResultId === ($call->resultId ?? $call->id)
+            && ($result->toolCallId === $call->id || EmptyCallId::is($result->toolCallId));
+    }
+
+    /**
+     * `$row` with each result whose call id is blank given the id of the
+     * call of `$calls` its result id names (see resultNamesCall()), so the
+     * replay pairs it with that call. Only the replayed form changes;
+     * nothing is stored.
+     *
+     * @param  list<ToolCall>  $calls  the calls of the step the row follows
+     */
+    private static function withBlankIdsNamed(ToolResultMessage $row, array $calls): ToolResultMessage
+    {
+        $changed = false;
+        $results = [];
+        foreach ($row->toolResults as $result) {
+            if (EmptyCallId::is($result->toolCallId) && $result->toolCallResultId !== null) {
+                foreach ($calls as $call) {
+                    if ($result->toolCallResultId === ($call->resultId ?? $call->id)) {
+                        $result = new ToolResult($call->id, $result->toolName, $result->args, $result->result, $result->toolCallResultId, $result->artifacts);
+                        $changed = true;
+
+                        break;
+                    }
+                }
+            }
+            $results[] = $result;
+        }
+
+        return $changed ? new ToolResultMessage($results, $row->toolApprovalResponses) : $row;
+    }
+
+    /** Whether this thread's results pair with their calls by call id (OpenAI's Responses format). */
+    private function pairsByResultCallId(): bool
+    {
+        return $this->replayProvider() === 'openai'
+            && (config('prism.providers.openai.api_format') ?? 'responses') === 'responses';
     }
 
     /**
@@ -1374,64 +5768,63 @@ class Thread extends Model implements ThreadContract
      */
     public function approvalToolNames(): ?array
     {
-        return $this->approvalToolScope()['names'] ?? null;
-    }
-
-    /**
-     * The tool scope of the approval a resume would act on, and whether it
-     * is TRUSTED (the offer the runtime stored with its own step) or the
-     * requested-tools fallback of a step with no trusted offer (a host step,
-     * an older worker's). Round 18 (A2): every tool of an untrusted scope
-     * needs a person for the whole resumed run.
-     *
-     * @internal
-     *
-     * @param  bool  $quiet  read it without the diagnostic (a second read in one resume)
-     * @return array{names: list<string>, trusted: bool, requested: list<string>}|null
-     */
-    public function approvalToolScope(bool $quiet = false): ?array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return null;
-        }
-        $payload = $paused['assistant'];
-        $requests = $payload['tool_approval_requests'] ?? [];
-        if (! is_array($requests) || $requests === []) {
-            return null;
-        }
-        // The tools this step asked a person about: each request's own call.
-        $requested = [];
-        $step = self::pairedStep($payload, $paused['results']);
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (is_string($request['approval_id'] ?? null)
-                && is_array($call) && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
-                $requested[] = $call['name'];
+        $omit = $this->unreplayableRows()['omit'];
+        $decisions = [];
+        foreach ($this->rows(newestFirst: true) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
             }
-        }
-        $requested = array_values(array_unique($requested));
-        $scope = $payload['harness_tool_names'] ?? null;
-        if (is_array($scope) && array_is_list($scope) && array_filter($scope, static fn (mixed $name): bool => ! is_string($name) || $name === '' || $name === '*') === []) {
-            /** @var list<string> $scope */
-            return ['names' => array_values(array_unique($scope)), 'trusted' => true, 'requested' => $requested];
+            $payload = $stored->payload;
+            if ($stored->type === MessageMapper::TYPE_TOOL_RESULT) {
+                foreach (StoredAnswer::answers($payload['tool_approval_responses'] ?? null) as $response) {
+                    $decisions[$response['approval_id']] ??= $response['approved'];
+                }
+
+                continue;
+            }
+            if ($stored->type === MessageMapper::TYPE_USER) {
+                return null;
+            }
+            if ($stored->type !== MessageMapper::TYPE_ASSISTANT) {
+                continue;
+            }
+            $requests = $payload['tool_approval_requests'] ?? [];
+            if (! is_array($requests) || $requests === []) {
+                return null;
+            }
+            if (($payload['tool_calls'] ?? []) === []) {
+                // A question in a row of its own offers nothing: the step
+                // whose call it asks about holds the offer.
+                continue;
+            }
+            $scope = $payload['harness_tool_names'] ?? null;
+            if (is_array($scope) && array_is_list($scope) && array_filter($scope, static fn (mixed $name): bool => ! is_string($name) || $name === '' || $name === '*') === []) {
+                /** @var list<string> $scope */
+                return array_values(array_unique($scope));
+            }
+
+            // Older workers did not persist the offer. Never reconstruct the
+            // whole mode: only approved requests on this record are knowable.
+            // Constant diagnostic: no arguments, tool names or participant ids.
+            Log::warning('Pending approval has no valid stored tool scope; offering approved requests only.');
+            $names = [];
+            foreach ($requests as $request) {
+                if (is_array($request) && ($id = StoredAnswer::approvalId($request['approval_id'] ?? null)) !== null
+                    && ($decisions[$id] ?? false)
+                    && is_string($request['tool_call_id'] ?? null)) {
+                    foreach ($payload['tool_calls'] ?? [] as $call) {
+                        if (is_array($call) && ($call['id'] ?? null) === $request['tool_call_id']
+                            && is_string($call['name'] ?? null) && $call['name'] !== '' && $call['name'] !== '*') {
+                            $names[] = $call['name'];
+                        }
+                    }
+                }
+            }
+
+            return array_values(array_unique($names));
         }
 
-        // No offer the runtime stored: an older worker did not persist it,
-        // or a HOST wrote the step (round 17: the offer is run state, read
-        // only on the runtime's own step, so a host cannot widen it). Never
-        // reconstruct the whole mode: only the calls this step asked a
-        // person about are knowable. Every one of them, approved or not, so
-        // the resolution can answer each (a denial, or no response) as it
-        // answers a step the runtime wrote; each needs a person for the
-        // whole resumed run (round 18, A2).
-        // Constant diagnostic: no arguments, tool names or participant ids.
-        if (! $quiet) {
-            Log::warning('Pending approval has no valid stored tool scope; offering the requested tools only.');
-        }
-        $names = $requested;
-
-        return ['names' => $names, 'trusted' => false, 'requested' => $requested];
+        return null;
     }
 
     /**
@@ -1443,27 +5836,24 @@ class Thread extends Model implements ThreadContract
      * stored rows (one assistant row per model step since the turn's user
      * row), so the count survives a reload, another worker and a deploy, and
      * compaction cannot erase it.
-     *
-     * Not the count a resume continues (G-387): that is `harness_steps_used`
-     * on the row the run parked on ({@see self::pausedStepsUsed()}), which
-     * includes the steps of its subagents, which these rows never hold. This
-     * is its floor, and the count for a row written before it was kept.
      */
     public function approvalRunSteps(): ?int
     {
+        $omit = $this->unreplayableRows()['omit'];
         $paused = null;
         $steps = 0;
-        $rows = $this->view()->rows;
-        for ($i = count($rows) - 1; $i >= 0; $i--) {
-            $stored = $rows[$i];
-            if ($stored['type'] === MessageMapper::TYPE_USER) {
+        foreach ($this->rows(newestFirst: true) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
+                continue;
+            }
+            if ($stored->type === MessageMapper::TYPE_USER) {
                 break;
             }
-            if ($stored['type'] !== MessageMapper::TYPE_ASSISTANT) {
+            if ($stored->type !== MessageMapper::TYPE_ASSISTANT) {
                 continue;
             }
             if ($paused === null) {
-                $requests = $stored['payload']['tool_approval_requests'] ?? [];
+                $requests = $stored->payload['tool_approval_requests'] ?? [];
                 $paused = is_array($requests) && $requests !== [];
                 if (! $paused) {
                     return null;
@@ -1476,967 +5866,37 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * What the run paused at the transcript tail wrote it had used, on the
-     * row it parked on (G-387): `none` when nothing at the tail is waiting on
-     * an approval, `absent` for a row written before the count was kept (or
-     * by anyone but the runtime: the count is a harness mark, round 16),
-     * `invalid` for a value this runtime could not have written, `valid`
-     * with the count otherwise.
+     * The model steps the turn at the transcript tail has taken: one
+     * assistant row per step since the turn's user row, read from the raw
+     * stored rows like {@see self::approvalRunSteps()}.
      *
-     * @internal Read by the runtime once, when a run that resumes it begins.
-     *
-     * @return array{0: 'none'|'absent'|'invalid'|'valid', 1: ?int}
+     * An empty prompt records no user row, so it continues this turn whether
+     * or not an approval is waiting, and its step count must too.
      */
-    public function pausedStepsUsed(): array
+    public function turnSteps(): int
     {
-        $view = $this->view();
-        for ($i = count($view->rows) - 1; $i >= 0; $i--) {
-            $stored = $view->rows[$i];
-            if ($stored['type'] === MessageMapper::TYPE_USER) {
-                return ['none', null];
-            }
-            if ($stored['type'] !== MessageMapper::TYPE_ASSISTANT) {
+        $omit = $this->unreplayableRows()['omit'];
+        $steps = 0;
+        foreach ($this->rows(newestFirst: true) as $stored) {
+            if (isset($omit[(int) $stored->position])) {
                 continue;
             }
-            $payload = $view->honoured[$i];
-            $requests = $payload['tool_approval_requests'] ?? [];
-            if (! is_array($requests) || $requests === []) {
-                return ['none', null];
-            }
-            if (! array_key_exists('harness_steps_used', $payload)) {
-                return ['absent', null];
-            }
-            $used = $payload['harness_steps_used'];
-
-            return RunBudgets::validUsed($used) ? ['valid', $used] : ['invalid', null];
-        }
-
-        return ['none', null];
-    }
-
-    /**
-     * Whether the approval paused at the transcript tail has a call the person
-     * has decided (approved or denied) that has no result yet: a resume has
-     * those decisions to act on before anything else.
-     *
-     * @internal
-     */
-    public function decidedCallsAwaitingResult(): bool
-    {
-        return $this->decidedApprovalIdsAwaitingResult() !== [];
-    }
-
-    /**
-     * The approval ids of the approval paused at the transcript tail that a
-     * person has decided (approved or denied) and whose call has no result
-     * yet: decisions a resume would act on (G-387). A call's result is one of
-     * its OWN, matched by position (round 13): a same-id sibling's result
-     * never makes it look finished.
-     *
-     * @internal
-     *
-     * @return list<string>
-     */
-    public function decidedApprovalIdsAwaitingResult(): array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return [];
-        }
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        $answered = self::decisionsOf($step);
-        $ids = [];
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if (is_string($request['approval_id'] ?? null) && isset($answered[$request['approval_id']])
-                && is_string($request['tool_call_id'] ?? null) && $at !== null && ! $step['answered'][$at]) {
-                $ids[] = $request['approval_id'];
-            }
-        }
-
-        return array_values(array_unique($ids));
-    }
-
-    /**
-     * The approval ids of the paused step that stand APPROVED and whose call
-     * has no outcome and was never started: approvals no run has acted on,
-     * which a denial may still revoke (G-401).
-     *
-     * @internal
-     *
-     * @return list<string>
-     */
-    public function approvedIdsAwaitingRun(): array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return [];
-        }
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        $decisions = self::decisionsOf($step);
-        $ids = [];
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $id = $request['approval_id'] ?? null;
-            if (is_string($id) && ($decisions[$id] ?? false) === true && $at !== null && ! $step['answered'][$at]) {
-                $ids[] = $id;
-            }
-        }
-
-        return array_values(array_unique($ids));
-    }
-
-    /**
-     * The step a decision can apply to: the run paused at the transcript
-     * tail, chosen by the ONE rule every such reader uses ({@see PausedStep},
-     * G-397), with the result rows that belong to it ({@see StepRows}), oldest
-     * first. Null when the conversation moved on past it, or nothing is paused.
-     *
-     * `$exceptStartedBy`: the started rows of that run are left out, so the
-     * run that is about to run a call it started still finds it awaiting.
-     *
-     * The run ids it names (the step's own, and each run that recorded one
-     * of its results) are only those of rows the RUNTIME wrote (round 16): a
-     * run id on any other row is a host's claim and owns nothing.
-     *
-     * @return array{position: int, run_id: ?string, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
-     */
-    private function pausedStep(?string $exceptStartedBy = null): ?array
-    {
-        return self::pausedOf($this->view(), $exceptStartedBy);
-    }
-
-    /**
-     * {@see self::pausedStep()} over a view.
-     *
-     * @return array{position: int, run_id: ?string, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>, result_runs: list<string>}|null
-     */
-    private static function pausedOf(ThreadView $view, ?string $exceptStartedBy = null): ?array
-    {
-        if ($view->paused === null) {
-            return null;
-        }
-        $index = $view->paused;
-        $runs = [];
-        foreach ($view->owned[$index] ?? [] as $i) {
-            $row = $view->rows[$i];
-            if (($view->honoured[$i]['tool_results'] ?? []) !== [] && ($row['harness'] ?? false) === true
-                && is_string($row['run_id'] ?? null) && $row['run_id'] !== '') {
-                $runs[] = $row['run_id'];
-            }
-        }
-        $step = $view->rows[$index];
-
-        return [
-            'position' => $step['position'],
-            'run_id' => ($step['harness'] ?? false) === true && is_string($step['run_id'] ?? null) && $step['run_id'] !== '' ? $step['run_id'] : null,
-            'assistant' => $view->step($index),
-            'results' => $view->ownedPayloads($index, $exceptStartedBy),
-            'result_runs' => array_values(array_unique($runs)),
-        ];
-    }
-
-    /**
-     * The approvals the harness itself answered in result rows (G-387 round
-     * 14): named by its replaced-step mark, the 0.26.x line's replaced mark,
-     * or a runner start's ended mark. Every reader of what is still pending
-     * treats them as answered, whatever row follows. Read only on rows the
-     * runtime wrote (the payloads given are honoured).
-     *
-     * @param  list<array<array-key, mixed>>  $results  oldest first
-     * @return array<string, true>
-     */
-    private static function markedApprovals(array $results): array
-    {
-        $marked = [];
-        foreach ($results as $payload) {
-            foreach ([self::SUPERSEDED, self::REPLACED_026, self::ENDED_BY_START] as $key) {
-                $mark = $payload[$key] ?? null;
-                foreach (is_array($mark) && is_array($mark['approval_ids'] ?? null) ? $mark['approval_ids'] : [] as $id) {
-                    if (is_string($id)) {
-                        $marked[$id] = true;
-                    }
-                }
-            }
-        }
-
-        return $marked;
-    }
-
-    /**
-     * The decision that stands for each approval decided on a paired step,
-     * by approval id: true when it is an approval ({@see StepRows::standing()}).
-     * An approval whose decisions all came after its call's outcome has none.
-     *
-     * @param  array{standing: array<string, array<array-key, mixed>|null>}  $step
-     * @return array<string, bool>
-     */
-    private static function decisionsOf(array $step): array
-    {
-        $decisions = [];
-        foreach ($step['standing'] as $id => $response) {
-            if ($response !== null) {
-                $decisions[$id] = ($response['approved'] ?? false) === true;
-            }
-        }
-
-        return $decisions;
-    }
-
-    /**
-     * One stored step paired by position ({@see ThreadView::pair()}).
-     *
-     * @param  array<array-key, mixed>  $assistant  the step's payload, as read
-     * @param  list<array<array-key, mixed>>  $results  the tool_result payloads that belong to it, oldest first (honoured)
-     * @return array{calls: list<mixed>, answered: list<bool>, interrupted: list<bool>, requests: list<array{request: array<array-key, mixed>, call: int|null}>, standing: array<string, array<array-key, mixed>|null>}
-     */
-    private static function pairedStep(array $assistant, array $results): array
-    {
-        return ThreadView::pair($assistant, $results);
-    }
-
-    /**
-     * The stored step that FIRST issued `$approvalId` and the result rows that
-     * belong to it ({@see StepRows}), or null (G-387 round 13; round 15).
-     *
-     * @return array{index: int, assistant: array<array-key, mixed>, results: list<array<array-key, mixed>>}|null
-     */
-    private function stepOf(string $approvalId): ?array
-    {
-        $view = $this->view();
-        $index = $view->askerOf($approvalId);
-        if ($index === null) {
-            return null;
-        }
-
-        return ['index' => $index, 'assistant' => $view->step($index), 'results' => $view->ownedPayloads($index)];
-    }
-
-    /**
-     * Whether a runner start ended the call this approval id was requested
-     * for, never run (G-387).
-     *
-     * Decided ONLY by the harness's own mark, on a row the runtime wrote
-     * (round 16), and scoped to the approval's own request: the approval
-     * reads ended when ANY result row after the row that asked for it, and
-     * before the next model step, carries the mark and the mark names this
-     * approval id (round 13). Never by result text (a tool can return any
-     * text) and never by a tool-call id across the thread (a provider may
-     * reuse ids: Gemini names them by function).
-     *
-     * @internal
-     */
-    public function endedByStart(string $approvalId): bool
-    {
-        return $this->markedAfterRequest($approvalId, self::ENDED_BY_START);
-    }
-
-    /**
-     * Whether a row after the step that first asked for `$approvalId`, and
-     * before the next assistant row, carries one of the marks `$keys` naming
-     * it, read only on rows the runtime wrote.
-     */
-    private function markedAfterRequest(string $approvalId, string ...$keys): bool
-    {
-        $view = $this->view();
-        $index = $view->askerOf($approvalId);
-        if ($index === null) {
-            return false;
-        }
-        for ($i = $index + 1, $n = count($view->rows); $i < $n; $i++) {
-            $type = $view->rows[$i]['type'];
-            if ($type === MessageMapper::TYPE_ASSISTANT) {
+            if ($stored->type === MessageMapper::TYPE_USER) {
                 break;
             }
-            if ($type !== MessageMapper::TYPE_TOOL_RESULT) {
-                continue;
-            }
-            foreach ($keys as $key) {
-                $mark = $view->honoured[$i][$key] ?? null;
-                if (is_array($mark) && is_array($mark['approval_ids'] ?? null) && in_array($approvalId, $mark['approval_ids'], true)) {
-                    return true;
-                }
-            }
+            $steps += $stored->type === MessageMapper::TYPE_ASSISTANT ? 1 : 0;
         }
 
-        return false;
-    }
-
-    /**
-     * {@see self::endedByStart()} over stored rows (each a payload with its
-     * `type`, and `harness: true` on a row the runtime wrote), oldest first.
-     * Pure: the cross-language thread-rows corpus pins the reading by driving
-     * this (G-387 round 13; the trust signal, round 16).
-     *
-     * @internal
-     *
-     * @param  iterable<array<array-key, mixed>>  $rows
-     */
-    public static function endedByStartIn(iterable $rows, string $approvalId): bool
-    {
-        return self::markedIn($rows, $approvalId, self::ENDED_BY_START);
-    }
-
-    /**
-     * Whether a result row after the approval's own request, and before the
-     * next model step, carries the harness mark `$key` naming it (on a row
-     * the runtime wrote: `harness: true`).
-     *
-     * @param  iterable<array<array-key, mixed>>  $rows
-     */
-    private static function markedIn(iterable $rows, string $approvalId, string $key): bool
-    {
-        $asked = false;
-        $issued = false;
-        $ended = false;
-        foreach ($rows as $row) {
-            $type = $row['type'] ?? null;
-            if ($type === MessageMapper::TYPE_ASSISTANT) {
-                // Only a step (G-408) asks for anything.
-                $requests = StepRows::objectCalls($row['tool_calls'] ?? null) === null ? [] : ($row['tool_approval_requests'] ?? []);
-                $names = false;
-                foreach (is_array($requests) ? $requests : [] as $request) {
-                    $names = $names || (is_array($request) && ($request['approval_id'] ?? null) === $approvalId && is_string($request['tool_call_id'] ?? null));
-                }
-                if ($names && ! $issued) {
-                    // The FIRST step that asked for it is its request (round
-                    // 15): a later step repeating the id asks for nothing.
-                    $issued = true;
-                    $asked = true;
-                    $ended = false;
-                } elseif ($asked) {
-                    // The next model step: its turn is over.
-                    $asked = false;
-                }
-
-                continue;
-            }
-            if (! $asked || $type !== MessageMapper::TYPE_TOOL_RESULT || ($row['harness'] ?? false) !== true) {
-                continue;
-            }
-            $mark = $row[$key] ?? null;
-            if (is_array($mark) && is_array($mark['approval_ids'] ?? null) && in_array($approvalId, $mark['approval_ids'], true)) {
-                $ended = true;
-            }
-        }
-
-        return $ended;
-    }
-
-    /** The payload key marking a result row a runner start ended calls with (G-387). */
-    public const ENDED_BY_START = 'harness_ended_by_start';
-
-    /**
-     * The payload key on a step's row naming the calls whose tool no source
-     * supplied when the step parked (G-493): a list of
-     * `{tool_call_id, approval_id}`, each call by its identity, never by its
-     * position. Written only by the harness, with the park row; a call it
-     * names never runs, whatever is decided or registered later, and a record
-     * the reader cannot resolve fails closed. A step stored without it (an
-     * earlier build) is read as E2 reads it: by the offer at the resume.
-     */
-    public const UNSUPPLIED_AT_PARK = 'harness_unsupplied';
-
-    /** What a call whose tool is not offered reads (round 18, E2; the release line's text). */
-    public const NOT_OFFERED_RESULT = 'Tool call was not run because its tool is not offered';
-
-    /** The payload key marking the row that denied a superseded step's calls (DECISION B, G-387 round 13). */
-    public const SUPERSEDED = 'harness_superseded';
-
-    /** The mark 0.26.x writes on the same row (release/0.26.x Thread::REPLACED_MARK), read for upgraded threads. */
-    private const REPLACED_026 = 'harness_replaced';
-
-    /** The result each gated call of a superseded step is given, the same in every language (DECISION B). */
-    public const SUPERSEDED_RESULT = 'Tool call was not run because a later step replaced it';
-
-    /**
-     * What a gated call no person was asked about is answered when its step
-     * is resumed: it needs an approval and none was requested, so it never
-     * ran. Core's own answer for a gated call with no approval response, so
-     * the model reads one sentence for one case, whoever answers it.
-     */
-    public const NO_APPROVAL_RESULT = 'No approval response provided';
-
-    /**
-     * The result of an approved call whose start the decision that stands
-     * refused (G-387 round 17, Py run21 I3): a denial recorded while it had
-     * no outcome stands over the approval (G-401, denial wins), so it never
-     * started.
-     */
-    public const START_DENIED = 'Not run: this call was denied before it started.';
-
-    /**
-     * Whether a new message would supersede the paused step now (DECISION
-     * B): it has calls with no result. The runtime then records the message
-     * and those calls' denials in ONE write before its turn is sent (G-404,
-     * round 14), so no decision can land between them, and a turn that fails
-     * afterwards still leaves the step replaced, beside the message that
-     * replaced it.
-     *
-     * @internal Called by the runtime when a new message starts a turn.
-     */
-    public function supersedes(): bool
-    {
-        return $this->supersededDenials([]) !== null;
-    }
-
-    /**
-     * `$messages` with the superseded step's denials before the first row
-     * that supersedes it (DECISION B), or unchanged.
-     *
-     * What supersedes the paused step (the refinement of DECISION B): ANY
-     * later assistant row with tool calls; or a later assistant text row or
-     * user row recorded OUTSIDE the run that owns the step. The harness's own
-     * rows inside that run (a structured turn's own answer) do not. Inside is
-     * `$inRun`, the run the RUNTIME says it is recording for
-     * ({@see InRunRecording}, set only by the runtime's own,
-     * private recording): a run id a caller passes to record(), or any other
-     * public route, proves nothing, so a host row reads as outside whatever
-     * run id it names.
-     *
-     * @param  list<Message>  $messages
-     * @return list<Message>
-     */
-    private function withSupersededDenials(array $messages, ?string $inRun): array
-    {
-        $found = $this->supersedingAt($messages, $inRun);
-        if ($found === null) {
-            return $messages;
-        }
-        ['at' => $at, 'denials' => $denials] = $found;
-        $this->supersededRows ??= new \WeakMap;
-        $this->supersededRows[$denials['message']] = $denials['approvals'];
-
-        return [...array_slice($messages, 0, $at), $denials['message'], ...array_slice($messages, $at)];
-    }
-
-    /**
-     * Where `$messages` would supersede the paused step, and the denials its
-     * open calls would get there; null when they supersede nothing (see
-     * {@see self::withSupersededDenials()}).
-     *
-     * @param  list<Message>  $messages
-     * @return array{at: int, denials: array{message: ToolResultMessage, approvals: list<string>}}|null
-     */
-    private function supersedingAt(array $messages, ?string $inRun): ?array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return null;
-        }
-        // The runs that own the step: the one that recorded it, and every
-        // run that recorded one of its results (a resume answering it), each
-        // read only from a row the runtime wrote (round 16).
-        $owners = array_filter([$paused['run_id'], ...$paused['result_runs']], 'is_string');
-        $outside = $inRun === null || ! in_array($inRun, $owners, true);
-        $at = null;
-        foreach ($messages as $index => $message) {
-            // A host's exact copy of a step is no row (G-418, round 18): it
-            // supersedes nothing, as every reader reads it.
-            if ($inRun === null && $message instanceof AssistantMessage && $this->isOnlyACopy($message)) {
-                continue;
-            }
-            if (($message instanceof AssistantMessage && $message->toolCalls !== [])
-                || ($outside && ($message instanceof UserMessage || $message instanceof AssistantMessage))) {
-                $at = $index;
-
-                break;
-            }
-        }
-        if ($at === null) {
-            return null;
-        }
-        $denials = $this->supersededDenials(array_values(array_filter(array_slice($messages, 0, $at), static fn (Message $m): bool => $m instanceof ToolResultMessage)));
-
-        return $denials === null ? null : ['at' => $at, 'denials' => $denials];
-    }
-
-    /**
-     * Whether `$message`, stored now as a host row, would be read as no row
-     * at all ({@see ProviderItems::withoutCopiedCalls()}).
-     */
-    private function isOnlyACopy(AssistantMessage $message): bool
-    {
-        if ($message->toolCalls === []) {
-            return false;
-        }
-        $rows = $this->view()->rows;
-        $position = $rows === [] ? 1 : (int) $rows[array_key_last($rows)]['position'] + 1;
-        $candidate = ['position' => $position, 'type' => MessageMapper::TYPE_ASSISTANT, 'run_id' => null, 'harness' => false,
-            // As it would be stored and read back: plain arrays, never the
-            // JSON-object wrappers the mapper writes with.
-            'payload' => (array) json_decode((string) json_encode(MessageMapper::toArray($message)), true)];
-        $read = ProviderItems::withoutCopiedCalls([...$rows, $candidate]);
-
-        return ($read[array_key_last($read)]['position'] ?? null) !== $position;
-    }
-
-    /** @var \WeakMap<ToolResultMessage, list<string>>|null */
-    private ?\WeakMap $supersededRows = null;
-
-    /** Why the last start was refused, when it can say ({@see self::startRefusal()}). */
-    private ?string $startRefusal = null;
-
-    /**
-     * The denials the paused step's open gated calls get when it is
-     * superseded, and the approvals they were asked under (call order); null
-     * when nothing is paused or nothing of it is open. A gated call is one an
-     * approval request was issued for; one with a result of its own, stored
-     * or in `$alsoResults`, is not open.
-     *
-     * @param  list<ToolResultMessage>  $alsoResults
-     * @return array{message: ToolResultMessage, approvals: list<string>}|null
-     */
-    private function supersededDenials(array $alsoResults): ?array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return null;
-        }
-        $extra = array_map(static fn (ToolResultMessage $m): array => MessageMapper::toArray($m), $alsoResults);
-        $step = self::pairedStep($paused['assistant'], [...$paused['results'], ...$extra]);
-        // Every call of the step with no result of its own: a call that ran
-        // has one, so the rest were waiting on a person.
-        $open = array_keys(array_filter($step['answered'], static fn (bool $answered): bool => ! $answered));
-        if ($open === []) {
-            return null;
-        }
-        $approvals = [];
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if ($at !== null && in_array($at, $open, true) && is_string($request['approval_id'] ?? null)) {
-                $approvals[$at] = $request['approval_id'];
-            }
-        }
-        ksort($approvals);
-        $results = [];
-        foreach ($open as $at) {
-            $results[] = ThreadView::endedResult($step['calls'][$at], self::SUPERSEDED_RESULT);
-        }
-
-        return ['message' => new ToolResultMessage($results), 'approvals' => array_values($approvals)];
-    }
-
-    /**
-     * The stored payload of a superseded step's denials: the result row, then
-     * the harness's mark naming the approvals (DECISION B), the same shape as
-     * the ended mark of a runner start.
-     *
-     * @internal Pure: the cross-language corpora pin it.
-     *
-     * @param  list<string>  $approvals
-     * @return array<string, mixed>
-     */
-    public static function supersededPayload(ToolResultMessage $message, array $approvals): array
-    {
-        return [...MessageMapper::toArray($message), self::SUPERSEDED => ['approval_ids' => $approvals]];
-    }
-
-    /**
-     * Whether the paused step this approval was asked on was superseded with
-     * its call open (DECISION B): the harness's own mark, scoped as the ended
-     * mark is ({@see self::endedByStart()}).
-     *
-     * @internal
-     */
-    public function supersededByLaterStep(string $approvalId): bool
-    {
-        // This line's mark, or the one 0.26.x writes on the same row
-        // (`harness_replaced: {approval_ids}`): an upgraded thread reads the
-        // same. 0.26.x rows written before that mark carry none, and read by
-        // the decision recorded, as they did there.
-        return $this->markedAfterRequest($approvalId, self::SUPERSEDED, self::REPLACED_026);
-    }
-
-    /**
-     * The calls of the approval paused at the transcript tail that have no
-     * recorded decision and no outcome, oldest first. Empty when nothing is
-     * waiting.
-     *
-     * @return list<array{name: string, arguments: mixed}>
-     */
-    public function unansweredApprovals(): array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return [];
-        }
-        // Each request's OWN call, by position (round 13): never the last
-        // call that happens to share its id.
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        $answered = [...self::decisionsOf($step), ...self::markedApprovals($paused['results'])];
-        $unanswered = [];
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (is_string($request['approval_id'] ?? null) && ! isset($answered[$request['approval_id']]) && ($at === null || ! $step['answered'][$at])
-                && is_string($request['tool_call_id'] ?? null) && is_array($call) && is_string($call['id'] ?? null) && is_string($call['name'] ?? null)) {
-                $unanswered[] = ['name' => $call['name'], 'arguments' => $call['arguments'] ?? []];
-            }
-        }
-
-        return $unanswered;
-    }
-
-    /**
-     * The approval ids the run paused at the transcript tail is still waiting
-     * on: issued by the last assistant step and not yet answered (G-354).
-     *
-     * Read from the raw stored rows, newest first, so compaction cannot erase
-     * it. A user turn, or an assistant step that asked nothing, ends the scope:
-     * nothing before it is pending. An id answered once is no longer pending,
-     * and neither is one whose call already has an OUTCOME (a result, a
-     * started row: round 16), by the same pairing the replay and the resolver
-     * use: a decision on it could never be acted on.
-     *
-     * @return list<string>
-     */
-    public function pendingApprovalIds(): array
-    {
-        return self::pendingOf($this->view());
-    }
-
-    /**
-     * {@see self::pendingApprovalIds()} over a view.
-     *
-     * @return list<string>
-     */
-    private static function pendingOf(ThreadView $view): array
-    {
-        $paused = self::pausedOf($view);
-        if ($paused === null) {
-            return [];
-        }
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        // A decision, or the harness's own mark (round 14): an approval whose
-        // call the harness ended or denied as replaced is answered, even with
-        // no row after the one that says so.
-        $answered = [...self::decisionsOf($step), ...self::markedApprovals($paused['results'])];
-        $closed = [];
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if (is_string($request['approval_id'] ?? null) && $at !== null && $step['answered'][$at]) {
-                $closed[$request['approval_id']] = true;
-            }
-        }
-        $pending = [];
-        foreach ($paused['assistant']['tool_approval_requests'] ?? [] as $request) {
-            if (is_array($request) && is_string($request['approval_id'] ?? null) && $request['approval_id'] !== ''
-                && ! array_key_exists($request['approval_id'], $answered) && ! isset($closed[$request['approval_id']])) {
-                $pending[] = $request['approval_id'];
-            }
-        }
-
-        return array_values(array_unique($pending));
-    }
-
-    /**
-     * Whether the step the run paused at the transcript tail repeats a call
-     * id, among its tool calls or among its approval requests. A decision
-     * reaches a call through the call id its request names, so a repeated id
-     * cannot say which call a decision belongs to.
-     *
-     * @internal Read when decisions are recorded.
-     */
-    public function pausedStepRepeatsCallIds(): bool
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return false;
-        }
-        $callIds = [];
-        // The step's calls by the ONE rule (G-408): its object entries.
-        foreach (StepRows::objectCalls($paused['assistant']['tool_calls'] ?? null) ?? [] as $call) {
-            $callIds[] = is_scalar($call['id'] ?? null) ? (string) $call['id'] : '';
-        }
-        $requestCallIds = [];
-        $approvalIds = [];
-        foreach ($paused['assistant']['tool_approval_requests'] ?? [] as $request) {
-            $requestCallIds[] = is_array($request) && is_scalar($request['tool_call_id'] ?? null) ? (string) $request['tool_call_id'] : '';
-            $approvalIds[] = is_array($request) && is_scalar($request['approval_id'] ?? null) ? (string) $request['approval_id'] : '';
-        }
-
-        // A repeated APPROVAL id across distinct calls fails closed too: one
-        // decision cannot say which call it answers (the release lines' rule).
-        return count($callIds) !== count(array_unique($callIds, SORT_STRING))
-            || count($requestCallIds) !== count(array_unique($requestCallIds, SORT_STRING))
-            || count($approvalIds) !== count(array_unique($approvalIds, SORT_STRING));
-    }
-
-    /**
-     * The calls of the paused step that have no outcome, each with whether
-     * a request was issued for it (round 18, A21 and E2): what a resume's
-     * resolution may leave unanswered, so the runtime answers it before the
-     * model is asked.
-     *
-     * @internal
-     *
-     * Each also says whether its tool was not supplied when the step parked
-     * (G-493): named by the step's row, or its record is unresolvable; and
-     * whether the step as read repeats a call id, a request's call id or an
-     * approval id (core then denies every gated call of the step).
-     *
-     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool, repeated: bool}>
-     */
-    public function pausedOpenCalls(): array
-    {
-        $paused = $this->pausedStep();
-        if ($paused === null) {
-            return [];
-        }
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        $asked = [];
-        foreach ($step['requests'] as ['call' => $at]) {
-            if ($at !== null) {
-                $asked[$at] = true;
-            }
-        }
-        $message = MessageMapper::fromArray(MessageMapper::TYPE_ASSISTANT, $paused['assistant']);
-        $calls = $message instanceof AssistantMessage ? array_values($message->toolCalls) : [];
-        $unsupplied = app(UnsuppliedAtPark::class)->named($paused['assistant'], $calls, $paused['position']);
-        // As core decides it for the whole step: its call ids, its requests'
-        // call ids or its requests' approval ids repeat.
-        $requests = $message instanceof AssistantMessage ? $message->toolApprovalRequests : [];
-        $repeats = static fn (array $ids): bool => count($ids) !== count(array_unique($ids, SORT_STRING));
-        $repeated = $repeats(array_map(static fn (ToolCall $call): string => $call->id, $calls))
-            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $requests))
-            || $repeats(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId, $requests));
-        $open = [];
-        foreach ($calls as $at => $call) {
-            if (! ($step['answered'][$at] ?? true)) {
-                $open[] = ['call' => $call, 'asked' => isset($asked[$at]), 'unsupplied' => $unsupplied[$at] ?? true, 'repeated' => $repeated];
-            }
-        }
-
-        return $open;
-    }
-
-    /**
-     * Every approval id the run paused at the transcript tail asked for,
-     * answered or not; empty when the tail is a user turn or an assistant
-     * step that asked nothing. A turn with no new message continues exactly
-     * these calls (G-366).
-     *
-     * @internal
-     *
-     * @return list<string>
-     */
-    public function pausedApprovalIds(): array
-    {
-        $ids = [];
-        foreach ($this->pausedStep()['assistant']['tool_approval_requests'] ?? [] as $request) {
-            if (is_array($request) && is_string($request['approval_id'] ?? null) && $request['approval_id'] !== '') {
-                $ids[] = $request['approval_id'];
-            }
-        }
-
-        return array_values(array_unique($ids));
-    }
-
-    /**
-     * The run that asked for an approval id, read from the stored row that
-     * carries the request; null when no row in this thread issued it (G-285).
-     *
-     * @internal
-     */
-    public function approvalRunId(string $approvalId): ?string
-    {
-        $view = $this->view();
-        $index = $view->askerOf($approvalId);
-        $runId = $index === null ? null : ($view->rows[$index]['run_id'] ?? null);
-
-        return is_string($runId) && $runId !== '' ? $runId : null;
-    }
-
-    /**
-     * The call an approval id was requested for, or null.
-     *
-     * @return array{name: string, arguments: mixed}|null
-     */
-    public function approvalCall(string $approvalId): ?array
-    {
-        // The request's OWN call, paired by position (round 13): with a
-        // repeated id, never the first or last call that shares it.
-        $found = $this->stepOf($approvalId);
-        if ($found === null) {
-            return null;
-        }
-        $step = self::pairedStep($found['assistant'], $found['results']);
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            if (($request['approval_id'] ?? null) !== $approvalId) {
-                continue;
-            }
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (is_array($call) && ($call['id'] ?? null) === ($request['tool_call_id'] ?? false) && is_string($call['name'] ?? null)) {
-                return ['name' => $call['name'], 'arguments' => $call['arguments'] ?? []];
-            }
-
-            return null;
-        }
-
-        return null;
-    }
-
-    /**
-     * How many calls of the turn paused at the transcript tail a person
-     * approved, for this tool and these arguments, that have no result yet.
-     *
-     * The decision that STANDS for an approval id is the answer, as in
-     * {@see self::approvalDecisions()} and in the history a provider is sent:
-     * a later approval never overrides a denial.
-     *
-     * @internal The evidence a gated tool requires before it runs. `$runId`: the run asking.
-     */
-    public function approvedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
-    {
-        // The run that started a call (round 15) still finds it awaiting:
-        // its own started rows are left out, every other run's count.
-        $paused = $this->pausedStep($runId);
-        if ($paused === null) {
-            return 0;
-        }
-        // A step whose call ids repeat runs none of its gated calls, whatever
-        // was decided or however the decision reached the thread (G-392,
-        // G-397): it gives no gated tool any approval evidence.
-        if ($this->pausedStepRepeatsCallIds()) {
-            return 0;
-        }
-        // Each approved request's OWN call, and a result of its own
-        // (round 13): a same-id sibling's result finishes nothing.
-        $step = self::pairedStep($paused['assistant'], $paused['results']);
-        $approved = array_diff_key(array_filter(self::decisionsOf($step)), self::markedApprovals($paused['results']));
-        $count = 0;
-        foreach ($step['requests'] as ['request' => $request, 'call' => $at]) {
-            $call = $at === null ? null : ($step['calls'][$at] ?? null);
-            if (! is_string($request['approval_id'] ?? null) || ! isset($approved[$request['approval_id']])
-                || ! is_string($request['tool_call_id'] ?? null) || ! is_array($call) || ! is_string($call['id'] ?? null)
-                || $step['answered'][$at] || ($call['name'] ?? null) !== $name || ! StepRows::binds($request, $call)) {
-                continue;
-            }
-            $arguments = $call['arguments'] ?? [];
-            if (CanonicalJson::digest(is_string($arguments) ? (json_decode($arguments, true) ?? []) : $arguments) === $argumentsDigest) {
-                $count++;
-            }
-        }
-
-        return $count;
-    }
-
-    /**
-     * Every pending approval at the transcript tail, with the tool it was
-     * asked for and the digest of its stored arguments (G-360). Read from the
-     * thread only: a plan binds to these ids and to no other.
-     *
-     * @internal
-     *
-     * @return list<array{id: string, name: string, digest: string}>
-     */
-    public function pendingApprovalCalls(): array
-    {
-        $calls = [];
-        foreach ($this->pendingApprovalIds() as $id) {
-            $call = $this->approvalCall($id);
-            if ($call === null) {
-                continue;
-            }
-            $arguments = $call['arguments'];
-            $calls[] = ['id' => $id, 'name' => $call['name'],
-                'digest' => CanonicalJson::digest(is_string($arguments) ? (json_decode($arguments, true) ?? []) : $arguments)];
-        }
-
-        return $calls;
-    }
-
-    /**
-     * The decision that STANDS for every decided approval, by approval id:
-     * true when it is an approval (G-360; G-401; round 16). Read by the ONE
-     * rule ({@see StepRows::standing()}) over the rows of the step that first
-     * asked for each: a decision recorded after the call started, ran or was
-     * answered never counts. An approval no step asked for reads as before: a
-     * denial over an approval.
-     *
-     * @internal
-     *
-     * @return array<string, bool>
-     */
-    public function approvalDecisions(): array
-    {
-        return self::standingOf($this->view());
-    }
-
-    /**
-     * {@see self::approvalDecisions()} over a view.
-     *
-     * @return array<string, bool>
-     */
-    private static function standingOf(ThreadView $view): array
-    {
-        $decided = [];
-        foreach ($view->steps as $index) {
-            foreach (self::pairedStep($view->step($index), $view->ownedPayloads($index))['standing'] as $id => $response) {
-                if ($response !== null && $view->askerOf($id) === $index) {
-                    $decided[$id] = ($response['approved'] ?? false) === true;
-                }
-            }
-        }
-        foreach ($view->rows as $row) {
-            if ($row['type'] !== MessageMapper::TYPE_TOOL_RESULT) {
-                continue;
-            }
-            foreach (is_array($row['payload']['tool_approval_responses'] ?? null) ? $row['payload']['tool_approval_responses'] : [] as $response) {
-                if (is_array($response) && is_string($response['approval_id'] ?? null) && $view->askerOf($response['approval_id']) === null) {
-                    $id = $response['approval_id'];
-                    $decided[$id] = ($decided[$id] ?? true) && ($response['approved'] ?? false) === true;
-                }
-            }
-        }
-
-        return $decided;
-    }
-
-    /**
-     * Whether each call of the step at `$position` of `$rows` has an outcome
-     * (G-387 round 16, the reader rule: a result answers the first call of
-     * its step that has none). Pure: the thread-rows corpus pins it.
-     *
-     * @internal
-     *
-     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows
-     * @return list<bool>
-     */
-    public static function callOutcomesIn(array $rows, int $position): array
-    {
-        $view = ThreadView::of($rows);
-        $index = $view->at[$position] ?? null;
-        if ($index === null || ! StepRows::isStep($view->rows[$index]['type'], $view->rows[$index]['payload'])) {
-            return [];
-        }
-
-        return self::pairedStep($view->step($index), $view->ownedPayloads($index))['answered'];
-    }
-
-    /**
-     * What each approval reads over `$rows` (G-387 round 16): whether it is
-     * pending, and the decision that stands for it (null for none). Pure:
-     * the thread-rows corpus pins it.
-     *
-     * @internal
-     *
-     * @param  list<array{position: int, type: string, run_id?: ?string, harness?: bool, payload: array<array-key, mixed>}>  $rows
-     * @param  list<string>  $approvalIds
-     * @return list<array{approval_id: string, pending: bool, decision: bool|null}>
-     */
-    public static function approvalReadsIn(array $rows, array $approvalIds): array
-    {
-        $view = ThreadView::of($rows);
-        $pending = self::pendingOf($view);
-        $decided = self::standingOf($view);
-
-        return array_map(static fn (string $id): array => ['approval_id' => $id, 'pending' => in_array($id, $pending, true),
-            'decision' => $decided[$id] ?? null], $approvalIds);
+        return $steps;
     }
 
     private function afterRecording(): self
     {
-        $this->supersededRows = null;
+
         // The relation may already be loaded; without this a caller that reads
         // messages() after record() in the same request sees the stale set.
         $this->unsetRelation('storedMessages');
+        self::$written++;
 
         return $this;
     }

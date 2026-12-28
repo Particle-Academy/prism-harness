@@ -7,9 +7,11 @@ namespace Prism\Harness\Tools;
 use Closure;
 use LogicException;
 use Prism\Harness\Contracts\DeclaresToolScope;
+use Prism\Harness\Exceptions\InvalidToolName;
 use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
+use Prism\Harness\Support\EmptyCallId;
 use Prism\Harness\Support\RegistrationOwner;
 use Prism\Prism\Tool;
 use WeakMap;
@@ -140,6 +142,7 @@ final class ToolRegistry
 
     private function claim(string $name, ?string $owner, string $source, ?string $predecessor = null): void
     {
+        self::assertNamed($name);
         $label = RegistrationOwner::label($owner, $this->agent);
         $previous = $this->metadata[$name] ?? null;
         if ($predecessor !== null) {
@@ -224,6 +227,18 @@ final class ToolRegistry
         return $this->resolveEntries([$name], $session, [], false)[$name] ?? null;
     }
 
+    /**
+     * Whether the static tool of this name asks for approval by itself;
+     * null when it is not a static tool (a factory's or provider's tool is
+     * known only once built).
+     *
+     * @internal
+     */
+    public function approvalConfigured(string $name): ?bool
+    {
+        return isset($this->tools[$name]) ? $this->tools[$name]->hasApprovalConfigured() : null;
+    }
+
     /** @return list<string> */
     public function names(): array
     {
@@ -270,6 +285,7 @@ final class ToolRegistry
         $provided = [];
         $metadata = $this->metadata;
         foreach ($additional as $name => $entry) {
+            self::assertNamed((string) $name);
             $owner = RegistrationOwner::label($entry['owner'], $this->agent);
             if ($this->strict() && isset($metadata[$name])) {
                 throw new RegistrationCollision($this->agent, $name, $metadata[$name]['owner'], $owner);
@@ -284,6 +300,7 @@ final class ToolRegistry
             $scopes = ($this->root ?? $this)->scopes;
             foreach ($this->providers as $server => $registration) {
                 foreach (($registration['provider'])($session) as $tool) {
+                    self::assertNamed($tool->name());
                     if ($this->strict() && isset($metadata[$tool->name()])) {
                         throw new RegistrationCollision($this->agent, $tool->name(), $metadata[$tool->name()]['owner'], $registration['owner']);
                     }
@@ -322,5 +339,17 @@ final class ToolRegistry
         }
 
         return $detailed;
+    }
+
+    /**
+     * A tool name needs a visible character: one that is empty or made only
+     * of the invisible characters EmptyCallId judges by is refused. Any other
+     * name is kept exactly as given.
+     */
+    private static function assertNamed(string $name): void
+    {
+        if (EmptyCallId::is($name)) {
+            throw InvalidToolName::registered();
+        }
     }
 }

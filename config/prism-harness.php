@@ -23,7 +23,7 @@ return [
     'tools' => ['do_math' => null],
     'default_task_list' => 'default',
 
-    // Dispatch a RunStepped event for every run step (G-282). Off by default: a step carries tool arguments, tool
+    // Dispatch a RunStepped event for every run step. Off by default: a step carries tool arguments, tool
     // results and model text, which any app recording or broadcasting all events would otherwise capture.
     // streamSteps() and streamDecision() yield steps whether or not this is on.
     'step_events' => (bool) env('HARNESS_STEP_EVENTS', false),
@@ -47,9 +47,9 @@ return [
     |--------------------------------------------------------------------------
     |
     | How long the ephemeral half of a session lives without being touched.
-    | Null keeps it until explicitly forgotten. Expiring it is safe by
-    | definition: the ephemeral half is the state whose loss degrades to a
-    | default rather than losing work.
+    | Null keeps it until explicitly forgotten. When it expires, the next run
+    | uses the configured default model and provider. The active mode has a
+    | lasting copy: it stays until it is switched or forgotten.
     |
     */
 
@@ -63,10 +63,10 @@ return [
     | Session state is split in two, because the halves have genuinely
     | different requirements:
     |
-    |   ephemeral — active mode, selected model, run bookkeeping. Losing it
+    |   ephemeral — selected model and provider, run bookkeeping. Losing it
     |               degrades to a default. Redis is the right home.
     |
-    |   durable   — threads and pending tool approvals. Losing these is a
+    |   durable   — threads, pending tool approvals, active mode. Losing these is a
     |               correctness failure: a pending approval is a half-executed
     |               action waiting on a human, not a cached value.
     |

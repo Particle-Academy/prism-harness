@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Facades\Prism;
@@ -20,6 +21,7 @@ use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Testing\PrismFake;
 use Prism\Prism\Text\Request;
 use Prism\Prism\Text\Response as TextResponse;
+use Prism\Prism\Text\Step;
 use Prism\Prism\Tool;
 use Tests\Fixtures\CostObserver;
 
@@ -109,7 +111,12 @@ it('still continues a successful old-core Stop with answered tools', function ()
 });
 
 it('executes a valid approved call but never one from a failed step', function (bool $failed): void {
-    $provider = new class(callBudgetResponses('stream', true, [0.04, 0.04])) extends PrismFake
+    [$first, $second] = callBudgetResponses('stream', true, [0.04, 0.04]);
+    // The reply after the approval holds its own message only.
+    $step = $second->steps->first();
+    $second = new TextResponse(collect([new Step($step->text, $step->finishReason, [], [], [], $step->usage, $step->meta, [], [])]),
+        $second->text, $second->finishReason, [], [], $second->usage, $second->meta, collect([$second->messages->last()]));
+    $provider = new class([$first, $second]) extends PrismFake
     {
         public bool $failed = false;
 
@@ -151,16 +158,65 @@ it('executes a valid approved call but never one from a failed step', function (
     }
     $provider->assertCallCount(1);
     expect($observer->settlements)->toHaveCount(1);
-    if ($failed) {
-        // The failed step's approval was never recorded, so it is not pending
-        // and the decision is refused before any provider call (G-354).
-        expect(fn () => $session->approve('failed-approval', context: $run))->toThrow(ApprovalNotPending::class);
-        $provider->assertCallCount(1);
-    } else {
+    // A failed step is not stored, so its approval is not pending.
+    $refused = null;
+    try {
         $session->approve('failed-approval', context: $run);
+    } catch (ApprovalNotPending $e) {
+        $refused = $e->code();
     }
-    expect($tools)->toBe($failed ? 0 : 1);
+    expect($tools)->toBe($failed ? 0 : 1)
+        ->and($refused)->toBe($failed ? 'approval_not_pending' : null);
 })->with([false, true]);
+
+// A provider class of an application's own can answer with the conversation it
+// was sent, as new messages. Those cannot be told from steps the provider made.
+it('refuses a reply that hands the conversation back as new messages, runs the approved call once, and stores the refused step beside it', function (): void {
+    $provider = new class(callBudgetResponses('stream', true, [0.04, 0.04])) extends PrismFake
+    {
+        public function stream(Request $request): Generator
+        {
+            $first = $this->recorded === [];
+            foreach (parent::stream($request) as $event) {
+                if ($first && $event instanceof ToolResultEvent) {
+                    continue;
+                }
+                yield $event;
+                if ($first && $event instanceof ToolCallEvent) {
+                    yield new ToolApprovalRequestEvent('approval', time(), $event->toolCall, $event->messageId, 'own-approval');
+                }
+            }
+        }
+    };
+    app(PrismManager::class)->extend('anthropic', fn () => $provider, true);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['tick']);
+    $session = callBudgetSession();
+    $tools = 0;
+    replaceCallBudgetTool((new Tool)->as('tick')->for('Count')->using(function () use (&$tools): string {
+        $tools++;
+
+        return 'ticked';
+    }));
+    $base = callBudgetContext(1.0);
+    $run = new RunContext($base->ledger, $base->budget, pricing: $base->pricing);
+    iterator_to_array($session->stream('go', context: $run), false);
+
+    $refused = null;
+    try {
+        $session->approve('own-approval', context: $run);
+    } catch (DuplicateToolCallId $failure) {
+        $refused = $failure->code();
+    }
+
+    $results = $session->thread()->storedMessages()->reorder('position')->where('type', 'tool_result')->get()
+        ->flatMap(fn ($row): array => array_column($row->payload['tool_results'] ?? [], 'result'))->values()->all();
+    // A tool was started, so "the turn's earlier steps are stored. The refused
+    // step is stored with them". Its result is the one the provider class
+    // handed over with it: the tool did not run for it.
+    expect($refused)->toBe('duplicate_tool_call_id')
+        ->and($tools)->toBe(1)
+        ->and($results)->toBe(['ticked', 'result 1']);
+});
 
 it('keeps text and structured failed results terminal and reports a failed run', function (string $shape, FinishReason $finish): void {
     $session = callBudgetSession();

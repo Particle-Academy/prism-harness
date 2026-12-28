@@ -18,9 +18,9 @@ use Prism\Harness\Stores\RedisSessionStore;
  * State is split into two named slots rather than one store, because the two
  * halves have genuinely different requirements:
  *
- *  - `ephemeral` — active mode, selected model, run bookkeeping. Losing it
+ *  - `ephemeral` — selected model and provider, run bookkeeping. Losing it
  *    degrades to a default. Redis is the right home.
- *  - `durable` — threads and pending tool approvals. Losing it is a
+ *  - `durable` — threads, pending tool approvals, the active mode. Losing it is a
  *    correctness failure, not a cache miss.
  *
  * The guard is the point of this class: a driver that reports itself Volatile

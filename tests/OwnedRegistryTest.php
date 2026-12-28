@@ -113,7 +113,7 @@ it('refuses all provider collisions before a handler runs', function (string $so
     expect(fn () => $registry->resolve(['*'], $session))->toThrow(RegistrationCollision::class);
 })->with(['static', 'factory', 'provider', 'same-provider']);
 
-it('requires an exact predecessor for providers and rejects a forged factory name', function (): void {
+it('requires an exact predecessor for providers and rejects a factory name it did not register', function (): void {
     $registry = (new ToolRegistry)->forAgent('support');
     $registry->registerProvider(fn (): array => [], 'first', 'catalog');
     expect(fn () => $registry->registerProvider(fn (): array => [], 'first', 'catalog'))->toThrow(RegistrationCollision::class)

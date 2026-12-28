@@ -57,12 +57,9 @@ There is one test whose entire job is to fail loudly if either side is renamed
 locally (`it('implements the contract fancy-flow actually declares')`). It
 cannot catch an upstream rename. Do not mistake it for coverage that it is not.
 
-**Currently behind: the mirror was verified against v0.41.0, and v0.42.0 has
-shipped.** The change is additive — `tool_calls` moved from undeclared-but-read
-to declared on the contract, which is why nothing here broke — but the mirror
-and the note in `tests/Pest.php` are owed a re-verification against v0.42.0.
-This is exactly the drift the arrangement is known to have; it is written down
-here rather than left for the next person to discover.
+**The mirror was last verified by hand against v0.49.1**, as `tests/Pest.php`
+records. The `flow-engine` job runs the adapters against v0.66.0. Verify the
+mirror again when you bump the fixture.
 
 ## The host tool policy is scoped, not global
 

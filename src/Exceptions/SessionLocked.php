@@ -15,17 +15,26 @@ use RuntimeException;
  */
 final class SessionLocked extends RuntimeException
 {
-    /**
-     * The message names no session key (G-387 round 16): a tool that
-     * records on its own session can meet this error, and a tool's error
-     * text can reach the model. The key (participant, scope, agent) is the
-     * host's to log, never the model's to read.
-     */
+    /** @var list<string> the approval ids whose denials were recorded before this was thrown (see Session::streamDecision()) */
+    public array $denied = [];
+
+    /** The text can reach a model, so the session's key is not in it. */
     public static function forKey(string $key, int $waitSeconds): self
     {
         return new self(
             "Timed out after {$waitSeconds}s waiting for the harness session lock. "
-            .'Another worker is advancing this session.'
+            .'Another worker is holding it, so nothing was done under the lock.'
         );
+    }
+
+    /** @param list<string> $denied */
+    public function withDenied(array $denied): self
+    {
+        if ($denied !== []) {
+            $this->denied = $denied;
+            $this->message .= ' The denials given were recorded.';
+        }
+
+        return $this;
     }
 }

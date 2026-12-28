@@ -5,14 +5,15 @@ declare(strict_types=1);
 namespace Prism\Harness\Exceptions;
 
 use RuntimeException;
+use Throwable;
 
 final class SessionLockLost extends RuntimeException
 {
     private bool $writeRejected = false;
 
+    /** The text can reach a model, so the session's key is not in it. */
     public static function forKey(string $key): self
     {
-        // No session key in the text (G-387 round 16): it can reach a model.
         return new self('session_lock_lost: the harness run no longer owns the session lock.');
     }
 
@@ -21,6 +22,15 @@ final class SessionLockLost extends RuntimeException
     {
         $failure = self::forKey($key);
         $failure->writeRejected = true;
+
+        return $failure;
+    }
+
+    /** @internal The same error, with the one that had ended the run before it as its previous exception. */
+    public function after(Throwable $own): self
+    {
+        $failure = new self($this->message, 0, $own);
+        $failure->writeRejected = $this->writeRejected;
 
         return $failure;
     }

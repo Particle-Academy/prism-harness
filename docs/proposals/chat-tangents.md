@@ -121,7 +121,7 @@ actual bytes, including matching call IDs and framing. Existing generic pair
 replay in TS/Py must preserve it before their tangent APIs are ported, not skip
 or execute the synthetic call. Tangent operations, sidecars and events remain
 explicit port gaps until implemented; pair replay alone is not feature parity.
-G-58's user-row disagreement remains outside this pair's scope, unchanged.
+The user-row disagreement remains outside this pair's scope, unchanged.
 A sibling parity change accompanies PHP implementation before its release.
 
 User-role framing is allowed ONLY as a local Lab comparison variant, including

@@ -1,7 +1,8 @@
-# Multi-agent coexistence (G154)
+# Multi-agent coexistence
 
-**Revised after MOIC and Fancy review; no implementation is shipped.**
-This covers H1–H14 and MOIC's requests (a)–(f), as relayed by the maintainer.
+**Design record, written against 0.18.0. Named agents have shipped since; the
+README describes what is there, and it counts where the two differ.**
+This covers H1–H12 and H14 and MOIC's requests (a)–(f), as relayed by the maintainer.
 Both reviewers approved the direction. This revision resolves Fancy's items 1–8 and
 MOIC's comments on (b), (c), (d) and (f); see [Review resolutions](#review-resolutions).
 Existing valid single-agent applications retain their addresses, configuration,
@@ -30,7 +31,6 @@ not evidence that the proposed isolation tests have already run.
 | H10 | `Models/Thread.php:217`: retirement retains history; no scoped erasure API | Authorized erasure across live and retired owned threads and descendants |
 | H11 | `Sessions/Session.php:463`: forget removes one session's ephemeral keys only | Explicit agent/prefix ephemeral forget, separate from destructive erasure |
 | H12 | Service provider:106–144 and `config/prism-harness.php`: one runtime config | Per-agent blocks with defined global fallback |
-| H13 | Maintainer answered: ACP is standalone; it does not attach to harness sessions | No ACP attachment change; preserve `particle.academy/<name>` metadata and reserved trace keys |
 | H14 | TS0.8.0/Python0.3.0 already model participants as typed IDs | Port the settled semantics and execute the same conformance inputs |
 
 H4 needs a precise qualification: ModeRegistry does not itself expose an
@@ -305,7 +305,7 @@ fresh registry installs execute the same fixture in PHP/TS/Python with exact
 versions, no source/path overrides and no skipped claimed coverage. Generate
 canonical outputs from the PHP execution; preserve native differences explicitly.
 The catalog and conformance status change only when their respective proofs exist.
-Tangents resumes after the reviewed G154 work, rebased onto its address contract.
+Tangents resumes after the reviewed work, rebased onto its address contract.
 
 ## Review resolutions
 

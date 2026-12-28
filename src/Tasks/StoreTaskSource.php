@@ -284,7 +284,7 @@ final class StoreTaskSource implements AgentTaskSource
         $stop = $ledger->exhaustion($budget);
 
         if ($stop !== null) {
-            throw LeaseNotExtendable::budgetExhausted($task->id(), $stop);
+            throw LeaseNotExtendable::budgetExhausted($task->id(), $ledger->cancelled() ? RunLedger::CANCELLED : $stop);
         }
 
         $remaining = $ledger->remainingSeconds($budget);
