@@ -128,9 +128,6 @@ jobs:
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
           coverage: none
 
-      - name: Take the prism core from one commit (temporary)
-        run: sh .github/scripts/core-by-commit.sh use
-
       - name: Install dependencies
         run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
 

@@ -33,11 +33,10 @@ jobs:
       # constraint wrongly passes a run whose tests never ran.
       - name: The core-floor check refuses what it claims to
         run: python3 tools/core_floor.py --self-test
-      # Temporary: Packagist does not have this version yet, so it is not asked.
-      - name: Check the prism core taken from one commit against composer.json
+      - name: Check Packagist for a core matching composer.json
         run: |
           constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
-          sh .github/scripts/core-by-commit.sh list "${RUNNER_TEMP}/core.json"
+          curl -fsS --retry 3 https://repo.packagist.org/p2/particle-academy/prism.json -o "${RUNNER_TEMP}/core.json"
           python3 tools/core_floor.py "$constraint" "${RUNNER_TEMP}/core.json"
 
   test:
@@ -83,9 +82,6 @@ jobs:
           echo "::add-matcher::${{ runner.tool_cache }}/php.json"
           echo "::add-matcher::${{ runner.tool_cache }}/phpunit.json"
 
-      - name: Take the prism core from one commit (temporary)
-        run: sh .github/scripts/core-by-commit.sh use
-
       - name: Install dependencies
         run: |
           composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
@@ -111,7 +107,6 @@ jobs:
             "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
             *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;
           esac
-          sh .github/scripts/core-by-commit.sh installed
 
       # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
       # composer.lock is gitignored -- correct for a library, since consumers
@@ -141,8 +136,6 @@ jobs:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
           coverage: none
-      - name: Take the prism core from one commit (temporary)
-        run: sh .github/scripts/core-by-commit.sh use
       - name: Install Harness test dependencies without the optional engine
         run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
       - name: Install the isolated exact engine fixture without executing it
@@ -169,8 +162,6 @@ jobs:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
           coverage: none
-      - name: Take the prism core from one commit (temporary)
-        run: sh .github/scripts/core-by-commit.sh use
       - name: Install Harness test dependencies without the optional engine
         run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
       - name: Install the isolated exact real-engine fixture without executing it
@@ -197,8 +188,6 @@ jobs:
           php-version: '8.4'
           extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
           coverage: none
-      - name: Take the prism core from one commit (temporary)
-        run: sh .github/scripts/core-by-commit.sh use
       - name: Install Harness test dependencies without the optional engine
         run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
       - name: Install the locked engine fixture without executing it
