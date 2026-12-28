@@ -113,10 +113,14 @@ jobs:
           node -e "require('node:fs').rmSync('.third-party-allowlist',{recursive:true,force:true})"
 
   property:
-    name: Approval pairing properties
+    name: Approval pairing properties (base seed ${{ matrix.seed }})
     runs-on: ubuntu-latest
     needs: [third-party]
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [2026122601, 2026122602]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -145,7 +149,7 @@ jobs:
           # whole number of at least 1, and the test refuses anything else
           # too. A schedule has no inputs and runs 5000.
           EXAMPLES_INPUT: ${{ inputs.examples }}
-          PRISM_PROPERTY_BASE_SEED: ${{ github.run_id }}
+          PRISM_PROPERTY_BASE_SEED: ${{ matrix.seed }}
         run: |
           if [ "${EVENT}" = "workflow_dispatch" ]; then
             examples="${EXAMPLES_INPUT}"
