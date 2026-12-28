@@ -1071,9 +1071,12 @@ function pairingStepRecovered(array $case, int $s): bool
     if (count($ids) !== count(array_unique($ids))) {
         return true;
     }
-    // Only against an earlier step that is still sent.
+    // Only against an earlier step that is still sent, or one stored in the
+    // same turn: it asked for no approval, so no turn started between them,
+    // and the next turn marks both.
     foreach (array_slice($case['steps'], 0, $s, true) as $e => $earlier) {
-        if (! pairingStepRecovered($case, $e) && array_intersect($ids, array_column($earlier['calls'], 'id')) !== []) {
+        $sameTurn = array_filter($earlier['calls'], fn (array $call): bool => $call['gated']) === [];
+        if (($sameTurn || ! pairingStepRecovered($case, $e)) && array_intersect($ids, array_column($earlier['calls'], 'id')) !== []) {
             return true;
         }
     }
@@ -1304,15 +1307,6 @@ function pairingViolations(array $case, array $observed): array
 
                 continue;
             }
-            if ($expected['refused']) {
-                // The provider refused the turn: at most one outcome, and a
-                // run only for a call its own approval approved.
-                if (count($got) > count(array_keys(array_column($step['calls'], 'token'), $token, true)) || (in_array('ran:'.$token, $got, true) && ! in_array($token, $oracle['may'], true))) {
-                    $violations[] = "inv5: gated {$token} in a refused turn recorded ".json_encode($got);
-                }
-
-                continue;
-            }
             // One outcome per CALL, counted: identical calls each have one.
             $calls = count(array_keys(array_column($step['calls'], 'token'), $token, true));
             // The text of a call nobody answered is stored when the turn
@@ -1322,6 +1316,15 @@ function pairingViolations(array $case, array $observed): array
             $answered = array_filter($gated, static fn (int $other): bool => $other !== $k && ($effective[$other] ?? 'none') !== 'none') !== [];
             $twice = $calls === 1 && ($effective[$k] ?? 'none') === 'none' && $answered
                 && $got === ['No approval response provided', 'No approval response provided'];
+            if ($expected['refused']) {
+                // The provider refused the turn: at most one outcome, and a
+                // run only for a call its own approval approved.
+                if ((count($got) > $calls && ! $twice) || (in_array('ran:'.$token, $got, true) && ! in_array($token, $oracle['may'], true))) {
+                    $violations[] = "inv5: gated {$token} in a refused turn recorded ".json_encode($got);
+                }
+
+                continue;
+            }
             if (count($got) !== $calls && ! $twice) {
                 $violations[] = "inv5: gated {$token} has ".count($got)." recorded outcomes for {$calls} calls ".json_encode($got);
 
@@ -1961,10 +1964,13 @@ it('holds the approval pairing invariants on generated steps, decisions and resu
 //    the decision, a spent run;
 //  - 3874437715 and 1272123914: a host step with an approval request recorded
 //    without its offer, then later steps whose calls name other tools;
-//  - 1694921929: a call without a result, then a streamed turn.
+//  - 1694921929: a call without a result, then a streamed turn;
+//  - 912485232: a denied call beside one nobody answered, one model step;
+//  - 2236781987, 304457872 and 4057473199: a step whose calls share an id,
+//    then, in the same turn, a step whose call takes that id.
 it('holds on the seeds a run found failing', function (int $seed): void {
     expect(pairingCheck(pairingGenerate($seed)))->toBe([]);
-})->with([365504846, 3874437715, 1272123914, 1694921929]);
+})->with([365504846, 3874437715, 1272123914, 1694921929, 912485232, 2236781987, 304457872, 4057473199]);
 
 it('generates every shape the rule distinguishes, in the fixed-seed set', function (): void {
     $seen = [];
