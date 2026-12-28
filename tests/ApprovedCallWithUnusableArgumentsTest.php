@@ -58,7 +58,7 @@ it('runs each other call of a turn with such a call once, stores the step once a
     config()->set('prism-harness.agent.modes.chat.tools', ['pay', 'look']);
     config()->set('prism-harness.agent.max_seconds', $seconds);
     payStore('user', ['content' => 'go', 'additional_content' => [], 'additional_attributes' => []]);
-    payStore('assistant', ['content' => '', 'additional_content' => [], 'harness_tool_names' => ['pay'],
+    payStore('assistant', ['content' => '', 'additional_content' => [], 'harness_tool_names' => ['pay', 'look'],
         'tool_calls' => array_map(static fn (int $n, string $arguments): array => ['id' => 'fc_'.$n, 'name' => 'pay', 'arguments' => $arguments, 'result_id' => 'call_'.$n, 'reasoning_id' => null, 'reasoning_summary' => null], [1, 2], ['{"7":"BOB"}', '{"to":"CAROL"}']),
         'tool_approval_requests' => [['approval_id' => 'apr_1', 'tool_call_id' => 'fc_1', 'arguments_format' => 1], ['approval_id' => 'apr_2', 'tool_call_id' => 'fc_2', 'arguments_format' => 1]]]);
     $told = ['call_1' => 'Tool call arguments for tool pay are not a JSON object', 'call_2' => 'PAID CAROL', ...$looks];

@@ -212,7 +212,7 @@ it('stores a new message once, with what is attached to it, and starts no call t
         $thread->recordDecisions(new ToolResultMessage([], [new ToolApprovalResponse('apr_1', true)]));
     });
 
-    iterator_to_array(paySession()->stream('next', additionalContent: [Image::fromUrl('https://example.invalid/image.png')]), false);
+    iterator_to_array(paySession()->stream('next', additionalContent: [Image::fromBase64('UE5HQllURVM=', 'image/png')]), false);
 
     $messages = DB::table('harness_thread_messages')->where('type', 'user')->orderBy('position')->pluck('payload')
         ->map(static fn (string $payload): array => json_decode($payload, true))
@@ -432,8 +432,11 @@ it('tells a listener and the stream that a call held right before its start fail
         'a person denied it' => 'Stop.',
         'another worker started it' => 'Tool call has no stored result, it may have run',
     };
+    // When a message followed, the harness ends the call itself, before a
+    // generation begins: ApprovalNotCarriedOut tells it, not ToolInvoked.
     expect($this->paid)->toBe([])
-        ->and($invoked)->toBe([['fc_1', true]])
+        ->and($invoked)->toBe($what === 'a message followed' ? [] : [['fc_1', true]])
+        ->and($this->told)->toBe($what === 'a message followed' ? [[$alice, 'fc_1', WHILE_READING_PASSED]] : [])
         ->and($results)->toBe($way === 'send()' ? [] : [['fc_1', false, $text]]);
 })->with(['send()', 'stream()'])->with(['a message followed', 'a person denied it', 'another worker started it']);
 

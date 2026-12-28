@@ -248,7 +248,7 @@ function endedTold(): array
         foreach ($body['messages'] as $message) {
             $calls = [...$calls, ...array_column($message['tool_calls'] ?? [], 'id')];
             $results = $message['role'] === 'tool' ? [...$results, [$message['tool_call_id'], $message['content']]] : $results;
-            foreach (is_array($message['content']) ? $message['content'] : [] as $block) {
+            foreach (is_array($message['content'] ?? null) ? $message['content'] : [] as $block) {
                 $calls = $block['type'] === 'tool_use' ? [...$calls, $block['id']] : $calls;
                 $results = $block['type'] === 'tool_result' ? [...$results, [$block['tool_use_id'], $block['content']]] : $results;
             }
