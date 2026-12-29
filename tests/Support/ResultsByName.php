@@ -38,9 +38,14 @@ function byNameSetUp(object $test, string $provider): void
         $test->requests = [...$test->requests, json_decode((string) $request->body(), true)];
         [$asks, $test->asks] = [$test->asks, false];
 
-        return Http::response($provider === 'ollama'
+        $reply = $provider === 'ollama'
             ? ['model' => 'm', 'message' => ['role' => 'assistant', 'content' => $asks ? '' : 'done', ...($asks ? ['tool_calls' => [['function' => ['name' => 'pay', 'arguments' => ['to' => 'ALICE']]]]] : [])], 'done' => true, 'done_reason' => 'stop', 'prompt_eval_count' => 1, 'eval_count' => 1]
-            : ['candidates' => [['content' => ['role' => 'model', 'parts' => [$asks ? ['functionCall' => ['name' => 'pay', 'args' => ['to' => 'ALICE']]] : ['text' => 'done']]], 'finishReason' => 'STOP']], 'usageMetadata' => ['promptTokenCount' => 1, 'candidatesTokenCount' => 1]]);
+            : ['candidates' => [['content' => ['role' => 'model', 'parts' => [$asks ? ['functionCall' => ['name' => 'pay', 'args' => ['to' => 'ALICE']]] : ['text' => 'done']]], 'finishReason' => 'STOP']], 'usageMetadata' => ['promptTokenCount' => 1, 'candidatesTokenCount' => 1]];
+
+        // Ollama streams the same line; Gemini and Vertex send it as an event.
+        return str_contains($request->url(), ':streamGenerateContent')
+            ? Http::response('data: '.json_encode($reply)."\n\n", 200, ['Content-Type' => 'text/event-stream'])
+            : Http::response($reply);
     });
 }
 

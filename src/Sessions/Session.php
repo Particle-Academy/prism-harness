@@ -1637,7 +1637,7 @@ class Session
      * question is left it stays as it is, and is refused.
      *
      * @param  list<ToolApprovalResponse>  $decisions
-     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool, copied: bool}>>  $states
      * @return list<ToolApprovalResponse>
      */
     private static function denialsByQuestion(array $decisions, array $states): array
@@ -1661,7 +1661,7 @@ class Session
     /**
      * The questions of the newest step whose call can still be stopped.
      *
-     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool, copied: bool}>>  $states
      * @return list<array-key>
      */
     private static function waiting(array $states): array
@@ -1682,7 +1682,7 @@ class Session
      * waits: it stops every call that does (see Thread::denied()).
      *
      * @param  list<ToolApprovalResponse>  $decisions
-     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>  $states
+     * @param  array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool, copied: bool}>>  $states
      * @return array<string, string>
      */
     private function refusedDecisions(array $decisions, array $states): array
@@ -1740,6 +1740,8 @@ class Session
                 $now['passed'], isset($closed[$id]) => 'conversation_went_on',
                 // Its id does not say which call an approval would run.
                 isset($repeated[$id]) => 'not_waiting',
+                // An earlier row holds the call: no answer starts it again.
+                $now['copied'] => 'not_waiting',
                 $now['several'] => 'several_questions',
                 // The question names no call of its step.
                 ! $now['named'] => 'not_waiting',

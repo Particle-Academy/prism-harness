@@ -5277,6 +5277,9 @@ final readonly class AgentRuntime
         $this->tellNotCarriedOut($session, $runId, $session->thread()->endRepeatedIdStep(Session::REPEATED_CALL_ID_REASON, $runId));
         $thread = $session->thread();
         $thread->endCancelledCalls(static fn (string $id): ?string => $session->approvalStop($id, $thread), $runId);
+        foreach ($thread->endCopiedCalls($runId) as $call) {
+            event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
+        }
         foreach ($session->thread()->endCallsAMessageFollowed($runId) as $call) {
             event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
         }

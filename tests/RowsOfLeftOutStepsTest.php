@@ -6,6 +6,7 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\RunBudget;
@@ -119,7 +120,39 @@ it('sends the first step with its own outcome when the later steps with its id a
             ->and($this->paid)->toBe($paid);
     }
 })->with(['refused', 'approved', 'no answer'])
-    ->with(['the same arguments' => ['ALICE'], 'other arguments' => ['DAVE']])
+    ->with(['other arguments' => ['DAVE']])
+    ->with(['OpenAI chat completions', 'Anthropic']);
+
+// The later step asks again for the call of the first one, under another call
+// id: it is no new call.
+it('refuses an approval of a call recorded again, and sends the first step with its own outcome', function (string $answer, string $format): void {
+    paySession()->thread()->record([new UserMessage('go')]);
+    leftOutStep('fc_1', 'call_0', 'ALICE', 'apr_0');
+    match ($answer) {
+        'refused' => paySession()->decide([new ToolApprovalResponse('apr_0', false, 'Stop.')]),
+        'approved' => paySession()->decide([new ToolApprovalResponse('apr_0', true)]),
+        'no answer', 'approved after that' => null,
+    };
+    leftOutStep('fc_1', 'call_1', 'ALICE', 'apr_1');
+    $told = payAnswer('decide()', [['apr_1', true]]);
+    expect($told)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and($told->notRecorded)->toBe(['apr_1' => 'not_waiting'])
+        ->and($this->paid)->toBe($answer === 'approved' ? ['ALICE'] : []);
+
+    // The first question still waits: its approval is accepted.
+    if ($answer === 'approved after that') {
+        expect(payAnswer('decide()', [['apr_0', true]]))->toBeNull()
+            ->and($this->paid)->toBe(['ALICE']);
+    }
+
+    hostCallSentOn($this, $format);
+    $own = ['refused' => 'Stop.', 'no answer' => 'Tool call was not run because a later step replaced it'][$answer] ?? 'PAID ALICE';
+    foreach (['next', 'again'] as $turn) {
+        expect(hostCallNext())->toBeNull()
+            ->and(hostCallRead($this))->toBe([['fc_1', $own]])
+            ->and($this->paid)->toBe(str_starts_with($answer, 'approved') ? ['ALICE'] : []);
+    }
+})->with(['refused', 'approved', 'no answer', 'approved after that'])
     ->with(['OpenAI chat completions', 'Anthropic']);
 
 it('does not send the result of a step that is left out with a later call of the same id', function (): void {

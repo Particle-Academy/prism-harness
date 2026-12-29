@@ -42,6 +42,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Support\BlankTurns;
+use Prism\Harness\Support\CopiedCalls;
 use Prism\Harness\Support\EmptyCallId;
 use Prism\Harness\Support\FallbackCalls;
 use Prism\Harness\Support\HostValues;
@@ -888,7 +889,8 @@ class Thread extends Model implements ThreadContract
             $asked = self::askedWith($asked, $stored, isset($omit[$position]));
             if (isset($omit[$position])) {
                 // A step marked unreplayable, and the rows answering its
-                // calls, are never replayed (see recoverRepeatedIdSteps()).
+                // calls, are never replayed (see recoverRepeatedIdSteps()),
+                // nor is a step that is set aside (see copiesSetAside()).
                 continue;
             }
             if (($journalled = self::journalledCall($stored)) !== null) {
@@ -3028,8 +3030,9 @@ class Thread extends Model implements ThreadContract
      * answers no (the mode or a policy refuses the call, so it will not run),
      * when it could have been. `$starts` is asked last, under the lock, and
      * `$stopped` right after it: what it answers, when it answers something.
-     * Otherwise the call must not run: false; the text of that denial, or
-     * that its question is not clear (see askedElsewhere()); or, when a
+     * Otherwise the call must not run: false; the text of that denial,
+     * that its question is not clear (see askedElsewhere()), or that it may
+     * have run, when an earlier row holds it (see copiedCallsIn()); or, when a
      * message stands behind its step (see messageFollowed()), what
      * became of the call, whose result is stored in the same transaction;
      * or, when a step with calls does, what replacedBeforeStart() gives.
@@ -3107,6 +3110,10 @@ class Thread extends Model implements ThreadContract
                 // A denial before the step stands too, also in a row that is
                 // not sent: recovery's row, once the step it names is gone.
                 return self::DENIED_RESULT;
+            }
+            if (in_array($call->id, $this->copiedCalls()[$position] ?? [], true)) {
+                // An earlier row holds this call: no answer starts it again.
+                return self::INTERRUPTED_RESULT;
             }
             $asking = $this->storedMessages()->where('position', $position)->first();
             if (self::isTrusted($asking) && ! StepRows::isShownCall(is_array($asking?->payload) ? $asking->payload : [], $approvalId, $call)) {
@@ -4304,13 +4311,14 @@ class Thread extends Model implements ThreadContract
      * later step with calls does, and `several` that a question stored in a
      * row of its own can mean the same call, or holds the same approval id
      * (see askedElsewhere()): then no approval runs it. `named` says that the
-     * question names a call of its step. A
+     * question names a call of its step, and `copied` that an earlier row
+     * holds that call (see copiedCallsIn()): then no approval runs it either. A
      * result the application recorded under an id an earlier step used too is
      * not counted: it can be the earlier call's.
      *
      * @internal The session's decisions only.
      *
-     * @return array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool}>>
+     * @return array<string, non-empty-list<array{state: string, passed: bool, last: bool, several: bool, named: bool, copied: bool}>>
      */
     public function approvalStates(): array
     {
@@ -4335,6 +4343,7 @@ class Thread extends Model implements ThreadContract
                 }
             }
             $questions = [...$assistant->toolApprovalRequests, ...$asked];
+            $copied = $this->copiedCalls()[$step['position']] ?? [];
             $own = array_column(array_map(static fn (ToolApprovalRequest $request): array => [$request->approvalId, $request->toolCallId], $assistant->toolApprovalRequests), 1, 0);
             $elsewhere = array_filter($own, fn (string $call, int|string $approval): bool => $index === count($steps) - 1 && $this->askedElsewhere($step, (string) $approval, $call) !== null, ARRAY_FILTER_USE_BOTH);
             foreach ($questions as $request) {
@@ -4350,6 +4359,7 @@ class Thread extends Model implements ThreadContract
                     'passed' => $step['replied'] !== null,
                     'last' => $index === count($steps) - 1,
                     'named' => isset($named[$id]),
+                    'copied' => in_array($id, $copied, true),
                     'several' => isset($elsewhere[$request->approvalId]) || array_filter($questions, static fn (ToolApprovalRequest $other): bool => $other->approvalId !== $request->approvalId
                         && ($apart || in_array($other, $asked, true))
                         && ($other->toolCallId === $id || EmptyCallId::is($other->toolCallId))) !== [],
@@ -5146,7 +5156,8 @@ class Thread extends Model implements ThreadContract
      * such row is left out, only a denial in it counts (`ignored`), and with `$report` a
      * {@see RecoveryRowIgnored} says so.
      * A result row that does not say which call it is for is left out too
-     * (see withoutUnplacedResults()).
+     * (see withoutUnplacedResults()), and so is a step that only asks again
+     * for calls that wait (see copiesSetAside()).
      *
      * @return array{omit: array<int, true>, recovery: array<int, true>, ignored: array<int, true>}
      */
@@ -5168,7 +5179,7 @@ class Thread extends Model implements ThreadContract
             }
         }
         if ($candidates === []) {
-            return ['omit' => $this->withoutUnplacedResults($rows, [], $report), 'recovery' => [], 'ignored' => []];
+            return ['omit' => $this->withoutUnplacedResults($rows, $this->copiesSetAside($rows, []), $report), 'recovery' => [], 'ignored' => []];
         }
         $steps = [];
         $answers = [];
@@ -5261,7 +5272,212 @@ class Thread extends Model implements ThreadContract
             }
         }
 
-        return ['omit' => $this->withoutUnplacedResults($rows, $omit, $report), 'recovery' => $recovery, 'ignored' => $ignored];
+        return ['omit' => $this->withoutUnplacedResults($rows, $omit + $this->copiesSetAside($rows, $omit), $report), 'recovery' => $recovery, 'ignored' => $ignored];
+    }
+
+    /**
+     * The calls of each step the application recorded that an earlier row
+     * holds already (see {@see CopiedCalls::same()}), by the step's position.
+     * Every earlier row counts, whoever wrote it and whether its call has a
+     * result. Two such calls in one row are not each other's copy.
+     *
+     * @param  iterable<int, mixed>  $rows  stored rows, ascending
+     * @return array<int, list<string>> the ids of those calls, one for each call
+     */
+    private static function copiedCallsIn(iterable $rows): array
+    {
+        $earlier = $copied = [];
+        foreach ($rows as $stored) {
+            $step = is_object($stored) && ($stored->type ?? null) === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if (! $step instanceof AssistantMessage) {
+                continue;
+            }
+            foreach (self::recordedByHost($step) ? $step->toolCalls : [] as $call) {
+                foreach ($earlier['id:'.$call->id] ?? [] as $one) {
+                    if (CopiedCalls::same($call, $one)) {
+                        $copied[(int) $stored->position][] = $call->id;
+
+                        break;
+                    }
+                }
+            }
+            foreach ($step->toolCalls as $call) {
+                $earlier['id:'.$call->id][] = $call;
+            }
+        }
+
+        return $copied;
+    }
+
+    /** @return array<int, list<string>> see copiedCallsIn() */
+    private function copiedCalls(): array
+    {
+        return $this->once('copied calls', fn (): array => self::copiedCallsIn($this->rows([MessageMapper::TYPE_ASSISTANT])));
+    }
+
+    /**
+     * The steps that ask again for calls the step before them asks for: every
+     * call of theirs is a copy with a question of its own, and one it copies
+     * still waited for its answer when they were stored. The first question
+     * stands, and such a step is not sent and asks nothing. It is read as any
+     * other step once its own question is denied, or once a result or a start
+     * of its call that names no other step is stored behind it. Where a step
+     * that uses an id again is refused as such, that stands.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position, ascending
+     * @param  array<int, true>  $omit
+     * @return array<int, true>
+     */
+    private function copiesSetAside(array $rows, array $omit): array
+    {
+        $aside = $before = $since = [];
+        $copied = self::copiedCallsIn($rows);
+        $asking = null;
+        foreach ($copied === [] ? [] : $rows as $at => $stored) {
+            if (isset($omit[$at])) {
+                continue;
+            }
+            $message = $stored->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+            if ($stored->type === MessageMapper::TYPE_USER || ($message instanceof AssistantMessage && $message->toolCalls === [])) {
+                $asking = null;
+            } elseif ($message instanceof AssistantMessage) {
+                if ($asking instanceof AssistantMessage && count($copied[$at] ?? []) === count($message->toolCalls)
+                    && ! $this->reusesEarlierCallId($message, $at, $before) && self::asksAgain($message, $asking, $since)
+                    && ! self::tookOver($message, $asking, $at, $rows)) {
+                    $aside[$at] = true;
+
+                    continue;
+                }
+                $before[$at] = $stored;
+                $asking = $message;
+                $since = [];
+            }
+            $since[] = $stored;
+        }
+
+        return $aside;
+    }
+
+    /**
+     * Whether each call of `$copy` has a question, and one of the calls it
+     * copies was asked about in `$step` and has no answer, start or result in
+     * `$since`, the rows stored between them.
+     *
+     * @param  list<mixed>  $since
+     */
+    private static function asksAgain(AssistantMessage $copy, AssistantMessage $step, array $since): bool
+    {
+        $asked = self::questionsOf($copy);
+        $ids = array_map(static fn (ToolCall $call): string => $call->id, $copy->toolCalls);
+        if (array_diff($ids, $asked) !== []) {
+            return false;
+        }
+        $settled = [];
+        foreach ($since as $stored) {
+            $row = $stored->type === MessageMapper::TYPE_TOOL_RESULT ? self::storedMessage($stored) : null;
+            foreach ($row instanceof ToolResultMessage ? $row->toolResults : [] as $result) {
+                $settled[] = $result->toolCallId;
+            }
+            $started = array_column(self::startedMarks($stored), 'tool_call_id');
+            if (in_array('', $started, true)) {
+                // It does not say which call it is about.
+                return false;
+            }
+            array_push($settled, ...$started,
+                ...array_column(StoredAnswer::ofRow((string) $stored->type, $stored->payload), 'approval_id'));
+        }
+        foreach ($step->toolCalls as $call) {
+            $questions = array_map(strval(...), array_keys(self::questionsOf($step), $call->id, true));
+            if (in_array($call->id, $ids, true) && $questions !== [] && array_intersect([$call->id, (string) $call->resultId, ...$questions], $settled) === []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a row behind the copy at `$position` denies a question that is
+     * its own and not that of `$step`, or holds a start or a result of its
+     * call and is for no other step.
+     *
+     * @param  array<int, mixed>  $rows  stored rows by position, ascending
+     */
+    private static function tookOver(AssistantMessage $copy, AssistantMessage $step, int $position, array $rows): bool
+    {
+        $own = array_diff_key(self::questionsOf($copy), self::questionsOf($step));
+        $ids = array_map(static fn (ToolCall $call): string => $call->id, $copy->toolCalls);
+        foreach ($rows as $at => $stored) {
+            if ($at <= $position) {
+                continue;
+            }
+            foreach (StoredAnswer::ofRow((string) $stored->type, $stored->payload) as $answer) {
+                if (! $answer['approved'] && isset($own[$answer['approval_id']])) {
+                    return true;
+                }
+            }
+            if ($stored->type !== MessageMapper::TYPE_TOOL_RESULT) {
+                continue;
+            }
+            foreach (self::startedMarks($stored) as $start) {
+                if ($start['step'] === $position || ($start['step'] === 0 && in_array($start['tool_call_id'], [...$ids, ''], true))) {
+                    return true;
+                }
+            }
+            $payload = is_array($stored->payload ?? null) ? $stored->payload : [];
+            $of = $payload[self::ANSWERS_STEP]['position'] ?? null;
+            $ended = $payload[self::REPLACED_MARK]['approval_ids'] ?? null;
+            // One that ended a replaced step can name it by its questions only.
+            if (is_int($of) ? $of !== $position : (is_array($ended) && array_intersect_key(array_flip(array_filter($ended, is_string(...))), $own) === [])) {
+                continue;
+            }
+            $row = self::storedMessage($stored);
+            foreach ($row instanceof ToolResultMessage ? $row->toolResults : [] as $result) {
+                if (in_array($result->toolCallId, $ids, true)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Give each approved call of the paused step that an earlier row holds
+     * already (see copiedCallsIn()) its one stored outcome: it does not run.
+     * The application recorded the step, so it reads that it may have run.
+     *
+     * @internal Called by every turn before it reads the conversation.
+     *
+     * @return list<array{approval_id: string, tool_call_id: string, result: string}>
+     */
+    public function endCopiedCalls(string $runId, bool $locked = false): array
+    {
+        $step = $this->resolvableStep();
+        $copied = $step === null ? [] : ($this->copiedCalls()[$step['position']] ?? []);
+        if ($step === null || $copied === []) {
+            return [];
+        }
+        $standing = $this->recordedDecisions();
+        $ended = $results = [];
+        foreach ($this->callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
+            foreach (in_array($call->id, $copied, true) ? $step['assistant']->toolApprovalRequests : [] as $request) {
+                if ($request->toolCallId === $call->id && ($standing[$request->approvalId] ?? false)) {
+                    $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), self::INTERRUPTED_RESULT, $call->resultId);
+                    $ended[] = ['approval_id' => $request->approvalId, 'tool_call_id' => $call->id, 'result' => self::INTERRUPTED_RESULT];
+
+                    break;
+                }
+            }
+        }
+        if ($results !== [] && ! $locked) {
+            return $this->deciding(fn (): array => $this->endCopiedCalls($runId, true));
+        }
+        if ($results !== []) {
+            $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $step['position'], false, true);
+        }
+
+        return $ended;
     }
 
     /**
@@ -5916,7 +6132,8 @@ class Thread extends Model implements ThreadContract
      * supersedes it, and so exactly once; a result for it later in the same
      * write counts as its result. Results are matched to calls by position,
      * as in endRepeatedIdStep(). System and tool result rows supersede
-     * nothing.
+     * nothing, and neither does a step that only asks again for calls that
+     * wait (see copiesSetAside()).
      *
      * @param  iterable<Message>  $messages
      * @return array{0: list<Message>, 1: \WeakMap<ToolResultMessage, list<string>>, 2: ?int}
@@ -5937,7 +6154,14 @@ class Thread extends Model implements ThreadContract
         $results = $step['results'] ?? [];
         $replacedStep = $step['position'] ?? null;
         $out = [];
+        $aside = $this->copiesAmong($messages);
         foreach ($messages as $index => $message) {
+            if (isset($aside[$index])) {
+                // It asks again for what the step before it asks: that one still waits.
+                $out[] = $message;
+
+                continue;
+            }
             if ($supersedes($message) && $current instanceof AssistantMessage && $current->toolApprovalRequests !== []) {
                 // Results this write records for the step, after this row.
                 $ahead = [];
@@ -5993,6 +6217,37 @@ class Thread extends Model implements ThreadContract
         }
 
         return [$out, $marks, $replacedStep];
+    }
+
+    /**
+     * Which of `$messages` are set aside once they are stored (see
+     * copiesSetAside()), by their index.
+     *
+     * @param  list<Message>  $messages
+     * @return array<int, true>
+     */
+    private function copiesAmong(array $messages): array
+    {
+        if (array_filter($messages, static fn (Message $message): bool => $message instanceof AssistantMessage && $message->toolCalls !== [] && self::recordedByHost($message)) === []) {
+            return [];
+        }
+        $rows = [];
+        foreach ($this->rows() as $stored) {
+            $rows[(int) $stored->position] = $stored;
+        }
+        $first = (array_key_last($rows) ?? 0) + 1;
+        foreach ($messages as $index => $message) {
+            $rows[$first + $index] = (object) ['position' => $first + $index, 'type' => MessageMapper::typeOf($message), 'run_id' => null,
+                'payload' => json_decode(json_encode(MessageMapper::toArray($message), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION), true)];
+        }
+        $aside = [];
+        foreach (array_keys($this->copiesSetAside($rows, $this->unreplayableRows()['omit'])) as $position) {
+            if ($position >= $first) {
+                $aside[$position - $first] = true;
+            }
+        }
+
+        return $aside;
     }
 
     /**
