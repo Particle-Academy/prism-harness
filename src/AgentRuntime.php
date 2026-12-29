@@ -142,6 +142,7 @@ use Prism\Prism\Structured\PendingRequest as StructuredPending;
 use Prism\Prism\Structured\Request as StructuredRequest;
 use Prism\Prism\Structured\Response as StructuredResponse;
 use Prism\Prism\Structured\Step as StructuredStep;
+use Prism\Prism\Support\UnclearQuestion;
 use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Text\Response as TextResponse;
@@ -248,6 +249,14 @@ final readonly class AgentRuntime
      */
     private \ArrayObject $asking;
 
+    /**
+     * What each run reads for the calls it holds because another question is
+     * open, until the turn is answered (see withoutHeldTexts()).
+     *
+     * @var \ArrayObject<string, list<ToolResult>> by run id
+     */
+    private \ArrayObject $heldTexts;
+
     /** @param array<string, mixed> $config */
     public function __construct(
         private ModeRegistry $modes,
@@ -296,6 +305,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, array<string, true>> $asking */
         $asking = new \ArrayObject;
         $this->asking = $asking;
+        /** @var \ArrayObject<string, list<ToolResult>> $heldTexts */
+        $heldTexts = new \ArrayObject;
+        $this->heldTexts = $heldTexts;
         $this->startSettles = new RunSettles;
         $this->enteredStarts = new WeakMap;
         // A malformed step deadline is refused before anything runs (G-430).
@@ -966,14 +978,14 @@ final readonly class AgentRuntime
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank)
                 : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId, $run), $fallback, $blank);
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
@@ -1286,7 +1298,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
                             $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank, $carriesOut)
@@ -1296,7 +1308,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
                             $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId, $run), $fallback, $blank);
@@ -3223,7 +3235,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId]);
+        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId], $this->heldTexts[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
         app(PendingTools::class)->detach($runId);
@@ -3516,7 +3528,7 @@ final readonly class AgentRuntime
 
                 return;
             }
-            $new = $this->newOfResolution($messages, $history, $stored);
+            $new = $this->withoutHeldTexts($this->newOfResolution($messages, $history, $stored), $runId);
             if ($new !== []) {
                 $this->recordTurn($session, $new, $runId, $offer->current());
                 $recorded = true;
@@ -3537,6 +3549,43 @@ final readonly class AgentRuntime
     private function newOfResolution(array $messages, array $history, array $stored = []): array
     {
         return ResolvedApprovals::withoutStored($this->newMessageObjects($messages, $history), $stored, $history, array_map(PortableHistory::original(...), $messages));
+    }
+
+    /**
+     * `$messages` of a resolution without what it says of a call that it holds
+     * because a question about it, or one that cannot be read, is open. That
+     * is stored with the next reply (see storeTurn()): when the request fails,
+     * the call stays open and runs once the other question is answered. With a
+     * new message the conversation goes on, and all of it is stored.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     */
+    private function withoutHeldTexts(array $messages, string $runId): array
+    {
+        if (array_filter($messages, static fn (Message $message): bool => ! $message instanceof ToolResultMessage) !== []) {
+            return $messages;
+        }
+        $rest = $held = [];
+        foreach ($messages as $message) {
+            $kept = [];
+            foreach ($message instanceof ToolResultMessage ? $message->toolResults : [] as $result) {
+                if (in_array($result->result, [UnclearQuestion::TEXT, UnclearQuestion::NAMES_NO_CALL], true) && ! RunningStep::startedCall($runId, $result->toolCallId)) {
+                    $held[] = $result;
+                } else {
+                    $kept[] = $result;
+                }
+            }
+            if ($message instanceof ToolResultMessage && ($kept !== [] || $message->toolApprovalResponses !== [])) {
+                $rest[] = $kept === $message->toolResults ? $message : new ToolResultMessage($kept, $message->toolApprovalResponses);
+            }
+        }
+        if ($held === []) {
+            return $messages;
+        }
+        $this->heldTexts[$runId] = [...($this->heldTexts[$runId] ?? []), ...$held];
+
+        return $rest;
     }
 
     /**
@@ -3578,6 +3627,10 @@ final readonly class AgentRuntime
     private function storeTurn(Session $session, array $messages, string $runId, array $tools, array $person = []): void
     {
         $turn = $messages;
+        if (isset($this->heldTexts[$runId]) && array_filter($messages, static fn (Message $message): bool => ! $message instanceof ToolResultMessage) !== []) {
+            $messages = [new ToolResultMessage($this->heldTexts[$runId]), ...$messages];
+            unset($this->heldTexts[$runId]);
+        }
         $starts = $this->startEnds[$runId] ?? null;
         if ($starts !== null) {
             // Behind the task of the start, in the same write.
