@@ -980,8 +980,6 @@ it('never stores a result for an earlier call again under a later step with its 
     'the other call unanswered' => [null, [], null],
 ]);
 
-// Where nothing shows that a result is for the call of the earlier step only,
-// or a call of the later step is still open, every result is sent.
 it('leaves no result out behind a later step whose call has the arguments of the earlier one too', function (): void {
     namedSetUp($this, 'gemini');
     $ignored = [];
@@ -999,12 +997,16 @@ it('leaves no result out behind a later step whose call has the arguments of the
     namedSend($this, 'again');
 
     // The two results are for one call by all they say: the later one is read.
+    // The call of the earlier step waited for an answer when the later step came.
     namedOutcome($this, []);
     expect($ignored)->toBe([])
         ->and(namedStoredTimes())->toBe(1)
-        ->and(array_slice(namedRead($this), 1))->toBe([['ANN', ['FROM THE APP']], ['CAROL', ['User denied tool execution']]]);
+        ->and(namedRead($this))->toBe([['ANN', ['Tool call was not run because a later step replaced it']], ['ANN', ['FROM THE APP']], ['CAROL', ['User denied tool execution']]]);
 });
 
+// A known limit, not the wanted result: while a call of the later step is open,
+// the result for the call of the earlier step is still sent, behind the others
+// and with no call of its own.
 it('leaves no result out behind a later step while one of its calls has none', function (): void {
     namedSetUp($this, 'gemini');
     $ignored = [];
