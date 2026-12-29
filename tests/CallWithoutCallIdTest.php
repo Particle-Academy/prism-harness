@@ -92,6 +92,16 @@ function itemIdCall(string $id, mixed $callId, string $tool, string $at): array
         ...($callId === 'left out' ? [] : ['call_id' => $callId])];
 }
 
+/** Store these rows as they lie in the table, past every check. @param list<array{0: string, 1: array<string, mixed>}> $rows */
+function itemIdStore(array $rows): void
+{
+    $thread = itemIdSession()->thread();
+    foreach ($rows as $i => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $thread->getKey(), 'position' => $i + 1, 'type' => $type,
+            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    }
+}
+
 /** The session as another request would have it. */
 function itemIdSession(): Session
 {
@@ -216,11 +226,12 @@ it('sends a stored step without call ids only when each item is one of its calls
     $calls = array_map(static fn (array $call): ToolCall => new ToolCall($call[0], 'look', ['at' => 'Paris'], $call[1]), $calls);
     $step = new AssistantMessage('', $calls, ['output_items' => array_map(static fn (array $item): array => itemIdCall(...$item), $items)]);
     $results = new ToolResultMessage(array_map(static fn (ToolCall $call): ToolResult => new ToolResult($call->id, 'look', ['at' => 'Paris'], 'SEEN Paris', $call->resultId ?? $call->id), $calls));
-    $thread = itemIdSession()->thread();
-    foreach ([['user', ['content' => 'Look.', 'additional_content' => []]], ['assistant', MessageMapper::toArray($step)], ['tool_result', MessageMapper::toArray($results)]] as $i => [$type, $payload]) {
-        DB::table('harness_thread_messages')->insert(['thread_id' => $thread->getKey(), 'position' => $i + 1, 'type' => $type,
-            'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    // The harness gives an item the arguments of its call when it stores a step. The other ones are written behind it, by hand.
+    $stored = MessageMapper::toArray($step);
+    foreach ($items as $at => $item) {
+        $stored['additional_content']['output_items'][$at]['arguments'] = itemIdCall(...$item)['arguments'];
     }
+    itemIdStore([['user', ['content' => 'Look.', 'additional_content' => []]], ['assistant', $stored], ['tool_result', MessageMapper::toArray($results)]]);
     $marked = app(PrismHarness::class)->recoverRepeatedIdSteps(itemIdSession()->thread(), dryRun: true) !== [];
     $code = itemIdTurn('send', 'And now?');
     $pairs = array_map(itemIdPairs(...), $this->requests);
@@ -230,3 +241,17 @@ it('sends a stored step without call ids only when each item is one of its calls
         ->and(array_merge(...$pairs))->toBe($refused ? [] : ['function_call:"fc_1"', 'function_call_output:"fc_1"'])
         ->and($refused || $code === null)->toBeTrue();
 })->with('stored steps');
+
+it('stores an item with the arguments of its call, and sends those', function (): void {
+    $call = new ToolCall('fc_1', 'look', ['at' => 'Paris'], 'fc_1');
+    itemIdStore([['user', ['content' => 'Look.', 'additional_content' => []]],
+        ['assistant', MessageMapper::toArray(new AssistantMessage('', [$call], ['output_items' => [itemIdCall('fc_1', 'left out', 'look', 'Rome')]]))],
+        ['tool_result', MessageMapper::toArray(new ToolResultMessage([new ToolResult('fc_1', 'look', ['at' => 'Paris'], 'SEEN Paris', 'fc_1')]))]]);
+    $code = itemIdTurn('send', 'And now?');
+    $sent = array_values(array_filter($this->requests[0]['input'] ?? [], static fn (array $item): bool => ($item['type'] ?? null) === 'function_call'));
+
+    expect($code)->toBeNull()
+        ->and($this->ran)->toBe([])
+        ->and($sent)->toHaveCount(1)
+        ->and(json_decode((string) $sent[0]['arguments'], true))->toBe(['at' => 'Paris']);
+});

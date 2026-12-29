@@ -6,9 +6,11 @@ use Illuminate\Http\Client\Factory as HttpFactory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Support\MessageMapper;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
@@ -48,12 +50,26 @@ function leftOutWhileOnGemini(Closure $record): void
     }
 }
 
-/** A step under a call id that an earlier step has, with stored Anthropic content whose input is not that of its call. */
+/**
+ * A step of the application under an id that an earlier step has, as the
+ * application could store it while it used Gemini. It is written while a run
+ * for another provider goes on, where record() refuses it, so it is put into
+ * the table by hand.
+ *
+ * @param  array<string, mixed>  $content
+ */
+function leftOutStepByHand(string $id, string $callId, array $content = []): void
+{
+    $step = MessageMapper::toArray(new AssistantMessage('Payment.', [new ToolCall($id, 'pay', ['to' => 'CAROL'], $callId)], [Thread::HOST_ROW => true]));
+    payStore('assistant', [...$step, 'additional_content' => [Thread::HOST_ROW => true, ...$content]]);
+}
+
+/** Such a step, with stored Anthropic content whose input is not that of its call. */
 function leftOutStepOfOtherContent(string $id, string $callId): void
 {
-    leftOutWhileOnGemini(static fn () => paySession()->thread()->record([new AssistantMessage('Payment.', [new ToolCall($id, 'pay', ['to' => 'CAROL'], $callId)], [
+    leftOutStepByHand($id, $callId, [
         'content_blocks' => [['type' => 'text', 'text' => 'Payment.'], ['type' => 'tool_use', 'id' => $id, 'name' => 'pay', 'input' => ['to' => 'ERIN']]],
-    ])]));
+    ]);
 }
 
 /** The id of the run that is going on. */
@@ -112,7 +128,7 @@ it('does not send the result of a step that is left out with a later call of the
     leftOutStep('fc_0', 'call_0', 'DAVE', 'apr_0');
     expect(payAnswer('decide()', [['apr_0', true]]))->toBeNull();
     leftOutStep('fc_1', 'call_0', 'ALICE', 'apr_1');
-    $this->during = static fn () => leftOutWhileOnGemini(static fn () => leftOutStep('fc_1', 'call_2', 'CAROL'));
+    $this->during = static fn () => leftOutStepByHand('fc_1', 'call_2');
     expect(payAnswer('decide()', [['apr_1', true]]))->toBeNull()
         ->and($this->paid)->toBe(['DAVE', 'ALICE']);
 

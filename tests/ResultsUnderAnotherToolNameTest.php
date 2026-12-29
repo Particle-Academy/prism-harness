@@ -5,9 +5,11 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Events\ResultRowIgnored;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
@@ -977,6 +979,56 @@ it('never stores a result for an earlier call again under a later step with its 
     'the other call denied' => [false, [], 'User denied tool execution'],
     'the other call unanswered' => [null, [], null],
 ]);
+
+// Where nothing shows that a result is for the call of the earlier step only,
+// or a call of the later step is still open, every result is sent.
+it('leaves no result out behind a later step whose call has the arguments of the earlier one too', function (): void {
+    namedSetUp($this, 'gemini');
+    $ignored = [];
+    Event::listen(ResultRowIgnored::class, static function (ResultRowIgnored $event) use (&$ignored): void {
+        $ignored[] = $event->position;
+    });
+    payStore('user', ['content' => 'go']);
+    namedStep(['c1', 'pay', ['to' => 'ANN']]);
+    [$ann, $carol] = namedStep(['c1', 'pay', ['to' => 'ANN']], ['c2', 'pay', ['to' => 'CAROL']]);
+    payStore('tool_result', MessageMapper::toArray(new ToolResultMessage([new ToolResult('c1', 'pay', ['to' => 'ANN'], 'PAID ANN', 'c1')])), 'run-earlier');
+    namedResult('c1', 'pay', ['to' => 'ANN']);
+    namedAnswers([$ann, true], [$carol, false]);
+
+    namedSend($this);
+    namedSend($this, 'again');
+
+    // The two results are for one call by all they say: the later one is read.
+    namedOutcome($this, []);
+    expect($ignored)->toBe([])
+        ->and(namedStoredTimes())->toBe(1)
+        ->and(array_slice(namedRead($this), 1))->toBe([['ANN', ['FROM THE APP']], ['CAROL', ['User denied tool execution']]]);
+});
+
+it('leaves no result out behind a later step while one of its calls has none', function (): void {
+    namedSetUp($this, 'gemini');
+    $ignored = [];
+    Event::listen(ResultRowIgnored::class, static function (ResultRowIgnored $event) use (&$ignored): void {
+        $ignored[] = $event->position;
+    });
+    payStore('user', ['content' => 'go']);
+    namedStep(['c1', 'pay', ['to' => 'ANN']]);
+    // Nobody is asked about the call of look, so it stays open.
+    payStore('assistant', MessageMapper::toArray(new AssistantMessage('', [new ToolCall('c1', 'pay', ['to' => 'BOB'], 'c1'), new ToolCall('c2', 'look', [], 'c2')], [Thread::HOST_ROW => true],
+        [new ToolApprovalRequest('apr_bob', 'c1', ToolApprovalRequest::ARGUMENTS_AS_SENT)])));
+    payStore('tool_result', MessageMapper::toArray(new ToolResultMessage([new ToolResult('c1', 'pay', ['to' => 'BOB'], 'PAID BOB', 'c1')])), 'run-earlier');
+    namedResult('c1', 'pay', ['to' => 'ANN']);
+    namedAnswers(['apr_bob', true]);
+
+    namedSend($this);
+    namedSend($this, 'again');
+
+    // Each call reads its own text at its place. The result that is left stands behind them.
+    namedOutcome($this, []);
+    expect($ignored)->toBe([])
+        ->and(namedStoredTimes())->toBe(1)
+        ->and(array_slice(namedRead($this), 1))->toBe([['BOB', ['PAID BOB']], ['', ['Tool call has no stored result, it may have run']], [1 => ['FROM THE APP']]]);
+});
 
 // The result for the first call stands behind the later step that uses its id
 // again. Core cannot tell which call each result belongs to, so it starts
