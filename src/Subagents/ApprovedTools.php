@@ -6,6 +6,7 @@ namespace Prism\Harness\Subagents;
 
 use Closure;
 use Generator;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Exceptions\PolicyCheckFailed;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Sessions\Session;
@@ -76,7 +77,7 @@ final class ApprovedTools
      * Asked right before an approved call runs, while core's resolver
      * works. Static because core's executeToolCall() is.
      *
-     * @var (Closure(ToolCall, Closure(): bool): ?string)|null
+     * @var (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null
      */
     private static ?Closure $starter = null;
 
@@ -104,7 +105,7 @@ final class ApprovedTools
      * core appends, and return the resolution's events.
      *
      * @param  Closure(list<Message>):void  $record
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs, with what tells whether the mode and the policies let it
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs, with what tells whether the mode and the policies let it
      * @return list<StreamEvent>
      */
     public function resolve(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): array
@@ -118,7 +119,7 @@ final class ApprovedTools
      * call, and one the stream is not read to does not start.
      *
      * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record  with a result message: only that is stored, and the rest follows
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  as for resolve()
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  as for resolve()
      * @return Generator<int, StreamEvent>
      */
     public function resolveOneByOne(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): Generator
@@ -128,7 +129,7 @@ final class ApprovedTools
 
     /**
      * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
      * @return Generator<int, StreamEvent>
      */
     private function resolution(TextPending|StructuredPending $generation, Closure $record, ?Closure $started, bool $oneByOne): Generator
@@ -269,7 +270,8 @@ final class ApprovedTools
     /**
      * Core's call of one approved tool, after its write-ahead started row.
      * A call no started row could be written for does not run: it
-     * reads the outcome the starter gives it instead.
+     * reads the outcome the starter gives it instead, and is reported as
+     * failed, unless the application was told with ApprovalNotCarriedOut.
      *
      * @param  array<int, Tool>  $tools
      * @return array{toolResult: ToolResult, events: array<int, mixed>, durationMs: float, failed: bool, failure: ?string}
@@ -295,16 +297,20 @@ final class ApprovedTools
 
             throw self::$stopped = $stopped;
         }
+        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
         if ($outcome !== null) {
             $tool?->dropsCall();
-            $refused = new ToolResult($toolCall->id, $toolCall->name, $toolCall->argumentsForResult(), $outcome, $toolCall->resultId);
+            $text = $outcome instanceof ApprovalNotCarriedOut ? $outcome->result : $outcome;
+            $refused = new ToolResult($toolCall->id, $toolCall->name, $toolCall->argumentsForResult(), $text, $toolCall->resultId);
+            if ($announcement !== null && is_string($outcome)) {
+                $announcement->invocations[] = ['call' => $toolCall, 'result' => $refused, 'durationMs' => 0.0, 'failed' => true, 'failure' => 'tool_error'];
+            }
 
             return ['toolResult' => $refused, 'events' => [new ToolResultEvent(id: EventID::generate(), timestamp: time(),
-                toolResult: $refused, messageId: $messageId, success: false, error: $outcome)],
+                toolResult: $refused, messageId: $messageId, success: false, error: $text)],
                 'durationMs' => 0.0, 'failed' => true, 'failure' => 'tool_error'];
         }
 
-        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
         if ($announcement === null) {
             return self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
         }
@@ -432,7 +438,7 @@ final class ApprovedTools
      * Core's resolver, one event at a time. What it needs around it is there
      * only while it works, never while its reader has an event.
      *
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
      * @return Generator<int, StreamEvent>
      */
     private function resolving(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, ?Closure $started): Generator
@@ -451,7 +457,7 @@ final class ApprovedTools
      * {@see self::executeToolCall()} and {@see self::failedToolExecution()}.
      *
      * @param  Closure(): void  $advance
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
      */
     private static function advance(Closure $advance, ResolutionAnnouncement $announcement, ?Closure $started): void
     {

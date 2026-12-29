@@ -3,8 +3,10 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Steps\RunStep;
+use Prism\Prism\Events\Telemetry\ToolInvoked;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 
@@ -119,3 +121,21 @@ it('stores the message of the turn once, behind the results', function (bool $ca
         ->and(DB::table('harness_thread_messages')->where('type', 'user')->where('payload', 'like', '%And then?%')->count())->toBe(1)
         ->and(oneByOneStored())->toBe(['fc_1' => ['PAID ALICE'], 'fc_2' => ['PAID BOB'], 'fc_3' => ['PAID CAROL']]);
 })->with('one by one, limits');
+
+it('reports a call that a person denied right before its start as failed, beside the calls that ran', function (string $way, bool $capped): void {
+    config()->set('prism.telemetry.enabled', true);
+    $told = [];
+    Event::listen(ToolInvoked::class, function (ToolInvoked $event) use (&$told): void {
+        $told[] = [$event->toolCallId, $event->failed];
+    });
+    [$alice, $bob, $carol] = payAsk();
+    $this->during = fn () => payStore('tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => $bob, 'approved' => false, 'reason' => 'Stop.']]]);
+    if ($way === 'decide()') {
+        payAnswer('decide()', [[$alice, true], [$bob, true], [$carol, true]]);
+    } else {
+        iterator_to_array(oneByOneStream($way, [$alice, $bob, $carol], $capped), false);
+    }
+
+    expect($this->paid)->toBe(['ALICE', 'CAROL'])
+        ->and($told)->toBe([['fc_1', false], ['fc_2', true], ['fc_3', false]]);
+})->with(['decide()', 'stream()', 'streamSteps()', 'streamDecision()'])->with('one by one, limits');

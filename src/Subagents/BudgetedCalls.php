@@ -7,6 +7,7 @@ namespace Prism\Harness\Subagents;
 use Closure;
 use Generator;
 use Illuminate\Support\Collection;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
@@ -54,7 +55,7 @@ final readonly class BudgetedCalls
 
     /** @param Closure(TextResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs: null runs it, a text refuses it
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
      */
     public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): TextResponse
     {
@@ -173,7 +174,7 @@ final readonly class BudgetedCalls
 
     /** @param Closure(StructuredResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs: null runs it, a text refuses it
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
      */
     public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): StructuredResponse
     {
@@ -320,7 +321,7 @@ final readonly class BudgetedCalls
     /**
      * @param  Closure(list<Message>, TextResponse):void  $record  Each completed call's core-built messages.
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs: null runs it, a text refuses it
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
      * @return Generator<StreamEvent>
      */
     public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepGate $gate = null, ?TurnCallIds $turnIds = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): Generator

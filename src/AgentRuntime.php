@@ -5294,11 +5294,11 @@ final readonly class AgentRuntime
      * answers no, the mode or a policy refuses the call: no row is written
      * then, and null lets the call read that refusal.
      *
-     * @return Closure(ToolCall, (Closure(): bool)=): ?string
+     * @return Closure(ToolCall, (Closure(): bool)=): (ApprovalNotCarriedOut|string|null)
      */
     private function starter(Session $session, string $runId, ?RunContext $run): Closure
     {
-        return static function (ToolCall $call, ?Closure $starts = null) use ($session, $runId, $run): ?string {
+        return static function (ToolCall $call, ?Closure $starts = null) use ($session, $runId, $run): ApprovalNotCarriedOut|string|null {
             // A call boundary: the run still holds its session, or the call does not run.
             $session->renewRunLease();
             // An approved call before this one may have cancelled the run, or taken its time.
@@ -5316,7 +5316,7 @@ final readonly class AgentRuntime
             if ($started instanceof ApprovalNotCarriedOut) {
                 event($started);
 
-                return $started->result;
+                return $started;
             }
             if (is_string($started)) {
                 return $started;
