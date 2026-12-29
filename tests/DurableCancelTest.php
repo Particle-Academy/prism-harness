@@ -956,6 +956,47 @@ it('takes no answer for a call of a cancelled run, before a later turn and after
         ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
 });
 
+// Two questions of one step, and one of them was answered before the Stop.
+it('takes no answer to the other question of a cancelled step, and starts neither call', function (string $way): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['weather', ['city' => 'Rome']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    expect($asked)->toHaveCount(2);
+    dropAfterTheAnswer(g285Worker(), [$asked[0]], [true]);
+    expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+
+    expect(fn () => match ($way) {
+        'approve' => g285Worker()->approve($asked[1]),
+        'deny' => g285Worker()->deny($asked[1]),
+        'decide' => g285Worker()->decide([new ToolApprovalResponse($asked[1], true)]),
+        'streamDecision' => iterator_to_array(g285Worker()->streamDecision([new ToolApprovalResponse($asked[1], true)]), false),
+    })->toThrow(ApprovalNotPending::class)
+        ->and(fn () => g285Worker()->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran['weather'])->toBe(0)
+            ->and(G360::outputs())->toBe(['call_g360_1' => RUN_WAS_CANCELLED, 'call_g360_2' => RUN_WAS_CANCELLED])
+            ->and(g285Web()->approvalStatus($asked[0]))->toBe('cancelled')
+            ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+    }
+})->with(['approve', 'deny', 'decide', 'streamDecision']);
+
+it('starts both calls of a step once when the other question is answered and nobody stopped it', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']], ['weather', ['city' => 'Rome']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    dropAfterTheAnswer(g285Worker(), [$asked[0]], [true]);
+
+    G360::text('Fine.');
+    g285Worker()->approve($asked[1]);
+    expect($this->ran['weather'])->toBe(2);
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(2);
+});
+
 it('ends a question nobody answered with its cancelled run, and says so to the model', function (): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     G360::calls([['weather', ['city' => 'Detroit']]]);
@@ -968,6 +1009,11 @@ it('ends a question nobody answered with its cancelled run, and says so to the m
     expect($this->ran['weather'])->toBe(0)
         ->and(G360::outputs())->toBe(['call_g360_1' => RUN_WAS_CANCELLED])
         ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 });
 
 // The run that carries the answers out has an id of its own. Stopped during
@@ -1023,6 +1069,11 @@ it('ends the second approved call by the run that started the first, where no ap
     g285Turn('send', 'Something else');
     expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
         ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 });
 
 // The application stored this step, so its questions name no run that asked.
@@ -1043,6 +1094,11 @@ it('ends the second call of an application\'s own step when the run that carries
     g285Turn('send', 'Something else');
 
     expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 });
 
 /**
@@ -1247,6 +1303,11 @@ it('cancels the waiting step of a session whose last run ended without carrying 
     g285Turn('send', 'Something else');
     expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
         ->and(G360::outputs()['call_g360_2'])->toBe(RUN_WAS_CANCELLED);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['cancelled on its ledger', 'stopped by the application', 'failed'])->with(['the run that asked', 'the last run']);
 
 it('leaves the question of a running run alone when an ended one is cancelled', function (): void {
@@ -1416,6 +1477,11 @@ it('never starts an approved call of a cancelled run when its plan is resumed', 
     expect($this->ran['weather'])->toBe(0)
         ->and(Http::recorded())->toHaveCount($requests + 1)
         ->and(g285Web()->approvalStatus($asked[0]))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['advance', 'streamAdvance']);
 
 it('never starts an approved call of a cancelled run when its plan goes on to the next step', function (string $path): void {
@@ -1435,6 +1501,11 @@ it('never starts an approved call of a cancelled run when its plan goes on to th
         ->and(Http::recorded())->toHaveCount($requests + 1)
         ->and(g285Web()->approvalStatus($asked[0]))->toBe('denied')
         ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['advance', 'streamAdvance']);
 
 const PLAN_WAS_CANCELLED = 'Not run: the plan this call was proposed under was cancelled.';
@@ -1488,6 +1559,11 @@ it('refuses a yes to what the step of a cancelled plan asked', function (string 
     g285Turn('send', 'Something else');
     expect($this->ran['weather'])->toBe(0)
         ->and(array_values(G360::outputs()))->toContain(PLAN_WAS_CANCELLED);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['advance', 'streamAdvance']);
 
 // The plan learns of an approval only after the turn. The question itself says
@@ -1509,6 +1585,11 @@ it('refuses a yes to what a turn asked after its plan was cancelled', function (
     G360::text('Fine.');
     g285Turn('send', 'Something else');
     expect($this->ran['weather'])->toBe(0);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['advance', 'streamAdvance']);
 
 it('starts no further approved call once the plan is cancelled between two of them', function (): void {
@@ -1526,6 +1607,11 @@ it('starts no further approved call once the plan is cancelled between two of th
         ->and(array_values(G360::outputs()))->toContain('Found it')
         ->and(g285Web()->approvalStatus($asked[0]))->toBe('approved')
         ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 });
 
 it('does not bring the call of a cancelled plan back with a new plan', function (): void {
@@ -1543,9 +1629,14 @@ it('does not bring the call of a cancelled plan back with a new plan', function 
     advancePlan('advance');
     expect($this->ran['weather'])->toBe(0)
         ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
 });
 
-it('never starts an approved call whose plan is replaced or gone', function (string $now): void {
+it('never starts an approved call whose plan is replaced, rejected or gone', function (string $now): void {
     $asked = planAsks();
     dropAfterTheAnswer(g285Worker(), [$asked], [true]);
     $store = new DatabaseSessionStore(DB::connection());
@@ -1553,6 +1644,7 @@ it('never starts an approved call whose plan is replaced or gone', function (str
     $plan = $store->get($key)['plan'];
     match ($now) {
         'replaced' => $store->put($key, ['plan' => [...$plan, 'id' => 'plan_other']]),
+        'rejected' => $store->put($key, ['plan' => [...$plan, 'status' => 'rejected']]),
         'gone' => $store->forget($key),
     };
     expect(g285Web()->approvalStatus($asked))->toBe('cancelled');
@@ -1561,7 +1653,12 @@ it('never starts an approved call whose plan is replaced or gone', function (str
     g285Turn('send', 'Something else');
     expect($this->ran['weather'])->toBe(0)
         ->and(array_values(G360::outputs()))->toContain(PLAN_NOT_ACTIVE);
-})->with(['replaced', 'gone']);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(0);
+})->with(['replaced', 'rejected', 'gone']);
 
 it('still starts the approved call of an ordinary turn when a plan is cancelled', function (string $when): void {
     approvedPlan(2);
@@ -1723,6 +1820,11 @@ it('holds the approved call of a subagent to the plan whose step started it', fu
     $child()->send('Carry on');
     expect($this->ran['weather'])->toBe(0)
         ->and(array_values(G360::outputs()))->toContain(PLAN_WAS_CANCELLED);
+
+    // Nor at the message after it.
+    G360::text('Fine.');
+    $child()->send('And more');
+    expect($this->ran['weather'])->toBe(0);
 })->with(['cancelled after the yes', 'cancelled before the yes', 'the plan is live']);
 
 // Another request asks the session to forget its state while a run works. The
