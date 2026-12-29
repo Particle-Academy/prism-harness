@@ -2100,9 +2100,10 @@ class Thread extends Model implements ThreadContract
     private function settledCalls(array $omit, array $open): array
     {
         $settled = ['results' => [], 'denials' => [], 'texts' => [], 'outcomes' => []];
-        $steps = $newest = $given = $questions = $answers = $started = $last = [];
+        $steps = $newest = $given = $questions = $answers = $started = $last = $earlier = [];
         $asked = self::NOTHING_ASKED;
         $byResultCallId = $this->pairsByResultCallId();
+        $byName = PairingFormat::byName($this->replayProvider());
         $at = 0;
         foreach ($this->rows() as $stored) {
             $position = (int) $stored->position;
@@ -2220,9 +2221,50 @@ class Thread extends Model implements ThreadContract
                     }
                 }
             }
+            foreach ($byName ? array_intersect_key($byKey, $earlier) : [] as $key => $calls) {
+                foreach (self::resultsOfEarlierCalls($byKey, $given[$at] ?? [], $settled['texts'][$at] ?? [], $key, $earlier[$key]) as [$position, $index]) {
+                    $settled['results'][$position][$index] ??= false;
+                }
+            }
+            foreach ($byName ? $byKey : [] as $key => $calls) {
+                $earlier[$key] = [...($earlier[$key] ?? []), ...$calls];
+            }
         }
 
         return $settled;
+    }
+
+    /**
+     * The results of the application behind a step that are for a call of an
+     * earlier step, on a format that pairs a result by its place: their id and
+     * tool are those of a call of this step too, but their arguments are only
+     * those of the earlier call. Sent, one would be read as the result of
+     * another call of this step. None while a call of the step has neither a
+     * result nor a refusal, or while the call with the id has none of its own.
+     *
+     * @param  array<string, non-empty-list<ToolCall>>  $byKey  the calls of the step, by id and tool
+     * @param  array<string, list<array{int, int, ToolResult, bool, bool}>>  $given  their results, each with its row's position and its index
+     * @param  array<array-key, string>  $refused  what its refused calls read, by call id
+     * @param  list<ToolCall>  $earlier  the calls of earlier steps with this id and tool
+     * @return list<array{int, int}>
+     */
+    private static function resultsOfEarlierCalls(array $byKey, array $given, array $refused, string $key, array $earlier): array
+    {
+        foreach ($byKey as $one => $calls) {
+            if (count($given[$one] ?? []) < count($calls) && ! isset($refused[$calls[0]->id])) {
+                return [];
+            }
+        }
+        $asStored = static fn (array $arguments): string => StoredStepCheck::canonical(json_decode((string) json_encode($arguments), true));
+        $of = static fn (array $calls): array => array_map(static fn (ToolCall $call): string => $asStored($call->argumentsForResult()), $calls);
+        [$own, $before] = [$of($byKey[$key]), $of($earlier)];
+        $others = array_filter($given[$key] ?? [], static fn (array $one): bool => ! in_array($asStored($one[2]->args), $own, true));
+        if (count($given[$key] ?? []) - count($others) < count($own)) {
+            return [];
+        }
+
+        return array_values(array_map(static fn (array $one): array => [$one[0], $one[1]],
+            array_filter($others, static fn (array $one): bool => ! $one[3] && in_array($asStored($one[2]->args), $before, true))));
     }
 
     /**
