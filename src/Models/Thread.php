@@ -5347,16 +5347,16 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     * The steps recovery marks, oldest first; the newest step that is kept,
+     * with its calls to end, when only marked steps follow it; and the calls
+     * of the marked steps that are calls of that kept step carried again (see
+     * carriedAgain()).
+     *
      * @param  list<string>|null  $only  the reasons to mark; null marks every one
-     *
-     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
-     *
-     * @return list<array{position: int, call_ids: list<string>}>
+     * @return array{marked: list<array{started: array<string, true>, position: int, call_ids: list<string>, reason: string, text: string, step: AssistantMessage, open: list<ToolCall>, results: list<ToolResult>}>, replaced: array{int, AssistantMessage, list<ToolCall>, array<string, true>}|null, again: array<int, int>, may_have_run: array<int, true>}
      */
-    private function recoverSteps(bool $dryRun, ?array &$approved, ?array $only = null, bool $locked = false): array
+    private function stepsToRecover(?array $only): array
     {
-        $approved = [];
         $omit = $this->unreplayableRows()['omit'];
         $rows = [];
         foreach ($this->rows() as $row) {
@@ -5408,6 +5408,7 @@ class Thread extends Model implements ThreadContract
                 'text' => $reason === 'repeated_call_id' && $this->unreplayableReason($step) !== 'repeated_call_id' ? self::RECOVERED_REUSED_REASON : self::RECOVERY_REASONS[$reason],
                 'step' => $step,
                 'open' => self::callsWithoutResult($step->toolCalls, $results),
+                'results' => $results,
             ];
         }
         // A row with no calls whose provider content cannot be replayed is
@@ -5416,24 +5417,16 @@ class Thread extends Model implements ThreadContract
             $message = $row->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($row) : null;
             if ($message instanceof AssistantMessage && $message->toolCalls === [] && self::carriesProviderContent($message)
                 && ($reason = $this->unreplayableReason($message)) !== null && ($only === null || in_array($reason, $only, true))) {
-                $marked[] = ['started' => [], 'position' => $position, 'call_ids' => [], 'reason' => $reason, 'text' => self::RECOVERY_REASONS[$reason], 'step' => $message, 'open' => []];
+                $marked[] = ['started' => [], 'position' => $position, 'call_ids' => [], 'reason' => $reason, 'text' => self::RECOVERY_REASONS[$reason], 'step' => $message, 'open' => [], 'results' => []];
             }
         }
         usort($marked, static fn (array $a, array $b): int => $a['position'] <=> $b['position']);
-        $list = array_map(static fn (array $step): array => ['position' => $step['position'], 'call_ids' => $step['call_ids']], $marked);
-        if ($dryRun || $marked === []) {
-            return $list;
-        }
-        if (! $locked) {
-            return $this->deciding(function () use (&$approved, $only): array {
-                return $this->recoverSteps(false, $approved, $only, true);
-            });
-        }
 
         // The newest step that can be replayed, when every step after it is
         // one marked now: those were what ended it, and once they are left
         // out nothing does. Its calls without a result end as replaced.
         $replaced = null;
+        $again = $mayHaveRun = [];
         if ($kept !== null && $kept[1]->toolApprovalRequests !== [] && $kept[2] !== PHP_INT_MAX
             && array_filter($steps, static fn (array $step): bool => $step[0] > $kept[0]) !== []
             && array_filter($steps, static fn (array $step): bool => $step[0] > $kept[0] && isset($unmarked[$step[0]])) === []) {
@@ -5465,11 +5458,84 @@ class Thread extends Model implements ThreadContract
             if ($open !== []) {
                 $replaced = [$kept[0], $kept[1], $open, $started + $this->approvalsBeforeStartedRows($kept[1], $kept[0])];
             }
+            foreach ($marked as $step) {
+                if ($step['position'] < $kept[0]) {
+                    continue;
+                }
+                foreach ($this->carriedAgain($kept[1], $open, $step['step']) as [$call, $of]) {
+                    if (in_array($call, $step['open'], true)) {
+                        $again[spl_object_id($call)] = spl_object_id($of);
+                    } elseif (array_filter($step['results'], static fn (ToolResult $result): bool => $result->toolCallId === $call->id && $result->toolName === $call->name && $result->result === self::INTERRUPTED_RESULT) !== []) {
+                        $mayHaveRun[spl_object_id($of)] = true;
+                    }
+                }
+            }
+        }
+
+        return ['marked' => $marked, 'replaced' => $replaced, 'again' => $again, 'may_have_run' => $mayHaveRun];
+    }
+
+    /**
+     * The calls of `$step`, a step to be marked, that are calls of `$kept`
+     * carried again, each with the call it is: the same id, tool and
+     * arguments, and no question of its own. The id of its approval request
+     * is the one the kept call was asked under, or it has none and the kept
+     * call is in `$open`. Such a call and the kept one are one call, and one
+     * outcome stands for both. Each call of `$kept` is taken once.
+     *
+     * @param  list<ToolCall>  $open  the calls of `$kept` without a result
+     * @return list<array{ToolCall, ToolCall}>
+     */
+    private function carriedAgain(AssistantMessage $kept, array $open, AssistantMessage $step): array
+    {
+        $asked = static fn (AssistantMessage $of, ToolCall $call): array => array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId,
+            array_filter($of->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => $request->toolCallId === $call->id));
+        $content = static fn (ToolCall $call): string => StoredStepCheck::canonical(json_decode((string) json_encode($call->argumentsForResult()), true));
+        $taken = $again = [];
+        foreach ($step->toolCalls as $call) {
+            $questions = $asked($step, $call);
+            foreach ($kept->toolCalls as $index => $of) {
+                if (isset($taken[$index]) || $of->id !== $call->id || $of->name !== $call->name
+                    || ($of->resultId !== null && $call->resultId !== null && $of->resultId !== $call->resultId)
+                    || array_diff($questions, $asked($kept, $of)) !== [] || ($questions === [] && ! in_array($of, $open, true))
+                    || $content($of) !== $content($call)) {
+                    continue;
+                }
+                $taken[$index] = true;
+                $again[] = [$call, $of];
+
+                break;
+            }
+        }
+
+        return $again;
+    }
+
+    /**
+     * @param  list<array{approval_id: string, tool_call_id: string, result: string}>|null  $approved
+     * @param  list<string>|null  $only  the reasons to mark; null marks every one
+     *
+     * @param-out  list<array{approval_id: string, tool_call_id: string, result: string}>  $approved
+     *
+     * @return list<array{position: int, call_ids: list<string>}>
+     */
+    private function recoverSteps(bool $dryRun, ?array &$approved, ?array $only = null, bool $locked = false): array
+    {
+        $approved = [];
+        ['marked' => $marked, 'replaced' => $replaced, 'again' => $again, 'may_have_run' => $keptMayHaveRun] = $this->stepsToRecover($only);
+        $list = array_map(static fn (array $step): array => ['position' => $step['position'], 'call_ids' => $step['call_ids']], $marked);
+        if ($dryRun || $marked === []) {
+            return $list;
+        }
+        if (! $locked) {
+            return $this->deciding(function () use (&$approved, $only): array {
+                return $this->recoverSteps(false, $approved, $only, true);
+            });
         }
 
         $at = Carbon::now('UTC')->toIso8601ZuluString('microsecond');
         $decided = $this->recordedDecisions();
-        $approved = DB::connection($this->getConnectionName())->transaction(function () use ($marked, $replaced, $at, $decided): array {
+        $approved = DB::connection($this->getConnectionName())->transaction(function () use ($marked, $replaced, $again, $keptMayHaveRun, $at, $decided): array {
             $approved = [];
             $position = (int) $this->storedMessages()->max('position');
             foreach ($marked as $step) {
@@ -5501,6 +5567,12 @@ class Thread extends Model implements ThreadContract
                     // Nor one the application may have run, its tool taking no approval now.
                     $hostCopy = $hostCopy || $this->hostCallMayHaveRun($step['step'], $call);
                     $mayHaveRun = $unconfirmed || $hostCopy || ! in_array($call, $asked, true);
+                    // A call of the kept step carried again ends there, once.
+                    if (isset($again[spl_object_id($call)])) {
+                        $keptMayHaveRun += $mayHaveRun ? [$again[spl_object_id($call)] => true] : [];
+
+                        continue;
+                    }
                     $results[] = [...(new ToolResult(
                         toolCallId: $call->id,
                         toolName: $call->name,
@@ -5545,8 +5617,9 @@ class Thread extends Model implements ThreadContract
                         }
                     }
                     // As for a marked step: a call a run started may have
-                    // run, so it is never recorded as not run.
-                    $unconfirmed = $request === null || isset($started[$request->approvalId]) || ! in_array($call, $asked, true) || $this->hostCallMayHaveRun($step, $call) || ($this->resultsKept()[$stepAt][$call->id."\0".$call->name] ?? false);
+                    // run, so it is never recorded as not run, nor is one a
+                    // marked step carried again that may have run there.
+                    $unconfirmed = $request === null || isset($keptMayHaveRun[spl_object_id($call)]) || isset($started[$request->approvalId]) || ! in_array($call, $asked, true) || $this->hostCallMayHaveRun($step, $call) || ($this->resultsKept()[$stepAt][$call->id."\0".$call->name] ?? false);
                     $result = (new ToolResult(
                         toolCallId: $call->id,
                         toolName: $call->name,
@@ -5576,6 +5649,21 @@ class Thread extends Model implements ThreadContract
         $this->afterRecording();
 
         return $list;
+    }
+
+    /**
+     * Whether the paused step is one recovery marks and carries again a call
+     * of the step before it. That call ends once, with its own step, so
+     * nothing else gives it a result first.
+     *
+     * @internal Called by a turn before it ends the calls of the paused step.
+     */
+    public function pausedStepCarriesACallAgain(): bool
+    {
+        $step = $this->resolvableStep();
+
+        return $step !== null && $this->reusesEarlierCallId($step['assistant'], $step['position'], null)
+            && $this->stepsToRecover(['repeated_call_id'])['again'] !== [];
     }
 
     /**

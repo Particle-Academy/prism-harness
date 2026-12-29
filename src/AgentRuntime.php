@@ -5129,7 +5129,10 @@ final readonly class AgentRuntime
      */
     private function endSettledCalls(Session $session, string $runId): void
     {
-        $this->endSettledCallsOfPausedStep($session, $runId);
+        $again = $session->thread()->pausedStepCarriesACallAgain();
+        if (! $again) {
+            $this->endSettledCallsOfPausedStep($session, $runId);
+        }
         // A stored step whose calls share an id is no longer sent: it is
         // marked recovered, and the conversation continues without it.
         $recovered = $session->thread()->recoverRepeatedIdStepsInRun($approved);
@@ -5137,7 +5140,7 @@ final readonly class AgentRuntime
             event(new StepMarkedUnreplayable($session->key(), $step['position'], $step['call_ids']));
         }
         $this->tellNotCarriedOut($session, $runId, $approved);
-        if ($recovered !== []) {
+        if ($recovered !== [] || $again) {
             // The step now paused may be an earlier one: settle its calls too.
             Session::rememberAnswering($session->key(), $session->thread()->pausedStepPosition());
             $this->endSettledCallsOfPausedStep($session, $runId);
