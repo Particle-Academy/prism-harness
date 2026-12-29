@@ -42,7 +42,7 @@ it('stores, through ReleasedSteps, the rows the released harness stored for a st
     $fixture = json_decode((string) file_get_contents(__DIR__.'/Fixtures/repeated-id-steps/'.$name.'.json'), true);
     $strip = function (array $rows): array {
         foreach ($rows as &$r) {
-            unset($r['payload']['harness_records_starts'], $r['payload']['harness_unsupplied'], $r['payload']['harness_steps_used'], $r['payload']['harness_steps_left']);
+            unset($r['payload']['harness_records_starts'], $r['payload']['harness_unsupplied'], $r['payload']['harness_steps_used'], $r['payload']['harness_steps_left'], $r['payload']['harness_asked_subagents']);
             // Every step is the last one of its request now, and core gives
             // that one an empty list when the model gave no summary.
             if (($r['payload']['additional_content']['reasoningSummaries'] ?? null) === []) {
