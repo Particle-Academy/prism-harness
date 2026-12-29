@@ -46,6 +46,7 @@ use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -3243,8 +3244,8 @@ it('starts what a person answered during a run once when nobody stopped the run'
     }
 });
 
-/** A subagent asked about one call and a person said yes; nothing acted on it yet. Returns its approval id. */
-function subagentWithAStoredYes(): string
+/** The root can start one subagent, whose one tool needs a yes. */
+function withASubagentThatAsks(): void
 {
     config()->set('prism-harness.agent.modes.op_runner', [
         'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
@@ -3253,6 +3254,12 @@ function subagentWithAStoredYes(): string
     config()->set('prism-harness.agent.modes.chat.subagents', [
         'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
     ]);
+}
+
+/** A subagent asked about one call and a person said yes; nothing acted on it yet. Returns its approval id. */
+function subagentWithAStoredYes(): string
+{
+    withASubagentThatAsks();
     G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
     G360::calls([['weather', ['city' => 'Detroit']]]);
     G360::text('Root done.');
@@ -3325,6 +3332,102 @@ it('carries the stored yes out once when nobody stops the subagent\'s start', fu
         expect(g285Turn('send', $task))->toBeNull()
             ->and($this->ran['weather'])->toBe(1)
             ->and(g285ChildWeb()->approvalStatus($asked))->toBe('approved');
+    }
+});
+
+/**
+ * A subagent that waits for nothing is started again. While that start waits
+ * for the provider, the application stores a step of its own with a question
+ * on the subagent's session, a yes to it is stored, and `$then` happens. The
+ * provider then fails, so the start stores nothing and is undone.
+ *
+ * @param  Closure(string): void  $then  given the id of the start
+ */
+function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
+{
+    withASubagentThatAsks();
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::text('Child done.');
+    G360::text('Root done.');
+    g285Worker()->send('go');
+    $before = g285ChildWeb()->run()['id'] ?? null;
+    $start = null;
+    $done = false;
+    Event::listen(RunStarted::class, function (RunStarted $event) use (&$start): void {
+        if ($event->sessionKey === g285ChildWeb()->key()) {
+            $start ??= $event->runId;
+        }
+    });
+    G360::$onRequest = function () use ($stored, $then, &$start, &$done): void {
+        if ($start === null || $done) {
+            return;
+        }
+        $done = true;
+        g285ChildWeb()->thread()->record([
+            new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
+                toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+        ]);
+        $yes = new ToolApprovalResponse('own_apr_1', true);
+        $stored === 'record()'
+            ? g285ChildWeb()->thread()->record([new ToolResultMessage([], [$yes])])
+            : (fn () => $this->recordDecisions([$yes]))->call(g285ChildWeb());
+        $then($start);
+    };
+    G360::calls([['run_op', ['task' => 'Again']]]);
+    G360::$queue[] = G360::FAIL;
+    G360::text('Root done.');
+    g285Turn('send', 'again');
+    G360::$onRequest = null;
+    G360::$queue = [];
+
+    expect($done)->toBeTrue()
+        ->and($before)->not->toBeNull()
+        ->and(g285ChildWeb()->run()['id'] ?? null)->toBe($before)
+        ->and(g285ChildWeb()->thread()->storedMessages()->where('run_id', $start)->exists())->toBeFalse()
+        ->and(test()->ran['weather'])->toBe(0);
+}
+
+/** One turn on the subagent's own session. */
+function subagentTurn(string $prompt): ?RunNotPermitted
+{
+    G360::$queue = [];
+    G360::text('Fine.');
+    try {
+        theSubagent()->send($prompt);
+    } catch (RunNotPermitted $refused) {
+        return $refused;
+    }
+
+    return null;
+}
+
+it('starts no call that was answered while a subagent started, when that start was stopped and then failed', function (string $stored): void {
+    $outcome = null;
+    answeredWhileTheSubagentStarts($stored, function (string $start) use (&$outcome): void {
+        $outcome = g285Cancel(g285ChildWeb(), $start);
+    });
+    expect($outcome)->toBe(CancelOutcome::Ok);
+
+    $refused = subagentTurn('');
+    expect($this->ran['weather'])->toBe(0);
+    if ($stored === 'a decision') {
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(g285ChildWeb()->approvalStatus('own_apr_1'))->toBe('cancelled');
+    }
+
+    subagentTurn('Something else');
+    expect($this->ran['weather'])->toBe(0);
+})->with(['a decision', 'record()']);
+
+// A yes stored with record() starts no call of a step the application stored
+// itself: only a decision does.
+it('starts a call that was answered while a subagent started once when nobody stopped that start', function (): void {
+    answeredWhileTheSubagentStarts('a decision', function (): void {});
+    expect(g285ChildWeb()->approvalStatus('own_apr_1'))->toBe('approved');
+
+    foreach (['', 'Something else'] as $prompt) {
+        subagentTurn($prompt);
+        expect($this->ran['weather'])->toBe(1);
     }
 });
 
