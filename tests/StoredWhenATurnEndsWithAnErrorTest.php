@@ -368,6 +368,16 @@ it('stores a result no request can carry as core tells it to the model', functio
         ->and($this->ran)->toBe(['garble:Paris', 'crash:Bern']);
 })->with(['send', 'sendStructured', 'stream']);
 
+it('tells the model in the same turn that a tool ran whose result no request can carry', function (string $form): void {
+    $this->replies = [[endedCall('toolu_1', 'garble', 'Paris')]];
+
+    expect(endedTurn($form, 'go'))->toBeNull()
+        ->and($this->sent)->toHaveCount(2)
+        ->and(json_encode($this->sent[1]))->toContain(ENDED_NOT_SHOWN)
+        ->and(endedTold())->toBe(['toolu_1' => ENDED_NOT_SHOWN])
+        ->and($this->ran)->toBe(['garble:Paris']);
+})->with('ended forms');
+
 it('tells the model that a started call may have run, and never runs it again, in a mode that now asks a person', function (string $form): void {
     $this->replies = [[endedCall('toolu_1', 'crash', 'Paris')]];
     expect(endedTurn($form, 'go'))->toBeInstanceOf(DomainException::class);

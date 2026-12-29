@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Support;
 
+use Prism\Prism\Support\ToolResultText;
 use Prism\Prism\ValueObjects\Artifact;
 use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
@@ -13,7 +14,8 @@ use Prism\Prism\ValueObjects\ToolOutput;
  * its text, in a ToolOutput's result or in an artifact) is the tool FAILING,
  * with one fixed message, and nothing of the value is kept: it could not be
  * stored, so a started call would otherwise be left with no outcome, read
- * back as interrupted.
+ * back as interrupted. The message is the one core gives such a result: the
+ * tool ran, and running it again may repeat what it did.
  *
  * Where the harness wraps a tool's handler ({@see self::output()}), the
  * value becomes a ToolError before core sees it, so the model is sent the
@@ -25,8 +27,6 @@ use Prism\Prism\ValueObjects\ToolOutput;
  */
 final class UnserialisableResult
 {
-    public const MESSAGE = "The tool's result could not be serialised, so it was not recorded.";
-
     public static function output(string|ToolOutput|ToolError $output): string|ToolOutput|ToolError
     {
         $value = match (true) {
@@ -35,6 +35,6 @@ final class UnserialisableResult
             default => $output->message,
         };
 
-        return json_encode($value) === false ? new ToolError(self::MESSAGE) : $output;
+        return json_encode($value) === false ? new ToolError(ToolResultText::NOT_SHOWN) : $output;
     }
 }
