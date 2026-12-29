@@ -388,6 +388,83 @@ it('closes the run when a shared plan budget cannot be written', function (): vo
     expect(G360::session()->run()['status'])->toBe('failed');
 });
 
+// A subagent that needs an approval itself, in a plan step with a shared
+// budget: the next advance carries the stored yes out. The turn's own hold on
+// the budget does not keep the subagent from starting.
+it('starts an approved subagent once in the advance that carries the yes out, and charges the plan once', function (string $limit, string $way): void {
+    config()->set('prism-harness.agent.modes.research', ['system_prompt' => 'Research.', 'tools' => [], 'max_steps' => 4]);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['research']);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'research' => ['description' => 'Research something.', 'mode' => 'research'],
+    ]);
+    if ($limit === 'cost') {
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing', ['openai' => ['gpt-4o' => ['inputPerMTok' => 2.5, 'outputPerMTok' => 10.0, 'toolOverheadTokens' => 300]]]);
+    }
+    config()->set('prism-harness.plans.budget', match ($limit) {
+        // Just enough: one step asks, one is the subagent's, two end the turn.
+        'steps' => ['mode' => 'shared', 'max_steps' => 4],
+        'cost' => ['mode' => 'shared', 'max_steps' => 50, 'max_cost_usd' => 5.0],
+        'neither' => ['mode' => 'shared', 'max_steps' => 50],
+    });
+    g366Active(1);
+    $requests = count(Http::recorded());
+    $record = fn (): ?array => G360::session()->planStore()->get(G360::session()->key().':plan-budget');
+
+    G360::calls([['research', ['task' => 'Find the weather.']]]);
+    G360::session()->plan()->advance();
+    $asked = G360::session()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1)
+        ->and($record()['steps'])->toBe(1)
+        ->and($record()['holds'])->toBe([]);
+
+    // The yes is stored, and nothing acts on it: the stream is dropped there.
+    $stream = G360::session()->streamDecision([new ToolApprovalResponse($asked[0], true)]);
+    expect($stream->current()->type)->toBe('decision_recorded');
+    unset($stream);
+    expect(count(Http::recorded()) - $requests)->toBe(1);
+
+    G360::text('Sunny in Paris.');                                     // the subagent
+    G360::calls([['plan_complete_step', ['summary' => 'Asked.']]]);    // the plan's own turn
+    G360::text('Step done.');
+    $advance = function () use ($way): ?string {
+        if ($way === 'advance') {
+            return G360::session()->plan()->advance()->status;
+        }
+        $steps = G360::session()->plan()->streamAdvance();
+        foreach ($steps as $step) {
+            // Read to its end.
+        }
+
+        return $steps->getReturn()->status;
+    };
+    expect($advance())->toBe('ran');
+
+    $child = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::research');
+    $replies = fn (): int => $child->thread()->storedMessages()->where('type', 'assistant')->count();
+    expect(count(Http::recorded()) - $requests)->toBe(4)
+        ->and($replies())->toBe(1)
+        ->and(implode(' ', G360::outputs()))->toContain('Sunny in Paris.')
+        ->and($record()['steps'])->toBe(4)
+        ->and($record()['holds'])->toBe([]);
+    if ($limit === 'cost') {
+        // Four requests, each 10 tokens in and 5 out: 75 millionths of a dollar.
+        expect($record()['cost_micros'])->toBe(300)
+            ->and($record()['unmetered'])->toBe(0);
+    }
+
+    expect($advance())->toBe('done')
+        ->and(count(Http::recorded()) - $requests)->toBe(4)
+        ->and($replies())->toBe(1)
+        ->and($record()['steps'])->toBe(4)
+        ->and($record()['holds'])->toBe([]);
+})->with([
+    'a limit on the steps' => ['steps', 'advance'],
+    'a limit on the cost' => ['cost', 'advance'],
+    'neither is near' => ['neither', 'advance'],
+    'a limit on the steps, as a stream' => ['steps', 'streamAdvance'],
+]);
+
 // A subagent child that pauses on an approval is resumed later on its own
 // session, outside the runner. When the turn that started it spent from a
 // shared plan budget, the resumed child spends from the same one.
