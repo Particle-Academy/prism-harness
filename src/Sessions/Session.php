@@ -2136,9 +2136,11 @@ class Session
                 // cancel announces it. Each is recorded: a person can have
                 // answered a question since an earlier one, and that one can
                 // have been made on another run of the tree.
-                // A runner start that has not recorded its task answers no
-                // step yet: what its session waits on stays as it is.
-                $this->recordCancel($runId, ($run['provisional'] ?? null) !== true || $this->taskRowExists($runId));
+                // A runner start that has not recorded its task carries the
+                // answers out that were stored before it: those are ended. A
+                // question nobody answered is not its own, and stays.
+                $starting = ($run['provisional'] ?? null) === true && ! $this->taskRowExists($runId);
+                $this->recordCancel($runId, ! $starting, $starting ? $this->thread()->decidedApprovalIdsAwaitingResult() : []);
                 $this->cancelTreeOf($runId);
                 if (! $requested) {
                     $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),

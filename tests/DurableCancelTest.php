@@ -3024,3 +3024,88 @@ it('starts what a person answered during a run once when nobody stopped the run'
         expect($this->ran['weather'])->toBe(1);
     }
 });
+
+/** A subagent asked about one call and a person said yes; nothing acted on it yet. Returns its approval id. */
+function subagentWithAStoredYes(): string
+{
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', []);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::text('Root done.');
+    g285Worker()->send('go');
+    $asked = theSubagent()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1);
+    dropAfterTheAnswer(theSubagent(), $asked, [true]);
+    expect(g285ChildWeb()->approvalStatus($asked[0]))->toBe('approved');
+
+    return $asked[0];
+}
+
+/** The subagent's session, run by the worker. */
+function theSubagent(): Session
+{
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+}
+
+// The runner starts the subagent again, and that start first carries out the
+// yes. The person stops it by its own id before the call starts.
+it('ends the stored yes a subagent\'s start was to carry out when that start is stopped', function (): void {
+    $asked = subagentWithAStoredYes();
+    $parked = g285ChildWeb()->run()['id'] ?? null;
+    $start = null;
+    $outcome = null;
+    Event::listen(RunStarted::class, function (RunStarted $event) use (&$start, &$outcome): void {
+        if ($start === null && $event->sessionKey === g285ChildWeb()->key()) {
+            $start = $event->runId;
+            $outcome = g285Cancel(g285ChildWeb(), $start);
+        }
+    });
+    G360::calls([['run_op', ['task' => 'Again']]]);
+    G360::text('Never asked for.');
+    g285Turn('send', 'again');
+    expect($this->ran['weather'])->toBe(0)
+        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and($start)->not->toBe($parked)
+        // The start is undone: the run that asked is the current one again, and nobody stopped it.
+        ->and(g285ChildWeb()->run()['id'] ?? null)->toBe($parked)
+        ->and(g285ChildWeb()->cancelRequestedFor((string) $parked))->toBeFalse()
+        ->and(g285ChildWeb()->approvalStatus($asked))->toBe('cancelled');
+
+    // Started again with a new task, it asks a question of its own.
+    G360::$queue = [];
+    G360::calls([['run_op', ['task' => 'Once more']]]);
+    G360::calls([['weather', ['city' => 'Rome']]]);
+    G360::text('Root done.');
+    expect(g285Turn('send', 'once more'))->toBeNull();
+    $later = theSubagent()->thread()->pendingApprovalIds();
+    $rows = (string) json_encode(g285ChildWeb()->thread()->storedMessages()->get()->pluck('payload'));
+    expect($this->ran['weather'])->toBe(0)
+        ->and($rows)->toContain('Once more')->toContain(RUN_WAS_CANCELLED)
+        ->and(g285ChildWeb()->approvalStatus($asked))->toBe('cancelled')
+        ->and($later)->toHaveCount(1)
+        ->and($later[0])->not->toBe($asked)
+        ->and(g285ChildWeb()->approvalStatus($later[0]))->toBe('pending');
+    G360::text('Sunny.');
+    theSubagent()->approve($later[0]);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g285ChildWeb()->approvalStatus($later[0]))->toBe('approved')
+        ->and(g285ChildWeb()->approvalStatus($asked))->toBe('cancelled');
+});
+
+it('carries the stored yes out once when nobody stops the subagent\'s start', function (): void {
+    $asked = subagentWithAStoredYes();
+    foreach (['Again', 'Once more'] as $task) {
+        G360::calls([['run_op', ['task' => $task]]]);
+        G360::text('Child done.');
+        G360::text('Root done.');
+        expect(g285Turn('send', $task))->toBeNull()
+            ->and($this->ran['weather'])->toBe(1)
+            ->and(g285ChildWeb()->approvalStatus($asked))->toBe('approved');
+    }
+});
