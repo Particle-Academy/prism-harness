@@ -163,8 +163,9 @@ final readonly class StepCalls
     /** @param Closure(StructuredResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
      * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  asked right before an approved call runs: null runs it, a text refuses it
+     * @param  bool  $carriesOut  whether this turn runs the approved calls of the conversation
      */
-    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepSpend $spend = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): StructuredResponse
+    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepSpend $spend = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null, bool $carriesOut = true): StructuredResponse
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
@@ -181,7 +182,9 @@ final readonly class StepCalls
                 // Not the step limit: a run parked on its last step still carries out
                 // the stored answers, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
-                $approved->resolve($generation, $resolved, $started);
+                if ($carriesOut) {
+                    $approved->resolve($generation, $resolved, $started);
+                }
                 $fallback?->bind($generation);
                 $attempted = [];
                 $delivered = false;

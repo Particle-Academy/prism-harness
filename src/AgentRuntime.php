@@ -123,6 +123,17 @@ use Prism\Prism\Exceptions\PrismException;
 use Prism\Prism\Exceptions\PrismStoredContentRefused;
 use Prism\Prism\Facades\Prism;
 use Prism\Prism\Providers\Anthropic\Handlers\StructuredStrategies\ToolStructuredStrategy;
+use Prism\Prism\Providers\Azure\Azure;
+use Prism\Prism\Providers\DeepSeek\DeepSeek;
+use Prism\Prism\Providers\Groq\Groq;
+use Prism\Prism\Providers\Ollama\Ollama;
+use Prism\Prism\Providers\OpenAI\OpenAI;
+use Prism\Prism\Providers\Perplexity\Perplexity;
+use Prism\Prism\Providers\Provider;
+use Prism\Prism\Providers\Qwen\Qwen;
+use Prism\Prism\Providers\Replicate\Replicate;
+use Prism\Prism\Providers\XAI\XAI;
+use Prism\Prism\Providers\Z\Z;
 use Prism\Prism\Streaming\EventID;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
@@ -1170,7 +1181,7 @@ final readonly class AgentRuntime
                 $run = $this->planRun($session, $runId, $run, $context, $prompt, $membership, begun: true, facts: $facts);
                 $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
                 try {
-                    return $this->sendStructuredRun($session, $prompt, $schema, $toolNames, $attachments, $runId, $mode, $provider, $model, $run);
+                    return $this->sendStructuredRun($session, $prompt, $schema, $toolNames, $attachments, $runId, $mode, $provider, $model, $run, $context !== null);
                 } finally {
                     $unwatch();
                 }
@@ -1185,8 +1196,9 @@ final readonly class AgentRuntime
     /**
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
+     * @param  bool  $supplied  whether the application or a parent run gave this run its context
      */
-    private function sendStructuredRun(Session $session, string $prompt, Schema $schema, ?array $toolNames, array $attachments, string $runId, AgentMode $mode, string $provider, string $model, RunContext $run): StructuredAgentResponse
+    private function sendStructuredRun(Session $session, string $prompt, Schema $schema, ?array $toolNames, array $attachments, string $runId, AgentMode $mode, string $provider, string $model, RunContext $run, bool $supplied = false): StructuredAgentResponse
     {
         $budget = $run->budget;
 
@@ -1247,6 +1259,14 @@ final readonly class AgentRuntime
             RunningStep::follow($runId, $prompt === '' ? null : new UserMessage($prompt, $attachments), $run);
             $spend = new StepSpend($run->ledger);
             $this->rememberingRunningCalls($generation, $session, $spend, $run, $runId);
+            // Where core's structured turn does not look at approvals, a plain
+            // turn leaves an approved call alone: the reply then stands behind
+            // its approval, and the call never runs (README, "Structured turns").
+            // One whose results core would put after a later row is still
+            // carried out first. So is one of a turn that may go on at another
+            // provider: core could run it there, with no start stored.
+            $carriesOut = $supplied || $fallback !== null || $mode->subagents !== [] || $budget->maxSeconds !== null
+                || self::structuredResolvesApprovals($generation->provider()) || $session->thread()->resolutionWouldTrail($prompt !== '');
             $response = ! $run->capped()
                 ? (new StepCalls($this->stepDeadline($session, $mode)))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema): void {
@@ -1257,7 +1277,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
-                    }, $this->starter($session, $runId, $run), $spend, $fallback, $blank)
+                    }, $this->starter($session, $runId, $run), $spend, $fallback, $blank, $carriesOut)
                 : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->structured($generation, $run,
                     function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema): void {
                         $this->refuseReusedCallIds($session, $response);
@@ -1357,6 +1377,21 @@ final readonly class AgentRuntime
             blankContinuations: $blank->used(),
             empty: $empty,
         );
+    }
+
+    /**
+     * Whether a structured turn at this provider runs the approved calls of
+     * the conversation it is given. Any class but core's own that does not is
+     * taken to: the harness then runs them first, each with its start stored.
+     */
+    private static function structuredResolvesApprovals(Provider $provider): bool
+    {
+        if ($provider instanceof OpenAI && $provider::class === OpenAI::class) {
+            return $provider->apiFormat !== 'chat_completions';
+        }
+
+        return ! in_array($provider::class, [Azure::class, DeepSeek::class, Groq::class, Ollama::class, Perplexity::class,
+            Qwen::class, Replicate::class, XAI::class, Z::class], true);
     }
 
     /**
