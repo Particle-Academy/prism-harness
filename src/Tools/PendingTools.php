@@ -7,10 +7,15 @@ namespace Prism\Harness\Tools;
 use Closure;
 use Illuminate\Support\Carbon;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Support\CallPairing;
+use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunHooks;
 use Prism\Harness\Support\StepRows;
 use Prism\Prism\Streaming\Events\StreamEvent;
 use Prism\Prism\Streaming\Events\ToolResultEvent;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolResult;
 use Throwable;
 
@@ -284,6 +289,55 @@ final class PendingTools
         }
 
         return $view;
+    }
+
+    /**
+     * The approvals the held step asks for whose call has no result. The
+     * thread does not know them yet: the step is stored once its pending
+     * calls settle.
+     *
+     * @internal Read when a person stops what the step asked for.
+     *
+     * @param  array<string, mixed>|null  $record
+     * @return list<string>
+     */
+    public static function openApprovals(?array $record): array
+    {
+        $messages = [];
+        foreach (is_array($record['held'] ?? null) ? $record['held'] : [] as $row) {
+            if (is_array($row) && is_string($row['type'] ?? null) && is_array($row['payload'] ?? null)) {
+                /** @var array<string, mixed> $payload */
+                $payload = $row['payload'];
+                $messages[] = MessageMapper::fromArray($row['type'], $payload);
+            }
+        }
+        $open = [];
+        foreach ($messages as $at => $step) {
+            if (! $step instanceof AssistantMessage || $step->toolApprovalRequests === []) {
+                continue;
+            }
+            $results = [];
+            foreach (array_slice($messages, $at + 1) as $later) {
+                if ($later instanceof AssistantMessage) {
+                    break;
+                }
+                if ($later instanceof ToolResultMessage) {
+                    $results[] = CallPairing::ofResults($later->toolResults);
+                }
+            }
+            $calls = CallPairing::ofCalls($step->toolCalls);
+            $answered = CallPairing::answered($calls, $results);
+            $requests = array_values($step->toolApprovalRequests);
+            $paired = CallPairing::requests($calls, array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $requests), $answered);
+            foreach ($requests as $i => $request) {
+                // One that names no call of the step counts as open too.
+                if ($paired[$i] === null || ! $answered[$paired[$i]]) {
+                    $open[] = $request->approvalId;
+                }
+            }
+        }
+
+        return $open;
     }
 
     private function forgetEntry(Session $session, string $nonce): void

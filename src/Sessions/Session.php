@@ -2069,9 +2069,11 @@ class Session
      *
      * A run that ENDED (failed or completed) while its step was held on
      * tools that outlast their turn (G-391.6) keeps its status: only its held
-     * tools are cancelled. Cancelling an ended run's held tools takes the
-     * session lock: while another request holds it, cancel() throws
-     * {@see SessionLocked} having written nothing; call it again.
+     * tools are cancelled, and the approvals the same step asked for, which
+     * read as cancelled once the step is stored. Cancelling an ended run's
+     * held tools takes the session lock: while another request holds it,
+     * cancel() throws {@see SessionLocked} having written nothing; call it
+     * again.
      *
      * The run id must be this session's run. An id this session never issued
      * is `refused`, whatever session it belongs to.
@@ -2754,8 +2756,12 @@ class Session
      * of its own, and the run that asked is not flagged. A question the
      * application stored counts only once it is answered: one it stores while
      * the run goes on is a new question.
+     *
+     * @param  ?string  $runId  null flags no run, only approvals
+     * @param  bool  $answersStep  whether the approvals of the step that waits now are flagged
+     * @param  list<string>  $besides  approvals flagged besides those
      */
-    private function recordCancel(string $runId, bool $answersStep = true): void
+    private function recordCancel(?string $runId, bool $answersStep = true, array $besides = []): void
     {
         $record = $this->durable->get($this->cancelKey()) ?? [];
         $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
@@ -2772,12 +2778,19 @@ class Session
                 $approvals[$approvalId] = $now;
             }
         }
-        $runs[$runId] = $now;
+        foreach ($besides as $approvalId) {
+            $approvals[$approvalId] = $now;
+        }
+        if ($runId !== null) {
+            $runs[$runId] = $now;
+        }
+        // A held step waits too: it is stored once its tools settle.
+        $waiting = array_fill_keys([...$paused, ...PendingTools::openApprovals($this->pendingToolRecord())], true);
         // Bounded: the newest flags are the ones a run or an approval can
         // still ask about, and those of the step that still waits, however old.
         $this->durable->put($this->cancelKey(), [
             'runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true) + array_intersect_key($runs, $askers),
-            'approvals' => array_slice($approvals, -self::CANCELLED_APPROVALS, preserve_keys: true) + array_intersect_key($approvals, array_fill_keys($paused, true)),
+            'approvals' => array_slice($approvals, -self::CANCELLED_APPROVALS, preserve_keys: true) + array_intersect_key($approvals, $waiting),
         ]);
     }
 
@@ -2955,7 +2968,8 @@ class Session
      * Under the session lock (the runtime holds it): whether run `$runId`
      * ended while its step is still held and its tools were not already
      * cancelled; if so, its held cancel is recorded, under the cancel lock,
-     * and its tags are returned for the event. Null: nothing to cancel, and
+     * with the approvals the step asks for, and its tags are returned for
+     * the event. Null: nothing to cancel, and
      * nothing was written (a completion or a new turn came first).
      *
      * @internal
@@ -2976,7 +2990,14 @@ class Session
             $record = $this->durable->get($this->heldCancelKey()) ?? [];
             $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
             $runs[$runId] = now()->toIso8601String();
-            $this->fencedDurable($this->heldCancelKey(), fn () => $this->durable->put($this->heldCancelKey(), ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]));
+            // The approvals first: with a store that cannot write both at
+            // once, a process that dies in between leaves approvals no yes
+            // carries out, and a cancel that can be asked for again.
+            $asked = PendingTools::openApprovals($pending);
+            $this->fencedDurable($this->heldCancelKey(), function () use ($runs, $asked): void {
+                $this->recordCancel(null, besides: $asked);
+                $this->durable->put($this->heldCancelKey(), ['runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true)]);
+            });
             $tag = static fn (string $key): ?string => is_string($run[$key] ?? null) ? $run[$key] : null;
 
             return ['parent_run_id' => $tag('parent_run_id'), 'root_run_id' => $tag('root_run_id'), 'turn_id' => $tag('turn_id')];

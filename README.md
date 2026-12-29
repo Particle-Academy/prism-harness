@@ -1152,8 +1152,9 @@ $session->completeTool($capability, $reportText); // CompleteOutcome::Ok
   step was held still blocks the session (for example, a listener of its end event threw).
   Cancel it the same way: its pending calls are settled with the same text. What is cancelled
   is the held tools, not the run: it keeps the status it ended with, and `$session->run()`
-  adds `held_cancelled: true`. `RunCancelRequested` (state `ended_holding`) is emitted, then
-  `HeldToolsCancelled {toolCallIds}` once the calls are settled. `RunCancelled` is not, because
+  adds `held_cancelled: true`. An approval the same step asked for is ended with them: it reads
+  `cancelled`, and its call never runs. `RunCancelRequested` (state `ended_holding`) is emitted,
+  then `HeldToolsCancelled {toolCallIds}` once the calls are settled. `RunCancelled` is not, because
   that event replaces a run's end, and this run's end was already announced. Cancelling an
   ended run's held tools takes the session lock: while another request holds it, `cancel()`
   throws `SessionLocked` having written nothing; call it again. While a call is pending, workflow model calls and
