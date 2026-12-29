@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Concurrency;
 use Illuminate\Support\Facades\DB;
@@ -11,6 +12,7 @@ use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\StartedToolCalls;
@@ -20,6 +22,7 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
@@ -615,3 +618,175 @@ it('tells the model of a tool that takes a turn of its own nothing of the calls 
         ->and($failures())->toBe([ENDED_STARTED.'crash [toolu_2].'])
         ->and(json_encode($this->sent[2]))->toContain('toolu_1')->not->toContain('were started before the error')->not->toContain('toolu_2');
 });
+
+/**
+ * The stored rows, each with its text and the ids of its calls, or with the
+ * results it holds.
+ *
+ * @return list<string>
+ */
+function endedShape(): array
+{
+    return array_map(static fn (array $row): string => $row['row'].':'.($row['row'] === 'tool_result'
+        ? implode(',', array_column($row['tool_results'], 'result'))
+        : $row['content'].($row['row'] === 'assistant' ? ':'.implode(',', array_map(static fn (array $call): string => $call['result_id'] ?? $call['id'], $row['tool_calls'] ?? [])) : '')), endedRows());
+}
+
+/** A reply with a text beside its call, for either provider. @return list<array<string, mixed>> */
+function endedSaying(string $text, string $id, string $tool, string $at): array
+{
+    return config('prism-harness.agent.provider') === 'anthropic'
+        ? [['type' => 'text', 'text' => $text], endedCall($id, $tool, $at)]
+        : [['id' => 'msg_'.$id, 'type' => 'message', 'status' => 'completed', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => $text, 'annotations' => []]]],
+            endedItem('fc_'.$id, $id, $tool, $at)];
+}
+
+/** A structured turn with a run of its own, an agent with subagents, or a limit on its time. */
+function endedStructured(string $kind, string $prompt = 'go', ?RunContext $run = null): ?Throwable
+{
+    match ($kind) {
+        'subagents' => config()->set('prism-harness.agent.modes.chat.subagents', ['helper' => ['description' => 'Helps.', 'mode' => 'asking', 'max_steps' => 2]]),
+        'a time limit' => config()->set('prism-harness.agent.max_seconds', 600),
+        default => null,
+    };
+    app()->forgetInstance(ModeRegistry::class);
+    app()->forgetInstance(AgentRuntime::class);
+    if ($run === null) {
+        return endedTurn(match ($kind) {
+            'a run' => 'sendStructured of a run',
+            'a cost limit' => 'sendStructured, capped',
+            default => 'sendStructured',
+        }, $prompt);
+    }
+    try {
+        endedSession()->sendStructured($prompt, new ObjectSchema('reply', 'A reply', [new StringSchema('answer', 'The answer')], ['answer']), context: $run);
+    } catch (Throwable $told) {
+        return $told;
+    }
+
+    return null;
+}
+
+// Only a plain turn stores no reply after an error. Anthropic's structured
+// turn leaves the text of a step to the message that is sent back.
+dataset('structured turns and their reply', [
+    'a plain turn' => ['plain', 'anthropic', 'First.', []],
+    'a plain turn on OpenAI' => ['plain', 'openai', 'First.', []],
+    'a turn of a run' => ['a run', 'anthropic', '', ['assistant::']],
+    'a turn of a run on OpenAI' => ['a run', 'openai', '', ['assistant:First.:']],
+    'a turn of an agent with subagents' => ['subagents', 'anthropic', '', ['assistant::']],
+    'a turn with a time limit' => ['a time limit', 'anthropic', '', ['assistant::']],
+    'a turn with a cost limit' => ['a cost limit', 'anthropic', '', ['assistant::']],
+]);
+
+function endedOn(string $provider): void
+{
+    config()->set('prism-harness.agent.provider', $provider);
+    config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
+}
+
+it('stores the steps of a structured turn whose next request fails, and a reply unless the turn is plain', function (string $kind, string $provider, string $text, array $reply, string $failure): void {
+    endedOn($provider);
+    $this->replies = [endedSaying('First.', 'toolu_1', 'look', 'Paris'), match ($failure) {
+        'refused' => 400,
+        'overloaded' => 529,
+        default => new ConnectionException('cURL error 28: Operation timed out after 1000 milliseconds with 0 bytes received'),
+    }];
+
+    expect(endedStructured($kind))->not->toBeNull()
+        ->and($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe(['look:Paris'])
+        ->and(endedShape())->toBe(['user:go', 'assistant:'.$text.':toolu_1', 'tool_result:SEEN Paris', ...$reply])
+        ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris'])
+        ->and($this->ran)->toBe(['look:Paris']);
+})->with('structured turns and their reply')->with(['refused', 'overloaded', 'timed out']);
+
+it('stores the same when the next reply of a structured turn repeats a call id', function (string $kind, string $provider, string $text, array $reply): void {
+    endedOn($provider);
+    $this->replies = [endedSaying('First.', 'toolu_1', 'look', 'Paris'), $provider === 'openai'
+        ? [endedItem('fc_2', 'toolu_2', 'look', 'Bern'), endedItem('fc_3', 'toolu_2', 'look', 'Oslo')]
+        : [endedCall('toolu_2', 'look', 'Bern'), endedCall('toolu_2', 'look', 'Oslo')]];
+
+    expect(endedCode(endedStructured($kind)))->toBe('duplicate_tool_call_id')
+        ->and($this->ran)->toBe(['look:Paris'])
+        ->and(endedShape())->toBe(['user:go', 'assistant:'.$text.':toolu_1', 'tool_result:SEEN Paris', ...$reply])
+        ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris'])
+        ->and($this->ran)->toBe(['look:Paris']);
+})->with('structured turns and their reply');
+
+it('stores the step a tool of a structured turn ended behind the steps before it', function (string $kind, string $provider, string $text, array $reply): void {
+    endedOn($provider);
+    $this->replies = [endedSaying('First.', 'toolu_1', 'look', 'Paris'), $provider === 'openai'
+        ? [endedItem('fc_2', 'toolu_2', 'crash', 'Bern'), endedItem('fc_3', 'toolu_3', 'look', 'Oslo')]
+        : [endedCall('toolu_2', 'crash', 'Bern'), endedCall('toolu_3', 'look', 'Oslo')]];
+
+    expect(endedStructured($kind))->toBeInstanceOf(DomainException::class)
+        ->and($this->ran)->toBe(['look:Paris', 'crash:Bern'])
+        ->and(endedShape())->toBe(['user:go', 'assistant:'.$text.':toolu_1', 'tool_result:SEEN Paris', ...$reply,
+            'assistant::toolu_2,toolu_3', 'tool_result:'.ENDED_NOT_STARTED])
+        ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris', 'toolu_2' => ENDED_MAY_HAVE_RUN, 'toolu_3' => ENDED_NOT_STARTED])
+        ->and($this->ran)->toBe(['look:Paris', 'crash:Bern']);
+})->with('structured turns and their reply');
+
+it('keeps the text of every step of a plain structured turn that an error ended', function (string $provider): void {
+    endedOn($provider);
+    $this->replies = [endedSaying('First.', 'toolu_1', 'look', 'Paris'), endedSaying('Then.', 'toolu_2', 'look', 'Bern'), 400];
+
+    expect(endedStructured('plain'))->not->toBeNull()
+        ->and($this->ran)->toBe(['look:Paris', 'look:Bern'])
+        ->and(endedShape())->toBe(['user:go', 'assistant:First.:toolu_1', 'tool_result:SEEN Paris', 'assistant:Then.:toolu_2', 'tool_result:SEEN Bern'])
+        ->and(endedTold())->toBe(['toolu_1' => 'SEEN Paris', 'toolu_2' => 'SEEN Bern'])
+        ->and($this->ran)->toBe(['look:Paris', 'look:Bern']);
+})->with(['anthropic', 'openai']);
+
+it('stores nothing of a structured turn whose first request fails', function (string $kind, string $provider): void {
+    endedOn($provider);
+    $this->replies = [400];
+
+    expect(endedStructured($kind))->not->toBeNull()
+        ->and($this->sent)->toHaveCount(1)
+        ->and($this->ran)->toBe([])
+        ->and(endedShape())->toBe([]);
+})->with('structured turns and their reply');
+
+it('stores a reply of a structured turn whose run is stopped inside its tool', function (string $stop): void {
+    $run = RunContext::root('ended', new RunBudget(9, maxSeconds: $stop === 'its time is over' ? 3 : null));
+    $this->inside = static function () use ($run, $stop): void {
+        if ($stop === 'it is cancelled') {
+            $run->ledger->cancel('the person closed the window');
+        } elseif ($stop === 'its steps are used up') {
+            $run->ledger->recordSteps(9);
+        }
+        while ($stop === 'its time is over' && $run->ledger->elapsedSeconds() < 3) {
+            usleep(50_000);
+        }
+    };
+    $this->replies = [endedSaying('First.', 'toolu_1', 'look', 'Paris')];
+
+    expect(endedStructured('a run', run: $run))->not->toBeNull()
+        ->and($this->sent)->toHaveCount(1)
+        ->and($this->ran)->toBe(['look:Paris'])
+        ->and(endedShape())->toBe(['user:go', 'assistant::toolu_1', 'tool_result:SEEN Paris', 'assistant::']);
+    $this->inside = static fn () => null;
+
+    expect(endedTold())->toBe(['toolu_1' => 'SEEN Paris'])
+        ->and($this->ran)->toBe(['look:Paris']);
+})->with(['it is cancelled', 'its steps are used up', 'its time is over']);
+
+it('stores what a structured turn did behind an approved call when its next request fails', function (string $kind, string $provider, string $text, array $reply): void {
+    endedOn($provider);
+    $this->replies = [endedSaying('May I?', 'toolu_1', 'pay', 'Rome'), endedSaying('First.', 'toolu_2', 'look', 'Paris'), 400];
+    $asked = endedSession()->send('go')->pendingApprovals()[0]->approvalId;
+    endedSession()->thread()->recordDecisions(new ToolResultMessage([], [new ToolApprovalResponse($asked, true)]));
+
+    expect(endedStructured($kind, ''))->not->toBeNull()
+        ->and($this->sent)->toHaveCount(3)
+        ->and($this->ran)->toBe(['pay:Rome', 'look:Paris']);
+    $rows = endedShape();
+    $paid = array_keys($rows, 'tool_result:PAID Rome', true);
+
+    expect($paid)->toHaveCount(1)
+        ->and(array_slice($rows, $paid[0] + 1))->toBe(['assistant:'.$text.':toolu_2', 'tool_result:SEEN Paris', ...$reply])
+        ->and(endedTold())->toBe(['toolu_1' => 'PAID Rome', 'toolu_2' => 'SEEN Paris'])
+        ->and($this->ran)->toBe(['pay:Rome', 'look:Paris']);
+})->with('structured turns and their reply');

@@ -49,7 +49,7 @@ final class StructuredTranscript
      * @param  list<string>  $offered  the names of the tools the run offered
      * @param  BlankTurns|null  $blank  the blank turns the run asked again after (G-391.3)
      * @param  bool  $passed  whether the document satisfies the schema; only then is it stored parsed
-     * @param  bool  $failed  whether an error ended the turn: a last step that called tools is then no answer
+     * @param  bool  $failed  whether the steps are stored as they came, because an error ended a plain turn: a last step that called tools is then no answer
      * @return list<Message>
      */
     public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null, bool $passed = false, bool $failed = false): array
@@ -88,7 +88,7 @@ final class StructuredTranscript
 
                 continue;
             }
-            $messages[] = new AssistantMessage($step->text, $step->toolCalls, $step->additionalContent);
+            $messages[] = new AssistantMessage($failed ? self::said($step) : $step->text, $step->toolCalls, $step->additionalContent);
 
             if ($step->toolResults !== []) {
                 $messages[] = new ToolResultMessage($step->toolResults);
@@ -106,7 +106,7 @@ final class StructuredTranscript
         // The call of core's own tool does not wait: it is the document.
         if ($last instanceof Step && ($last->toolResults !== []
             || ($ran && $last->finishReason === FinishReason::ToolCalls && self::unanswered($last) !== []))) {
-            $messages[] = new AssistantMessage($failed ? $last->text : '', $last->toolCalls, $last->additionalContent);
+            $messages[] = new AssistantMessage($failed ? self::said($last) : '', $last->toolCalls, $last->additionalContent);
             $messages[] = new ToolResultMessage([...$last->toolResults, ...array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
                 $call->id, $call->name, $call->argumentsForResult(),
                 $call->name === ToolStructuredStrategy::STRUCTURED_OUTPUT_TOOL_NAME && ! in_array($call->name, $offered, true) ? self::DOCUMENT_RECEIVED : RunningStep::NOT_STARTED,
@@ -130,6 +130,22 @@ final class StructuredTranscript
         $messages[] = $answer;
 
         return $messages;
+    }
+
+    /**
+     * The text the model wrote beside the calls of the step. Where a provider
+     * sends the document as text, core leaves a step's own text empty; the
+     * message that goes back to the model has it.
+     */
+    private static function said(Step $step): string
+    {
+        foreach (array_reverse($step->messages) as $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls == $step->toolCalls) {
+                return $message->content;
+            }
+        }
+
+        return $step->text;
     }
 
     /**
