@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Prism\Structured\Response as StructuredResponse;
+use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 
@@ -144,8 +146,8 @@ final class CallPairing
     /**
      * Whether every call has a result of its own among `$results`.
      *
-     * @param  list<ToolCall>  $calls
-     * @param  list<ToolResult>  $results
+     * @param  array<int, ToolCall>  $calls
+     * @param  array<int, ToolResult>  $results
      */
     public static function allAnswered(array $calls, array $results): bool
     {
@@ -153,46 +155,34 @@ final class CallPairing
     }
 
     /**
-     * @param  list<ToolCall>  $calls
+     * Whether the last step of a response made a tool call. The calls of a
+     * structured response are those of all its steps: a provider class that
+     * ran its own loop has them beside its final answer.
+     */
+    public static function endsWithCalls(TextResponse|StructuredResponse $response): bool
+    {
+        return ($response->steps->last() ?? $response)->toolCalls !== [];
+    }
+
+    /**
+     * Counted from zero, whatever the keys: core keeps a call at its place in
+     * the provider's output, after a reasoning item from 1 on.
+     *
+     * @param  array<int, ToolCall>  $calls
      * @return list<array{0: string, 1: string, 2?: ?string}>
      */
     public static function ofCalls(array $calls): array
     {
-        return array_map(static fn (ToolCall $call): array => [$call->id, $call->name, self::digest($call->argumentsForResult())], $calls);
+        return array_map(static fn (ToolCall $call): array => [$call->id, $call->name, self::digest($call->argumentsForResult())], array_values($calls));
     }
 
     /**
-     * @param  list<ToolResult>  $results
+     * @param  array<int, ToolResult>  $results
      * @return list<array{0: string, 1: string, 2?: ?string}>
      */
     public static function ofResults(array $results): array
     {
-        return array_map(static fn (ToolResult $result): array => [$result->toolCallId, $result->toolName, self::digest($result->args)], $results);
-    }
-
-    /**
-     * Stored `tool_calls` (or `tool_results`, with `$id` = tool_call_id and
-     * `$name` = tool_name) as [id, tool name]; a missing or odd value reads
-     * as the empty string, which is an id like any other.
-     *
-     * @return list<array{0: string, 1: string, 2?: ?string}>
-     */
-    public static function ofStored(mixed $entries, string $id, string $name): array
-    {
-        $out = [];
-        foreach (is_array($entries) ? array_values($entries) : [] as $entry) {
-            if (! is_array($entry)) {
-                // Kept in place, so an index is the entry's position.
-                $out[] = ['', ''];
-
-                continue;
-            }
-            $arguments = $entry[$id === 'id' ? 'arguments' : 'args'] ?? null;
-            $out[] = [is_scalar($entry[$id] ?? null) ? (string) $entry[$id] : '', is_string($entry[$name] ?? null) ? $entry[$name] : '',
-                $arguments === null ? null : self::digest(ProviderItems::canonicalArguments($arguments))];
-        }
-
-        return $out;
+        return array_map(static fn (ToolResult $result): array => [$result->toolCallId, $result->toolName, self::digest($result->args)], array_values($results));
     }
 
     /**

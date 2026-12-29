@@ -7,13 +7,18 @@ namespace Prism\Harness\Subagents;
 use Closure;
 use Generator;
 use Illuminate\Support\Collection;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Fallback\FallbackPlan;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\CallPairing;
+use Prism\Harness\Support\PairingFormat;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\StepCallIds;
 use Prism\Harness\Support\StepDeadline;
+use Prism\Harness\Support\StepGate;
 use Prism\Harness\Support\ToolCallArguments;
+use Prism\Harness\Support\TurnCallIds;
 use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\FinishReason;
@@ -46,19 +51,20 @@ final readonly class StepCalls
 
     /** @param Closure(TextResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
      */
-    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): TextResponse
+    public function text(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepSpend $spend = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): TextResponse
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
         $this->assertUncapped($run);
+        $spend ??= new StepSpend($run->ledger);
         $builder = new TextBuilder;
         $approved = new ApprovedTools;
         try {
             do {
-                // Not the step limit: a run parked on its last step still acts on
-                // the person's decisions, and the check after them stops it.
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
                 $approved->resolve($generation, $resolved, $started);
                 // The binding the run is on, and the conversation as it may receive it (G-391.6).
@@ -81,6 +87,7 @@ final readonly class StepCalls
                     $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                     $request = $generation->toRequest();
                     $run->ledger->recordSteps(1);
+                    $spend->asked();
                     // The resolution's reports go to THIS call's generation, and only it.
                     $approved->arm();
                     $binding = $fallback?->current();
@@ -94,6 +101,7 @@ final readonly class StepCalls
                         try {
                             $response = $generation->asText();
                         } catch (Throwable $failure) {
+                            $spend->failed($failure);
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
                             $generating();
@@ -110,6 +118,7 @@ final readonly class StepCalls
 
                     break;
                 }
+                $spend->answered($response->usage->cost, $response->steps);
                 if ($fallback !== null) {
                     $response = $fallback->tagText($response, $binding);
                     $fallback->answered($binding, $response->meta->rateLimits);
@@ -130,12 +139,17 @@ final readonly class StepCalls
                     $response->additionalContent), BlankTurns::lastAssistant($combined->messages), $run);
                 $generation->withMessages($continuation === null ? $combined->messages->all()
                     : $blank->continueWith($combined->messages->all(), $continuation));
-            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $combined;
+        } catch (Throwable $failure) {
+            $spend->failed($failure);
+
+            throw $failure;
         } finally {
+            $spend->record();
             // The resolution's reports, if its generation never took them.
             $approved->announce();
             if ($builder->steps->isNotEmpty()) {
@@ -149,13 +163,15 @@ final readonly class StepCalls
 
     /** @param Closure(StructuredResponse):void $record
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
+     * @param  bool  $carriesOut  whether this turn runs the approved calls of the conversation
      */
-    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): StructuredResponse
+    public function structured(StructuredPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepSpend $spend = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null, bool $carriesOut = true): StructuredResponse
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
         $this->assertUncapped($run);
+        $spend ??= new StepSpend($run->ledger);
         $builder = new StructuredBuilder;
         // A response that came back with no steps of its own is kept as it
         // came, when it is the only one: rebuilding it would re-decode a text
@@ -164,10 +180,12 @@ final readonly class StepCalls
         $approved = new ApprovedTools;
         try {
             do {
-                // Not the step limit: a run parked on its last step still acts on
-                // the person's decisions, and the check after them stops it.
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
-                $approved->resolve($generation, $resolved, $started);
+                if ($carriesOut) {
+                    $approved->resolve($generation, $resolved, $started);
+                }
                 $fallback?->bind($generation);
                 $attempted = [];
                 $delivered = false;
@@ -187,6 +205,7 @@ final readonly class StepCalls
                     $deadline = StepDeadline::start($this->stepDeadline, $run, $generation);
                     $request = $generation->toRequest();
                     $run->ledger->recordSteps(1);
+                    $spend->asked();
                     // The resolution's reports go to THIS call's generation, and only it.
                     $approved->arm();
                     $binding = $fallback?->current();
@@ -200,6 +219,7 @@ final readonly class StepCalls
                         try {
                             $response = $generation->asStructured();
                         } catch (Throwable $failure) {
+                            $spend->failed($failure);
                             throw $deadline->failure($failure, $run) ?? $failure;
                         } finally {
                             $generating();
@@ -216,6 +236,7 @@ final readonly class StepCalls
 
                     break;
                 }
+                $spend->answered($response->usage->cost, $response->steps);
                 if ($fallback !== null) {
                     $response = $fallback->tagStructured($response, $binding);
                     $fallback->answered($binding, $response->meta->rateLimits);
@@ -264,11 +285,16 @@ final readonly class StepCalls
                     }
                     $generation->withMessages(array_values($messages));
                 }
-            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $builder->steps->isEmpty() ? $response : ($single !== null && $builder->steps->count() === 1 ? $single : $builder->toResponse());
+        } catch (Throwable $failure) {
+            $spend->failed($failure);
+
+            throw $failure;
         } finally {
+            $spend->record();
             // The resolution's reports, if its generation never took them.
             $approved->announce();
             if ($single !== null && $builder->steps->count() === 1) {
@@ -284,21 +310,22 @@ final readonly class StepCalls
     /**
      * @param  Closure(list<Message>, TextResponse):void  $record
      * @param  Closure(list<Message>):void  $resolved
-     * @param  (Closure(ToolCall): (bool|string))|null  $started  asked right before an approved call runs (round 15): true runs it, false or a refusal text does not
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs: null runs it, a text refuses it
      * @return Generator<StreamEvent>
      */
-    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): Generator
+    public function stream(TextPending $generation, RunContext $run, Closure $record, Closure $resolved, ?Closure $started = null, ?StepGate $gate = null, ?TurnCallIds $turnIds = null, ?FallbackPlan $fallback = null, ?BlankTurns $blank = null): Generator
     {
         $blank ??= BlankTurns::off();
         $continuation = null;
         $this->assertUncapped($run);
+        $spend = new StepSpend($run->ledger);
         $approved = new ApprovedTools;
         try {
             do {
-                // Not the step limit: a run parked on its last step still acts on
-                // the person's decisions, and the check after them stops it.
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
-                foreach ($approved->resolve($generation, $resolved, $started) as $event) {
+                foreach ($approved->resolveOneByOne($generation, $resolved, $started) as $event) {
                     yield $event;
                 }
                 $fallback?->bind($generation);
@@ -321,6 +348,7 @@ final readonly class StepCalls
                     $failed = false;
                     $failureFinish = null;
                     $run->ledger->recordSteps(1);
+                    $spend->asked();
                     $binding = $fallback?->current();
                     if ($binding !== null) {
                         $attempted[] = $binding;
@@ -341,10 +369,21 @@ final readonly class StepCalls
                     $partial = '';
                     $polled = -INF;
                     $stoppable = true;
+                    $stepIds = [];
+                    $offered = StepCallIds::offeredBy($generation);
+                    $byName = PairingFormat::byName($generation->providerKey());
                     try {
                         try {
                             foreach ($collector->collect() as $event) {
                                 $approved->announce();
+                                $spend->replied();
+                                // An event kept back counts as given to the host: the
+                                // step has begun, and is not asked again elsewhere.
+                                $yielded = true;
+                                StepCallIds::observe($event, $stepIds, $offered, $gate, $byName);
+                                if ($turnIds?->observe($event, $byName, $gate) === true) {
+                                    continue;
+                                }
                                 if ($event instanceof TextDeltaEvent) {
                                     $partial .= $event->delta;
                                 }
@@ -353,7 +392,7 @@ final readonly class StepCalls
                                     $failureFinish = FinishReason::Error;
                                 } elseif ($event instanceof StreamEndEvent) {
                                     if (in_array($event->finishReason, [FinishReason::Error, FinishReason::Unknown], true)
-                                        || $event->usage === null) {
+                                        || ($event->usage === null && $event->finishReason !== FinishReason::ToolCalls)) {
                                         $failed = true;
                                         $failureFinish ??= $event->finishReason === FinishReason::Error
                                             ? FinishReason::Error : FinishReason::Unknown;
@@ -363,7 +402,6 @@ final readonly class StepCalls
                                 if ($event instanceof ToolApprovalRequestEvent) {
                                     $approvals[] = $event->approvalRequest();
                                 }
-                                $yielded = true;
                                 yield PendingTools::shown($event);
                                 // A Stop lands within a chunk, not at the step's end (G-430 / G-285).
                                 $stoppable = $stoppable && StepDeadline::stoppable($event);
@@ -371,7 +409,9 @@ final readonly class StepCalls
                                     throw RunNotPermitted::cancelled()->withPartialText($partial);
                                 }
                             }
+                            $turnIds?->finish();
                         } catch (Throwable $failure) {
+                            $spend->failed($failure);
                             // Built in THIS frame, the text set after: never an argument in the trace.
                             throw $deadline->failure($failure, $run, streamed: true)?->withPartialText($partial) ?? $failure;
                         } finally {
@@ -396,6 +436,9 @@ final readonly class StepCalls
                 if ($fallback !== null) {
                     $messages = $fallback->tagMessages(array_values($messages), $binding);
                     $fallback->answered($binding, $response->meta->rateLimits);
+                }
+                if ($final) {
+                    $spend->answered($response->usage->cost, $response->steps);
                 }
                 if ($failed || ! $final) {
                     $approvals = [];
@@ -426,10 +469,15 @@ final readonly class StepCalls
                 $record($continuation === null ? $messages : [...$messages, $continuation], $response);
                 $generation->withMessages($sent);
             } while ($continuation !== null || $final && ! $failed && $approvals === []
-                && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+                && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
                     || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
+        } catch (Throwable $failure) {
+            $spend->failed($failure);
+
+            throw $failure;
         } finally {
+            $spend->record();
             // The resolution's reports, if its generation never took them
             // (a refused admission, a stream dropped before it started).
             $approved->announce();
@@ -453,7 +501,7 @@ final readonly class StepCalls
                 $messages[$index] = $clean;
             }
         }
-        // A call is answered only by a result of its own (G-387 round 13).
+        // A call is answered only by a result of its own.
         $answered = CallPairing::answered(CallPairing::ofCalls($response->toolCalls), [CallPairing::ofResults($response->toolResults)]);
         $refused = [];
         foreach (array_values($response->toolCalls) as $at => $call) {
@@ -482,18 +530,20 @@ final readonly class StepCalls
     /** @param list<ToolCall> $calls
      * @param  list<ToolResult>  $results
      */
-    private function continues(FinishReason $finish, array $calls, array $results, bool $stream = false): bool
+    private function continues(FinishReason $finish, array $calls, array $results, bool $endsWithCalls = true): bool
     {
         // Core continues an Anthropic server-tool pause without a local tool call.
         if ($finish === FinishReason::Pause && $calls === []) {
             return true;
         }
-        if (! in_array($finish, $stream ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)
+        // Ollama reports Stop for a step with tool calls, so a step that ends
+        // with its calls goes on whichever of the two it reports.
+        if (! in_array($finish, $endsWithCalls ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)
             || $calls === []) {
             return false;
         }
         // Every call needs a result of its OWN, matched by position, never
-        // by id (G-387 round 13): a same-id sibling that ran does not answer
+        // by id: a same-id sibling that ran does not answer
         // an approval-required or client-executed call, which waits for its owner.
         if (! CallPairing::allAnswered($calls, $results)) {
             return false;

@@ -7,9 +7,11 @@ namespace Prism\Harness\Tools;
 use Closure;
 use LogicException;
 use Prism\Harness\Contracts\DeclaresToolScope;
+use Prism\Harness\Exceptions\InvalidToolName;
 use Prism\Harness\Exceptions\RegistrationCollision;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
+use Prism\Harness\Support\EmptyCallId;
 use Prism\Harness\Support\RegistrationOwner;
 use Prism\Prism\Tool;
 use WeakMap;
@@ -22,7 +24,7 @@ final class ToolRegistry
     /** @var array<string, Closure(Session): Tool> */
     private array $factories = [];
 
-    /** @var array<string, array{provider: Closure(Session): iterable<Tool>, owner: string}> */
+    /** @var array<string, array{provider: Closure(Session): iterable<Tool>, owner: string, names: list<string>|null}> */
     private array $providers = [];
 
     /** @var array<string, array{owner: string, source: string}> */
@@ -91,8 +93,11 @@ final class ToolRegistry
         return $this;
     }
 
-    /** @param Closure(Session): iterable<Tool> $provider */
-    public function registerProvider(Closure $provider, ?string $owner = null, ?string $name = null): self
+    /**
+     * @param  Closure(Session): iterable<Tool>  $provider
+     * @param  list<string>|null  $names  every tool name it can ever supply; null: known only when it runs
+     */
+    public function registerProvider(Closure $provider, ?string $owner = null, ?string $name = null, ?array $names = null): self
     {
         $label = RegistrationOwner::label($owner, $this->agent);
         $id = $name ?? ($this->agent === null ? 'provider:'.count($this->providers) : null);
@@ -102,7 +107,7 @@ final class ToolRegistry
         if ($this->strict() && isset($this->providers[$id])) {
             throw new RegistrationCollision($this->agent, $id, $this->providers[$id]['owner'], $label);
         }
-        $this->providers[$id] = ['provider' => $provider, 'owner' => $label];
+        $this->providers[$id] = ['provider' => $provider, 'owner' => $label, 'names' => $names];
 
         return $this;
     }
@@ -133,13 +138,14 @@ final class ToolRegistry
         if (! isset($this->providers[$name]) || $this->providers[$name]['owner'] !== $predecessorOwner) {
             throw new LogicException('Replacement must name the registered predecessor owner.');
         }
-        $this->providers[$name] = ['provider' => $provider, 'owner' => $label];
+        $this->providers[$name] = ['provider' => $provider, 'owner' => $label, 'names' => null];
 
         return $this;
     }
 
     private function claim(string $name, ?string $owner, string $source, ?string $predecessor = null): void
     {
+        self::assertNamed($name);
         $label = RegistrationOwner::label($owner, $this->agent);
         $previous = $this->metadata[$name] ?? null;
         if ($predecessor !== null) {
@@ -199,14 +205,16 @@ final class ToolRegistry
 
     /**
      * Whether a tool of this name could be offered: registered by name, or
-     * any provider is registered (a provider's names are known only when it
-     * runs). False only when no source could supply it.
+     * by a provider that names it or names none (its names are then known
+     * only when it runs). False only when no source could supply it.
      *
      * @internal
      */
     public function mayProvide(string $name): bool
     {
-        return isset($this->metadata[$name]) || $this->providers !== [] || ($this->root?->mayProvide($name) ?? false);
+        return isset($this->metadata[$name])
+            || array_filter($this->providers, static fn (array $one): bool => $one['names'] === null || in_array($name, $one['names'], true)) !== []
+            || ($this->root?->mayProvide($name) ?? false);
     }
 
     /**
@@ -222,6 +230,18 @@ final class ToolRegistry
     public function resolveOne(string $name, Session $session): ?array
     {
         return $this->resolveEntries([$name], $session, [], false)[$name] ?? null;
+    }
+
+    /**
+     * Whether the static tool of this name asks for approval by itself;
+     * null when it is not a static tool (a factory's or provider's tool is
+     * known only once built).
+     *
+     * @internal
+     */
+    public function approvalConfigured(string $name): ?bool
+    {
+        return isset($this->tools[$name]) ? $this->tools[$name]->hasApprovalConfigured() : null;
     }
 
     /** @return list<string> */
@@ -270,6 +290,7 @@ final class ToolRegistry
         $provided = [];
         $metadata = $this->metadata;
         foreach ($additional as $name => $entry) {
+            self::assertNamed((string) $name);
             $owner = RegistrationOwner::label($entry['owner'], $this->agent);
             if ($this->strict() && isset($metadata[$name])) {
                 throw new RegistrationCollision($this->agent, $name, $metadata[$name]['owner'], $owner);
@@ -284,6 +305,7 @@ final class ToolRegistry
             $scopes = ($this->root ?? $this)->scopes;
             foreach ($this->providers as $server => $registration) {
                 foreach (($registration['provider'])($session) as $tool) {
+                    self::assertNamed($tool->name());
                     if ($this->strict() && isset($metadata[$tool->name()])) {
                         throw new RegistrationCollision($this->agent, $tool->name(), $metadata[$tool->name()]['owner'], $registration['owner']);
                     }
@@ -322,5 +344,17 @@ final class ToolRegistry
         }
 
         return $detailed;
+    }
+
+    /**
+     * A tool name needs a visible character: one that is empty or made only
+     * of the invisible characters EmptyCallId judges by is refused. Any other
+     * name is kept exactly as given.
+     */
+    private static function assertNamed(string $name): void
+    {
+        if (EmptyCallId::is($name)) {
+            throw InvalidToolName::registered();
+        }
     }
 }

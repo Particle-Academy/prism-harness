@@ -8,11 +8,14 @@ use Prism\Harness\Contracts\AgentTask;
 use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Enums\TaskOutcome;
 use Prism\Harness\Enums\TaskState;
+use Prism\Harness\Exceptions\InvalidTaskIdentifier;
 use Prism\Harness\Exceptions\InvalidTaskOutcome;
 use Prism\Harness\Exceptions\TaskNotReleasable;
+use Prism\Harness\Exceptions\UnmappableTask;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tasks\TaskRecord;
 use Prism\Prism\Tool;
+use Throwable;
 
 /**
  * Lets the agent close its own task — OFF UNLESS THE HOST EXPLICITLY SAYS
@@ -55,6 +58,11 @@ final class TaskCompletionTool
      * contain a single character the model chose. See {@see self::refused()}.
      */
     private const NOT_YOURS = 'You do not hold that task, so you may not record an outcome for it. Record outcomes only for the task you were given.';
+
+    /** Not refusals: the list itself failed, and its error goes to the application. */
+    private const NOT_READ = 'The task could not be read. No outcome was recorded.';
+
+    private const NOT_CERTAIN = 'The outcome could not be stored for certain. Check the task before you report it again.';
 
     private const NOT_AN_OUTCOME = 'That is not an outcome. Use done or failed.';
 
@@ -109,7 +117,9 @@ final class TaskCompletionTool
                     );
                 }
 
-                if (! $authorizer->allowsCall($session, $tool, $arguments)) {
+                // Asked once when the run has asked this very policy about this
+                // call and this session already.
+                if (! CallCheck::allowed($tool, $arguments, $session, $authorizer) && ! $authorizer->allowsCall($session, $tool, $arguments)) {
                     return self::refused(ToolRefusals::runOf($session), 'The host application refused this completion.');
                 }
 
@@ -124,7 +134,11 @@ final class TaskCompletionTool
                     return self::refused(ToolRefusals::runOf($session), self::NOT_AN_OUTCOME, $task_id, $e->code());
                 }
 
-                $task = $source->find($task_id);
+                try {
+                    $task = $source->find($task_id);
+                } catch (Throwable $failure) {
+                    return self::failed($failure, self::NOT_READ);
+                }
 
                 // ONE REFUSAL FOR "no such task" AND "not yours", DELIBERATELY,
                 // and this is the one place in the package that collapses two
@@ -167,6 +181,8 @@ final class TaskCompletionTool
                     // written for the developer reading a stack trace, and this
                     // channel goes to the model.
                     return self::refused(ToolRefusals::runOf($session), self::NOT_YOURS, $task_id);
+                } catch (Throwable $failure) {
+                    return self::failed($failure, self::NOT_CERTAIN);
                 }
 
                 return json_encode([
@@ -174,6 +190,20 @@ final class TaskCompletionTool
                     'state' => $resolution->value,
                 ], JSON_THROW_ON_ERROR);
             });
+    }
+
+    /**
+     * The package's own task errors keep their texts. Of any other error the
+     * model reads only that the task was not read or stored for certain.
+     */
+    private static function failed(Throwable $failure, string $text): string
+    {
+        if ($failure instanceof InvalidTaskIdentifier || $failure instanceof UnmappableTask) {
+            throw $failure;
+        }
+        report($failure);
+
+        return $text;
     }
 
     /**

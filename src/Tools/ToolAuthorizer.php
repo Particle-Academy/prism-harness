@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Tools;
 
 use Illuminate\Contracts\Auth\Access\Gate;
+use LogicException;
 use Prism\Harness\Exceptions\UnsafeAuthorizationConfiguration;
 use Prism\Harness\Sessions\Session;
 use Prism\Prism\Tool;
@@ -54,7 +55,7 @@ final readonly class ToolAuthorizer
             return $this;
         }
         if ($this->agent !== null) {
-            throw new \LogicException('Harness authorizer/session agent mismatch.');
+            throw new LogicException('Harness authorizer/session agent mismatch.');
         }
         $agent = $session->agent();
         $options = $this->agents[$agent] ?? [];
@@ -69,6 +70,16 @@ final readonly class ToolAuthorizer
         }
 
         return new self($this->gate, $enabled, agent: $agent, offerAbility: $offer, callAbility: $call, flag: 'prism-harness.agents.'.$agent.'.authorize_tools');
+    }
+
+    /**
+     * Whether both ask the same policy about a call.
+     *
+     * @internal
+     */
+    public function asksTheSame(self $other): bool
+    {
+        return $this->enabled && $other->enabled && $this->gate === $other->gate && $this->callAbility === $other->callAbility;
     }
 
     public function callAbility(): string
@@ -113,16 +124,36 @@ final readonly class ToolAuthorizer
             return array_values($tools);
         }
 
-        return array_values(array_map(
-            // Each survivor is wrapped so the SAME policy is asked again when
-            // the tool is actually called, with arguments. Offer-time filtering
-            // alone cannot bound how a tool is used, only whether it is present.
-            fn (Tool $tool): Tool => AuthorizedTool::wrap($tool, $session, $this),
-            array_filter(
-                $tools,
-                fn (Tool $tool): bool => $this->gate->forUser($session->actor())->allows($this->offerAbility, [$session, $tool]),
-            ),
-        ));
+        // Each survivor is wrapped so that both policies are asked right before
+        // each call: this one again, and the one for a call, which gets the
+        // arguments, where the application defined it. Offer-time filtering alone
+        // cannot bound how a tool is used, only whether it is present. A tool
+        // no guard can be put in front of is not offered (see AuthorizedTool).
+        $guarded = [];
+        foreach ($tools as $tool) {
+            if (! $this->offers($session, $tool)) {
+                continue;
+            }
+            $wrapped = AuthorizedTool::wrap($tool, $session, $this);
+            if ($wrapped === null) {
+                AuthorizedTool::reportUnguardable($tool);
+
+                continue;
+            }
+            $guarded[] = $wrapped;
+        }
+
+        return $guarded;
+    }
+
+    /**
+     * Whether this tool may be offered to the session. Asked when a run puts
+     * its tools together, and again right before each call: the permission can
+     * be withdrawn while the run goes on.
+     */
+    public function offers(Session $session, Tool $tool): bool
+    {
+        return ! $this->enabled || $this->gate->forUser($session->actor())->allows($this->offerAbility, [$session, $tool]);
     }
 
     /**
@@ -136,6 +167,8 @@ final readonly class ToolAuthorizer
      * constructor has already refused the configuration where that silence
      * would be mistaken for enforcement.
      *
+     * The policy sees the session as it is at the call, its mode included.
+     *
      * @param  array<string, mixed>  $arguments
      */
     public function allowsCall(Session $session, Tool $tool, array $arguments): bool
@@ -148,6 +181,6 @@ final readonly class ToolAuthorizer
             return true;
         }
 
-        return $this->gate->forUser($session->actor())->allows($this->callAbility, [$session, $tool, $arguments]);
+        return $this->gate->forUser($session->actor())->allows($this->callAbility, [$session->asStoredNow(), $tool, $arguments]);
     }
 }

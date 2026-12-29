@@ -11,6 +11,7 @@ use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
+use Tests\Support\RefusedCopy;
 
 // Carried from release/0.26.x (a136489) onto the 0.27 main.
 // G-415: an OpenAI step the harness records is replayed exactly as stored,
@@ -151,13 +152,20 @@ it('marks an assistant row written through record() from outside the run as a ho
     $thread = carryopenAiStepSession()->thread();
     $step = $thread->storedMessages()->where('type', 'assistant')->first()->toPrismMessage();
 
-    // A full copy of the step, written by a caller that does not hold the session.
-    $thread->record([new AssistantMessage($step->content, $step->toolCalls, $step->additionalContent)], 'run_outside');
-    $copy = $thread->storedMessages()->where('type', 'assistant')->reorder('position', 'desc')->first();
+    // A full copy of the step, written by a caller that does not hold the
+    // session, is refused: the question stays open.
+    expect(RefusedCopy::code($thread, fn () => $thread->record([new AssistantMessage($step->content, $step->toolCalls, $step->additionalContent)], 'run_outside')))
+        ->toBe('duplicate_tool_call_id')
+        ->and(carryopenAiStepSession()->approvalStatus($id))->toBe('pending');
 
-    expect($copy->harness_written)->toBeFalse();
+    // A text row of such a caller is stored as a host row. It has a session of
+    // its own, because a step behind an open question ends that question.
+    $notes = app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('notes')->thread();
+    $notes->record([new AssistantMessage('A note.')], 'run_outside');
+    expect($notes->storedMessages()->where('type', 'assistant')->sole()->harness_written)->toBeFalse();
 
     carryopenAiStepSession()->approve($id);
+    expect($this->ran)->toBe(1);
     carryopenAiStepSession()->send('Next question.');
     $input = array_values(end($this->requests)['input']);
     $reasonings = array_filter($input, fn ($item): bool => ($item['type'] ?? null) === 'reasoning');

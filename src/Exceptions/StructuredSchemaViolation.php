@@ -12,7 +12,8 @@ use RuntimeException;
  *
  * Two ways that happens, and they are separate codes because the caller's next
  * move differs: text that is not a document at all, and a document that reads
- * fine and breaks its contract.
+ * fine and breaks its contract. A turn whose call waits has no answer yet: it
+ * ends with the first code, also when its text is a document.
  *
  * THE DOCUMENT TRAVELS ON THE EXCEPTION. The first question anyone asks is
  * "what did it actually say", and an exception that answers it turns a support
@@ -56,6 +57,17 @@ final class StructuredSchemaViolation extends RuntimeException implements HasErr
         );
     }
 
+    /** A tool call waits, so the turn has no answer yet, whatever its text holds. */
+    public static function waits(string $document): self
+    {
+        return new self(
+            'A tool call of a structured turn waits for an approval or for the application, and a structured turn cannot wait. '
+            ."The model's text is on this exception as document().",
+            'structured_unreadable',
+            $document,
+        );
+    }
+
     /**
      * Valid JSON, wrong shape.
      *
@@ -71,7 +83,10 @@ final class StructuredSchemaViolation extends RuntimeException implements HasErr
         );
     }
 
-    /** The raw text the model returned, exactly as it arrived. */
+    /**
+     * The raw text of the reply, as the provider class returned it. It is
+     * unchecked: nothing in it is known to satisfy the schema.
+     */
     public function document(): string
     {
         return $this->document;

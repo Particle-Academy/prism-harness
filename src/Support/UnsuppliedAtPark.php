@@ -11,14 +11,14 @@ use Prism\Prism\ValueObjects\ToolCall;
  * How a resume reads a paused step's supplied-at-park record (G-493): the
  * calls it names, by identity. Resolved from the container by the thread,
  * so the cross-language corpus's negative control can put a reader that
- * reads it by POSITION in its place and prove the rows catch one.
+ * ignores it in its place and prove the rows catch one.
  *
  * @internal
  */
 class UnsuppliedAtPark
 {
     /**
-     * Which of `$calls` (the paused step as read, its copies dropped) the
+     * Which of `$calls` (every call of the paused step, in order) the
      * step's {@see Thread::UNSUPPLIED_AT_PARK} record names (G-493), by `true`
      * at each call's index. No record (a step an earlier build stored): none.
      * A record that is not a list of entries, or with an entry that names no

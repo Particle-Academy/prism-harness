@@ -169,10 +169,10 @@ it('reports cancellation as its own outcome, distinct from exhaustion', function
 
     $result = runner()->run(subagentFixture(), $parent, $context, 'run_parent', 'go');
 
-    // The reason is harness-written (G-387): the host's cancel text never
-    // reaches the parent model.
+    // The application reads its own reason; the parent model never does.
     expect($result->outcome)->toBe(SubagentOutcome::Cancelled)
-        ->and($result->reason)->toBe('the run was cancelled');
+        ->and($result->reason)->toContain('operator stopped')
+        ->and($result->toToolResult())->not->toContain('operator stopped');
 });
 
 it('fails closed when a cost cap is set but the provider reports no cost', function (): void {
@@ -222,9 +222,10 @@ it('reports a child that threw as failed, without tearing down the parent run', 
     $result = runner()->run($broken, $parent, RunContext::root('r', new RunBudget(8)), 'run_parent', 'go');
 
     expect($result->outcome)->toBe(SubagentOutcome::Failed)
-        // Retryable, unlike exhaustion or cancellation — nobody chose this.
-        ->and($result->outcome->retryable())->toBeTrue()
-        ->and($result->reason)->not->toBeNull();
+        // Retryable, unlike exhaustion or cancellation — nobody chose this,
+        // and it failed before it made a call.
+        ->and($result->retryable)->toBeTrue()
+        ->and($result->reason)->toBe('The [run_op] subagent failed before it made a call.');
 });
 
 /*

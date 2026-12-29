@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
@@ -14,12 +15,10 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// A decision is checked and written under the session's fenced lock, as
-// streamDecision() already was. Before, decide(), approve() and deny() checked
-// that the id was pending and wrote the decision with no lock held, and only
-// then took the lock to resume: a session another request held still got the
-// decision written, the caller got SessionLocked, and a retry was refused as
-// "not pending". Two racing answers for one id could both be written.
+// decide(), approve() and deny() store the answer before they wait for the
+// session. When another request holds it, the caller gets SessionLocked, the
+// answer is kept, and the next turn acts on it once. The first answer to a
+// question stands: a yes given after a no runs nothing.
 //
 // And the tool gate and the plan honour the FIRST recorded answer for an
 // approval id, so a thread that holds two answers never runs a mode-gated call
@@ -81,7 +80,7 @@ function decisionLockPaths(): array
     ];
 }
 
-it('writes nothing while another holder has the session lock, and the decision can be retried', function (string $path): void {
+it('stores the answer and runs nothing while another holder has the session lock; the next turn acts on it once', function (string $path): void {
     $pending = decisionLockSession()->send('What time is the game, and do I need a coat?')->pendingApprovals()[0];
     $rows = decisionLockRowCount();
     $caught = null;
@@ -95,16 +94,30 @@ it('writes nothing while another holder has the session lock, and the decision c
     }, waitSeconds: 0);
 
     expect($caught)->toBeInstanceOf(SessionLocked::class)
-        ->and(decisionLockRowCount())->toBe($rows)
-        ->and(decisionLockSession()->thread()->pendingApprovalIds())->toBe([$pending->approvalId])
+        ->and(decisionLockRowCount())->toBe($rows + 1)
+        ->and(decisionLockSession()->thread()->pendingApprovalIds())->toBe([])
         ->and(Http::recorded())->toHaveCount(1)
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 
-    // Still pending, so the person can answer, and answer differently.
-    $resumed = decisionLockSession()->approve($pending);
+    // The person's answer is kept, and the next turn acts on it.
+    $runs = $path === 'deny' ? 0 : 1;
+    $resumed = decisionLockSession()->send('');
 
     expect($resumed->awaitingApproval())->toBeFalse()
-        ->and($this->ran)->toBe(['search' => 1, 'weather' => 1]);
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => $runs]);
+
+    // A further turn runs nothing, and neither does a yes behind the no.
+    if ($path === 'deny') {
+        try {
+            decisionLockSession()->approve($pending);
+        } catch (ApprovalNotPending) {
+            // Refused aloud, or taken without effect: the no stands.
+        }
+    } else {
+        decisionLockSession()->send('');
+    }
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => $runs]);
 })->with(['approve', 'deny', 'decide']);
 
 it('never runs a call whose first recorded answer denied it, though a later one approved it', function (string $resume): void {

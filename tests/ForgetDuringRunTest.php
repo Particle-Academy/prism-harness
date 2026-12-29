@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Fallback\FallbackTimer;
 use Prism\Harness\Fallback\LimitWindows;
 
@@ -12,8 +11,8 @@ require_once __DIR__.'/Support/PendingFixtures.php';
 
 // The ephemeral state a run writes as it ends is built from the state AS
 // STORED at the write, never from a copy read before it: a run slot that was
-// dropped meanwhile stays dropped. And forget() takes the session lock, so it
-// never lands between a run's own writes.
+// dropped meanwhile stays dropped, and only the end of the run is recorded.
+// forget() works at once, also while a run holds the session.
 
 final class DropBeforeRunEnds
 {
@@ -59,7 +58,7 @@ afterEach(function (): void {
     Carbon::setTestNow();
 });
 
-it('never brings back a run slot dropped while the run was ending', function (): void {
+it('records its end, and brings back nothing else, when the state was dropped while the run was ending', function (): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'hello'))->install();
     $session = pendingSession();
     $drop = app(DropBeforeRunEnds::class);
@@ -70,28 +69,27 @@ it('never brings back a run slot dropped while the run was ending', function ():
 
     $stored = json_decode((string) DB::table('harness_session_state')->where('key', $drop->ephemeralKey)->value('payload'), true);
     expect($drop->fired)->toBeTrue()
-        ->and(is_array($stored) ? ($stored['run'] ?? null) : null)->toBeNull();
+        ->and($stored['run']['status'] ?? null)->toBe('completed')
+        ->and(pendingSession()->provider())->toBeNull()
+        ->and(pendingSession()->model())->toBeNull()
+        ->and(pendingSession()->maxSteps())->toBeNull();
 });
 
-it('refuses forget() while a run holds the session, dropping nothing', function (): void {
+it('forgets at once while a run holds the session', function (): void {
     pwire()->reply('gpt-a', 200, fakeOpenaiText('gpt-a', 'hello'))->install();
     $session = pendingSession();
+    $session->usingModel('gpt-a');
     $session->send('hi');
     $key = $session->key().':ephemeral';
-    $before = DB::table('harness_session_state')->where('key', $key)->value('payload');
+    expect(DB::table('harness_session_state')->where('key', $key)->exists())->toBeTrue();
 
-    $refused = pendingSession()->fencedLock(function (): ?string {
-        try {
-            pendingSession()->forget(waitSeconds: 0);
-
-            return null;
-        } catch (SessionLocked) {
-            return 'session_locked';
-        }
+    pendingSession()->fencedLock(function (): void {
+        pendingSession()->forget();
     });
 
-    expect($refused)->toBe('session_locked')
-        ->and(DB::table('harness_session_state')->where('key', $key)->value('payload'))->toBe($before);
+    expect(DB::table('harness_session_state')->where('key', $key)->exists())->toBeFalse()
+        ->and(pendingSession()->model())->toBeNull()
+        ->and(pendingSession()->run())->toBeNull();
 });
 
 it('drops the ephemeral half when no run holds the session', function (): void {

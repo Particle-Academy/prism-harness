@@ -290,6 +290,7 @@ class PrismHarnessServiceProvider extends ServiceProvider
                     (int) (config('prism-harness.context.recall_budget') ?? 1000),
                 ))->forSession($session);
             },
+            names: [ContextRecallTool::NAME],
         );
 
         // A config published under the OLD name is refused rather than ignored.

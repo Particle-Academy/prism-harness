@@ -1,0 +1,44 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": null,
+        "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": null,
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_1\",\"name\":\"lookup\",\"arguments\":{\"q\":\"a\"},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"harness_host_row\":true},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": "run_9bcb8bb63993a9ead5d8e589",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"fc_1\",\"tool_name\":\"lookup\",\"args\":{\"q\":\"a\"},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_new_outcomes\":true,\"harness_answers_step\":{\"position\":2}}"
+    },
+    {
+        "position": 4,
+        "type": "user",
+        "run_id": "run_9bcb8bb63993a9ead5d8e589",
+        "payload": "{\"content\":\"hi\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 5,
+        "type": "assistant",
+        "run_id": "run_9bcb8bb63993a9ead5d8e589",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_2\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\",\"result_id\":\"call_2\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"a\\\"}\"}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 6,
+        "type": "tool_result",
+        "run_id": "run_9bcb8bb63993a9ead5d8e589",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"fc_2\",\"tool_name\":\"lookup\",\"args\":{\"q\":\"a\"},\"result\":\"RAN\",\"tool_call_result_id\":\"call_2\",\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":5}}"
+    },
+    {
+        "position": 7,
+        "type": "assistant",
+        "run_id": "run_9bcb8bb63993a9ead5d8e589",
+        "payload": "{\"content\":\"done\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"m1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\",\"annotations\":[]}]}]},\"tool_approval_requests\":[]}"
+    }
+]

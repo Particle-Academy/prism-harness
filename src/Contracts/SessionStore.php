@@ -42,6 +42,9 @@ interface SessionStore
      * job finishing a run while the user sends another message is ordinary, not
      * exotic. Whatever must not happen twice goes in here.
      *
+     * Locks on different keys are separate: the harness takes one while it
+     * holds another.
+     *
      * Returns the callback's value. Throws {@see SessionLocked}
      * if the lock cannot be acquired within $waitSeconds, rather than running
      * the callback anyway.

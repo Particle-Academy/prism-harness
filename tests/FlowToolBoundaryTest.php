@@ -46,7 +46,7 @@ use Tests\Fixtures\Participant;
 
 const FLOW_ENGINE_SKIP = 'Needs the real fancy-flow engine: install tools/engine-fixture/fancy-flow (PHP 8.4).';
 
-const FLOW_REFUSAL_EVENT = 'Prism\Harness\Events\ToolDenied';
+const FLOW_REFUSAL_EVENT = 'Prism\Harness\Events\FlowToolRefused';
 
 function flowEngineMissing(): bool
 {
@@ -977,14 +977,16 @@ it('still decides every parallel call on a provider without call ids', function 
         ->and($this->ran['gated_closure'])->toBe(0);
 })->with(['gemini', 'vertex', 'ollama'])->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);
 
-it('does not treat an id equal to the tool name as an id', function (): void {
+it('refuses two calls under one call_id that is the name of the tool', function (): void {
     $call = fn (string $target): array => ['id' => 'plain', 'type' => 'function_call', 'status' => 'completed', 'arguments' => json_encode(['target' => $target]), 'call_id' => 'plain', 'name' => 'plain'];
     $this->replies = [flowReply([$call('a'), $call('b')]), flowText()];
 
     $result = runFlowShape('agent', 'plain', flowSession());
 
-    expect($result->ok)->toBeTrue()
-        ->and($this->ran['plain'])->toBe(2);
+    expect($result->ok)->toBeFalse()
+        ->and($this->ran['plain'])->toBe(0)
+        ->and($this->hosts)->toHaveCount(1)
+        ->and((string) $result->error)->toContain('could not be told apart');
 })->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);
 
 it('still refuses a real id repeated inside one step', function (): void {
@@ -994,8 +996,9 @@ it('still refuses a real id repeated inside one step', function (): void {
     $result = runFlowShape('agent', 'plain', flowSession());
 
     expect($result->ok)->toBeFalse()
-        ->and((string) $result->error)->toContain('repeated a call id')
-        ->and($this->ran['plain'])->toBe(0);
+        ->and($this->ran['plain'])->toBe(0)
+        ->and($this->hosts)->toHaveCount(1)
+        ->and((string) $result->error)->toContain('could not be told apart');
 })->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);
 
 it('still refuses a real result id repeated inside one step under new item ids', function (): void {
@@ -1005,8 +1008,21 @@ it('still refuses a real result id repeated inside one step under new item ids',
     $result = runFlowShape('agent', 'plain', flowSession());
 
     expect($result->ok)->toBeFalse()
-        ->and((string) $result->error)->toContain('repeated a call id')
-        ->and($this->ran['plain'])->toBe(0);
+        ->and($this->ran['plain'])->toBe(0)
+        ->and($this->hosts)->toHaveCount(1)
+        ->and((string) $result->error)->toContain('could not be told apart');
+})->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);
+
+it('refuses one item id for two calls of one reply', function (): void {
+    $call = fn (string $callId, string $target): array => ['id' => 'fc_9', 'type' => 'function_call', 'status' => 'completed', 'arguments' => json_encode(['target' => $target]), 'call_id' => $callId, 'name' => 'plain'];
+    $this->replies = [flowReply([$call('call_1', 'a'), $call('call_2', 'b')]), flowText()];
+
+    $result = runFlowShape('agent', 'plain', flowSession());
+
+    expect($result->ok)->toBeFalse()
+        ->and($this->ran['plain'])->toBe(0)
+        ->and($this->hosts)->toHaveCount(1)
+        ->and((string) $result->error)->toContain('repeated a call id');
 })->skip(fn (): bool => flowEngineMissing(), FLOW_ENGINE_SKIP);
 
 it('fails the node on a sole call with unreadable arguments', function (): void {
@@ -1080,11 +1096,11 @@ it('records a refused workflow call once, as a refusal and with no arguments', f
 
 it('still emits the deprecated FlowToolRefused beside ToolDenied, both carrying the refusal reason', function (): void {
     $refused = [];
-    Event::listen('Prism\Harness\Events\FlowToolRefused', function (object $event) use (&$refused): void {
+    Event::listen(FLOW_REFUSAL_EVENT, function (object $event) use (&$refused): void {
         $refused[] = $event;
     });
     $denied = [];
-    Event::listen(FLOW_REFUSAL_EVENT, function (object $event) use (&$denied): void {
+    Event::listen(ToolDenied::class, function (object $event) use (&$denied): void {
         $denied[] = $event;
     });
     $invoker = flowSession()->flowTools()->toolInvoker();

@@ -131,14 +131,25 @@ final class MessageMapper
                 // tool_calls list are calls, here as for every reader.
                 array_map(self::toolCall(...), StepRows::objectCalls($payload['tool_calls'] ?? null) ?? []),
                 ValueObjectMapper::decode(self::arr($payload, 'additional_content')),
-                array_map(self::approvalRequest(...), self::arr($payload, 'tool_approval_requests')),
+                array_map(ToolApprovalRequest::fromArray(...), StoredAnswer::questions($payload['tool_approval_requests'] ?? null)),
             ),
             self::TYPE_TOOL_RESULT => new ToolResultMessage(
-                array_map(self::toolResult(...), self::arr($payload, 'tool_results')),
-                array_map(self::approvalResponse(...), self::arr($payload, 'tool_approval_responses')),
+                array_map(self::toolResult(...), array_values(array_filter(self::arr($payload, 'tool_results'), self::isReadableResult(...)))),
+                array_map(self::approvalResponse(...), StoredAnswer::ofRow($type, $payload)),
             ),
             default => throw UnmappableContent::unknownMessageType($type),
         };
+    }
+
+    /**
+     * Whether a stored result says which tool and which call it is of. One
+     * that does not is no result, and the calls it may be of do not run (see
+     * Thread::unreadableResults()). What is no list of fields is not judged
+     * here: it fails when it is read.
+     */
+    public static function isReadableResult(mixed $entry): bool
+    {
+        return ! is_array($entry) || (isset($entry['tool_name']) && (isset($entry['tool_call_id']) || isset($entry['tool_call_result_id'])));
     }
 
     /**
@@ -236,29 +247,10 @@ final class MessageMapper
     }
 
     /**
-     * @param  array<string, mixed>  $data
+     * @param  array{approval_id: string, approved: bool, reason: ?string}  $answer
      */
-    private static function approvalRequest(array $data): ToolApprovalRequest
+    private static function approvalResponse(array $answer): ToolApprovalResponse
     {
-        // fromArray() keeps core's marker. Without it, core expires an
-        // approval whose call could have been stored unparsed by an earlier
-        // version, so the tool could never run after a resume.
-        return ToolApprovalRequest::fromArray([
-            ...$data,
-            'approval_id' => (string) ($data['approval_id'] ?? ''),
-            'tool_call_id' => (string) ($data['tool_call_id'] ?? ''),
-        ]);
-    }
-
-    /**
-     * @param  array<string, mixed>  $data
-     */
-    private static function approvalResponse(array $data): ToolApprovalResponse
-    {
-        return new ToolApprovalResponse(
-            approvalId: (string) ($data['approval_id'] ?? ''),
-            approved: (bool) ($data['approved'] ?? false),
-            reason: isset($data['reason']) ? (string) $data['reason'] : null,
-        );
+        return new ToolApprovalResponse($answer['approval_id'], $answer['approved'], $answer['reason']);
     }
 }

@@ -96,7 +96,7 @@ final class FencedSyncPersistenceTest extends TestCase
         $caught = null;
         try {
             self::assertSame('before-'.($providerFails ? 'failed' : 'completed').'-update', $first->start());
-            DB::table('harness_session_state')->where('key', 'lock:'.$session->key())
+            DB::table('harness_session_state')->whereIn('key', ['lock:'.$session->key(), 'lock:'.$session->key().':mode'])
                 ->update(['expires_at' => DB::raw("datetime(CURRENT_TIMESTAMP, '-1 second')")]);
             self::assertSame($held ? 'replacement-held' : null, $second->start());
             $state = (array) DB::table('harness_session_state')->where('key', $session->key().':ephemeral')->first();
@@ -116,7 +116,7 @@ final class FencedSyncPersistenceTest extends TestCase
                 'finished' => $finished, 'failed' => $failed,
                 'replacementRun' => json_decode($state['payload'], true)['run'],
                 'actualRun' => json_decode($actualState['payload'], true)['run']];
-            if (is_string($output = getenv('G229_SYNC_RACE_OUTPUT')) && $output !== '') {
+            if (is_string($output = getenv('SYNC_RACE_OUTPUT')) && $output !== '') {
                 file_put_contents($output.($structured ? '-structured' : '-text').($providerFails ? '-failed' : '-completed').($capped ? '-capped' : '-uncapped').($held ? '-held' : '-released').'.json', json_encode($observation, JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT));
             }
             self::assertSame($state, $actualState, 'An expired sender must not overwrite a replacement, even after it releases');

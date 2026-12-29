@@ -31,6 +31,21 @@ it('runs through the durable session and records the complete exchange', functio
         ->and(iterator_to_array($rehydrated->thread()->messages(), false))->toHaveCount(2);
 });
 
+// A turn with no new message goes on from the last reply. A reply that reads
+// the same, or compares equal as a number, is a reply of its own.
+it('stores a reply that equals the one before it', function (string $first, string $second): void {
+    Prism::fake([
+        TextResponseFake::make()->withText($first)->withMessages(collect([new UserMessage('Hello'), new AssistantMessage($first)])),
+        TextResponseFake::make()->withText($second)->withMessages(collect([new AssistantMessage($second)])),
+    ]);
+    $ada = Participant::create(['name' => 'Ada']);
+    harness()->for($ada)->session('chat')->send('Hello');
+    harness()->for($ada)->session('chat')->send('');
+
+    $stored = iterator_to_array(harness()->for($ada->fresh())->session('chat')->thread()->messages(), false);
+    expect(array_map(fn (object $message): string => $message->content, $stored))->toBe(['Hello', $first, $second]);
+})->with([['Done.', 'Done.'], ['1', '1.0']]);
+
 it('offers only tools named by the active mode', function (): void {
     app(ToolRegistry::class)->registerMany([
         (new Tool)->as('allowed_tool')->for('Allowed')->using(fn (): string => 'yes'),

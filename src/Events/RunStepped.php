@@ -7,7 +7,7 @@ namespace Prism\Harness\Events;
 use Prism\Harness\Steps\RunStep;
 
 /**
- * A run produced a step (G-282 A).
+ * A run produced a step.
  *
  * Dispatched for every step of a streamed run, whether the caller iterates
  * `stream()` or `streamSteps()`. OBSERVATION ONLY: a listener that throws is

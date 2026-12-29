@@ -116,6 +116,22 @@ final class ModeRegistry
     }
 
     /**
+     * Whether any mode of this agent declares a subagent of this name.
+     *
+     * @internal
+     */
+    public function declaresSubagent(string $name): bool
+    {
+        foreach (is_array($this->config['modes'] ?? null) ? $this->config['modes'] : [] as $mode) {
+            if (is_array($mode) && is_array($mode['subagents'] ?? null) && array_key_exists($name, $mode['subagents'])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Every mode, resolved.
      *
      * Resolving them ALL is the point: `resolve()` validates as it goes, so a

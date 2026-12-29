@@ -6,7 +6,6 @@ namespace Prism\Harness\Subagents;
 
 use JsonException;
 use Prism\Harness\Flow\HarnessToolInvoker;
-use Prism\Harness\Support\ClassLabel;
 
 /**
  * What a nested run hands back to its parent — as DATA, never as instructions.
@@ -41,6 +40,7 @@ final readonly class SubagentResult
 
     /**
      * @param  array<string, mixed>  $usage
+     * @param  bool|null  $retryable  true when the child failed before it started a tool call; null leaves it to the outcome
      */
     public function __construct(
         public string $subagent,
@@ -50,9 +50,10 @@ final readonly class SubagentResult
         public string $content = '',
         public ?string $reason = null,
         public array $usage = [],
+        public ?bool $retryable = null,
     ) {}
 
-    public static function failed(string $subagent, string $runId, string $parentRunId, string $reason): self
+    public static function failed(string $subagent, string $runId, string $parentRunId, string $reason, bool $retryable = false): self
     {
         return new self(
             subagent: $subagent,
@@ -60,6 +61,7 @@ final readonly class SubagentResult
             parentRunId: $parentRunId,
             outcome: SubagentOutcome::Failed,
             reason: $reason,
+            retryable: $retryable,
         );
     }
 
@@ -80,6 +82,9 @@ final readonly class SubagentResult
     }
 
     /**
+     * What the parent model reads. The application's own reason for cancelling
+     * a run is not in it: it stays in $reason and on the ledger.
+     *
      * @return array<string, mixed>
      */
     public function toArray(): array
@@ -91,8 +96,8 @@ final readonly class SubagentResult
             'parent_run_id' => $this->parentRunId,
             'outcome' => $this->outcome->value,
             'succeeded' => $this->outcome->succeeded(),
-            'retryable' => $this->outcome->retryable(),
-            'reason' => $this->reason,
+            'retryable' => $this->retryable ?? $this->outcome->retryable(),
+            'reason' => $this->outcome === SubagentOutcome::Cancelled ? RunLedger::CANCELLED : $this->reason,
             'usage' => $this->usage,
             'content' => $this->content,
         ];
@@ -109,7 +114,7 @@ final readonly class SubagentResult
     {
         try {
             return json_encode($this->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
-        } catch (JsonException $e) {
+        } catch (JsonException) {
             return json_encode([
                 '_framing' => self::FRAMING,
                 'subagent' => $this->subagent,
@@ -117,7 +122,7 @@ final readonly class SubagentResult
                 'outcome' => SubagentOutcome::Failed->value,
                 'succeeded' => false,
                 'retryable' => false,
-                'reason' => 'The subagent produced output that could not be encoded ('.ClassLabel::of($e).').',
+                'reason' => 'The subagent produced output that could not be encoded.',
             ], JSON_UNESCAPED_SLASHES) ?: '{"outcome":"failed"}';
         }
     }

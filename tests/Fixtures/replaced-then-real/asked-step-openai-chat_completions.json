@@ -1,0 +1,50 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": "run_30bf58a4aeacf9891f909fa4",
+        "payload": "{\"content\":\"go\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": "run_30bf58a4aeacf9891f909fa4",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"pay\",\"arguments\":\"{\\\"of\\\":\\\"first\\\"}\",\"result_id\":null,\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{},\"tool_approval_requests\":[{\"approval_id\":\"apr_01MAD9S3F76K8D8GQKT5854YP6\",\"tool_call_id\":\"call_1\",\"arguments_format\":1}],\"harness_tool_names\":[\"pay\",\"other\"]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": null,
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"of\":\"first\"},\"result\":\"Tool call was not run because a later step replaced it\",\"tool_call_result_id\":null,\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_replaced\":{\"approval_ids\":[\"apr_01MAD9S3F76K8D8GQKT5854YP6\"]},\"harness_new_outcomes\":true}"
+    },
+    {
+        "position": 4,
+        "type": "assistant",
+        "run_id": null,
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_2\",\"name\":\"other\",\"arguments\":{},\"result_id\":\"call_2\",\"reasoning_id\":null,\"reasoning_summary\":null}],\"additional_content\":{\"harness_host_row\":true},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 5,
+        "type": "tool_result",
+        "run_id": null,
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_2\",\"tool_name\":\"other\",\"args\":{},\"result\":\"OTHER\",\"tool_call_result_id\":\"call_2\",\"artifacts\":[]}],\"tool_approval_responses\":[]}"
+    },
+    {
+        "position": 6,
+        "type": "user",
+        "run_id": "run_30ec734dac46002d3387edf7",
+        "payload": "{\"content\":\"next\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 7,
+        "type": "assistant",
+        "run_id": "run_30ec734dac46002d3387edf7",
+        "payload": "{\"content\":\"done\",\"tool_calls\":[],\"additional_content\":{},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 8,
+        "type": "tool_result",
+        "run_id": null,
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"call_1\",\"tool_name\":\"pay\",\"args\":{\"of\":\"first\"},\"result\":\"REAL\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[]}"
+    }
+]

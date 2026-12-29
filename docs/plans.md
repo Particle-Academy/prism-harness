@@ -77,6 +77,15 @@ $plan->resume(RunContext::metadata(actor: 'user:42'));
 $plan->cancel(RunContext::metadata(actor: 'user:42'));
 ```
 
+`$plan->cancel()` ends the plan. A turn that is already running goes on to its end,
+and its calls that need no approval still run. To stop that turn too, cancel its run
+with `$session->cancel($runId)`.
+
+An approved call that a step's turn, or a subagent it started, asked for does not
+start once that plan was cancelled or replaced by another one: the model reads that,
+its approval reads `cancelled`, and an approval given later is refused. Where the plan
+was completed, the call starts as approved. Calls of ordinary turns are not affected.
+
 `advance()` runs at most one step. A step is done only when the agent called
 `plan_complete_step` and the turn ended cleanly with nothing pending. A turn
 that ends without the tool sends the step back to `todo`, and it counts as an

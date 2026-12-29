@@ -7,9 +7,7 @@ namespace Prism\Harness;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\RunOutcome;
-use Prism\Prism\Enums\FinishReason;
 use Prism\Prism\Structured\Response;
-use Prism\Prism\ValueObjects\ToolApprovalRequest;
 
 /**
  * One structured run's result: the document, and the text it was read from.
@@ -20,10 +18,8 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
  * trusted. When a later turn reads the conversation back, it reads the text.
  *
  * Separate from {@see AgentResponse} because the runs differ in what they can
- * end as. A structured run returns a checked document, raises, or stops for a
- * person ({@see self::awaitingApproval()}), and then it has NO document yet:
- * {@see self::structured()} is empty and `$response->structured` is null
- * (G-405). `text()` is still the transcript, never a checked document.
+ * end as. A structured run returns a checked document or raises: it cannot
+ * wait for an approval, so there is no method offering one.
  */
 final readonly class StructuredAgentResponse
 {
@@ -34,32 +30,6 @@ final readonly class StructuredAgentResponse
         public ?string $parentRunId = null,
         /** The run at the top of the tree. Equals `$runId` for a root. */
         public ?string $rootRunId = null,
-        /**
-         * The approval ids still pending when the run returned (G-387 round
-         * 17), read from the thread after the run's end events: a host or a
-         * listener may have moved the conversation past the step since. Null:
-         * every request on the steps is listed.
-         *
-         * @var list<string>|null
-         */
-        public ?array $stillPending = null,
-        /**
-         * Why a turn that parked is no longer waiting on anything it asked
-         * for (G-387 round 17, decision 8), or null: `replaced` (a row
-         * written meanwhile replaced the step, and no newer step waits) or
-         * `parked_elsewhere` (a newer step on the session now waits on
-         * approval). Either way {@see self::awaitingApproval()} is false and
-         * {@see self::pendingApprovals()} is empty.
-         */
-        public ?string $stoppedBecause = null,
-        /**
-         * True when the step this turn parked on is still the paused step but
-         * every approval it asked for was decided before the turn returned
-         * (decision 8 as amended): nothing is left to decide, and a resume
-         * (a send with an empty prompt) acts on the decisions. Then
-         * {@see self::awaitingApproval()} is true with no pending approvals.
-         */
-        public bool $decidedAwaitingResume = false,
         /**
          * The calls this turn waits on, each a tool that outlasts the turn
          * (G-391.6 A). Never a hash or a capability.
@@ -101,19 +71,19 @@ final readonly class StructuredAgentResponse
 
     /**
      * What the host must do with the run: `completed`, `empty`,
-     * `awaiting_approval`, `awaiting_tool`, `max_steps`, `max_tokens`,
+     * `awaiting_tool`, `max_steps`, `max_tokens`,
      * `refusal` or `failed`. A run holding a call that outlasts the turn
      * (G-391.6 A) reads `awaiting_tool`, never `completed` or `max_steps`.
      */
     public function outcome(): string
     {
-        return RunOutcome::outcome($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
+        return RunOutcome::outcome($this->response->finishReason, false, $this->empty, $this->awaitingTool !== []);
     }
 
     /** Normalised provider truth: `end_turn`, `max_tokens`, `max_turn_requests`, `refusal`; null on a failure. */
     public function stopReason(): ?string
     {
-        return RunOutcome::stopReason($this->response->finishReason, $this->awaitingApproval(), $this->empty, $this->awaitingTool !== []);
+        return RunOutcome::stopReason($this->response->finishReason, false, $this->empty, $this->awaitingTool !== []);
     }
 
     /** The provider's own stop reason, raw, or null when it gave none. */
@@ -134,20 +104,10 @@ final readonly class StructuredAgentResponse
      * Never null: a run that could not produce one raised
      * {@see StructuredSchemaViolation} instead of returning this object.
      *
-     * EMPTY while the run is stopped for a person ({@see self::awaitingApproval()}):
-     * a parked turn has no document (G-405). A provider may write one on the
-     * step that stopped, and that one was never checked against the schema,
-     * so it is not returned here, and `$response->structured` is null. Only
-     * the turn that answers after the decision returns a document, checked.
-     *
      * @return array<mixed>
      */
     public function structured(): array
     {
-        if ($this->awaitingApproval()) {
-            return [];
-        }
-
         return $this->response->structured ?? [];
     }
 
@@ -174,37 +134,5 @@ final readonly class StructuredAgentResponse
     public function isChildRun(): bool
     {
         return $this->parentRunId !== null;
-    }
-
-    /**
-     * Whether the run stopped for a person (round 13): a call it made needs
-     * an approval. Such a turn has no document yet, and {@see self::structured()}
-     * is empty; it is not a failure, so do not retry it. Answer the approvals
-     * with Session::decide() / approve(), as for {@see AgentResponse}.
-     */
-    public function awaitingApproval(): bool
-    {
-        return in_array($this->response->finishReason, [FinishReason::Pause, FinishReason::ToolCalls], true)
-            && ($this->pendingApprovals() !== [] || $this->decidedAwaitingResume);
-    }
-
-    /**
-     * The approvals this run is waiting on, oldest first, read from its steps.
-     *
-     * @return list<ToolApprovalRequest>
-     */
-    public function pendingApprovals(): array
-    {
-        $pending = [];
-        foreach ($this->response->steps as $step) {
-            foreach ($step->toolApprovalRequests as $request) {
-                // Never one that is no longer pending (round 17).
-                if ($this->stillPending === null || in_array($request->approvalId, $this->stillPending, true)) {
-                    $pending[] = $request;
-                }
-            }
-        }
-
-        return $pending;
     }
 }

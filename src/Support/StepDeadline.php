@@ -15,7 +15,7 @@ use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunLedger;
 use Prism\Harness\Subagents\StepCalls;
-use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
@@ -364,7 +364,7 @@ final class StepDeadline
     {
         $class = $frame['class'] ?? null;
         $function = $frame['function'] ?? null;
-        if ($class === CancelGuardedTool::class) {
+        if (is_string($class) && is_a($class, DelegatingTool::class, true)) {
             return true;
         }
         if (! is_string($class) || ! is_string($function) || ! in_array($function, self::TOOL_FRAMES, true) || ! method_exists($class, $function)) {
@@ -406,8 +406,10 @@ final class StepDeadline
      * Whether a transport failure is a timeout: one of Guzzle's timeout
      * exceptions in its chain, cURL's CURLE_OPERATION_TIMEDOUT (28) from the
      * handler context of a Guzzle that carries one, or the message Laravel's
-     * client passes on from Guzzle ("cURL error 28: ..."). Only the transport
-     * chain is read: a cause from anywhere else ends the walk.
+     * client passes on from Guzzle ("cURL error 28: ..."), or the one core puts
+     * in its place, which keeps cURL's number and no previous error ("The
+     * connection to OpenAI failed (cURL error 28)."). Only the transport chain
+     * is read: a cause from anywhere else ends the walk.
      */
     private static function timedOut(ConnectionException $failure): bool
     {
@@ -426,7 +428,7 @@ final class StepDeadline
                     return true;
                 }
             }
-            if (str_starts_with($cause->getMessage(), 'cURL error 28:')) {
+            if (str_starts_with($cause->getMessage(), 'cURL error 28:') || str_ends_with($cause->getMessage(), ' failed (cURL error 28).')) {
                 return true;
             }
         }

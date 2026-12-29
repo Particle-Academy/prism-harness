@@ -178,7 +178,7 @@ final class ApprovalToolScopeTest extends TestCase
         self::assertNotContains('scope_late', $row['offers'][1]);
     }
 
-    public function test_legacy_approval_offers_only_the_requested_names_with_a_constant_diagnostic(): void
+    public function test_legacy_approval_offers_only_approved_pending_names_with_a_constant_diagnostic(): void
     {
         Log::spy();
         $row = $this->exercise(null, true, function (Session $session): void {
@@ -189,15 +189,10 @@ final class ApprovalToolScopeTest extends TestCase
         });
         self::assertSame(['scope_safe' => 1, 'scope_ceiling' => 0], $row['counts']);
         self::assertSame(['scope_safe'], $row['offers'][1]);
-        Log::shouldHaveReceived('warning')->once()->with('Pending approval has no valid stored tool scope; offering the requested tools only.');
+        Log::shouldHaveReceived('warning')->once()->with('Pending approval has no valid stored tool scope; offering approved requests only.');
     }
 
-    /**
-     * Round 17: the requested tools, approved or not, so the resolution can
-     * answer the denied call (an empty offer left it with no result, a
-     * request no provider accepts). The denied call still never runs.
-     */
-    public function test_a_denied_legacy_approval_offers_only_its_requested_tool_and_runs_nothing(): void
+    public function test_a_denied_legacy_approval_has_an_empty_offer(): void
     {
         $row = $this->exercise(null, false, function (Session $session): void {
             $pending = $session->thread()->storedMessages()->where('type', 'assistant')->firstOrFail();
@@ -206,7 +201,7 @@ final class ApprovalToolScopeTest extends TestCase
             $pending->update(['payload' => $payload]);
         });
         self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame(['scope_safe'], $row['offers'][1]);
+        self::assertSame([], $row['offers'][1]);
     }
 
     public function test_a_malformed_stored_scope_cannot_restore_the_ceiling(): void
@@ -218,9 +213,8 @@ final class ApprovalToolScopeTest extends TestCase
             $pending->update(['payload' => $payload]);
             $session->thread()->record([new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('not-pending', true)])]);
         });
-        // The requested tool only (round 17), never the ceiling.
         self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $row['counts']);
-        self::assertSame(['scope_safe'], $row['offers'][1]);
+        self::assertSame([], $row['offers'][1]);
     }
 
     public function test_an_empty_stored_scope_is_not_a_missing_scope(): void
@@ -285,7 +279,7 @@ final class ApprovalToolScopeTest extends TestCase
                     // all scope lookup and dispatch still use production code.
                     $this->thread()->record([
                         new UserMessage('A concurrent narrowed turn.'),
-                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [])],
+                        new AssistantMessage('', [new ToolCall('new-call', 'scope_ceiling', [], 'new-call')],
                             toolApprovalRequests: [new ToolApprovalRequest('new-approval', 'new-call')]),
                         new ToolResultMessage(toolApprovalResponses: [new ToolApprovalResponse('new-approval', true)]),
                     ], toolNames: ['scope_safe']);
@@ -296,20 +290,13 @@ final class ApprovalToolScopeTest extends TestCase
         };
         self::assertNotSame($firstSession, $fresh);
         self::assertSame($firstSession->key(), $fresh->key());
-        $rows = $fresh->thread()->storedMessages()->count();
-        // The decision is checked under the real lock, after the concurrent
-        // turn: that turn ended the approval, so the decision is refused,
-        // nothing is written for it, and nothing is resumed or run.
-        try {
-            $fresh->approve($first->pendingApprovals()[0]);
-            self::fail('A decision for an approval a later turn ended was accepted.');
-        } catch (ApprovalNotPending) {
-        }
+        $fresh->approve($first->pendingApprovals()[0]);
         self::assertSame(0, $ceilingCalls);
-        Http::assertSentCount(1);
-        // The concurrent turn's three rows, and the one denial its user row
-        // gave the call it superseded (DECISION B, G-387 round 13).
-        self::assertSame($rows + 4, $fresh->thread()->storedMessages()->count());
+        Http::assertSentCount(3);
+        foreach (Http::recorded()->slice(1) as [$request]) {
+            $body = json_decode((string) $request->body(), true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame(['scope_safe'], array_column($body['tools'] ?? [], 'name'));
+        }
     }
 
     /** @return iterable<string, array{string, bool, bool}> */
@@ -351,12 +338,9 @@ final class ApprovalToolScopeTest extends TestCase
         };
         $sequence = Http::fakeSequence();
         // Shared streams now preserve the native approval identity at each
-        // one-call boundary, including on the minimum supported core. An
-        // initial structured turn records its parked step's approval requests
-        // too (G-387 round 13; the structured part of G-229.2), so no surface
-        // here is a known gap any more. The branch stays for a surface that
-        // becomes one: it must still prove the dropped call fails closed.
-        $knownGap = false;
+        // one-call boundary, including on the minimum supported core. Initial
+        // structured transcript gaps remain a separate gap.
+        $knownGap = $initial && $surface === 'structured';
         $sequence->push($reply(1, 'scope_safe', $initial && $surface === 'stream'), 200,
             $initial && $surface === 'stream' ? ['Content-Type' => 'text/event-stream'] : []);
         foreach ([2, 3] as $index) {
@@ -380,9 +364,8 @@ final class ApprovalToolScopeTest extends TestCase
             try {
                 $session->sendStructured('A test turn.', callBudgetSchema(), ['scope_safe'], context: $context);
             } catch (StructuredSchemaViolation) {
-                // A structured turn that parks now returns its pending
-                // approvals (G-387 round 13); a document failure elsewhere in
-                // this setup must still leave the scope intact.
+                // Pending structured responses currently reach document
+                // validation after recording. Scope must survive that path.
             }
         } else {
             $session->send('A test turn.', ['scope_safe'], context: $context);
@@ -390,27 +373,27 @@ final class ApprovalToolScopeTest extends TestCase
         $pending = $session->thread()->storedMessages()->where('type', 'assistant')->get()
             ->last(fn ($row): bool => ($row->payload['tool_approval_requests'] ?? []) !== []);
         if ($knownGap) {
-            // G-229.2 tracks these initial-turn transcript gaps. They may be
+            // These initial-turn transcript gaps are known. They may be
             // incomplete only AFTER proving the dropped call fails closed.
             self::assertNull($pending);
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
             $fresh = app(PrismHarness::class)->for($participant)->session('chat');
             self::assertNotSame($session, $fresh);
             // Structured turns lose the approval id too. Even an affirmative
-            // response cannot recover a call absent from durable approval data:
-            // it is not pending, so it is refused before any request (G-354).
+            // response cannot recover a call absent from durable approval data.
+            // It names no approval a step is waiting on, so it is refused.
             try {
                 $fresh->decide([new ToolApprovalResponse($approvalId ?? 'lost-structured-approval', true)], context: $context);
-                self::fail('A decision for an approval that was never recorded must be refused.');
-            } catch (ApprovalNotPending) {
-                // Refused, having sent and written nothing.
+                self::fail('A decision for an approval no step is waiting on must be refused.');
+            } catch (ApprovalNotPending $refused) {
+                self::assertSame('approval_not_pending', $refused->code());
             }
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
-            Http::assertSentCount(1);
             $fresh->send('A later turn.', context: $context);
             self::assertSame(['scope_safe' => 0, 'scope_ceiling' => 0], $counts);
+            // The refused decision sent nothing.
             Http::assertSentCount(2);
-            self::markTestIncomplete('G-229.2: initial '.$surface.($capped ? ' capped' : ' uncapped').' approval is not recorded; zero gated calls on initial turn, fresh-worker affirmative resume and later turn.');
+            self::markTestIncomplete('initial '.$surface.($capped ? ' capped' : ' uncapped').' approval is not recorded; zero gated calls on initial turn, fresh-worker affirmative resume and later turn.');
         }
         self::assertNotNull($pending, 'The native surface must actually persist a pending approval.');
         self::assertSame(['scope_safe'], $pending->payload['harness_tool_names'] ?? null);

@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Generator;
-use Prism\Harness\Tools\CanonicalJson;
+use Prism\Harness\Models\Thread;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 
 /**
@@ -22,55 +24,304 @@ use Prism\Prism\ValueObjects\ToolResult;
  * Anthropic receives an empty user turn for the decision-only row, which it
  * refuses. Folded, the model sees each call's result once, as it did live.
  *
- * A later row's result for the same call is left out: the FIRST stands, in
- * its position, the result every outcome reader counts as the call's (G-387
- * round 17, decision 7; it was the later one, so the model could be told
- * an outcome no reader recorded). The same call is the same tool call id, tool name
- * AND recorded arguments (the n-th such result of a row replacing the n-th of
- * an earlier row), never the call id alone (G-387 round 13b): a provider may
- * give two calls of one step the same id, and keyed by id a later same-id
- * result with other arguments replaced a call's OWN result, so that call read
- * as open and was given a second outcome. Within a step's rows a result is its
- * call's by exact arguments first, and the replay keeps it so. A decision is
- * keyed by its approval id.
- *
- * EACH RESULT ONCE, IN ITS OWN SEGMENT (G-387 round 14): a step's segment is
- * every row after it up to the next step with tool calls, and its result rows
- * need not be consecutive. A resolution recorded after a row that is not a
- * result (a system row) carries the step's earlier results again, so a fold
- * of consecutive rows alone replayed them twice, and a provider can refuse a
- * duplicate tool result. A later run of the segment therefore leaves out
- * every result (same key, same occurrence) and decision an earlier run of it
- * already replayed; the first one stands where it was. A run left with
- * nothing is not replayed at all.
- *
- * THE DECISION THAT STOOD (G-387 round 16, item 10): each decision is
- * replayed as the one that stood for its approval when its call was
- * resolved ({@see StepRows::standing()}): a decision recorded after the call
- * had its outcome never stood, and is not replayed, nor does it replace one
- * that did.
+ * A later row's result for the same call replaces an earlier one, in the
+ * earlier one's position. The same call is the same tool call id, tool name
+ * AND arguments (the n-th such result of a row replacing the n-th of an
+ * earlier row), never the call id alone: a provider may give two calls of one
+ * step the same id, and each keeps its own result. A decision is keyed by its
+ * approval id, and the one that stands is the same in every row: a denial,
+ * when any decision recorded for that approval is one, and otherwise the first
+ * approval. A later approval never replaces a denial, and a denial
+ * revokes an approval no run has acted on yet.
  */
 class ToolResultRuns
 {
     /**
      * @param  iterable<int, Message>  $messages
+     * @param  array<int, int>  $answers  message index => index of the step that
+     *                                    harness result row answers
+     * @param  array<int, true>  $additive  the rows of new outcomes, by object id: they restate no earlier result
+     * @param  array<int, list<string>>  $mayHaveRun  by message index of a step: its requested calls that may have run without a trace (see Thread::approvalsToGiveAgain())
+     * @param  bool  $toSend  answer the last step's calls that no result answers and no request names too
+     * @param  array<int, array<array-key, string>>  $texts  by message index of a step: what its refused calls without a result read, by call id
+     * @param  bool  $byOrder  the format sends no ids: a result is read for the call at its place
      * @return Generator<int, Message>
      */
-    public static function fold(iterable $messages): Generator
+    public static function fold(iterable $messages, array $answers = [], array $additive = [], bool $toSend = false, array $mayHaveRun = [], array $texts = [], bool $byOrder = false): Generator
     {
-        $messages = static::withStandingDecisions(is_array($messages) ? array_values($messages) : iterator_to_array($messages, false));
+        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        /** @var \SplObjectStorage<Message, list<string>> $unknown */
+        $unknown = new \SplObjectStorage;
+        foreach ($mayHaveRun as $index => $callIds) {
+            $unknown[$messages[$index]] = $callIds;
+        }
+        /** @var \SplObjectStorage<Message, array<array-key, string>> $read */
+        $read = new \SplObjectStorage;
+        foreach ($texts as $index => $ofCalls) {
+            $read[$messages[$index]] = $ofCalls;
+        }
+        $final = self::finalDecisions($messages);
+
+        yield from self::oncePerSegment(array_map(
+            static fn (Message $message): Message => $message instanceof ToolResultMessage ? self::withFinalDecisions($message, $final) : $message,
+            self::earlierStepsAnswered(iterator_to_array(self::foldRuns(self::resultsAfterTheirStep(self::withAnswersInPlace($messages, $answers)), $additive), false), $toSend, $unknown, $read, $byOrder),
+        ));
+    }
+
+    /** What a call with no stored result that no approval request names is sent with. Never stored. */
+    public const NO_RESULT = 'Tool call has no stored result, it may have run';
+
+    /**
+     * The results no run stores: those made for a request, and those storedOnce() names.
+     *
+     * @var \WeakMap<ToolResult, true>|null
+     */
+    private static ?\WeakMap $unstored = null;
+
+    /**
+     * `$messages` without the results made for a request (see NO_RESULT):
+     * core hands them back beside the results it resolved. Nor is that text
+     * ever stored for a run, whatever result holds it, nor the one stored
+     * already when a message followed an approval (see
+     * Thread::recordStarted()). A row left with nothing is dropped.
+     *
+     * @param  iterable<Message>  $messages
+     * @return list<Message>
+     */
+    public static function withoutUnstored(iterable $messages): array
+    {
+        $out = [];
+        foreach ($messages as $message) {
+            if ($message instanceof ToolResultMessage) {
+                $unstored = self::$unstored ??= new \WeakMap;
+                $kept = array_values(array_filter($message->toolResults, static fn (ToolResult $result): bool => ! isset($unstored[$result]) && ! in_array($result->result, [self::NO_RESULT, Thread::PASSED_RESULT], true)));
+                if (count($kept) !== count($message->toolResults)) {
+                    if ($kept === [] && $message->toolApprovalResponses === []) {
+                        continue;
+                    }
+                    $message = new ToolResultMessage($kept, $message->toolApprovalResponses);
+                }
+            }
+            $out[] = $message;
+        }
+
+        return $out;
+    }
+
+    /** A result of the application that is read from its own row only: no run stores it again. */
+    public static function storedOnce(ToolResult $result): void
+    {
+        self::$unstored ??= new \WeakMap;
+        self::$unstored[$result] = true;
+    }
+
+    /** What a call of an earlier step with no result of its own is replayed with, when an approval request names it. */
+    public const REPLACED_RESULT = 'Tool call was not run because a later step replaced it';
+
+    /**
+     * `$messages` with every call of a step that is not the last tool-call
+     * step, and that no result answers, given ONE result in the replay:
+     * {@see self::REPLACED_RESULT} when an approval request names it, and
+     * {@see self::NO_RESULT} when none does or it is one of
+     * `$mayHaveRun`. A refused call reads its text in `$texts`. With `$toSend` so are
+     * the last step's calls that no request names. No later turn resolves such a
+     * call (core resolves only the newest step), and a provider rejects a
+     * request with a tool call that is not answered in the very next
+     * message. Nothing is stored. Results pair with calls by id and tool
+     * name, in order.
+     *
+     * @param  list<Message>  $messages
+     * @param  \SplObjectStorage<Message, list<string>>  $mayHaveRun
+     * @param  \SplObjectStorage<Message, array<array-key, string>>  $texts
+     * @param  bool  $byOrder  see fold()
+     * @return list<Message>
+     */
+    private static function earlierStepsAnswered(array $messages, bool $toSend, \SplObjectStorage $mayHaveRun, \SplObjectStorage $texts, bool $byOrder): array
+    {
+        $last = null;
+        foreach ($messages as $index => $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $last = $index;
+            }
+        }
+        $out = [];
+        foreach (array_keys($messages) as $index) {
+            // Read here: a step's result row may have been completed below.
+            $message = $messages[$index];
+            $out[] = $message;
+            if (! $message instanceof AssistantMessage || $message->toolCalls === [] || ($index === $last && ! $toSend)) {
+                continue;
+            }
+            $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $message->toolApprovalRequests), true);
+            if (isset($mayHaveRun[$message])) {
+                $requested = array_diff_key($requested, array_fill_keys($mayHaveRun[$message], true));
+            }
+            $next = $messages[$index + 1] ?? null;
+            $held = [];
+            foreach ($next instanceof ToolResultMessage ? $next->toolResults : [] as $result) {
+                $key = self::ownerKey($result->toolCallId, $result->toolName);
+                $held[$key] = ($held[$key] ?? 0) + 1;
+            }
+            $missing = [];
+            foreach ($message->toolCalls as $call) {
+                $key = self::ownerKey($call->id, $call->name);
+                if (($held[$key] ?? 0) > 0) {
+                    $held[$key]--;
+
+                    continue;
+                }
+                if ($index === $last && in_array($call->id, array_map(static fn (int|string $id): string => StepCallIds::callNamed((string) $id, $message->toolCalls), array_keys($requested)), true)) {
+                    // Its approval decides it.
+                    continue;
+                }
+                $text = isset($texts[$message]) ? ($texts[$message][$call->id] ?? null) : null;
+                $made = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text ?? (isset($requested[$call->id]) ? self::REPLACED_RESULT : self::NO_RESULT), $call->resultId);
+                self::$unstored ??= new \WeakMap;
+                self::$unstored[$made] = true;
+                $missing[] = $made;
+            }
+            if ($missing === []) {
+                continue;
+            }
+            if ($next instanceof ToolResultMessage) {
+                $results = [...$next->toolResults, ...$missing];
+                $messages[$index + 1] = new ToolResultMessage($byOrder ? self::inOrderOfCalls($results, $message->toolCalls) : $results, $next->toolApprovalResponses);
+            } else {
+                $out[] = new ToolResultMessage($missing);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * `$results` with each one where its call stands in `$calls`, any other
+     * behind them. The n-th with an id and a tool is for the n-th such call.
+     *
+     * @param  array<int, ToolResult>  $results
+     * @param  array<int, ToolCall>  $calls
+     * @return list<ToolResult>
+     */
+    private static function inOrderOfCalls(array $results, array $calls): array
+    {
+        $ordered = [];
+        foreach ($calls as $call) {
+            foreach ($results as $at => $result) {
+                if (self::ownerKey($result->toolCallId, $result->toolName) === self::ownerKey($call->id, $call->name)) {
+                    $ordered[] = $result;
+                    unset($results[$at]);
+
+                    break;
+                }
+            }
+        }
+
+        return [...$ordered, ...array_values($results)];
+    }
+
+    /**
+     * `$messages` with each step's tool result rows moved directly after the
+     * step, ahead of every other row of its segment. A provider
+     * requires a tool call to be answered in the very next message, so a
+     * user, assistant text or system row recorded between a step and its
+     * results (a host's row while the call ran, or a new message before the
+     * resolution) would otherwise leave the call unanswered in every later
+     * request. Within each group the order is kept.
+     *
+     * @param  list<Message>  $messages
+     * @return list<Message>
+     */
+    public static function resultsAfterTheirStep(array $messages): array
+    {
+        $out = [];
+        $others = null;
+        foreach ($messages as $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                array_push($out, ...($others ?? []));
+                $out[] = $message;
+                $others = [];
+
+                continue;
+            }
+            if ($others !== null && ! $message instanceof ToolResultMessage) {
+                $others[] = $message;
+
+                continue;
+            }
+            $out[] = $message;
+        }
+
+        return [...$out, ...($others ?? [])];
+    }
+
+    /**
+     * `$messages` with each harness result row that names an earlier step
+     * moved to the end of that step's rows, so it is read as that step's,
+     * not as a later step's. A mark that does not name an earlier
+     * tool-call step with a call of each of its results' ids and tool names
+     * is ignored: the row stays where it is.
+     *
+     * @param  list<Message>  $messages
+     * @param  array<int, int>  $answers
+     * @return list<Message>
+     */
+    private static function withAnswersInPlace(array $messages, array $answers): array
+    {
+        $moved = [];
+        foreach ($answers as $index => $target) {
+            $row = $messages[$index] ?? null;
+            $step = $messages[$target] ?? null;
+            if (! $row instanceof ToolResultMessage || ! $step instanceof AssistantMessage || $step->toolCalls === [] || $target >= $index) {
+                continue;
+            }
+            $calls = [];
+            foreach ($step->toolCalls as $call) {
+                $calls[self::ownerKey($call->id, $call->name)] = true;
+            }
+            foreach ($row->toolResults as $result) {
+                if (! isset($calls[self::ownerKey($result->toolCallId, $result->toolName)])) {
+                    continue 2;
+                }
+            }
+            // The end of the step's rows: just before the next tool-call step.
+            $end = null;
+            for ($i = $target + 1; $i < $index; $i++) {
+                if ($messages[$i] instanceof AssistantMessage && $messages[$i]->toolCalls !== []) {
+                    $end = $i;
+
+                    break;
+                }
+            }
+            if ($end !== null) {
+                $moved[$index] = $end;
+            }
+        }
+        if ($moved === []) {
+            return $messages;
+        }
+
+        $out = [];
+        foreach ($messages as $index => $message) {
+            foreach (array_keys($moved, $index, true) as $from) {
+                $out[] = $messages[$from];
+            }
+            if (! isset($moved[$index])) {
+                $out[] = $message;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param  iterable<int, Message>  $messages
+     * @param  array<int, true>  $additive
+     * @return Generator<int, Message>
+     */
+    private static function foldRuns(iterable $messages, array $additive = []): Generator
+    {
         /** @var list<ToolResultMessage> $run */
         $run = [];
-        /** @var array<string, int> $replayed by result key, how many this segment replayed */
-        $replayed = [];
-        /** @var array<string, true> $decided by approval id, the decisions this segment replayed */
-        $decided = [];
-        /** @var AssistantMessage|null $step the step whose segment this is */
-        $step = null;
-        /** @var array<int, true> $sent by call index, the calls of `$step` this segment answered */
-        $sent = [];
-        /** @var array<int, bool> $answered by call index, the calls of `$step` a row of this segment answered (the readers' state) */
-        $answered = [];
 
         foreach ($messages as $message) {
             if ($message instanceof ToolResultMessage) {
@@ -80,198 +331,140 @@ class ToolResultRuns
             }
 
             if ($run !== []) {
-                $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
-                if ($merged !== null) {
-                    yield $merged;
-                }
+                yield static::merge($run, $additive);
                 $run = [];
-            }
-
-            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
-                // A new step: a new segment.
-                $replayed = [];
-                $decided = [];
-                $step = $message;
-                $sent = [];
-                $answered = array_fill(0, count($message->toolCalls), false);
             }
 
             yield $message;
         }
 
         if ($run !== []) {
-            $merged = static::flushed($run, $step, $replayed, $decided, $answered, $sent);
-            if ($merged !== null) {
-                yield $merged;
-            }
+            yield static::merge($run, $additive);
         }
     }
 
     /**
-     * One run of result rows, as it is sent. Before any step: merged, as
-     * before. After a step: each row's results are assigned to the step's
-     * calls by the READERS' rule ({@see CallPairing::assignRow()}, round 18
-     * A3), row by row across the segment, and only the FIRST result per call
-     * is sent, with that call's ids (round 17); a result answering no call,
-     * or a call already answered, is not sent. Each decision once per
-     * segment. Null when nothing is left.
-     *
-     * @param  list<ToolResultMessage>  $run
-     * @param  array<string, int>  $replayed
-     * @param  array<string, true>  $decided
-     * @param  array<int, bool>  $answered
-     * @param  array<int, true>  $sent
-     */
-    protected static function flushed(array $run, ?AssistantMessage $step, array &$replayed, array &$decided, array &$answered, array &$sent): ?ToolResultMessage
-    {
-        if ($step === null) {
-            return static::unreplayed(static::merge($run), $replayed, $decided);
-        }
-        $calls = array_values($step->toolCalls);
-        $pairs = CallPairing::ofCalls($calls);
-        $results = [];
-        /** @var array<string, ToolApprovalResponse> $decisions */
-        $decisions = [];
-        $held = false;
-        foreach ($run as $message) {
-            $held = $held || $message->toolResults !== [] || $message->toolApprovalResponses !== [];
-            $takers = CallPairing::assignRow($pairs, CallPairing::ofResults($message->toolResults), $answered);
-            foreach ($message->toolResults as $k => $result) {
-                $at = $takers[$k];
-                if ($at === null || isset($sent[$at])) {
-                    continue;
-                }
-                $sent[$at] = true;
-                // Sent with the ids of the call it answers (round 17, item 4),
-                // and its tool name (round 18, A11): the readers count it as
-                // that call's outcome (the id-only last resort included), so
-                // it is sent as that call's, and a provider that pairs by name
-                // pairs it right.
-                $call = $calls[$at];
-                if ($result->toolCallId !== $call->id || $result->toolCallResultId !== $call->resultId || $result->toolName !== $call->name) {
-                    $result = new ToolResult($call->id, $call->name, $result->args, $result->result, $call->resultId, $result->artifacts);
-                }
-                $results[] = $result;
-            }
-            foreach ($message->toolApprovalResponses as $decision) {
-                $decisions[$decision->approvalId] = $decision;
-            }
-        }
-        $kept = [];
-        foreach ($decisions as $id => $decision) {
-            if (! isset($decided[$id])) {
-                $decided[$id] = true;
-                $kept[] = $decision;
-            }
-        }
-        if ($results === [] && $kept === []) {
-            return $held ? null : $run[0];
-        }
-
-        return new ToolResultMessage($results, $kept);
-    }
-
-    /**
-     * `$messages` with every decision after a step the one that stood for its
-     * approval (round 16): a decision that never stood is left out.
+     * Each call's result EXACTLY ONCE in its step's segment (the rows after
+     * an assistant step with tool calls, up to the next one), also across
+     * result rows that other rows separate, such as a new message's user
+     * row before core's resolution row. A later result for the same call
+     * replaces the earlier one in the earlier one's position, as within a
+     * run. A result that answers none of the step's calls (by id and tool
+     * name) is not replayed: a result counts only for the step whose rows it
+     * sits in. A row left with no result and no decision is dropped.
      *
      * @param  list<Message>  $messages
      * @return list<Message>
      */
-    protected static function withStandingDecisions(array $messages): array
+    private static function oncePerSegment(array $messages): array
     {
-        $n = count($messages);
-        for ($s = 0; $s < $n; $s++) {
-            $step = $messages[$s];
-            if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
-                continue;
-            }
-            // Paired exactly as a stored step is ({@see ThreadView::pair()}).
-            $results = [];
-            $at = [];
-            for ($i = $s + 1; $i < $n && ! ($messages[$i] instanceof AssistantMessage && $messages[$i]->toolCalls !== []); $i++) {
-                if ($messages[$i] instanceof ToolResultMessage) {
-                    $at[] = $i;
-                    $results[] = MessageMapper::toArray($messages[$i]);
+        /** @var array<string, array{0: int, 1: int}> $placed  call key => [message index, result index] */
+        $placed = [];
+        /** @var array<int, list<ToolResult>> $results */
+        $results = [];
+        /** @var array<string, true>|null $owners  the segment's calls, by id and tool name */
+        $owners = null;
+        foreach ($messages as $index => $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                $placed = [];
+                $owners = [];
+                foreach ($message->toolCalls as $call) {
+                    $owners[self::ownerKey($call->id, $call->name)] = true;
                 }
-            }
-            $standing = ThreadView::pair(MessageMapper::toArray($step), $results)['standing'];
-            if ($standing === []) {
+
                 continue;
             }
-            foreach ($at as $i) {
-                $message = $messages[$i];
-                if (! $message instanceof ToolResultMessage) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
+            }
+            $results[$index] = [];
+            $seen = [];
+            foreach ($message->toolResults as $result) {
+                if ($owners !== null && ! isset($owners[self::ownerKey($result->toolCallId, $result->toolName)])) {
+                    // Not a result of this step's calls: it is not replayed.
                     continue;
                 }
-                $decisions = [];
-                foreach ($message->toolApprovalResponses as $response) {
-                    if (! array_key_exists($response->approvalId, $standing)) {
-                        $decisions[] = $response;
-                    } elseif ($standing[$response->approvalId] !== null) {
-                        $stood = $standing[$response->approvalId];
-                        $decisions[] = new ToolApprovalResponse($stood['approval_id'], ($stood['approved'] ?? false) === true,
-                            is_string($stood['reason'] ?? null) ? $stood['reason'] : null);
-                    }
+                $same = self::callKey($result);
+                $seen[$same] = ($seen[$same] ?? 0) + 1;
+                $key = $same.'#'.$seen[$same];
+                if (isset($placed[$key])) {
+                    [$at, $position] = $placed[$key];
+                    $results[$at][$position] = $result;
+
+                    continue;
                 }
-                if ($decisions !== $message->toolApprovalResponses) {
-                    $messages[$i] = new ToolResultMessage($message->toolResults, $decisions);
-                }
+                $placed[$key] = [$index, count($results[$index])];
+                $results[$index][] = $result;
             }
         }
 
-        return $messages;
+        $out = [];
+        foreach ($messages as $index => $message) {
+            if (! $message instanceof ToolResultMessage) {
+                $out[] = $message;
+
+                continue;
+            }
+            $kept = $results[$index];
+            if ($kept === [] && $message->toolApprovalResponses === []) {
+                continue;
+            }
+            $out[] = $kept === $message->toolResults ? $message : new ToolResultMessage($kept, $message->toolApprovalResponses);
+        }
+
+        return $out;
     }
 
     /**
-     * `$message` without what this segment already replayed, or null when
-     * that leaves nothing of a message that held something. Records what it
-     * replays now.
+     * The decision that stands for each approval across all of `$messages`
+     *: a denial, when any decision recorded for it is one, and
+     * otherwise the first approval.
      *
-     * @param  array<string, int>  $replayed
-     * @param  array<string, true>  $decided
+     * @param  list<Message>  $messages
+     * @return array<string, ToolApprovalResponse>
      */
-    protected static function unreplayed(ToolResultMessage $message, array &$replayed, array &$decided): ?ToolResultMessage
+    private static function finalDecisions(array $messages): array
     {
-        if ($message->toolResults === [] && $message->toolApprovalResponses === []) {
-            return $message;
-        }
-        $seen = [];
-        $results = [];
-        foreach ($message->toolResults as $result) {
-            $same = static::keyOf($result);
-            $seen[$same] = ($seen[$same] ?? 0) + 1;
-            if ($seen[$same] > ($replayed[$same] ?? 0)) {
-                $results[] = $result;
+        $final = [];
+        foreach ($messages as $message) {
+            if (! $message instanceof ToolResultMessage) {
+                continue;
             }
-        }
-        foreach ($seen as $same => $count) {
-            $replayed[$same] = max($replayed[$same] ?? 0, $count);
-        }
-        $decisions = [];
-        foreach ($message->toolApprovalResponses as $decision) {
-            if (! isset($decided[$decision->approvalId])) {
-                $decided[$decision->approvalId] = true;
-                $decisions[] = $decision;
+            foreach ($message->toolApprovalResponses as $decision) {
+                $standing = $final[$decision->approvalId] ?? null;
+                if ($standing === null || ($standing->approved && ! $decision->approved)) {
+                    $final[$decision->approvalId] = $decision;
+                }
             }
-        }
-        if (count($results) === count($message->toolResults) && count($decisions) === count($message->toolApprovalResponses)) {
-            return $message;
         }
 
-        return $results === [] && $decisions === [] ? null : new ToolResultMessage($results, $decisions);
+        return $final;
     }
 
-    /** The same call: tool call id, tool name and recorded arguments, length-prefixed. */
-    protected static function keyOf(ToolResult $result): string
+    /**
+     * `$message` with one decision per approval, the one that stands.
+     *
+     * @param  array<string, ToolApprovalResponse>  $final
+     */
+    private static function withFinalDecisions(ToolResultMessage $message, array $final): ToolResultMessage
     {
-        return strlen($result->toolCallId).':'.$result->toolCallId.'|'.strlen($result->toolName).':'.$result->toolName.'|'.CanonicalJson::digest($result->args);
+        $decisions = [];
+        foreach ($message->toolApprovalResponses as $decision) {
+            $decisions[$decision->approvalId] ??= $final[$decision->approvalId] ?? $decision;
+        }
+        $decisions = array_values($decisions);
+        if ($decisions === $message->toolApprovalResponses) {
+            return $message;
+        }
+
+        return new ToolResultMessage($message->toolResults, $decisions);
     }
 
     /**
      * @param  list<ToolResultMessage>  $run
+     * @param  array<int, true>  $additive
      */
-    protected static function merge(array $run): ToolResultMessage
+    protected static function merge(array $run, array $additive = []): ToolResultMessage
     {
         if (count($run) === 1) {
             return $run[0];
@@ -284,14 +477,15 @@ class ToolResultRuns
 
         foreach ($run as $message) {
             $seen = [];
+            $adds = isset($additive[spl_object_id($message)]);
             foreach ($message->toolResults as $result) {
-                // Length-prefixed, so no id or name can collide with another
-                // pair, and no encoding step can fail on an odd value.
-                $same = static::keyOf($result);
-                $seen[$same] = ($seen[$same] ?? 0) + 1;
-                // The FIRST result per call stands (round 17, decision 7):
-                // the one every outcome reader counts.
-                $results[$same.'#'.$seen[$same]] ??= $result;
+                // The same call is the same id, tool name and arguments, the
+                // n-th such result of a row replacing the n-th of an earlier
+                // row; never the id alone. A row of new outcomes
+                // restates nothing: its results come after those held.
+                $same = self::callKey($result);
+                $seen[$same] = ($seen[$same] ?? ($adds ? count(array_filter(array_keys($results), static fn (string $key): bool => str_starts_with($key, $same.'#'))) : 0)) + 1;
+                $results[$same.'#'.$seen[$same]] = $result;
             }
 
             foreach ($message->toolApprovalResponses as $decision) {
@@ -300,5 +494,36 @@ class ToolResultRuns
         }
 
         return new ToolResultMessage(array_values($results), array_values($decisions));
+    }
+
+    /** A call's id and tool name, length-prefixed. */
+    private static function ownerKey(string $id, string $name): string
+    {
+        return strlen($id).':'.$id.'|'.strlen($name).':'.$name;
+    }
+
+    /**
+     * A result's call, as an unambiguous key: its id and tool name, each
+     * length-prefixed, and a digest of its arguments in canonical form.
+     */
+    private static function callKey(ToolResult $result): string
+    {
+        return strlen($result->toolCallId).':'.$result->toolCallId
+            .'|'.strlen($result->toolName).':'.$result->toolName
+            .'|'.hash('sha256', (string) json_encode(self::canonical($result->args), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION));
+    }
+
+    /** `$value` with every string-keyed array's keys sorted, recursively. */
+    private static function canonical(mixed $value): mixed
+    {
+        if (! is_array($value)) {
+            return $value;
+        }
+        $value = array_map(self::canonical(...), $value);
+        if (! array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+
+        return $value;
     }
 }

@@ -6,6 +6,7 @@ namespace Prism\Harness\Tools;
 
 use Closure;
 use Prism\Harness\Support\RunHooks;
+use Prism\Harness\Support\RunningStep;
 use Prism\Harness\Support\UnserialisableResult;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
@@ -13,7 +14,6 @@ use Prism\Prism\ValueObjects\ToolError;
 use Prism\Prism\ValueObjects\ToolOutput;
 use ReflectionClass;
 use ReflectionMethod;
-use ReflectionProperty;
 
 /**
  * A tool that checks its run's cancel flag immediately before it runs (G-285).
@@ -24,17 +24,15 @@ use ReflectionProperty;
  * interrupted: a half-executed tool is the state the durable record exists
  * to protect, so it finishes and the NEXT call is refused.
  *
- * The same tool in every other respect: its state is copied, and the call is
+ * The same tool in every other respect (see DelegatingTool): the call is
  * delegated to the original, so its own handler, error handling and approval
  * settings are untouched.
  *
  * @internal Built by the runtime around each tool it offers a run.
  */
-final class CancelGuardedTool extends Tool
+final class CancelGuardedTool extends DelegatingTool
 {
-    public const REFUSAL = 'Not run: the run was cancelled.';
-
-    private Tool $inner;
+    public const REFUSAL = RunningStep::NOT_STARTED;
 
     /** @var Closure(): bool */
     private Closure $cancelled;
@@ -47,31 +45,19 @@ final class CancelGuardedTool extends Tool
      * handle(), a Laravel MCP tool (core filters those by class), or one that
      * runs concurrently with the other calls of its step (those start
      * together, so there is no "next" call to refuse). A tool left as it is
-     * is still stopped by the check before the next model step.
+     * is still stopped by the check before the next model step. A policy or a
+     * gate already in front of the tool does not change that: only the tool
+     * itself is asked about.
      *
      * @param  Closure(): bool  $cancelled
      */
     public static function guard(Tool $tool, Closure $cancelled, ?string $runId): Tool
     {
-        if ($tool instanceof self || ! self::guardable($tool)) {
+        if (self::layer($tool, self::class) !== null || ! self::guardable(self::beneath($tool))) {
             return $tool;
         }
-        /** @var self $guarded */
-        $guarded = (new ReflectionClass(self::class))->newInstanceWithoutConstructor();
-        // Only the state Tool itself declares: guardable() leaves alone any
-        // subclass with properties of its own, so nothing else is copied.
-        $declared = array_map(static fn (ReflectionProperty $property): string => $property->getName(),
-            array_filter((new ReflectionClass(Tool::class))->getProperties(), static fn (ReflectionProperty $property): bool => ! $property->isStatic()));
-        $state = array_intersect_key(
-            Closure::bind(static fn (Tool $source): array => get_object_vars($source), null, Tool::class)($tool),
-            array_flip($declared),
-        );
-        Closure::bind(static function (Tool $target, array $state): void {
-            foreach ($state as $name => $value) {
-                $target->{$name} = $value;
-            }
-        }, null, Tool::class)($guarded, $state);
-        $guarded->inner = $tool;
+        $guarded = new self;
+        $guarded->adopt($tool);
         $guarded->cancelled = $cancelled;
         $guarded->runId = $runId;
 
@@ -86,8 +72,10 @@ final class CancelGuardedTool extends Tool
 
         // The write-ahead journal row of an ungated call core runs inside a
         // model step, whose step is not stored yet (G-387 round 16): until
-        // its result is durable, the thread says it ran, or may have.
-        RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
+        // its result is durable, the thread says it ran, or may have. Its
+        // arguments stand under their names, as in the stored step: the row
+        // goes when a call with the same tool and arguments is stored.
+        RunHooks::beforeUngatedCall($this->runId, $this->name(), RunningStep::named($args, array_keys($this->inner->parameters())));
 
         // While it runs, a successful skill_read inside it is this run's
         // (G-391.4).

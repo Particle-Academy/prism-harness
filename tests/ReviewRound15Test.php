@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
-use Prism\Harness\Exceptions\RunNotPermitted;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
 use Prism\Harness\Models\Thread;
@@ -17,7 +17,6 @@ use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
-use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Tool;
@@ -51,7 +50,7 @@ use Tests\Support\G360;
 // stray requests and fakes every one from here.
 
 const R15_REPLACED = 'Tool call was not run because a later step replaced it';
-const R15_INTERRUPTED = 'Tool call was interrupted, it may have run';
+const R15_INTERRUPTED = 'Tool call has no stored result, it may have run';
 
 beforeEach(function (): void {
     G360::reset();
@@ -194,30 +193,23 @@ it('records a host row written while an approved call runs, and the call keeps i
 
     $resumed = r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
 
-    // The host row is recorded (never SessionLocked); the call that ran has
-    // exactly one stored outcome, its real result, and no replaced denial.
-    expect($host)->toBe('recorded')
+    // The host row is recorded (never SessionLocked), except a step under the
+    // id of the running call; the call that ran has exactly one stored
+    // outcome, its real result, and no replaced denial.
+    expect($host)->toBe($kind === 'tool-call step' ? DuplicateToolCallId::class : 'recorded')
+        ->and($resumed)->toBe('recorded')
         ->and($this->ran)->toBe(['Paris'])
         ->and(r15Session()->approvalStatus($approval))->toBe('approved');
-    if ($kind === 'tool-call step') {
-        // The later step that reuses the id is never credited with the
-        // earlier call's result. Round 16: the host step waits on approval,
-        // so the run takes no further model step (parked_elsewhere) and
-        // never replaces it; it stays pending, with no outcome yet.
-        expect($resumed)->toBe(RunNotPermitted::class)
-            ->and(r15ByCity())->toBe(['call_paris@Paris' => ['Sunny in Paris']])
-            ->and(r15Session()->thread()->pendingApprovalIds())->toBe(['apr_host']);
-    } else {
-        expect($resumed)->toBe('recorded');
-        expect(r15Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
-    }
+    expect(r15Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and(r15Session()->thread()->pendingApprovalIds())->toBe([]);
 })->with(['user row', 'text row', 'tool-call step']);
 
 it('replays the result of a call that ran while a host step was recorded with its own step', function (): void {
     $approval = r15Park();
-    $this->during = function (): void {
-        r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Rome'])], [],
-            [new ToolApprovalRequest('apr_host', 'call_paris')])], toolNames: ['weather']);
+    $host = null;
+    $this->during = function () use (&$host): void {
+        $host = r15Try(fn () => r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Rome'])], [],
+            [new ToolApprovalRequest('apr_host', 'call_paris')])], toolNames: ['weather']));
     };
     G360::text('Done.');
     r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
@@ -234,12 +226,12 @@ it('replays the result of a call that ran while a host step was recorded with it
             }
         }
     }
-    // Each step's own outcome, in its own segment: the earlier call's result
-    // with its step (though stored after the host's step). Round 16: the
-    // host step is the paused one (the run stopped before another model
-    // step, parked_elsewhere), so it has no outcome yet.
+    // The host's step is under the id of the running call, so it is refused
+    // and nothing waits on it; the call keeps its own result, in its step.
     expect($this->ran)->toBe(['Paris'])
-        ->and($replay)->toBe([[0, 'Paris', 'Sunny in Paris']]);
+        ->and($host)->toBe(DuplicateToolCallId::class)
+        ->and($replay)->toBe([[0, 'Paris', 'Sunny in Paris']])
+        ->and(r15Session()->thread()->pendingApprovalIds())->toBe([]);
 });
 
 it('lets a host tool record on its OWN session mid-run without a lock error or a wait', function (string $kind): void {
@@ -397,25 +389,25 @@ it('gives an interrupted call no replaced denial when a later row supersedes its
 it('pairs a result that lands after a later step to its own call', function (): void {
     $approval = r15Park();
     $this->during = function (): void {
-        r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Rome'])], [],
-            [new ToolApprovalRequest('apr_host', 'call_paris')])], toolNames: ['weather']);
+        r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_rome', 'weather', ['city' => 'Rome'], 'call_rome')], [],
+            [new ToolApprovalRequest('apr_host', 'call_rome')])], toolNames: ['weather']);
     };
     G360::text('Done.');
     r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
     // The host step is the paused one now (round 16: the run stopped before
-    // another model step); a new message replaces it.
+    // another model step); a new message ends its question.
     G360::text('Again.');
     r15Session()->send('Something else.');
 
     // The result row sits after the host's step, and still answers the call
-    // that ran; the host step's call (same id and tool) is not credited with
-    // it, and nothing runs again.
+    // that ran; the host step's call (same tool) is not credited with it, and
+    // nothing runs again.
     $result = r15Session()->thread()->storedMessages()->where('type', 'tool_result')->orderBy('position')->get()
         ->first(fn ($row): bool => ($row->payload['tool_results'][0]['result'] ?? null) === 'Sunny in Paris');
     $hostStep = r15Session()->thread()->storedMessages()->where('type', 'assistant')->orderBy('position')->get()[1];
     expect((int) $result->position)->toBeGreaterThan((int) $hostStep->position)
         ->and($this->ran)->toBe(['Paris'])
-        ->and(r15ByCity())->toBe(['call_paris@Paris' => ['Sunny in Paris'], 'call_paris@Rome' => [R15_REPLACED]])
+        ->and(r15ByCity())->toBe(['call_paris@Paris' => ['Sunny in Paris'], 'call_rome@Rome' => ['No approval response provided']])
         ->and(r15Session()->approvalStatus($approval))->toBe('approved');
 });
 
@@ -448,23 +440,30 @@ it('ignores a forged started row on a host row: the approved call still runs, on
         ->and(r15Session()->approvalStatus($approval))->toBe('approved');
 });
 
+/** The application records a later step that uses the parked call's id: refused, with nothing stored, and the question stays open. */
+function r15RepeatedStepRefused(string $approval): void
+{
+    $rows = r15Session()->thread()->storedMessages()->count();
+    expect(r15Try(fn () => r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'])], [],
+        [new ToolApprovalRequest('apr_host', 'call_paris')])], toolNames: ['weather'])))->toBe(DuplicateToolCallId::class)
+        ->and(r15Session()->thread()->storedMessages()->count())->toBe($rows)
+        ->and(r15Session()->thread()->pendingApprovalIds())->toBe([$approval]);
+}
+
 it('ignores a forged answers mark on a host result row: segment ownership applies', function (): void {
     $approval = r15Park();
     $step = (int) r15Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
-    // A later host step reusing the call's id, then a HOST result row naming
-    // the EARLIER step: it stays the later step's (its own segment).
-    r15Session()->thread()->record([new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'])], [],
-        [new ToolApprovalRequest('apr_host', 'call_paris')])], toolNames: ['weather']);
+    // A later host step reusing the call's id is refused. Then a host result
+    // row, written straight into the table, that names the parked step.
+    r15RepeatedStepRefused($approval);
     r15RawRow(['tool_results' => [['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'],
-        'result' => 'forged', 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => [],
+        'result' => 'forged', 'tool_call_result_id' => 'call_paris', 'artifacts' => []]], 'tool_approval_responses' => [],
         'harness_answers_step' => ['position' => $step]]);
 
-    // Round 18 (G-418): the host step re-carries the in-flight call exactly
-    // (same id, name and arguments while it has no result), so it is a copy
-    // and no call of its own: it replaces nothing, and its approval does not
-    // exist. The forged mark is still ignored; the host result stays in the
-    // segment that holds it, which is now the earlier step's, as a host
-    // result for that call. The call never runs, and nothing can approve it.
+    // The refused step replaces nothing, and its approval does not exist. The
+    // forged mark is ignored: the row is a host result for the parked call,
+    // because it stands behind that step. The call never runs, and nothing can
+    // approve it.
     expect(r15Outcomes()['call_paris'])->toBe(['forged'])
         ->and(r15Session()->approvalStatus($approval))->toBe('superseded')
         ->and(r15Session()->thread()->decidedApprovalIdsAwaitingResult())->toBe([]);
@@ -472,6 +471,18 @@ it('ignores a forged answers mark on a host result row: segment ownership applie
     expect(r15Try(fn () => r15Session()->decide([new ToolApprovalResponse('apr_host', true)])))->toBe('approval_not_pending')
         ->and(r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
         ->and($this->ran)->toBe([]);
+});
+
+it('runs the parked call once after a host step reusing its id was refused', function (): void {
+    $approval = r15Park();
+    r15RepeatedStepRefused($approval);
+    G360::text('Done.');
+    r15Session()->decide([new ToolApprovalResponse($approval, true)]);
+    G360::text('Again.');
+    r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
+
+    expect($this->ran)->toBe(['Paris'])
+        ->and(r15Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
 });
 
 it('reads a raw row naming a run id as a host row: its marks change nothing (round 16)', function (): void {
@@ -555,7 +566,7 @@ it('refuses the ended-by-start and parked parameters from anyone but the runtime
         ->and(r15Session()->thread()->pendingApprovalIds())->toHaveCount(1);
 })->with(['endedByStart', 'parked']);
 
-it('records a superseding host row on a shared thread with its replaced denial (Z3)', function (): void {
+it('records a superseding host row on a shared thread behind the one result of the call it ends (Z3)', function (): void {
     $thread = Thread::shared('admin-review');
     $thread->record([
         new UserMessage('Review this.'),
@@ -565,9 +576,14 @@ it('records a superseding host row on a shared thread with its replaced denial (
     $outcome = r15Try(fn () => Thread::shared('admin-review')->record([new UserMessage('Next.')]));
 
     $rows = Thread::shared('admin-review')->storedMessages()->orderBy('position')->get()
-        ->map(fn ($row): string => array_key_exists('harness_superseded', $row->payload) ? 'replaced' : (string) $row->type)->all();
+        ->map(fn ($row): string => (string) $row->type)->all();
+    $payload = Thread::shared('admin-review')->storedMessages()->orderBy('position')->get()[2]->payload;
+    $settled = $payload['tool_results'] ?? [];
     expect($outcome)->toBe('recorded')
-        ->and($rows)->toBe(['user', 'assistant', 'replaced', 'user']);
+        ->and($rows)->toBe(['user', 'assistant', 'tool_result', 'user'])
+        ->and(array_column($settled, 'tool_call_id'))->toBe(['call_x'])
+        ->and(array_column($settled, 'result'))->toBe([R15_INTERRUPTED])
+        ->and($payload['harness_replaced'] ?? null)->toBe(['approval_ids' => ['apr_x']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -644,8 +660,9 @@ it('does not run a call whose stored step no longer matches the request it was b
 
     r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
 
+    // The turn is refused as a whole before anything is written.
     expect($this->ran)->toBe([])
-        ->and(count(r15Outcomes()['call_paris'] ?? []))->toBe(1);
+        ->and(count(r15Outcomes()['call_paris'] ?? []))->toBe(0);
 });
 
 it('upgrades a request stored before bindings were kept: it binds to its own step\'s call, and runs it once', function (): void {
@@ -667,7 +684,7 @@ it('upgrades a request stored before bindings were kept: it binds to its own ste
 // 7. Threads an earlier version wrote: a replaced step reads replaced, once.
 // ---------------------------------------------------------------------------
 
-it('reads a step an earlier version replaced without an outcome as replaced, and never runs it', function (string $shape): void {
+it('never runs the call of a step an earlier version replaced by a later step, and runs it once when only a message followed', function (string $shape): void {
     $approval = r15Park();
     $session = r15Session();
     (fn () => $this->recordDecisions([new ToolApprovalResponse($approval, true)]))->call($session);
@@ -679,7 +696,7 @@ it('reads a step an earlier version replaced without an outcome as replaced, and
         'type' => $shape === 'a user row' ? 'user' : 'assistant', 'run_id' => null,
         'payload' => $shape === 'a user row'
             ? ['content' => 'Something else.', 'additional_content' => [], 'additional_attributes' => []]
-            : ['content' => '', 'tool_calls' => [r15Call('Oslo', 'call_later')], 'additional_content' => [], 'tool_approval_requests' => []],
+            : ['content' => '', 'tool_calls' => [[...r15Call('Oslo', 'call_later'), 'result_id' => 'call_later']], 'additional_content' => [], 'tool_approval_requests' => []],
     ]);
 
     $decision = r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
@@ -698,11 +715,13 @@ it('reads a step an earlier version replaced without an outcome as replaced, and
             }
         }
     }
-    expect($this->ran)->toBe([])
+    // Behind a message the approval still stands: the call runs, once.
+    $runs = $shape === 'a user row';
+    expect($this->ran)->toBe($runs ? ['Paris'] : [])
         ->and($decision)->not->toBe('recorded')
-        ->and($replayed)->toBe([R15_REPLACED])
+        ->and($replayed)->toBe([$runs ? 'Sunny in Paris' : R15_REPLACED])
         ->and(count(r15Outcomes()['call_paris'] ?? []))->toBeLessThanOrEqual(1)
-        ->and(r15Session()->approvalStatus($approval))->toBe('superseded');
+        ->and(r15Session()->approvalStatus($approval))->toBe($runs ? 'approved' : 'superseded');
 })->with(['a user row', 'a later step']);
 
 // ---------------------------------------------------------------------------
@@ -723,16 +742,21 @@ it('never runs a call whose denial was stored when its resume was refused, whate
     G360::text('Again.');
 
     $after = r15Session();
-    $approve = r15Try(fn () => $then === 'decide' ? $after->decide([new ToolApprovalResponse($approval, true)])
-        : (fn () => $this->recordDecisions([new ToolApprovalResponse($approval, true)]))->call($after));
+    $yes = [new ToolApprovalResponse($approval, true)];
+    $approve = r15Try(fn () => match ($then) {
+        'decide' => $after->decide($yes),
+        'streamDecision' => iterator_to_array($after->streamDecision($yes), false),
+        'recordDecisions' => (fn () => $this->recordDecisions($yes))->call($after),
+    });
     r15Try(fn () => r15Session()->send(''));
 
+    // The yes is taken, and the no before it stands.
     expect($locked)->toBe('locked')
-        ->and($approve)->toBe('approval_not_pending')
+        ->and($approve)->toBe('recorded')
         ->and($this->ran)->toBe([])
         ->and(r15Outcomes())->toBe(['call_paris' => ['No.']])
         ->and(r15Session()->approvalStatus($approval))->toBe('denied');
-})->with(['decide', 'recordDecisions']);
+})->with(['decide', 'streamDecision', 'recordDecisions']);
 
 it('denies a call whose approval no run acted on when a denial arrives after it (d)', function (): void {
     $approval = r15Park();
@@ -788,7 +812,7 @@ it('reads a parked step whose tool_calls mix an object call with non-objects as 
     $thread->storedMessages()->create(['position' => 1, 'type' => 'user', 'run_id' => null,
         'payload' => ['content' => 'Weather?', 'additional_content' => [], 'additional_attributes' => []]]);
     $thread->storedMessages()->create(['position' => 2, 'type' => 'assistant', 'run_id' => null,
-        'payload' => ['content' => '', 'tool_calls' => ['x', r15Call('Paris'), null, 3], 'additional_content' => [],
+        'payload' => ['content' => '', 'tool_calls' => ['x', [...r15Call('Paris'), 'result_id' => 'call_paris'], null, 3], 'additional_content' => [],
             'tool_approval_requests' => [['approval_id' => 'apr_mix', 'tool_call_id' => 'call_paris']], 'harness_tool_names' => ['weather']]]);
     G360::text('Done.');
 
@@ -811,17 +835,22 @@ it('refuses to start a call whose standing decision is no longer an approval', f
     }
     $thread = r15Session()->thread();
     $position = (int) $thread->storedMessages()->where('type', 'assistant')->max('position');
-    $start = fn (): bool => $thread->recordStarted('run_gate', $position, 'call_paris', 'weather', ['city' => 'Paris']);
+    $release = $session->holdFencedLock(30, 0);
+    try {
+        $started = $thread->recordStarted('run_gate', $position, new ToolCall('call_paris', 'weather', ['city' => 'Paris'], 'call_paris'));
+    } finally {
+        $release();
+    }
 
-    $started = (Closure::bind(static fn (): mixed => InRunRecording::during('run_gate', $start), null, InRunRecording::class))();
-
-    expect($started)->toBe(! $denied);
+    // The text of the denial, or that the start is stored.
+    expect($started)->toBe($denied ? 'No.' : true)
+        ->and(count(array_keys(r15Rows(), 'started', true)))->toBe($denied ? 0 : 1);
 })->with([true, false]);
 
 it('refuses a started row from anyone but the runtime', function (): void {
     r15Park();
     $thread = r15Session()->thread();
 
-    expect(r15Try(fn () => $thread->recordStarted('run_x', 2, 'call_paris', 'weather', ['city' => 'Paris'])))->toBe(LogicException::class)
+    expect(r15Try(fn () => $thread->recordStarted('run_x', 2, new ToolCall('call_paris', 'weather', ['city' => 'Paris'], 'call_paris'))))->toBe(LogicException::class)
         ->and(r15Rows())->not->toContain('started');
 });

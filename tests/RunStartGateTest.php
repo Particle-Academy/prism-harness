@@ -175,8 +175,8 @@ function sgAnswered(): void
 
 /**
  * Make the child's pending approval one nobody can answer: a person cancels
- * the run parked on it. (A recorded decision no longer does: a decided call
- * a resume could still act on holds the child, G-387 round 10.)
+ * the run parked on it. (A recorded decision does not: the next start of the
+ * child carries it out.)
  */
 function sgUnanswerable(): void
 {
@@ -254,7 +254,7 @@ function sgExpectRefused(SubagentResult $result, string $outcome): void
 it('refuses through the tool, writing nothing, a task that is not text or is blank', function (mixed $task): void {
     $turn = sgToolTurn($task);
 
-    expect($turn['outputs'])->toContain('"outcome":"denied"')
+    expect($turn['outputs'])->toContain('The [worker] subagent did not start: its task has to be text.')
         ->and($turn['requests'])->toBe(2)
         ->and($turn['after'])->toBe($turn['before']);
 })->with(['a number' => [42], 'null' => [null], 'blank' => [" \u{3000}\u{200B}"]]);
@@ -285,6 +285,23 @@ it('refuses through the tool, writing nothing, a delegation into a child a perso
         ->and($turn['requests'])->toBe(2)
         ->and($turn['after'])->toBe($turn['before'])
         ->and(sgChild()->approvalStatus(sgChild()->thread()->pendingApprovalIds()[0]))->toBe('pending');
+});
+
+it('refuses through the tool, writing nothing, a delegation into a child whose open question the application recorded', function (): void {
+    G360::calls([['worker', ['task' => 'Go']]]);
+    G360::text('Child done.');
+    G360::text('Root done.');
+    sgRoot()->send('Go');
+    sgChild()->thread()->record([
+        new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Rome'], 'own_1')], [], [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+    ]);
+    $turn = sgToolTurn('Start over');
+
+    expect($turn['outputs'])->toContain('"outcome":"denied"')->and($turn['outputs'])->toContain('waiting on a person')
+        ->and($turn['requests'])->toBe(2)
+        ->and($turn['after'])->toBe($turn['before'])
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(sgChild()->approvalStatus('own_apr_1'))->toBe('pending');
 });
 
 it('refuses through the tool, writing nothing, a delegation into a child a running turn holds', function (): void {
@@ -420,8 +437,12 @@ it('refuses through the runner, writing nothing, every stop of the gate', functi
 
     sgExpectRefused($result, $outcome);
     expect($after)->toBe($before)
-        ->and((string) $result->reason)->not->toContain('SECRET')
+        ->and($result->toToolResult())->not->toContain('SECRET')
         ->and(sgRequests() - $requests)->toBe(0);
+    if ($stop !== 'cancelled') {
+        // A cancelled start keeps the application's own words here, for the application.
+        expect((string) $result->reason)->not->toContain('SECRET');
+    }
 })->with([
     'a task that is not text' => ['task_invalid', 'denied'],
     'a blank task' => ['task_blank', 'denied'],
@@ -454,7 +475,8 @@ it('reports a cancelled start with harness-written text only', function (): void
     $result = sgRunner()->run(sgWorker(), sgRoot(), $context, 'run_root', 'Go');
 
     expect($result->outcome->value)->toBe('cancelled')
-        ->and((string) $result->reason)->not->toContain('SECRET');
+        ->and($result->toToolResult())->not->toContain('SECRET')
+        ->and($result->toToolResult())->toContain(RunLedger::CANCELLED);
 });
 
 // ---------------------------------------------------------------------------
@@ -619,7 +641,7 @@ it('fails closed, writing nothing, when a gate read throws', function (string $n
     sgRoot()->send('Go');
     G360::$onRequest = null;
 
-    expect(implode(' ', G360::outputs()))->toContain('failed with')
+    expect(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed before it made a call.')
         ->and(sgSent())->not->toContain('SECRET-host')
         ->and(sgRequests())->toBe(2)
         ->and($after)->toBe($before);
@@ -1020,7 +1042,6 @@ it('refuses a run budget whose cost or time limit is not a finite non-negative n
     'config cost infinite' => [fn () => RunBudget::fromArray(['max_cost_usd' => INF])],
     'config cost negative' => [fn () => RunBudget::fromArray(['max_cost_usd' => '-2'])],
     'config seconds negative' => [fn () => RunBudget::fromArray(['max_seconds' => -5])],
-    'config seconds not whole' => [fn () => RunBudget::fromArray(['max_seconds' => 1.5])],
     'config seconds overflow' => [fn () => RunBudget::fromArray(['max_seconds' => '1e999'])],
 ]);
 
@@ -1528,7 +1549,6 @@ it('refuses a cost or time limit in config that is not a finite non-negative num
     'cost -INF' => ['max_cost_usd', '-INF'],
     'cost comma' => ['max_cost_usd', '0,50'],
     'cost word' => ['max_cost_usd', 'none'],
-    'cost empty' => ['max_cost_usd', ''],
     'cost bool' => ['max_cost_usd', true],
     'seconds NAN' => ['max_seconds', 'NAN'],
     'seconds INF' => ['max_seconds', 'INF'],
@@ -1536,6 +1556,11 @@ it('refuses a cost or time limit in config that is not a finite non-negative num
     'seconds comma' => ['max_seconds', '0,50'],
     'seconds word' => ['max_seconds', 'soon'],
 ]);
+
+it('cuts a part of a second off, and reads an empty text as no limit', function (): void {
+    expect(RunBudget::fromArray(['max_seconds' => 1.5])->maxSeconds)->toBe(1)
+        ->and(RunBudget::fromArray(['max_cost_usd' => ''])->maxCostUsd)->toBeNull();
+});
 
 it('reads a quoted number in config as that number, never as no limit', function (): void {
     $budget = RunBudget::fromArray(['max_cost_usd' => '0.50', 'max_seconds' => '60']);
@@ -1625,28 +1650,27 @@ it('keeps a child in its confirmed run tree after a failed start whose undo fail
         ->and(sgRequests())->toBe($requests);
 });
 
-// Item 2 (Py I3): a model must not void a person's decision by delegating.
-// A decided approval no resume has acted on yet blocks a start exactly like
-// an answerable pending one; a host resume then runs the approved call once.
-it('refuses a re-delegation into a child whose person decided an approval no resume acted on', function (string $entry): void {
+// A model must not void a person's decision by delegating: a start carries
+// out an answer that is stored and not acted on yet, before the child reads
+// its new task.
+it('carries out the stored yes of a child that is started again, once', function (string $entry): void {
     sgParkedChild();
     sgAnswered();
-    $records = sgDurable();
 
     if ($entry === 'tool') {
-        $out = sgRedelegate('Start over');
-        expect($out)->toContain('"outcome":"denied"')->and($out)->toContain('waiting on a person');
+        expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"');
     } else {
         G360::$queue = [];
+        G360::text('Child done.');
         sgPad(3);
         $root = 'run_'.str_repeat('b', 24);
         $result = sgRunner()->run(sgWorker(3), sgRoot(), RunContext::root($root, new RunBudget(8)), $root, 'Start over');
-        expect($result->outcome->value)->toBe('denied')->and((string) $result->reason)->toContain('waiting on a person');
+        expect($result->outcome->value)->toBe('completed');
     }
-    expect(sgDurable())->toBe($records)
-        ->and($this->ran['weather'])->toBe(0);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(sgSent())->toContain('Start over');
 
-    // The host resumes: the approved call runs, once.
+    // The host resumes: the approved call does not run again.
     G360::$queue = [];
     G360::text('Child done.');
     G360::text('Child done.');
@@ -1659,7 +1683,7 @@ it('refuses a re-delegation into a child whose person decided an approval no res
     expect($this->ran['weather'])->toBe(1);
 })->with(['tool', 'runner']);
 
-it('re-checks decided approvals under the lock before commit (b)', function (): void {
+it('carries out an answer stored between the gate and commit (b), read again under the lock', function (): void {
     G360::calls([['worker', ['task' => 'Go']]]);
     G360::text('Done.');
     G360::text('Asked.');
@@ -1671,29 +1695,27 @@ it('re-checks decided approvals under the lock before commit (b)', function (): 
     for ($i = 0; $i < 4; $i++) {
         G360::text('Pad.');
     }
-    $records = null;
+    $decided = false;
     $armed = false;
     $key = sgChild()->key();
-    G360::$onRequest = function () use (&$armed, &$records, $key): void {
+    G360::$onRequest = function () use (&$armed, &$decided, $key): void {
         if ($armed) {
             return;
         }
         $armed = true;
         // Another process: a host turn parks, and a person decides, before (b).
-        sgAfterQuery('lock:'.$key, function () use (&$records): void {
+        sgAfterQuery('lock:'.$key, function () use (&$decided): void {
             sgChild()->send('Check the weather');
             sgAnswered();
-            $records = sgDurable();
+            $decided = true;
         });
     };
     sgRoot()->send('Go');
     G360::$onRequest = null;
 
-    expect($records)->not->toBeNull()
-        ->and(implode(' ', G360::outputs()))->toContain('"outcome":"denied"')
-        ->and(implode(' ', G360::outputs()))->toContain('waiting on a person')
-        ->and(sgDurable())->toBe($records)
-        ->and($this->ran['weather'])->toBe(0);
+    expect($decided)->toBeTrue()
+        ->and(implode(' ', G360::outputs()))->not->toContain('"outcome":"denied"')
+        ->and($this->ran['weather'])->toBe(1);
 });
 
 // Item 3 (Py I2): the session mode (b) writes is provisional like the rest.
@@ -1775,7 +1797,7 @@ it('cleans up a failed start when host code throws an Error, and frames it by a 
 
     expect(implode(' ', G360::outputs()))->toContain('"outcome":"failed"')
         ->and(implode(' ', G360::outputs()))->not->toContain('SECRET')
-        ->and(implode(' ', G360::outputs()))->toContain('failed with '.$label.'.')
+        ->and(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed before it made a call.')
         ->and($events)->toBe([$label])
         ->and(sgApproveCode($dead))->toBe('child_binding_missing')
         ->and(sgRedelegate())->toContain('"outcome":"completed"');
@@ -1922,7 +1944,7 @@ it('names an anonymous host exception by its parent class, never its source path
     sgRoot()->send('Next question');
     $next = (string) Http::recorded()[count(Http::recorded()) - 1][0]->body();
 
-    expect($output)->toContain('The subagent failed with RuntimeException.')
+    expect($output)->toContain('The [worker] subagent failed before it made a call.')
         ->and($run)->toContain('"failure":"RuntimeException"')
         ->and($events)->toContain('RuntimeException');
     foreach (['tool result' => $output, 'rows' => $rows, 'run row' => $run, 'next request' => $next, 'events' => implode(' ', $events)] as $text) {
@@ -1974,12 +1996,12 @@ it('reads garbage confirmed refs on an unconfirmed record as no refs, and the re
         ->and($this->ran['weather'])->toBe(0);
 })->with(['text' => ['garbage'], 'a list' => [[1, 2]], 'a forged tree shape' => [['tree' => ['session' => 1]]]]);
 
-// A decided call holds the child only until a resume acts on it (or nobody
-// could): once the host resumes it, the next delegation starts the child.
-it('lets a re-delegation start a child once a resume acted on the decided call', function (): void {
+// A stored answer is carried out once, whichever turn comes to it first.
+it('runs a decided call once over two starts and a host turn', function (): void {
     sgParkedChild();
     sgAnswered();
-    expect(sgRedelegate('Start over'))->toContain('"outcome":"denied"');
+    expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"')
+        ->and($this->ran['weather'])->toBe(1);
     G360::$queue = [];
     G360::text('Child done.');
     sgFreshChild()->send('');
@@ -2188,9 +2210,9 @@ it('ends the start\'s own view when its run ends, for the session and any view a
 });
 
 // Item 6 (PHP run13 finding 2) and items 1 and 3: "ended by a start" is the
-// harness's own mark, scoped to the approval's own request row. A call id
-// that repeats (Gemini names ids by function) decides nothing.
-it('reads an approved call that ran as approved when its call id repeats one a start ended', function (): void {
+// harness's own mark, scoped to the approval's own request row. A later step
+// that repeats a call id of the conversation is refused on arrival.
+it('asks nothing for a later call that repeats the id of one a start ended', function (): void {
     G360::calls([['worker', ['task' => 'Go']]]);
     $reuse = sgCallId();
     G360::calls([['weather', ['city' => 'Paris']]]);
@@ -2211,20 +2233,12 @@ it('reads an approved call that ran as approved when its call id repeats one a s
     sgRewindIds($next + 10);
     G360::text('Asked.');
     sgRoot()->send('Go');
-    $second = sgChild()->thread()->pendingApprovalIds()[0] ?? null;
-    expect($second)->toBeString()->not->toBe($first)
-        ->and(sgFreshChild()->approvalStatus($second))->toBe('pending');
-
-    G360::$queue = [];
-    G360::text('Child done.');
-    sgFreshChild()->approve($second);
-    expect($this->ran['weather'])->toBe(1)
-        ->and(sgFreshChild()->approvalStatus($second))->toBe('approved')
+    expect($this->ran['weather'])->toBe(0)
         ->and(sgFreshChild()->approvalStatus($first))->toBe('superseded')
         ->and(sgFreshChild()->thread()->pendingApprovalIds())->toBe([]);
 });
 
-it('reads a decided call a start ended as superseded when an earlier call shares its id', function (): void {
+it('asks nothing for a call that repeats the id of an earlier one of its run', function (): void {
     G360::calls([['worker', ['task' => 'Go']]]);
     $reuse = sgCallId();
     G360::calls([['echo', ['text' => 'hi']]]);
@@ -2234,19 +2248,18 @@ it('reads a decided call a start ended as superseded when an earlier call shares
     sgRewindIds($next + 10);
     G360::text('Asked.');
     sgRoot()->send('Go');
-    expect($this->ran['echo'])->toBe(1);
-    $approval = sgChild()->thread()->pendingApprovalIds()[0];
-    sgAnswered();
+    expect($this->ran)->toBe(['weather' => 0, 'echo' => 1])
+        ->and(sgChild()->thread()->pendingApprovalIds())->toBe([]);
     DB::table('harness_session_state')->where('key', sgChild()->key().':child')->delete();
 
     expect(sgRedelegate())->toContain('"outcome":"completed"')
-        ->and(sgFreshChild()->approvalStatus($approval))->toBe('superseded')
         ->and($this->ran['weather'])->toBe(0);
 });
 
-// Item 3 (Py F1, Q10): a plan approval a person gives later, under a call id
-// a start once ended, stands: the plan is active, never voided.
-it('keeps a later plan approval under a reused call id standing', function (): void {
+// Item 3 (Py F1, Q10): a plan approval a person gives after a start ended an
+// earlier call stands: the plan is active, never voided. A draft under the id
+// of that call is refused on arrival, and no plan waits or is active.
+it('keeps a later plan approval standing, and asks nothing for a draft under a reused call id', function (bool $reused): void {
     config()->set('prism-harness.agent.modes.work.plans', true);
     config()->set('prism-harness.plans.enabled', true);
     app()->forgetInstance(ModeRegistry::class);
@@ -2262,12 +2275,20 @@ it('keeps a later plan approval under a reused call id standing', function (): v
     G360::$queue = [];
     G360::calls([['worker', ['task' => 'Plan it']]]);
     $next = sgCallId();
-    sgRewindIds($reuse);
+    if ($reused) {
+        sgRewindIds($reuse);
+    }
     G360::calls([['plan_draft', ['goal' => 'Plan the trip', 'steps' => G360::steps(2)]]]);
     sgRewindIds($next + 10);
     G360::text('Asked.');
     sgRoot()->send('Go');
     $draft = sgChild()->thread()->pendingApprovalIds()[0] ?? null;
+    if ($reused) {
+        expect($draft)->toBeNull()
+            ->and(sgFreshChild()->plan()->current()?->toArray()['status'] ?? null)->not->toBe('active');
+
+        return;
+    }
     expect($draft)->toBeString();
 
     G360::$queue = [];
@@ -2275,7 +2296,7 @@ it('keeps a later plan approval under a reused call id standing', function (): v
     sgFreshChild()->approve($draft);
     expect(sgFreshChild()->approvalStatus($draft))->toBe('approved')
         ->and(sgFreshChild()->plan()->current()?->toArray()['status'] ?? null)->toBe('active');
-});
+})->with(['under the id of the ended call' => [true], 'under an id of its own' => [false]]);
 
 // Item 1 (TS R14-1): a tool's RESULT never marks its call ended, nor do its
 // arguments: a gated call that ran and returned the ended text (or a JSON
@@ -2308,8 +2329,18 @@ it('never reads an approved call that ran as ended, whatever its result or argum
     expect(sgRedelegate())->toContain('"outcome":"completed"')
         ->and(sgFreshChild()->approvalStatus($approval))->toBe('approved')
         ->and(sgFreshChild()->thread()->pendingApprovalIds())->toBe([])
-        ->and($this->ran['echo'])->toBe(1)
-        ->and(fn () => sgChild()->approve($approval))->toThrow(ApprovalNotPending::class);
+        ->and($this->ran['echo'])->toBe(1);
+
+    // The same yes again is taken as a resume, which runs nothing; with no
+    // step left the resume is refused for that reason.
+    G360::$queue = [];
+    G360::text('Nothing new.');
+    if ($steps === 1) {
+        expect(fn () => sgChild()->approve($approval))->toThrow(RunNotPermitted::class);
+    } else {
+        sgChild()->approve($approval);
+    }
+    expect($this->ran['echo'])->toBe(1);
     $marked = DB::table('harness_thread_messages')->where('thread_id', sgChild()->thread()->getKey())->get()
         ->filter(fn ($row): bool => array_key_exists(Thread::ENDED_BY_START, json_decode((string) $row->payload, true) ?? []));
     expect($marked)->toHaveCount(0);
@@ -2470,7 +2501,7 @@ it('fails a runner start whose RunStarted listener throws an Error, and leaves t
         sgRoot()->send('Go');
         $out = implode(' ', G360::outputs());
         expect($out)->toContain('"outcome":"failed"')
-            ->and($out)->toContain('failed with Error.')
+            ->and($out)->toContain('The [worker] subagent failed before it made a call.')
             ->and($out)->not->toContain('SECRET');
     } else {
         G360::$queue = [];
@@ -2579,9 +2610,9 @@ it('confirms nothing for a start view a host sets, even on a provisional run lef
 const SG_REPEATED_REASON = 'Tool call was not run because another call in this step has the same id';
 
 /**
- * The child parks on ONE step whose gated weather call shares its id with an
- * ungated echo call, in the order given: a provider that names calls by
- * function (Gemini), or one that sends empty ids. echo runs at step time.
+ * The child's model gives ONE step whose gated weather call shares its id with
+ * an ungated echo call, in the order given, or two calls with empty ids. The
+ * step is refused on arrival.
  */
 function sgMixedRepeated(string $id, bool $gatedFirst): void
 {
@@ -2593,13 +2624,6 @@ function sgMixedRepeated(string $id, bool $gatedFirst): void
         G360::text('Asked.');
     }
     sgRoot()->send('Go');
-}
-
-/** Record a person's decision on the child without resuming it (the window a start can land in). */
-function sgDecideOnly(string $approval, bool $approved): void
-{
-    $child = sgChild();
-    (fn () => $this->recordDecisions([new ToolApprovalResponse($approval, $approved)]))->call($child);
 }
 
 /**
@@ -2636,27 +2660,16 @@ function sgEndedMarks(): array
     return $marks;
 }
 
-// Item 3 (Py F1, the PHP reference's rule): a GATED call that shares its id
-// with an UNGATED call in the same step. The ungated call's result is ITS
-// result, never the gated call's: results are matched to calls by position,
-// so the step parks on the gated call's approval. Every decision on such a
-// step is recorded as a denial with the G-392 text, and a resume runs nothing.
-it('parks a gated call that shares its id with an ungated one and denies every decision on it', function (string $id, bool $gatedFirst): void {
+// Item 3 (Py F1): a GATED call that shares its id with an UNGATED call in the
+// same step. The step is refused on arrival: neither call runs, nothing waits
+// for a person, and the child's run fails.
+it('runs nothing of a step in which a gated and an ungated call share an id', function (string $id, bool $gatedFirst): void {
     sgMixedRepeated($id, $gatedFirst);
-    $pending = sgChild()->thread()->pendingApprovalIds();
-    expect($this->ran)->toBe(['weather' => 0, 'echo' => 1])
-        ->and($pending)->toHaveCount(1)
-        ->and(array_column(sgChild()->thread()->pendingApprovalCalls(), 'name'))->toBe(['weather']);
 
-    G360::$queue = [];
-    G360::text('Child done.');
-    G360::text('Pad.');
-    sgFreshChild()->approve($pending[0]);
-
-    expect($this->ran)->toBe(['weather' => 0, 'echo' => 1])
-        ->and(sgRecordedDecisions())->toBe([$pending[0] => [false, SG_REPEATED_REASON]])
-        ->and(sgFreshChild()->approvalStatus($pending[0]))->toBe('denied')
-        ->and(sgFreshChild()->thread()->pendingApprovalIds())->toBe([]);
+    expect($this->ran)->toBe(['weather' => 0, 'echo' => 0])
+        ->and(sgChild()->thread()->pendingApprovalIds())->toBe([])
+        ->and(sgRecordedDecisions())->toBe([])
+        ->and(implode(' ', G360::outputs()))->toContain('"outcome":"failed"');
 })->with([
     'shared id, gated first' => ['dup', true],
     'shared id, ungated first' => ['dup', false],
@@ -2664,29 +2677,20 @@ it('parks a gated call that shares its id with an ungated one and denies every d
     'empty id, ungated first' => ['', false],
 ]);
 
-// Items 1 and 3 together (TS F1 P1, Py F1 P3): a person decides the gated
-// call while it is answerable; the child then loses its binding and a start
-// ends the call. The start's mark names the approval although an earlier,
-// UNMARKED result row carries the same call id: the approval reads ended,
-// never approved, and is not offered again.
-it('ends a gated call that shares its id with an ungated one when a start lands, and reads it ended', function (string $id, bool $gatedFirst): void {
+// Items 1 and 3 together (TS F1 P1, Py F1 P3): the refused step left nothing
+// open, so a start that lands behind it has nothing to end.
+it('leaves nothing of a step in which a gated and an ungated call share an id for a later start to end', function (string $id, bool $gatedFirst): void {
     sgMixedRepeated($id, $gatedFirst);
-    $approval = (string) (sgChild()->thread()->pendingApprovalIds()[0] ?? '');
-    expect($approval)->not->toBe('');
-    sgDecideOnly($approval, true);
-    expect(sgRecordedDecisions())->toBe([$approval => [false, SG_REPEATED_REASON]]);
+    expect(sgChild()->thread()->pendingApprovalIds())->toBe([])
+        ->and($this->ran)->toBe(['weather' => 0, 'echo' => 0]);
     DB::table('harness_session_state')->where('key', sgChild()->key().':child')->delete();
 
     expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"');
 
-    $child = sgFreshChild();
-    // Round 15: the runtime's own row also names the step it answers, last.
-    expect(sgEndedMarks())->toBe([[['tool_results', 'tool_approval_responses', Thread::ENDED_BY_START, 'harness_answers_step'], ['approval_ids' => [$approval]]]])
-        ->and($child->approvalStatus($approval))->toBe('superseded')
-        ->and(array_filter($child->thread()->approvalDecisions()))->toBe([])
-        ->and($child->thread()->pendingApprovalIds())->toBe([])
-        ->and(sgApproveCode($approval))->toBe('not_pending')
-        ->and($this->ran)->toBe(['weather' => 0, 'echo' => 1]);
+    expect(sgEndedMarks())->toBe([])
+        ->and(sgRecordedDecisions())->toBe([])
+        ->and(sgFreshChild()->thread()->pendingApprovalIds())->toBe([])
+        ->and($this->ran)->toBe(['weather' => 0, 'echo' => 0]);
 })->with([
     'shared id, gated first' => ['dup', true],
     'shared id, ungated first' => ['dup', false],
@@ -2694,10 +2698,9 @@ it('ends a gated call that shares its id with an ungated one when a start lands,
     'empty id, ungated first' => ['', false],
 ]);
 
-// Item 1 (TS F1 P1b, Gemini-style): two calls to the SAME tool share an id,
-// and one already has a result (its arguments were malformed, so core
-// reported it failed at step time). The other is gated.
-it('ends the gated one of two same-tool calls sharing an id when one already failed', function (): void {
+// Item 1 (TS F1 P1b): two calls to the SAME tool share an id, and one has
+// malformed arguments. The step is refused on arrival.
+it('runs nothing of a step in which two calls of one tool share an id, and leaves nothing for a start to end', function (): void {
     G360::calls([['worker', ['task' => 'Go']]]);
     G360::$queue[] = (string) json_encode([
         'id' => 'resp_p1b', 'object' => 'response', 'created_at' => 1741989983, 'status' => 'completed', 'model' => 'gpt-4o-2024-08-06',
@@ -2712,15 +2715,11 @@ it('ends the gated one of two same-tool calls sharing an id when one already fai
         G360::text('Asked.');
     }
     sgRoot()->send('Go');
-    $pending = sgChild()->thread()->pendingApprovalIds();
-    expect($pending)->toHaveCount(1);
-    sgDecideOnly($pending[0], true);
+    expect(sgChild()->thread()->pendingApprovalIds())->toBe([]);
     DB::table('harness_session_state')->where('key', sgChild()->key().':child')->delete();
 
     expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"')
-        ->and(sgEndedMarks()[0][1] ?? null)->toBe(['approval_ids' => [$pending[0]]])
-        ->and(sgFreshChild()->approvalStatus($pending[0]))->toBe('superseded')
-        ->and(sgApproveCode($pending[0]))->toBe('not_pending')
+        ->and(sgEndedMarks())->toBe([])
         ->and($this->ran['weather'])->toBe(0);
 });
 
@@ -2978,31 +2977,4 @@ it('finishes a run an Error stopped through the path that runs the plan after-tu
         ->and($failedWritten)->toBeTrue()
         ->and($planReadAfter)->toBeGreaterThan(0)
         ->and(sgRoot()->run()['status'] ?? null)->toBe('failed');
-});
-
-// Brief item (Py send_structured AssertionError; PHP checked): a structured
-// turn whose FIRST step stops for approval returns the structured response
-// type with its pending approvals and no document. It used to reach document
-// validation and raise a schema violation over a turn that was waiting on a
-// person, so a caller that retries discards what the person was asked about.
-it('returns a structured response with its pending approvals when the first step parks', function (): void {
-    sgParkingRoot();
-    G360::calls([['weather', ['city' => 'Paris']]]);
-    G360::text('{"title":"Never read"}');
-    $schema = new ObjectSchema('doc', 'A document.', [new StringSchema('title', 'The title.')], ['title']);
-    $finished = [];
-    Event::listen(RunFinished::class, function (RunFinished $event) use (&$finished): void {
-        $finished[] = $event->awaitingApproval;
-    });
-
-    $response = sgRoot()->sendStructured('Go', $schema);
-    $pending = sgRoot()->thread()->pendingApprovalIds();
-
-    expect($response->awaitingApproval())->toBeTrue()
-        ->and(array_map(fn (ToolApprovalRequest $request): string => $request->approvalId, $response->pendingApprovals()))->toBe($pending)
-        ->and($pending)->toHaveCount(1)
-        ->and($response->structured())->toBe([])
-        ->and($finished)->toBe([true])
-        ->and($this->ran['weather'])->toBe(0)
-        ->and(sgRoot()->run()['status'] ?? null)->toBe('completed');
 });

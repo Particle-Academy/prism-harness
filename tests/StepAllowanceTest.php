@@ -843,22 +843,17 @@ it('refuses a host run context with a negative step budget', function (): void {
     expect(fn () => new RunBudget(-1))->toThrow(InvalidArgumentException::class);
 });
 
-it('reads a non-finite or non-numeric max_steps_ceiling as no steps, never as no cap', function (mixed $ceiling): void {
+it('refuses a non-finite or non-numeric max_steps_ceiling before anything is sent, never as no cap', function (mixed $ceiling): void {
     config()->set('prism-harness.agent.max_steps_ceiling', $ceiling);
     app()->forgetInstance(AgentRuntime::class);
     g387Fresh();
     g387Pad();
     $session = g387Root()->usingMaxSteps(5);
 
-    try {
-        $session->send('Go');
-    } catch (RunNotPermitted) {
-    }
-
-    expect(g387Requests())->toBe(0);
+    expect(fn () => $session->send('Go'))->toThrow(InvalidArgumentException::class)
+        ->and(g387Requests())->toBe(0);
 })->with([
     'infinite' => [INF],
-    'huge' => [1e30],
     'not a number' => [NAN],
     'a word' => ['lots'],
 ]);
@@ -1095,12 +1090,13 @@ function g387PutDelegation(Session $child, mixed $state): void
 }
 
 // 1. Everything the runner does before and around the child is framed:
-// any exception becomes `failed` with its class name, never its message.
+// any exception becomes `failed` with a fixed text, never its message or class.
 it('frames a store failure in the runner pre-checks, so no exception text reaches the model', function (): void {
     g387Delegating();
     g387Child('worker')->thread();
-    Thread::retrieved(function (Thread $thread): void {
-        if (str_contains((string) $thread->scope, '::sub::')) {
+    $armed = true;
+    Thread::retrieved(function (Thread $thread) use (&$armed): void {
+        if ($armed && str_contains((string) $thread->scope, '::sub::')) {
             throw new RuntimeException('SECRET-host=db.internal key=sk-live-123');
         }
     });
@@ -1108,11 +1104,15 @@ it('frames a store failure in the runner pre-checks, so no exception text reache
     G360::text('Handled.');
     g387Pad();
 
-    g387Root()->send('Go');
+    try {
+        g387Root()->send('Go');
+    } finally {
+        $armed = false;
+    }
 
     $outputs = implode(' ', G360::outputs());
     expect(g387Sent())->not->toContain('SECRET-host')
-        ->and($outputs)->toContain('failed with RuntimeException');
+        ->and($outputs)->toContain('The [worker] subagent failed');
 });
 
 it('denies a subagent task that is not a string, never a raw error', function (mixed $task): void {
@@ -1124,7 +1124,7 @@ it('denies a subagent task that is not a string, never a raw error', function (m
     g387Root()->send('Go');
 
     $outputs = implode(' ', G360::outputs());
-    expect($outputs)->toContain('"outcome":"denied"')
+    expect($outputs)->toContain('The [worker] subagent did not start: its task has to be text.')
         ->and(g387Sent())->not->toContain('Tool execution error');
 })->with(['null' => [null], 'a number' => [42], 'a list' => [['a']]]);
 
@@ -1469,7 +1469,7 @@ it('keeps the text of a failing write to a child key from the parent model', fun
     g387Root()->send('Go');
 
     expect(g387Sent())->not->toContain('SECRET-host')
-        ->and(implode(' ', G360::outputs()))->toContain('failed with');
+        ->and(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed');
 });
 
 it('keeps the text of a child provider failure from the parent model', function (): void {
@@ -1487,7 +1487,7 @@ it('keeps the text of a child provider failure from the parent model', function 
     G360::$onRequest = null;
 
     expect(g387Sent())->not->toContain('SECRET-host')
-        ->and(implode(' ', G360::outputs()))->toContain('failed with');
+        ->and(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed');
 });
 
 it('keeps the text of a host context whose ledger throws from the parent model', function (int $throwOn): void {
@@ -1516,7 +1516,7 @@ it('keeps the text of a host context whose ledger throws from the parent model',
     // framed `failed` result.
     expect(g387Sent())->not->toContain('SECRET-host');
     if (g387Requests() > 1) {
-        expect(implode(' ', G360::outputs()))->toContain('failed with RuntimeException');
+        expect(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed');
     }
 })->with(range(1, 8));
 

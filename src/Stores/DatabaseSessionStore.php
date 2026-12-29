@@ -19,6 +19,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\ReadsCurrentState;
 use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Enums\Durability;
 use Prism\Harness\Exceptions\SessionLocked;
@@ -32,7 +33,7 @@ use Prism\Harness\Exceptions\SessionLockLost;
  * trade for the state where losing it is a correctness failure rather than a
  * cache miss.
  */
-class DatabaseSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
+class DatabaseSessionStore implements HeldSessionLocks, MergesOwnedState, ReadsCurrentState, RenewsFencedLock
 {
     public function __construct(
         protected readonly ConnectionInterface $connection,
@@ -42,12 +43,31 @@ class DatabaseSessionStore implements HeldSessionLocks, MergesOwnedState, Renews
     #[\Override]
     public function get(string $key): ?array
     {
+        return $this->read($key, locked: false);
+    }
+
+    /**
+     * A locking read: the newest committed row, whatever snapshot the
+     * transaction around it has. The lock is a shared one and lasts until that
+     * transaction ends, so ask for it last. Where there is no row, MySQL locks
+     * the gap the row would be in: an insert there waits for the same time.
+     */
+    #[\Override]
+    public function current(string $key): ?array
+    {
+        return $this->read($key, locked: true);
+    }
+
+    /** @return array<string, mixed>|null */
+    private function read(string $key, bool $locked): ?array
+    {
         $grammar = $this->query()->getGrammar();
         $expiry = $this->leaseExpiry();
         $expirySql = $expiry instanceof ExpressionContract ? (string) $expiry->getValue($grammar) : $grammar->wrap($expiry);
         $nowSql = (string) $this->storeNow()->getValue($grammar);
         $row = $this->query()->where('key', $key)->select('*')
-            ->selectRaw('CASE WHEN '.$expirySql.' <= '.$nowSql.' THEN 1 ELSE 0 END as harness_expired')->first();
+            ->selectRaw('CASE WHEN '.$expirySql.' <= '.$nowSql.' THEN 1 ELSE 0 END as harness_expired')
+            ->when($locked, static fn (Builder $query): Builder => $query->sharedLock())->first();
 
         if ($row === null) {
             return null;
@@ -69,7 +89,9 @@ class DatabaseSessionStore implements HeldSessionLocks, MergesOwnedState, Renews
 
         $decoded = json_decode((string) $row->payload, true);
 
-        return is_array($decoded) ? $decoded : null;
+        // The lasting copy of a mode that is there and cannot be read is never
+        // taken for none: the session would go back to its default mode.
+        return is_array($decoded) ? $decoded : (str_ends_with($key, ':mode') ? [] : null);
     }
 
     #[\Override]

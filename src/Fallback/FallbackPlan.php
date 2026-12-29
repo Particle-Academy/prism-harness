@@ -11,6 +11,7 @@ use Prism\Harness\Events\RunFallbackSkipped;
 use Prism\Harness\Events\RunFellBack;
 use Prism\Harness\Subagents\CallBudget;
 use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Exceptions\PrismRateLimitedException;
 use Prism\Prism\Structured\PendingRequest as StructuredPending;
@@ -72,7 +73,8 @@ final class FallbackPlan
         // such a tool may raise one itself. Lifted when core's
         // beforeToolDispatch hook (0.157, G-455) counts every dispatch.
         foreach ($tools as $tool) {
-            if (! $tool instanceof CancelGuardedTool || $tool->isConcurrent()) {
+            // Asked of that layer: the ones in front of it note what they are asked.
+            if (DelegatingTool::layer($tool, CancelGuardedTool::class)?->isConcurrent() !== false) {
                 return true;
             }
         }

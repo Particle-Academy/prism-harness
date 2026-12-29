@@ -32,21 +32,6 @@ final class PausedStep
 
     public const OTHER = 'other';
 
-    /** The kind of a stored row, from its type and payload. */
-    public static function kindOfRow(string $type, mixed $payload): string
-    {
-        // A system row never ends a step, as a result row never does (the
-        // release lines' rule): a decision still applies to the step.
-        if ($type === MessageMapper::TYPE_TOOL_RESULT || $type === MessageMapper::TYPE_SYSTEM) {
-            return self::RESULT;
-        }
-
-        // A step only when its calls are a non-empty list of objects (G-408),
-        // the rule MessageMapper reads calls by: a copy whose calls are a
-        // string, a number, null or a list of strings is not a step.
-        return StepRows::isStep($type, $payload) ? self::STEP : self::OTHER;
-    }
-
     /**
      * The kind of a message. The current turn's own prompt is not a row
      * written after the park ({@see TurnMessages}): it is passed over, as a

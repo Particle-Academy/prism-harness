@@ -4,12 +4,15 @@ declare(strict_types=1);
 
 namespace Tests\Support;
 
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Providers\Anthropic\Maps\MessageMap as AnthropicMap;
 use Prism\Prism\Providers\OpenAI\Maps\ChatCompletionsMessageMap;
 use Prism\Prism\Providers\OpenAI\Maps\MessageMap as ResponsesMap;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\SystemMessage;
 
 /**
@@ -23,29 +26,36 @@ use Prism\Prism\ValueObjects\Messages\SystemMessage;
  * every call and output carries a provider-valid id. Shapes read: OpenAI
  * Responses (`input` items), OpenAI Chat Completions (`messages`, `role:
  * tool`) and Anthropic Messages (`tool_use` / `tool_result` blocks).
+ *
+ * An OpenAI Responses call item goes without its `id` only when the call has
+ * none of the provider's own (core leaves it out then). Which calls those are
+ * is read from the stored calls and from what the faked provider answered,
+ * never from the request itself.
  */
 final class SentRequests
 {
     /**
      * @param  array<array-key, mixed>  $request  a decoded request body
      * @param  bool  $ids  whether ids are checked too (false: only the pairing, for ids a test generates empty)
+     * @param  array<string, true>  $withoutOwnId  the call ids of the calls with no item id of the provider's own
      * @return list<string> empty when the request is valid
      */
-    public static function problems(array $request, bool $ids = true): array
+    public static function problems(array $request, bool $ids = true, array $withoutOwnId = []): array
     {
-        $problems = self::shapes($request);
+        $problems = self::shapes($request, $withoutOwnId);
 
         return $ids ? $problems : array_values(array_filter($problems, fn (string $problem): bool => ! str_contains($problem, ' id')));
     }
 
     /**
      * @param  array<array-key, mixed>  $request
+     * @param  array<string, true>  $withoutOwnId
      * @return list<string>
      */
-    private static function shapes(array $request): array
+    private static function shapes(array $request, array $withoutOwnId): array
     {
         if (is_array($request['input'] ?? null)) {
-            return self::responses(array_values($request['input']));
+            return self::responses(array_values($request['input']), $withoutOwnId);
         }
         if (is_array($request['messages'] ?? null)) {
             $messages = array_values($request['messages']);
@@ -210,9 +220,10 @@ final class SentRequests
     public static function since(int $from = 0, bool $ids = true): array
     {
         $problems = [];
+        $withoutOwnId = self::withoutOwnId();
         foreach (Http::recorded() as $k => [$request]) {
             if ($k >= $from) {
-                foreach (self::problems((array) json_decode((string) $request->body(), true), $ids) as $problem) {
+                foreach (self::problems((array) json_decode((string) $request->body(), true), $ids, $withoutOwnId) as $problem) {
                     $problems[] = "request {$k}: {$problem}";
                 }
             }
@@ -247,9 +258,17 @@ final class SentRequests
      */
     public static function ofReplay(iterable $messages): array
     {
+        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
         $problems = [];
+        $calls = [];
+        foreach ($messages as $message) {
+            foreach ($message instanceof AssistantMessage ? $message->toolCalls : [] as $call) {
+                $calls[] = [$call->id, $call->resultId];
+            }
+        }
+        $withoutOwnId = array_filter(self::callsWithoutOwnId($calls));
         foreach (self::mapped($messages) as $map => $request) {
-            foreach (self::problems($request) as $problem) {
+            foreach (self::problems($request, withoutOwnId: $withoutOwnId) as $problem) {
                 $problems[] = "{$map}: {$problem}";
             }
         }
@@ -261,8 +280,9 @@ final class SentRequests
     public static function invalid(int $from = 0, bool $ids = true): array
     {
         $out = [];
+        $withoutOwnId = self::withoutOwnId();
         foreach (Http::recorded() as $k => [$request]) {
-            if ($k >= $from && self::problems((array) json_decode((string) $request->body(), true), $ids) !== []) {
+            if ($k >= $from && self::problems((array) json_decode((string) $request->body(), true), $ids, $withoutOwnId) !== []) {
                 $out[] = $k;
             }
         }
@@ -294,9 +314,10 @@ final class SentRequests
 
     /**
      * @param  list<array<array-key, mixed>>  $items
+     * @param  array<string, true>  $withoutOwnId
      * @return list<string>
      */
-    private static function responses(array $items): array
+    private static function responses(array $items, array $withoutOwnId): array
     {
         $problems = [];
         $n = count($items);
@@ -319,7 +340,9 @@ final class SentRequests
                 if (! self::id($items[$i]['call_id'] ?? null)) {
                     $problems[] = 'a call with no provider call id at '.$i;
                 }
-                if (! self::id($items[$i]['id'] ?? null)) {
+                $callId = $items[$i]['call_id'] ?? null;
+                $leftOut = ! array_key_exists('id', $items[$i]) && is_string($callId) && isset($withoutOwnId[$callId]);
+                if (! $leftOut && ! self::id($items[$i]['id'] ?? null)) {
                     $problems[] = 'a call item with no id at '.$i;
                 }
                 $calls[] = self::key($items[$i]['call_id'] ?? null);
@@ -415,6 +438,83 @@ final class SentRequests
         }
 
         return $problems;
+    }
+
+    /**
+     * The call ids of the calls, stored or answered by the faked provider, with
+     * no item id of the provider's own.
+     * One the provider answered with an item id of its own is not among
+     * them, also when no stored call has that id any more.
+     *
+     * @return array<string, true>
+     */
+    private static function withoutOwnId(): array
+    {
+        $calls = [];
+        if (Schema::hasTable('harness_thread_messages')) {
+            foreach (DB::table('harness_thread_messages')->where('type', 'assistant')->pluck('payload') as $payload) {
+                $stored = is_string($payload) ? (json_decode($payload, true)['tool_calls'] ?? null) : null;
+                foreach (is_array($stored) ? $stored : [] as $call) {
+                    if (is_array($call)) {
+                        $calls[] = [$call['id'] ?? null, $call['result_id'] ?? null];
+                    }
+                }
+            }
+        }
+        foreach (Http::recorded() as [, $response]) {
+            foreach (self::answeredCalls((string) $response?->body()) as $call) {
+                $calls[] = [$call['id'] ?? null, $call['call_id'] ?? null];
+            }
+        }
+
+        return array_filter(self::callsWithoutOwnId($calls));
+    }
+
+    /**
+     * By call id: whether no call with it has an item id of the provider's
+     * own. An id equal to the call id is none, nor is one core made up.
+     *
+     * @param  list<array{0: mixed, 1: mixed}>  $calls  each call's id and call id
+     * @return array<string, bool>
+     */
+    private static function callsWithoutOwnId(array $calls): array
+    {
+        $without = [];
+        foreach ($calls as [$id, $callId]) {
+            $callId ??= $id;
+            if (is_string($callId) && $callId !== '') {
+                $own = is_string($id) && $id !== '' && $id !== $callId && ! str_starts_with($id, 'openai_');
+                $without[$callId] = ! $own && ($without[$callId] ?? true);
+            }
+        }
+
+        return $without;
+    }
+
+    /**
+     * The call items of a faked OpenAI Responses answer, plain or streamed.
+     *
+     * @return list<array<array-key, mixed>>
+     */
+    private static function answeredCalls(string $body): array
+    {
+        $decoded = [json_decode($body, true)];
+        foreach (preg_split('/\R/', $body) ?: [] as $line) {
+            if (str_starts_with($line, 'data:')) {
+                $decoded[] = json_decode(trim(substr($line, 5)), true);
+            }
+        }
+        $calls = [];
+        foreach ($decoded as $part) {
+            $items = is_array($part) ? [$part['item'] ?? null, ...array_values((array) ($part['output'] ?? [])), ...array_values((array) ($part['response']['output'] ?? []))] : [];
+            foreach ($items as $item) {
+                if (is_array($item) && ($item['type'] ?? null) === 'function_call') {
+                    $calls[] = $item;
+                }
+            }
+        }
+
+        return $calls;
     }
 
     /** An id as compared: a missing and an empty id are the same (no id; the id check reports it). */

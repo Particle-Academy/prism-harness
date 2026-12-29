@@ -10,6 +10,7 @@ use Prism\Harness\Events\PlanUpdated;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\PlansDisabled;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\PlanMachine;
@@ -20,6 +21,7 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Support\G360;
 
@@ -156,6 +158,32 @@ it('ends a step whose approval a person refused as failed, never done, even if t
         ->and(G360::outputs())->toContain(PlanRefusalText('plan.no_running_step'));
 });
 
+it('does not fail a step over a denial that was stored after its approved call had run', function (): void {
+    g360Active();
+    G360::calls([['weather', ['city' => 'Paris']]]);
+    G360::session()->plan()->advance();
+    $id = g360Plan()['steps'][0]['approvalIds'][0];
+    G360::text('Sunny.');
+    G360::session()->approve($id);
+    expect($this->weatherRan)->toBe(1);
+
+    G360::session()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($id, false, 'Too late.')])]);
+    // The plan as it was before anything read the approval into it.
+    $plans = app(Plans::class);
+    $plan = $plans->load(G360::session());
+    $plan['steps'][0]['state'] = 'held';
+    $plan['steps'][0]['approvedIds'] = [];
+    $plans->write(G360::session(), $plan, $plan['revision']);
+    // Reading the plan only loads it; this reads the approval into it.
+    app(Plans::class)->reconciled(G360::session());
+
+    $step = g360Plan()['steps'][0];
+    expect($step['state'])->toBe('running')
+        ->and($step['failure'])->toBeNull()
+        ->and($step['approvedIds'])->toBe([$id])
+        ->and($this->weatherRan)->toBe(1);
+});
+
 function PlanRefusalText(string $code): string
 {
     return PlanRefusal::forModel($code);
@@ -210,10 +238,13 @@ it('does not activate a draft whose stored call was changed after the person saw
     $payload['tool_calls'][0]['arguments'] = g360Draft(G360::steps(3, 'Other'));
     $row->payload = $payload;
     $row->save();
+    $status = g360Plan()['status'];
 
     G360::text('ok');
-    G360::session()->approve($pending->approvalId);
-    expect(g360Plan()['status'])->not->toBe('active');
+    // The changed call no longer matches what the provider sent: refused aloud.
+    expect(fn () => G360::session()->approve($pending->approvalId))->toThrow(UnreplayableStoredContent::class)
+        ->and(g360Plan()['status'])->not->toBe('active')
+        ->and(g360Plan()['status'])->toBe($status);
 });
 
 it('does not activate a draft from a stored request without the arguments marker', function (): void {

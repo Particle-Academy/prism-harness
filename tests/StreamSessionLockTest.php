@@ -92,15 +92,16 @@ it('frees the lock when the stream completes', function (string $surface): void 
     fakeAnswers();
     $session = lockedSession();
 
-    if ($surface === 'streamDecision') {
-        // The probe id was never issued: refused inside the lock (G-354),
-        // having called no provider, so the next turn gets the first answer.
-        expect(fn () => runSurface($session, $surface, null))->toThrow(ApprovalNotPending::class);
-    } else {
+    try {
         runSurface($session, $surface, null);
+    } catch (ApprovalNotPending) {
+        // The probe decision names no approval a step is waiting on; the
+        // lock it took is given back all the same.
+        expect($surface)->toBe('streamDecision');
     }
 
     // Took the lock, and gave it back: a held lock would refuse this.
+    // A refused decision asked the provider nothing.
     expect(lockedSession()->send('next')->text())->toBe($surface === 'streamDecision' ? 'answer 1' : 'answer 2')
         ->and(lockedSession()->lock(fn (): string => 'free', waitSeconds: 0))->toBe('free');
 })->with(['stream', 'streamSteps', 'streamDecision']);

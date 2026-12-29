@@ -284,10 +284,10 @@ it('records the calls resolved before a tool throws, so the next resume does not
     'capped, streamDecision' => ['capped', 'streamDecision'],
 ]);
 
-// A stream dropped after the resolution's results and before its generation
-// starts: the reports still go out, after the record, under a context of their
-// own; no later generation of the process takes them.
-it('reports a resolution no generation followed, after its record', function (): void {
+// A stream dropped at the first result of a resolution, before its generation
+// starts: the call that ran is reported, after its record. The call that had
+// not started keeps its approval, and the next turn runs and reports it once.
+it('reports each call of a resolution that was left at its first result once, after its record', function (): void {
     $session = G360::session();
     G360::calls([['search', ['query' => 'game']], ['weather', ['city' => 'Detroit']]]);
     $pending = $session->send('go')->pendingApprovals();
@@ -304,16 +304,16 @@ it('reports a resolution no generation followed, after its record', function ():
     foreach ($session->stream('') as $event) {
         break;
     }
-    expect($this->ran)->toBe(['search' => 1, 'weather' => 1])
-        ->and($seen)->toHaveKeys(['search', 'weather'])
-        ->and($seen['search'][0])->toBe(1)->and($seen['weather'][0])->toBe(1)
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(array_map(static fn (array $told): int => $told[0], $seen))->toBe(['search' => 1])
         ->and($started)->toBe([]);
 
-    // The next turn's generation is its own; it takes nothing from the dropped one.
+    // The next turn runs the call that was left, and does not run or report the first again.
     G360::text('Done.');
     $seen = [];
     $session->send('next');
-    expect($seen)->toBe([])->and($this->ran)->toBe(['search' => 1, 'weather' => 1]);
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 1])
+        ->and(array_map(static fn (array $told): int => $told[0], $seen))->toBe(['weather' => 1]);
 });
 
 it('reports nothing with telemetry off, and still runs each approved call once', function (): void {

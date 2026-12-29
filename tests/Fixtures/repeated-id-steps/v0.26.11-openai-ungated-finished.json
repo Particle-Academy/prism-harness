@@ -1,0 +1,116 @@
+{
+    "written_by": "particle-academy/prism-harness v0.26.11 with particle-academy/prism v0.156.0",
+    "transport": "openai send",
+    "rows": [
+        {
+            "type": "user",
+            "payload": {
+                "content": "Weather in Paris and Rome?",
+                "additional_content": [],
+                "additional_attributes": []
+            }
+        },
+        {
+            "type": "assistant",
+            "payload": {
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "fc_1",
+                        "name": "weather",
+                        "arguments": "{\"city\":\"Paris\"}",
+                        "result_id": "call_1",
+                        "reasoning_id": null,
+                        "reasoning_summary": null
+                    },
+                    {
+                        "id": "fc_2",
+                        "name": "weather",
+                        "arguments": "{\"city\":\"Rome\"}",
+                        "result_id": "call_1",
+                        "reasoning_id": null,
+                        "reasoning_summary": null
+                    }
+                ],
+                "additional_content": {
+                    "output_items": [
+                        {
+                            "id": "fc_1",
+                            "type": "function_call",
+                            "status": "completed",
+                            "arguments": "{\"city\":\"Paris\"}",
+                            "call_id": "call_1",
+                            "name": "weather"
+                        },
+                        {
+                            "id": "fc_2",
+                            "type": "function_call",
+                            "status": "completed",
+                            "arguments": "{\"city\":\"Rome\"}",
+                            "call_id": "call_1",
+                            "name": "weather"
+                        }
+                    ]
+                },
+                "tool_approval_requests": []
+            }
+        },
+        {
+            "type": "tool_result",
+            "payload": {
+                "tool_results": [
+                    {
+                        "tool_call_id": "fc_1",
+                        "tool_name": "weather",
+                        "args": {
+                            "city": "Paris"
+                        },
+                        "result": "Sunny in Paris",
+                        "tool_call_result_id": "call_1",
+                        "artifacts": []
+                    },
+                    {
+                        "tool_call_id": "fc_2",
+                        "tool_name": "weather",
+                        "args": {
+                            "city": "Rome"
+                        },
+                        "result": "Sunny in Rome",
+                        "tool_call_result_id": "call_1",
+                        "artifacts": []
+                    }
+                ],
+                "tool_approval_responses": [],
+                "harness_answers_step": {
+                    "position": 2
+                }
+            }
+        },
+        {
+            "type": "assistant",
+            "payload": {
+                "content": "Done.",
+                "tool_calls": [],
+                "additional_content": {
+                    "reasoningSummaries": [],
+                    "output_items": [
+                        {
+                            "id": "msg_2",
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": "Done.",
+                                    "annotations": []
+                                }
+                            ]
+                        }
+                    ]
+                },
+                "tool_approval_requests": []
+            }
+        }
+    ]
+}

@@ -44,7 +44,9 @@ class RedisSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFen
 
         $decoded = json_decode($raw, true);
 
-        return is_array($decoded) ? $decoded : null;
+        // The lasting copy of a mode that is there and cannot be read is never
+        // taken for none: the session would go back to its default mode.
+        return is_array($decoded) ? $decoded : (str_ends_with($key, ':mode') ? [] : null);
     }
 
     #[\Override]

@@ -875,10 +875,11 @@ final class RunTrees
      * @internal
      *
      * @param  array{session: string, run: string}|null  $tree
+     * @param  bool  $now  as {@see Session::cancelRequestedFor()} takes it
      */
-    public function treeCancelled(Session $session, ?array $tree): bool
+    public function treeCancelled(Session $session, ?array $tree, bool $now = false): bool
     {
-        return $tree !== null && is_array($session->planStore()->get(self::key($tree).':cancelled'));
+        return $tree !== null && is_array($session->durableEntry(self::key($tree).':cancelled', $now));
     }
 
     /**

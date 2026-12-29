@@ -1,0 +1,68 @@
+[
+    {
+        "position": 1,
+        "type": "user",
+        "run_id": "run_95fb57405f38c3731eef8e35",
+        "payload": "{\"content\":\"one\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 2,
+        "type": "assistant",
+        "run_id": "run_95fb57405f38c3731eef8e35",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_call_1\",\"name\":\"transfer\",\"arguments\":\"]\",\"arguments_malformed\":true,\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":[]}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_call_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"transfer\",\"arguments\":\"{\\\"amount\\\": 5\"}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 3,
+        "type": "tool_result",
+        "run_id": "run_95fb57405f38c3731eef8e35",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"fc_call_1\",\"tool_name\":\"transfer\",\"args\":{},\"result\":\"Tool call arguments for tool transfer are not valid JSON\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_answers_step\":{\"position\":2}}"
+    },
+    {
+        "position": 4,
+        "type": "assistant",
+        "run_id": "run_95fb57405f38c3731eef8e35",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"output_items\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]}]}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 5,
+        "type": "assistant",
+        "run_id": "run_16448f7269c69507dd9b030e",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_call_1\",\"name\":\"transfer\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":[]}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_call_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"transfer\",\"arguments\":\"{\\\"amount\\\": 5\"}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 6,
+        "type": "user",
+        "run_id": "run_16448f7269c69507dd9b030e",
+        "payload": "{\"content\":\"two\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 7,
+        "type": "assistant",
+        "run_id": "run_16448f7269c69507dd9b030e",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]}]}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 8,
+        "type": "tool_result",
+        "run_id": "run_2668d1715a06ceba7b640be7",
+        "payload": "{\"tool_results\":[{\"tool_call_id\":\"fc_call_1\",\"tool_name\":\"transfer\",\"args\":{},\"result\":\"Tool call was interrupted, it may have run\",\"tool_call_result_id\":\"call_1\",\"artifacts\":[]}],\"tool_approval_responses\":[],\"harness_new_outcomes\":true,\"harness_answers_step\":{\"position\":5}}"
+    },
+    {
+        "position": 9,
+        "type": "assistant",
+        "run_id": "run_2668d1715a06ceba7b640be7",
+        "payload": "{\"content\":\"\",\"tool_calls\":[{\"id\":\"fc_call_1\",\"name\":\"transfer\",\"arguments\":{},\"result_id\":\"call_1\",\"reasoning_id\":null,\"reasoning_summary\":[]}],\"additional_content\":{\"output_items\":[{\"id\":\"fc_call_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"transfer\",\"arguments\":\"{\\\"amount\\\": 5\"}]},\"tool_approval_requests\":[]}"
+    },
+    {
+        "position": 10,
+        "type": "user",
+        "run_id": "run_2668d1715a06ceba7b640be7",
+        "payload": "{\"content\":\"three\",\"additional_content\":[],\"additional_attributes\":[]}"
+    },
+    {
+        "position": 11,
+        "type": "assistant",
+        "run_id": "run_2668d1715a06ceba7b640be7",
+        "payload": "{\"content\":\"{\\\"ok\\\":true}\",\"tool_calls\":[],\"additional_content\":{\"reasoningSummaries\":[],\"output_items\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"ok\\\":true}\",\"annotations\":[]}]}]},\"tool_approval_requests\":[]}"
+    }
+]

@@ -11,7 +11,6 @@ use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
-use Prism\Harness\Support\ClassLabel;
 use Prism\Harness\Tools\ToolRefusals;
 use Prism\Prism\Tool;
 use Throwable;
@@ -31,6 +30,12 @@ use Throwable;
  */
 final readonly class SubagentRunner
 {
+    private const FAILED = 'The [%s] subagent failed. Calls it made may have run.';
+
+    private const FAILED_BEFORE_A_CALL = 'The [%s] subagent failed before it made a call.';
+
+    private const NO_TASK = 'The [%s] subagent did not start: its task has to be text.';
+
     public function __construct(
         private PrismHarness $harness,
         private AgentRuntime $runtime,
@@ -44,9 +49,14 @@ final readonly class SubagentRunner
             ->withStringParameter('task', 'What the subagent should do, stated as a complete instruction. It does not see this conversation.')
             // `mixed`: a model may send any JSON value. A task that is not a
             // string is the runner's to refuse, framed, never a raw error.
-            ->using(function (mixed $task = null) use ($subagent, $parent, $context, $parentRunId, $parentMode): string {
+            ->using(function (mixed $task) use ($subagent, $parent, $context, $parentRunId, $parentMode): string {
                 if ($context === null) {
                     throw new \LogicException('Tool inspection cannot invoke a subagent.');
+                }
+
+                // The task is all a subagent is told, so without words in it none starts.
+                if (! is_string($task) || self::blank($task)) {
+                    return sprintf(self::NO_TASK, $subagent->name);
                 }
 
                 $result = $this->run($subagent, $parent, $context, $parentRunId, $task, $parentMode);
@@ -71,29 +81,37 @@ final readonly class SubagentRunner
 
         // EVERYTHING below runs inside the framing: any failure, in a read
         // before the child starts as much as in the child, comes back as a
-        // framed `failed` result carrying only the exception's class. A read
+        // framed `failed` result that names nothing of the error. A read
         // that fails therefore fails CLOSED: nothing has been written yet.
+        $before = $context->ledger->callsStarted();
+
         try {
             return $this->delegate($subagent, $parent, $context, $parentRunId, $task, $parentMode, $childRunId);
         } catch (Throwable $e) {
-            // ONLY THE CLASS NAME TRAVELS, and only a NAMED one (G-387): an
-            // anonymous class's name carries the server's path and line. A provider, store or database
+            // NOTHING OF THE ERROR TRAVELS. A provider, store or database
             // exception's message can carry a URL, a host, SQL, headers or a
             // key, and whatever goes in `reason` is read by a model and may be
-            // shown to a user. The full message goes to the log, and a
-            // host exception that throws while it is reported (its
-            // context(), say) costs only the log entry (G-387).
+            // shown to a user. The error itself is reported, and a host
+            // exception that throws while it is reported (its context(), say)
+            // costs only the log entry.
+            //
+            // What the parent has to know is whether a call of the child may
+            // have run: core and ApprovedTools hand every call over before it
+            // runs, and the tree's ledger counts them.
             try {
                 report($e);
             } catch (Throwable) {
                 // Nothing of it reaches the parent.
             }
 
+            $called = $context->ledger->callsStarted() > $before;
+
             return SubagentResult::failed(
                 $subagent->name,
                 $childRunId,
                 $parentRunId,
-                sprintf('The subagent failed with %s. The details are in the application log.', ClassLabel::of($e)),
+                sprintf($called ? self::FAILED : self::FAILED_BEFORE_A_CALL, $subagent->name),
+                retryable: ! $called,
             );
         }
     }
@@ -184,7 +202,8 @@ final readonly class SubagentRunner
 
             return SubagentResult::refused($subagent->name, $childRunId, $parentRunId,
                 SubagentOutcome::from(RunStarts::OUTCOMES[$refused] ?? 'denied'),
-                sprintf(self::REASONS[$refused] ?? 'the subagent may not start', RunContext::MAX_DEPTH));
+                $refused === 'cancelled' ? $this->cancelledBecause($context)
+                    : sprintf(self::REASONS[$refused] ?? 'the subagent may not start', RunContext::MAX_DEPTH));
         }
 
         try {
@@ -212,18 +231,26 @@ final readonly class SubagentRunner
             // read once; anything not in the fixed set is a failure.
             $refusal = $this->refusalOf($e->code(), $e->reason(), $context->ledger->cancelled());
             if ($refusal === null) {
-                report($e);
-
-                return SubagentResult::failed($subagent->name, $childRunId, $parentRunId,
-                    sprintf('The subagent failed with %s. The details are in the application log.', ClassLabel::of($e)));
+                // Not one of the fixed refusals: a failure, told by run().
+                throw $e;
             }
 
-            return SubagentResult::refused($subagent->name, $childRunId, $parentRunId, $refusal[0], $refusal[1]);
+            return SubagentResult::refused($subagent->name, $childRunId, $parentRunId, $refusal[0],
+                $refusal[0] === SubagentOutcome::Cancelled ? $this->cancelledBecause($context) : $refusal[1]);
         }
         // Any other exception is caught by run(), deliberately: here it would
         // abort the PARENT's run, losing everything it had done before
         // calling out, and the parent can decide what to do about a child
         // that broke.
+    }
+
+    /**
+     * Why the run was cancelled, for the application: its own reason where it
+     * gave one. The model never reads it, see {@see SubagentResult::toArray()}.
+     */
+    private function cancelledBecause(RunContext $context): string
+    {
+        return $context->ledger->cancelReason() ?? self::REASONS['cancelled'];
     }
 
     /**

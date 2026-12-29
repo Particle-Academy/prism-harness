@@ -6,12 +6,15 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Events\RunFailed;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Events\ToolApprovalAsked;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Modes\ModeRegistry;
@@ -330,7 +333,7 @@ function r17Marked(string $mark, string $approval, int $step): array
     }];
 }
 
-it('honours no harness mark on a schema without the trust column, and starts no run there', function (string $mark, string $runIdKind): void {
+it('believes only a mark that stops a call on a schema without the trust column, and starts no run there', function (string $mark, string $runIdKind): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r17Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $step = (int) r17Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
@@ -341,14 +344,16 @@ it('honours no harness mark on a schema without the trust column, and starts no 
             'no run id' => null, 'the parked run id' => $parkedRun, default => 'run_'.str_repeat('0', 24),
         });
 
-        // Nothing changed: still pending, and no run starts to act on it.
+        // Still pending unless the mark only stops the call, and no run
+        // starts to act on it.
+        $stops = $mark === 'harness_replaced' || ($mark === 'harness_started' && $runIdKind !== 'no run id');
         $pending = r17Session()->thread()->pendingApprovalIds();
         G360::text('Done.');
         $decision = r17Try(fn () => r17Session()->decide([new ToolApprovalResponse($approval, true)]));
         $send = r17Try(fn () => r17Session()->send('Anything?'));
 
-        expect($pending)->toBe([$approval])
-            ->and($decision)->toBe('run_not_permitted:schema_not_migrated')
+        expect($pending)->toBe($stops ? [] : [$approval])
+            ->and($decision)->toBe($stops ? 'approval_not_pending' : 'run_not_permitted:schema_not_migrated')
             ->and($send)->toBe('run_not_permitted:schema_not_migrated')
             ->and($this->ran)->toBe([])
             ->and(SentRequests::count())->toBe(1);
@@ -435,7 +440,7 @@ it('stops at a nested park recorded under the running turn OWN run id: a caller-
 // 3 (cont.). A row written while a step parks (Py run21 F2/F3, TS run20 F3a).
 // ---------------------------------------------------------------------------
 
-it('gives every call of a parking step one honest outcome, and lists only approvals still pending, whatever a listener writes', function (string $event, string $rows, string $path): void {
+it('gives every call of a parking step one honest outcome, and lists only approvals still pending, whatever a listener writes', function (string $event, string $rows): void {
     G360::calls([['echo', ['text' => 'hi'], 'call_echo'], ['weather', ['city' => 'Paris'], 'call_paris']]);
     $wrote = false;
     Event::listen($event, function () use (&$wrote, $rows): void {
@@ -450,8 +455,7 @@ it('gives every call of a parking step one honest outcome, and lists only approv
         });
     });
 
-    $response = $path === 'send' ? r17Session()->send('Echo hi and the weather.')
-        : r17Session()->sendStructured('Echo hi and the weather.', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r17Session()->send('Echo hi and the weather.');
 
     $listed = array_map(fn ($request): string => $request->approvalId, $response->pendingApprovals());
     $pending = r17Session()->thread()->pendingApprovalIds();
@@ -463,7 +467,30 @@ it('gives every call of a parking step one honest outcome, and lists only approv
         // What the response lists is exactly what is still pending.
         ->and($listed)->toBe($pending);
 })->with([ToolApprovalAsked::class, RunStepped::class, RunFinished::class])
-    ->with(['a user row', 'a text row'])->with(['send', 'sendStructured']);
+    ->with(['a user row', 'a text row']);
+
+it('runs the call of a structured turn that needs no person once, with one outcome, when another call of the reply waits', function (string $rows): void {
+    G360::calls([['echo', ['text' => 'hi'], 'call_echo'], ['weather', ['city' => 'Paris'], 'call_paris']]);
+    Event::listen(RunFailed::class, function () use ($rows): void {
+        r17Session()->thread()->record(match ($rows) {
+            'a user row' => [new UserMessage('Something happened.')],
+            'a text row' => [new AssistantMessage('Something happened.')],
+        });
+    });
+
+    $turn = null;
+    try {
+        r17Session()->sendStructured('Echo hi and the weather.', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    } catch (StructuredSchemaViolation $refused) {
+        $turn = $refused->code();
+    }
+
+    expect($turn)->toBe('structured_unreadable')
+        ->and($this->ran)->toBe(['hi'])
+        ->and(r17Outcomes()['call_echo'] ?? [])->toBe(['echo:hi'])
+        ->and(count(r17Outcomes()['call_paris'] ?? []))->toBeLessThanOrEqual(1)
+        ->and(r17Session()->thread()->pendingApprovalIds())->toBe([]);
+})->with(['a user row', 'a text row']);
 
 // ---------------------------------------------------------------------------
 // 5. The start gate never decides on a stale kept read (PHP run19 Info 5b, Py run21 I1).
@@ -506,21 +533,21 @@ it('says precisely why an approved call did not start: a denial that stands for 
     r17Session()->decide([new ToolApprovalResponse($paris, true), new ToolApprovalResponse($rome, true)]);
 
     expect($this->ran)->toBe(['Paris'])
-        ->and(r17Outcomes()['call_rome'] ?? [])->toBe([Thread::START_DENIED]);
+        ->and(r17Outcomes()['call_rome'] ?? [])->toBe(['No.']);
 });
 
 // ---------------------------------------------------------------------------
 // DECISIONS 7 and 8 (coordinator, from Py #94).
 // ---------------------------------------------------------------------------
 
-it('sends the model the result the outcome readers count: the FIRST of two same-key results (decision 7)', function (): void {
+it('refuses a second result for a call that has one, and sends the model the first', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r17Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     G360::text('Done.');
     r17Session()->decide([new ToolApprovalResponse($approval, true)]);
     // A host row, then a later result with the SAME key (id, tool, arguments).
     r17Session()->thread()->record([new UserMessage('Host row.')]);
-    r17Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Rainy in Paris')])]);
+    $second = r17Try(fn () => r17Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Rainy in Paris', 'call_paris')])]));
 
     $sent = [];
     foreach (r17Session()->thread()->messages() as $message) {
@@ -530,8 +557,10 @@ it('sends the model the result the outcome readers count: the FIRST of two same-
             }
         }
     }
-    // The outcome the readers count is the first; the model is told the same.
-    expect(r17Outcomes()['call_paris'])->toBe(['Sunny in Paris', 'Rainy in Paris'])
+    // A call has one outcome: the second is refused, and the model is told the first.
+    expect($second)->toStartWith(DuplicateToolCallId::class.':')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r17Outcomes()['call_paris'])->toBe(['Sunny in Paris'])
         ->and(r17Session()->approvalStatus($approval))->toBe('approved')
         ->and($sent)->toBe(['Sunny in Paris']);
     G360::text('Later.');
@@ -540,7 +569,7 @@ it('sends the model the result the outcome readers count: the FIRST of two same-
         ->and(SentRequests::since())->toBe([]);
 });
 
-it('returns the replaced status, never awaiting approval with nothing pending, when a row written meanwhile replaces the step (decision 8)', function (string $path, string $rows): void {
+it('returns the replaced status, never awaiting approval with nothing pending, when a row written meanwhile replaces the step (decision 8)', function (string $rows): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $wrote = false;
     Event::listen(RunFinished::class, function () use (&$wrote, $rows): void {
@@ -553,16 +582,15 @@ it('returns the replaced status, never awaiting approval with nothing pending, w
         }
     });
 
-    $response = $path === 'send' ? r17Session()->send('Weather in Paris?')
-        : r17Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r17Session()->send('Weather in Paris?');
 
     expect($response->awaitingApproval())->toBeFalse()
         ->and($response->pendingApprovals())->toBe([])
         ->and($response->stoppedBecause)->toBe($rows === 'a user row' ? 'replaced' : 'parked_elsewhere')
         ->and($this->ran)->toBe([]);
-})->with(['send', 'sendStructured'])->with(['a user row', 'a newer step']);
+})->with(['a user row', 'a newer step']);
 
-it('stays awaiting approval with nothing left to decide when every approval was decided while the turn stopped (decision 8 as amended)', function (string $path): void {
+it('stays awaiting approval with nothing left to decide when every approval was decided while the turn stopped (decision 8 as amended)', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $decided = false;
     Event::listen(RunFinished::class, function () use (&$decided): void {
@@ -574,8 +602,7 @@ it('stays awaiting approval with nothing left to decide when every approval was 
         }
     });
 
-    $response = $path === 'send' ? r17Session()->send('Weather in Paris?')
-        : r17Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r17Session()->send('Weather in Paris?');
 
     // Its step is still the paused one: never "replaced" (round-17 review TS F1).
     expect($decided)->toBeTrue()
@@ -589,4 +616,4 @@ it('stays awaiting approval with nothing left to decide when every approval was 
     G360::text('Done.');
     r17Session()->send('');
     expect($this->ran)->toBe(['Paris']);
-})->with(['send', 'sendStructured']);
+});

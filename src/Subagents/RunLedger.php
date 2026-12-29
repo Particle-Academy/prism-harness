@@ -36,6 +36,13 @@ final class RunLedger
     /** A settled call spent more than it reserved (G-391.1): no further call is admitted. */
     private bool $overrun = false;
 
+    /**
+     * What a model reads about a cancelled run, in place of the application's
+     * reason. It is also the reason a ledger stopped by a person's cancel
+     * carries, so a cancel is never confused with a spent budget.
+     */
+    public const CANCELLED = 'its run was cancelled';
+
     private ?string $cancelReason = null;
 
     /**
@@ -64,18 +71,18 @@ final class RunLedger
     /** @var array<string, float> */
     private array $agentCosts = [];
 
+    /**
+     * Not in the snapshot: it is compared before and after a subagent, in the
+     * process that runs it.
+     */
+    private int $callsStarted = 0;
+
     private ?CallCostObserver $observer = null;
 
     /** Set for a ledger shared across processes; see {@see LedgerGuard}. */
     private ?LedgerGuard $guard = null;
 
     private bool $guarding = false;
-
-    /**
-     * The reason a ledger stopped by a person's cancel carries (G-285), so a
-     * cancel is never confused with a spent budget.
-     */
-    public const CANCELLED = 'run cancelled';
 
     /** What a refusal says for a stop the host asked for with a reason of its own. */
     public const STOPPED = 'run stopped by the host';
@@ -310,14 +317,12 @@ final class RunLedger
     }
 
     /**
-     * Check cancellation, time and the tool-call count before acting on the
-     * person's recorded decisions, but not the step limit and not COST.
-     * Resolving makes no model call (G-387): a run parked on its last step,
-     * or with its cost spent, still runs the calls it was approved for and
-     * records their results, then stops on its budget with no model step
-     * after them. A decision that was accepted is acted on. The model call
-     * after them is admitted by {@see self::assertCallAvailable()}, where an
-     * unmetered cost cap still fails closed.
+     * Checks cancellation, time and the tool-call count before a person's
+     * stored answers are carried out, but neither the step limit nor cost:
+     * carrying one out makes no model call. A run parked on its last step
+     * still runs the calls it was approved for and stores their results,
+     * then stops with no model step after them. The model call after them is
+     * admitted by {@see self::assertCallAvailable()}.
      */
     public function assertResolutionAvailable(RunBudget $budget): void
     {
@@ -330,17 +335,9 @@ final class RunLedger
     }
 
     /**
-     * Whether the step limit is the only thing this run has spent: it has
-     * spent something, and acting on recorded decisions is still allowed.
-     *
-     * ONE RULE with {@see self::assertResolutionAvailable()} (G-387): "may it
-     * act on decisions" is answered by the very check the loop makes before
-     * it acts. This used to ask exhaustion() without the step limit, which
-     * counts cost spent with `>=`, while the loop's check admitted cost with
-     * `>`: a run at exactly its cost cap was refused a decision the loop
-     * would have acted on. Acting on a decision makes no provider call, so
-     * neither steps nor cost refuse it; only a cancel, time or the tool-call
-     * count do.
+     * Whether steps or cost are the only thing this run has spent: it has
+     * spent something, and a stored answer may still be carried out. The same
+     * rule as {@see self::assertResolutionAvailable()}.
      */
     public function onlyStepsSpent(RunBudget $budget): bool
     {
@@ -398,7 +395,7 @@ final class RunLedger
         if (! array_key_exists($reservation, $this->reservations)) {
             throw new \LogicException('The call reservation has already been settled.');
         }
-        $cost ??= $this->reservations[$reservation];
+        $cost = self::usable($cost) ?? $this->reservations[$reservation];
         unset($this->reservations[$reservation]);
         $agent = $this->reservationAgents[$reservation] ?? null;
         unset($this->reservationAgents[$reservation]);
@@ -407,7 +404,7 @@ final class RunLedger
         }
         $this->recordCost($cost);
 
-        return max(0.0, $cost);
+        return $cost;
     }
 
     /** A settled call spent more than its reservation: refuse every further call in this tree. */
@@ -488,18 +485,53 @@ final class RunLedger
      * and indistinguishable from a tree that genuinely spent nothing. Counted
      * separately so {@see self::exhaustion()} can say the cap is unenforceable
      * instead of quietly failing open.
+     *
+     * A cost that is no finite number of zero or more says as little, and is
+     * counted the same way.
      */
     public function recordCost(?float $usd): void
     {
         $this->guarded(function () use ($usd): void {
+            $usd = self::usable($usd);
             if ($usd === null) {
                 $this->unmeteredRuns++;
 
                 return;
             }
 
-            $this->costUsd += max(0.0, $usd);
+            $this->costUsd += $usd;
         });
+    }
+
+    /**
+     * The cost, or null when it is unknown or no finite number of zero or more.
+     *
+     * @internal
+     */
+    public static function usable(?float $usd): ?float
+    {
+        return $usd !== null && is_finite($usd) && $usd >= 0 ? $usd : null;
+    }
+
+    /**
+     * Tool calls of the tree are about to run.
+     *
+     * @internal
+     */
+    public function startCalls(int $calls = 1): void
+    {
+        $this->callsStarted += $calls;
+    }
+
+    /**
+     * How many tool calls of the tree were handed over to run. One of them may
+     * still have been refused; a call that is not counted has not started.
+     *
+     * @internal
+     */
+    public function callsStarted(): int
+    {
+        return $this->callsStarted;
     }
 
     public function unmeteredRuns(): int

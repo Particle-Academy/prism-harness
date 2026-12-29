@@ -5,10 +5,13 @@ declare(strict_types=1);
 namespace Prism\Harness\Subagents;
 
 use Closure;
+use Generator;
+use Prism\Harness\Events\ApprovalNotCarriedOut;
+use Prism\Harness\Exceptions\PolicyCheckFailed;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Sessions\Session;
-use Prism\Harness\Support\CallPairing;
-use Prism\Harness\Support\PausedStep;
-use Prism\Harness\Support\StepRows;
+use Prism\Harness\Support\ToolResultRuns;
+use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Enums\TelemetryOperation;
@@ -27,6 +30,7 @@ use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Throwable;
@@ -61,13 +65,33 @@ use WeakMap;
  */
 final class ApprovedTools
 {
-    /** What a call that may not run reads: one that is no longer open (the thread keeps the outcome it has), or one no request of its own binds. */
+    /** What a call reads that may not run: no started row could be written for it. */
     public const NOT_OPEN = 'Not run: this call is not the one that was approved, or it is no longer open.';
 
     use CallsTools {
         executeToolCall as private coreExecuteToolCall;
         failedToolExecution as private coreFailedToolExecution;
     }
+
+    /**
+     * Asked right before an approved call runs, while core's resolver
+     * works. Static because core's executeToolCall() is.
+     *
+     * @var (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null
+     */
+    private static ?Closure $starter = null;
+
+    /**
+     * The approved call that runs next, and the run that stored its start.
+     * The gate in front of its tool lets this call through, once
+     * ({@see self::takePass()}).
+     *
+     * @var array{run: string, call: ToolCall}|null
+     */
+    private static ?array $pass = null;
+
+    /** What ended a run before one of its approved calls started: that call still waits. */
+    private static ?Throwable $stopped = null;
 
     /** @var list<ResolutionAnnouncement> resolutions in progress, innermost last */
     private static array $resolving = [];
@@ -89,62 +113,128 @@ final class ApprovedTools
      * Resolve the approvals the request carries, record the result message
      * core appends, and return the resolution's events.
      *
-     * Whether anything was resolved is read from what the resolver yielded,
-     * never from the message list: core rebuilds some messages on every read
-     * (an answered call with unparseable arguments), so a list comparison
-     * would see a change that never happened.
-     *
-     * A tool that throws its own exception (one built withoutErrorHandling())
-     * stops the resolution before core merges anything. Calls resolved before
-     * it have already run, so their results are recorded first, merged as core
-     * would have merged them, and then the exception is rethrown unchanged.
-     *
      * @param  Closure(list<Message>):void  $record
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  asked right before an approved call runs, with what tells whether the mode and the policies let it
      * @return list<StreamEvent>
      */
     public function resolve(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): array
     {
+        return iterator_to_array($this->resolution($generation, $record, $started, false), false);
+    }
+
+    /**
+     * The same for a stream: what a call returned is stored and given out
+     * before the next approved call starts, so a denial given then stops that
+     * call, and one the stream is not read to does not start.
+     *
+     * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record  with a result message: only that is stored, and the rest follows
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started  as for resolve()
+     * @return Generator<int, StreamEvent>
+     */
+    public function resolveOneByOne(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): Generator
+    {
+        yield from $this->resolution($generation, $record, $started, true);
+    }
+
+    /**
+     * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
+     * @return Generator<int, StreamEvent>
+     */
+    private function resolution(TextPending|StructuredPending $generation, Closure $record, ?Closure $started, bool $oneByOne): Generator
+    {
         $this->announce();
         $request = $generation->toRequest();
+        $before = $request->messages();
+        if ($request->messages() !== $before) {
+            // An earlier step of this run holds a call core sends without its
+            // unreadable arguments: core copies that message on every read
+            // (see SentHistory). The copy is handed over in its place, so
+            // that only a resolution changes the messages below.
+            $generation->withMessages($before);
+            $request = $generation->toRequest();
+        }
+        // Consume ONLY the resolution events. Core merges after yielding its
+        // results, and a consumer can abandon the generator at any yield: a
+        // result is stored before it is given out, with core's merge or, when
+        // another call can still start, on its own.
+        $events = [];
+        $resolved = [];
+        $given = [];
         $announcement = new ResolutionAnnouncement(
             $request,
             $generation instanceof StructuredPending ? [TelemetryOperation::Structured] : [TelemetryOperation::Text, TelemetryOperation::Stream],
             $generation->providerKey(),
             $request->model(),
         );
-        $announcement->starter = $started;
         $this->announcement = $announcement;
-
-        $events = [];
-        $answered = false;
         try {
-            $this->collect($request, $announcement, $events, $answered);
+            $gave = false;
+            foreach ($this->resolving($request, $announcement, $started) as $event) {
+                $events[] = $event;
+                if ($event instanceof ToolResultEvent) {
+                    $resolved[] = $event->toolResult;
+                    $new = $oneByOne && ResolvedApprovals::anotherCanStart($before, $resolved)
+                        ? ResolvedApprovals::merged($before, array_slice($resolved, count($given)))
+                        : null;
+                    $gave = $new !== null;
+                    if ($new !== null) {
+                        $result = $new[count($new) - 1];
+                        assert($result instanceof ToolResultMessage);
+                        try {
+                            $record([], $result);
+                        } catch (RunNotPermitted $parked) {
+                            // Stored, and the run ends there.
+                            $given = $resolved;
+
+                            throw self::$stopped = $parked;
+                        }
+                        $given = $resolved;
+                    }
+                }
+                if ($gave) {
+                    [$out, $events] = [$events, []];
+                    foreach ($out as $ready) {
+                        yield $ready;
+                    }
+                }
+            }
         } catch (Throwable $failure) {
-            $partial = self::merged($request->messages(), $events);
+            // A tool that throws its own exception (one built
+            // withoutErrorHandling()) stops the resolution before core merges
+            // anything. The calls resolved before it have run, so their
+            // results are recorded first, as one tool result row with only
+            // what is new; otherwise the next resume would run them again.
+            $partial = ResolvedApprovals::merged($request->messages(), array_slice($resolved, count($given))) ?? ($given === [] ? null : $request->messages());
             if ($partial !== null) {
                 try {
-                    $record($partial);
+                    // A call still waits then, and a new message stored behind
+                    // it would end it: that message is not recorded.
+                    $record($failure !== self::$stopped && ! $failure instanceof PolicyCheckFailed ? $partial
+                        : array_values(array_filter($partial, static fn (Message $message): bool => ! $message instanceof UserMessage)));
                     $generation->withMessages($partial);
                 } catch (Throwable $unrecorded) {
                     report($unrecorded);
                 }
             }
+
             // No generation follows a resolution that threw.
             $this->announce();
 
             throw $failure;
+        } finally {
+            self::$stopped = null;
         }
-        // Recorded when anything resolved, or when the request now answers
-        // a call it did not (round 17: a host's unanswered ungated call).
-        // Known from what was done, never from comparing the message list
-        // (core rebuilds some messages on every read).
-        if ($events !== [] || $answered) {
-            $messages = $request->messages();
-            $record($messages);
-            $generation->withMessages($messages);
+        if ($request->messages() !== $before) {
+            // Core appends the merged results at the end of the request: each
+            // step's results go directly after the step.
+            $merged = ToolResultRuns::resultsAfterTheirStep($request->messages());
+            $record($merged);
+            $generation->withMessages($merged);
         }
-
-        return $events;
+        foreach ($events as $event) {
+            yield $event;
+        }
     }
 
     /**
@@ -187,163 +277,85 @@ final class ApprovedTools
     }
 
     /**
-     * Run core's resolver to the end with no telemetry context visible to it,
-     * collecting its events; the reports it would have dispatched are
-     * collected by {@see self::executeToolCall()} and
-     * {@see self::failedToolExecution()}.
+     * Core's call of one approved tool, after its write-ahead started row.
+     * A call no started row could be written for does not run: it
+     * reads the outcome the starter gives it instead, and is reported as
+     * failed, unless the application was told with ApprovalNotCarriedOut.
      *
-     * @param  list<StreamEvent>  $events
-     * @param  bool  $answered  set when an unanswered ungated call was answered (round 17)
-     */
-    private function collect(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, array &$events, bool &$answered = false): void
-    {
-        $previous = Telemetry::enabled() ? app(ContextStack::class) : null;
-        if ($previous !== null) {
-            app()->instance(ContextStack::class, new ContextStack);
-        }
-        self::$resolving[] = $announcement;
-        try {
-            // Consume ONLY the resolution events. Core merges after yielding
-            // its results; exposing them before that merge/writeback could
-            // replay a side effect if the consumer abandons the generator at
-            // that yield.
-            // A step whose call ids repeat is resolved here, never by core's
-            // resolver, which keys results and requests by call id (G-387
-            // round 13): every gated call in it gets ONE recorded outcome, the
-            // repeated-id denial, and none of them runs.
-            //
-            // And only the PAUSED step is resolved, chosen by the one rule
-            // every paused-step reader uses (G-397): a step the conversation
-            // moved past (an answer, a user turn, a system row after it) has
-            // nothing a decision can still apply to, so nothing resolves it.
-            $paused = PausedStep::indexIn($request->messages());
-            $resolution = $paused === null
-                ? []
-                : (self::repeatsCallIds($request)
-                    ? $this->resolveRepeatedStep($request, EventID::generate())
-                    : $this->resolveToolApprovalsAndYieldEvents($request, EventID::generate()));
-            foreach ($resolution as $event) {
-                $events[] = $event;
-            }
-            if ($paused !== null) {
-                $answered = self::answerUngated($request, $paused);
-                if ($events !== [] || $answered) {
-                    self::answerInPlace($request, $paused);
-                }
-            }
-        } finally {
-            self::$resolving = array_values(array_filter(self::$resolving,
-                static fn (ResolutionAnnouncement $resolving): bool => $resolving !== $announcement));
-            if ($previous !== null) {
-                app()->instance(ContextStack::class, $previous);
-            }
-        }
-    }
-
-    /**
-     * Answer the paused step's UNGATED calls that still have no result
-     * (G-387 round 17, item 1): the resolver answers every gated call (run,
-     * denied, or denied by default) and skips an ungated one, which the
-     * runtime always stores with its step. A step a host recorded can carry
-     * an ungated call it never answered; resuming it would send that call
-     * with no output, a request no provider accepts. Nothing ran it here, and
-     * it may have run where the host runs its own calls: it is answered
-     * `interrupted`, recorded with the resolution as its one outcome.
-     */
-    private static function answerUngated(TextRequest|StructuredRequest $request, int $paused): bool
-    {
-        $messages = $request->messages();
-        $step = $messages[$paused] ?? null;
-        if (! $step instanceof AssistantMessage || $step->toolCalls === []) {
-            return false;
-        }
-        $results = [];
-        for ($i = $paused + 1, $n = count($messages); $i < $n; $i++) {
-            if ($messages[$i] instanceof ToolResultMessage) {
-                $results[] = CallPairing::ofResults($messages[$i]->toolResults);
-            }
-        }
-        $calls = array_values($step->toolCalls);
-        $answered = CallPairing::answered(CallPairing::ofCalls($calls), $results);
-        // Only a call of a tool this request offers that needs no approval:
-        // any other call is the resolver's (gated) or not this run's to
-        // answer (a tool it does not offer), as before.
-        $ungated = collect($request->tools())->reject(fn (Tool $tool): bool => $tool->hasApprovalConfigured())
-            ->map(fn (Tool $tool): string => $tool->name())->values()->all();
-        $missing = [];
-        foreach ($calls as $at => $call) {
-            if (! $answered[$at] && in_array($call->name, $ungated, true)) {
-                $missing[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), StepRows::INTERRUPTED_RESULT, $call->resultId);
-            }
-        }
-        if ($missing === []) {
-            return false;
-        }
-        $last = array_key_last($messages);
-        if ($messages[$last] instanceof ToolResultMessage && $last > $paused) {
-            $merged = $messages[$last];
-            $messages[$last] = new ToolResultMessage([...$merged->toolResults, ...$missing], $merged->toolApprovalResponses);
-        } else {
-            $messages[] = new ToolResultMessage($missing, []);
-        }
-        $request->setMessages(array_values($messages));
-
-        return true;
-    }
-
-    /**
-     * Place the resolution's result message directly after the paused step
-     * (G-387 round 17, item 1). The resolver drops the step's result
-     * messages and appends ONE merged message at the END of the request; a
-     * row the replay keeps after the step (a system row, or any other row
-     * that does not move the conversation past it) would then sit between
-     * the step and its results, a request no provider accepts. Only the
-     * resolver's own message moves; every other message keeps its order.
-     */
-    private static function answerInPlace(TextRequest|StructuredRequest $request, int $paused): void
-    {
-        $messages = $request->messages();
-        $last = array_key_last($messages);
-        if ($last === null || $last <= $paused + 1 || ! $messages[$last] instanceof ToolResultMessage) {
-            return;
-        }
-        for ($i = $paused + 1; $i < $last; $i++) {
-            if ($messages[$i] instanceof ToolResultMessage) {
-                // Not the resolver's merge (it leaves no result message
-                // after the step but its own): leave the request as it is.
-                return;
-            }
-        }
-        $answer = $messages[$last];
-        array_splice($messages, $last, 1);
-        array_splice($messages, $paused + 1, 0, [$answer]);
-        $request->setMessages(array_values($messages));
-    }
-
-    /**
-     * Core's execution of an approved call, with the report core sends for it
-     * collected rather than dispatched.
-     *
-     * @param  Tool[]  $tools
-     * @return array{toolResult: ToolResult, events: array<int, ToolResultEvent|ArtifactEvent>, durationMs: float, failed: bool, failure: ?string}
+     * @param  array<int, Tool>  $tools
+     * @return array{toolResult: ToolResult, events: array<int, mixed>, durationMs: float, failed: bool, failure: ?string}
      */
     protected static function executeToolCall(array $tools, ToolCall $toolCall, string $messageId, bool $deferClassification = false): array
     {
-        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
-        if ($announcement === null) {
-            return self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
+        [$outer, self::$pass] = [self::$pass, null];
+        try {
+            return Session::whileRunning(static fn (): array => self::startedToolCall($tools, $toolCall, $messageId, $deferClassification));
+        } finally {
+            // A pass no gate took ends with its call.
+            self::$pass = $outer;
         }
-        // The write-ahead started row (G-387 round 15), recorded before the
-        // call runs. A call that is no longer open (a superseding write
-        // denied it first, or it already started) does not run.
-        $started = $announcement->starter === null ? true : ($announcement->starter)($toolCall);
-        if ($started !== true) {
-            $text = is_string($started) ? $started : self::NOT_OPEN;
+    }
+
+    /**
+     * The run stored the start of this approved call, which runs next.
+     *
+     * @internal
+     */
+    public static function givePass(string $runId, ToolCall $call): void
+    {
+        self::$pass = ['run' => $runId, 'call' => $call];
+    }
+
+    /**
+     * The approved call of this tool the run has just started. A second
+     * question for it, or one asked for any other call, gets null.
+     *
+     * @internal
+     */
+    public static function takePass(string $runId, string $tool): ?ToolCall
+    {
+        if (self::$pass === null || self::$pass['run'] !== $runId || self::$pass['call']->name !== $tool) {
+            return null;
+        }
+        [$call, self::$pass] = [self::$pass['call'], null];
+
+        return $call;
+    }
+
+    /**
+     * @param  array<int, Tool>  $tools
+     * @return array{toolResult: ToolResult, events: array<int, mixed>, durationMs: float, failed: bool, failure: ?string}
+     */
+    private static function startedToolCall(array $tools, ToolCall $toolCall, string $messageId, bool $deferClassification): array
+    {
+        // Before its start is stored: a policy's error leaves the approval open.
+        $tool = self::$starter === null ? null : self::toolOf($tools, $toolCall);
+        $admitted = $tool?->admitsCall($toolCall->arguments()) ?? true;
+        try {
+            $outcome = self::$starter === null ? null : (self::$starter)($toolCall, static fn (): bool => $admitted && ($tool?->stillAdmitsCall() ?? true));
+        } catch (Throwable $stopped) {
+            // The run was stopped, or its start could not be stored: a lock
+            // the database did not give, say.
+            $tool?->dropsCall();
+
+            throw self::$stopped = $stopped;
+        }
+        $announcement = self::$resolving[array_key_last(self::$resolving) ?? -1] ?? null;
+        if ($outcome !== null) {
+            $tool?->dropsCall();
+            $text = $outcome instanceof ApprovalNotCarriedOut ? $outcome->result : $outcome;
             $refused = new ToolResult($toolCall->id, $toolCall->name, $toolCall->argumentsForResult(), $text, $toolCall->resultId);
+            if ($announcement !== null && is_string($outcome)) {
+                $announcement->invocations[] = ['call' => $toolCall, 'result' => $refused, 'durationMs' => 0.0, 'failed' => true, 'failure' => 'tool_error'];
+            }
 
             return ['toolResult' => $refused, 'events' => [new ToolResultEvent(id: EventID::generate(), timestamp: time(),
                 toolResult: $refused, messageId: $messageId, success: false, error: $text)],
                 'durationMs' => 0.0, 'failed' => true, 'failure' => 'tool_error'];
+        }
+
+        if ($announcement === null) {
+            return self::coreExecuteToolCall($tools, $toolCall, $messageId, $deferClassification);
         }
         $announcement->executing++;
         $startedAt = microtime(true);
@@ -385,105 +397,19 @@ final class ApprovedTools
     }
 
     /**
-     * The last tool-calling step of `$request`, and its index, or null.
+     * The tool core gives the call to. Null when core refuses the call before
+     * it reaches a tool: its arguments cannot be read, or no tool has its name.
      *
-     * @return array{0: AssistantMessage, 1: int}|null
+     * @param  array<int, Tool>  $tools
      */
-    private static function lastStep(TextRequest|StructuredRequest $request): ?array
+    private static function toolOf(array $tools, ToolCall $toolCall): ?DelegatingTool
     {
-        // The paused step, by the shared rule (G-397), never merely the
-        // newest step with tool calls.
-        $messages = $request->messages();
-        $at = PausedStep::indexIn($messages);
-        $step = $at === null ? null : $messages[$at];
+        if ($toolCall->hasMalformedArguments()) {
+            return null;
+        }
+        $named = array_values(array_filter($tools, static fn (Tool $tool): bool => $tool->name() === $toolCall->name));
 
-        return $step instanceof AssistantMessage ? [$step, $at] : null;
-    }
-
-    /** Whether the step being resumed repeats a call id among its calls or its approval requests (G-392). */
-    private static function repeatsCallIds(TextRequest|StructuredRequest $request): bool
-    {
-        $step = self::lastStep($request);
-        if ($step === null) {
-            return false;
-        }
-        $ids = array_map(static fn (ToolCall $call): string => $call->id, $step[0]->toolCalls);
-        $asked = array_map(static fn ($approval): string => $approval->toolCallId, $step[0]->toolApprovalRequests);
-        $approvals = array_map(static fn ($approval): string => $approval->approvalId, $step[0]->toolApprovalRequests);
-
-        return count($ids) !== count(array_unique($ids)) || count($asked) !== count(array_unique($asked))
-            || count($approvals) !== count(array_unique($approvals));
-    }
-
-    /**
-     * Resolve a step whose call ids repeat (G-387 round 13). A decision cannot
-     * say which of its calls it answers, so none of its gated calls runs: each
-     * gated call that has no result of its OWN (matched by position, never by
-     * id) gets the repeated-id denial, once. An ungated call is never given a
-     * denial: it ran when the step was taken. Recorded as core records a
-     * resolution: one result message after the step.
-     *
-     * @return \Generator<int, ToolResultEvent>
-     */
-    private function resolveRepeatedStep(TextRequest|StructuredRequest $request, string $messageId): \Generator
-    {
-        $step = self::lastStep($request);
-        if ($step === null) {
-            return;
-        }
-        [$assistant, $at] = $step;
-        $tools = collect($request->tools())->keyBy(fn (Tool $tool): string => $tool->name());
-        $messages = $request->messages();
-        $indexes = [];
-        $rows = [];
-        $results = [];
-        $responses = [];
-        for ($i = $at + 1, $n = count($messages); $i < $n; $i++) {
-            if (PausedStep::kindOfMessage($messages[$i]) !== PausedStep::RESULT) {
-                // The conversation moved on past this step: it was settled
-                // (and the replay folds its same-id results into one, so they
-                // can no longer be counted). Nothing here is open.
-                return;
-            }
-            if (! $messages[$i] instanceof ToolResultMessage) {
-                // This turn's own prompt, or a system row.
-                continue;
-            }
-            $indexes[] = $i;
-            $rows[] = CallPairing::ofResults($messages[$i]->toolResults);
-            $results = [...$results, ...$messages[$i]->toolResults];
-            $responses = [...$responses, ...$messages[$i]->toolApprovalResponses];
-        }
-        $answered = CallPairing::answered(CallPairing::ofCalls($assistant->toolCalls), $rows);
-        $denied = [];
-        foreach (array_values($assistant->toolCalls) as $index => $call) {
-            if ($answered[$index] || $tools->get($call->name)?->hasApprovalConfigured() !== true) {
-                continue;
-            }
-            $denied[] = $result = new ToolResult(
-                toolCallId: $call->id,
-                toolName: $call->name,
-                args: $call->argumentsForResult(),
-                result: Session::REPEATED_CALL_ID_REASON,
-                toolCallResultId: $call->resultId,
-            );
-            yield new ToolResultEvent(
-                id: EventID::generate(),
-                timestamp: time(),
-                toolResult: $result,
-                messageId: $messageId,
-                success: false,
-                error: Session::REPEATED_CALL_ID_REASON,
-            );
-        }
-        if ($denied === []) {
-            return;
-        }
-        if ($indexes !== []) {
-            $request->setMessages(array_values(array_filter($messages,
-                static fn (int $index): bool => ! in_array($index, $indexes, true), ARRAY_FILTER_USE_KEY)));
-        }
-        $request->addMessage(new ToolResultMessage([...$results, ...$denied], $responses));
+        return count($named) === 1 && $named[0] instanceof DelegatingTool ? $named[0] : null;
     }
 
     /** The kind core gives the refusal of this stored call, when it gives one. */
@@ -552,52 +478,48 @@ final class ApprovedTools
     }
 
     /**
-     * The messages with the results the resolver yielded so far merged into
-     * the tool results after the last assistant tool call, as core merges
-     * them once every call is resolved; null when nothing was resolved.
+     * Core's resolver, one event at a time. What it needs around it is there
+     * only while it works, never while its reader has an event.
      *
-     * @param  list<Message>  $messages
-     * @param  list<StreamEvent>  $events
-     * @return list<Message>|null
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
+     * @return Generator<int, StreamEvent>
      */
-    private static function merged(array $messages, array $events): ?array
+    private function resolving(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, ?Closure $started): Generator
     {
-        $resolved = [];
-        foreach ($events as $event) {
-            if ($event instanceof ToolResultEvent) {
-                $resolved[] = $event->toolResult;
-            }
+        $resolver = $this->resolveToolApprovalsAndYieldEvents($request, EventID::generate());
+        self::advance($resolver->rewind(...), $announcement, $started);
+        while ($resolver->valid()) {
+            yield $resolver->current();
+            self::advance($resolver->next(...), $announcement, $started);
         }
-        $assistant = null;
-        for ($i = count($messages) - 1; $i >= 0; $i--) {
-            if ($messages[$i] instanceof AssistantMessage && $messages[$i]->toolCalls !== []) {
-                $assistant = $i;
+    }
 
-                break;
+    /**
+     * Take core's resolver to its next event with no telemetry context visible
+     * to it; the reports it would have dispatched are collected by
+     * {@see self::executeToolCall()} and {@see self::failedToolExecution()}.
+     *
+     * @param  Closure(): void  $advance
+     * @param  (Closure(ToolCall, Closure(): bool): (ApprovalNotCarriedOut|string|null))|null  $started
+     */
+    private static function advance(Closure $advance, ResolutionAnnouncement $announcement, ?Closure $started): void
+    {
+        $outer = self::$starter;
+        self::$starter = $started;
+        $previous = Telemetry::enabled() ? app(ContextStack::class) : null;
+        if ($previous !== null) {
+            app()->instance(ContextStack::class, new ContextStack);
+        }
+        self::$resolving[] = $announcement;
+        try {
+            $advance();
+        } finally {
+            self::$starter = $outer;
+            self::$resolving = array_values(array_filter(self::$resolving,
+                static fn (ResolutionAnnouncement $resolving): bool => $resolving !== $announcement));
+            if ($previous !== null) {
+                app()->instance(ContextStack::class, $previous);
             }
         }
-        if ($resolved === [] || $assistant === null) {
-            return null;
-        }
-        $kept = [];
-        $after = [];
-        $results = [];
-        $responses = [];
-        foreach ($messages as $index => $message) {
-            if ($index > $assistant && $message instanceof ToolResultMessage) {
-                $results = [...$results, ...$message->toolResults];
-                $responses = [...$responses, ...$message->toolApprovalResponses];
-
-                continue;
-            }
-            if ($index > $assistant) {
-                $after[] = $message;
-            } else {
-                $kept[] = $message;
-            }
-        }
-
-        // Directly after the step (round 17), whatever rows follow it.
-        return [...$kept, new ToolResultMessage([...$results, ...$resolved], $responses), ...$after];
     }
 }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
@@ -35,9 +36,8 @@ use Tests\Support\G360;
 //  - G-404: an approved call that is running never also gets a "replaced"
 //    denial (PR1, PR2). Round 14 refused the superseding host row with the
 //    session lock; round 15 replaced that lock with the write-ahead started
-//    row, so the host row is recorded and the call is answered-in-progress. A new message writes the replaced denials
-//    and its own user row in ONE write (W1), and no decision lands in
-//    between (W2). Every pending reader honours the harness's marks.
+//    row, so the host row is recorded and the call is answered-in-progress. A new message ends the open question
+//    before its turn (W1), and no decision lands in between (W2). Every pending reader honours the harness's marks.
 //  - G-403: the replay keeps every result of calls that share an id.
 //  - Item 5: the replay emits each result once, in its own segment.
 //  - G-406: only the runtime's own record call is inside a run, never a
@@ -48,6 +48,8 @@ use Tests\Support\G360;
 // process: G360 refuses stray requests and fakes every one from here.
 
 const R14_REPLACED = 'Tool call was not run because a later step replaced it';
+
+const R14_NO_ANSWER = 'No approval response provided';
 
 beforeEach(function (): void {
     G360::reset();
@@ -224,7 +226,7 @@ it('refuses a new message sent while an approved call is running, so the call ke
         ->and(r14Session()->approvalStatus($approval))->not->toBe('superseded');
 });
 
-it('writes a new message and the denials of the step it replaces in one write, so a decision after a failed turn is refused (W1)', function (string $path): void {
+it('ends the question when the turn with a new message fails, so a decision after it is refused', function (string $path): void {
     $approval = r14Park();
     G360::$queue[] = G360::FAIL;
 
@@ -238,15 +240,15 @@ it('writes a new message and the denials of the step it replaces in one write, s
     $decision = r14Try(fn () => r14Session()->decide([new ToolApprovalResponse($approval, true)]));
 
     expect($turn)->toBe(RuntimeException::class)
-        // The replaced denial, then the message that replaced the step.
-        ->and(r14Rows())->toBe(['user', 'assistant', 'replaced', 'user'])
+        // The question is ended; the message of a failed turn is not stored.
+        ->and(r14Rows())->toBe(['user', 'assistant', 'tool_result'])
         ->and($decision)->toBe('approval_not_pending')
         ->and($this->ran)->toBe([])
-        ->and(r14Outcomes())->toBe(['call_paris' => [R14_REPLACED]])
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]])
         ->and(r14Session()->thread()->pendingApprovalIds())->toBe([]);
 })->with(['send', 'streamSteps', 'sendStructured']);
 
-it('records neither the denials nor the message when that one write fails, so the step stays decidable (W1, store failure)', function (): void {
+it('runs nothing for a decision after the write of a new message failed', function (): void {
     $approval = r14Park();
     DB::statement("CREATE TRIGGER r14_no_user BEFORE INSERT ON harness_thread_messages
         WHEN NEW.type = 'user' BEGIN SELECT RAISE(ABORT, 'outage'); END");
@@ -254,11 +256,12 @@ it('records neither the denials nor the message when that one write fails, so th
     DB::statement('DROP TRIGGER r14_no_user');
     G360::text('Done.');
 
-    r14Session()->decide([new ToolApprovalResponse($approval, true)]);
+    $decision = r14Try(fn () => r14Session()->decide([new ToolApprovalResponse($approval, true)]));
 
     expect($turn)->not->toBe('recorded')
-        ->and($this->ran)->toBe(['Paris'])
-        ->and(r14Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
+        ->and($decision)->toBe('approval_not_pending')
+        ->and($this->ran)->toBe([])
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]]);
 });
 
 it('records no decision between a new message\'s denials and its turn (W2)', function (string $path): void {
@@ -280,7 +283,7 @@ it('records no decision between a new message\'s denials and its turn (W2)', fun
     expect($decision)->toBeIn(['locked', 'approval_not_pending'])
         ->and(r14Session()->thread()->approvalDecisions())->toBe([])
         ->and($this->ran)->toBe([])
-        ->and(r14Outcomes())->toBe(['call_paris' => [R14_REPLACED]]);
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]]);
 })->with(['decide', 'streamDecision', 'approve']);
 
 // Every reader of what is pending honours the harness's own marks: a step
@@ -290,12 +293,12 @@ it('reads an approval the harness marked as answered, whatever row follows it', 
     $thread = r14Session()->thread();
     $thread->record([
         new UserMessage('Weather?'),
-        new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'])], [], [new ToolApprovalRequest('apr_r14', 'call_paris')]),
+        new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'], 'call_paris')], [], [new ToolApprovalRequest('apr_r14', 'call_paris')]),
     ], toolNames: ['weather']);
     $thread->storedMessages()->create([
         'position' => (int) $thread->storedMessages()->max('position') + 1, 'type' => 'tool_result', 'run_id' => null,
         'payload' => ['tool_results' => [['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'],
-            'result' => R14_REPLACED, 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => [],
+            'result' => R14_REPLACED, 'tool_call_result_id' => 'call_paris', 'artifacts' => []]], 'tool_approval_responses' => [],
             $mark => ['approval_ids' => ['apr_r14']]],
     ]);
     G360::text('Done.');
@@ -310,29 +313,32 @@ it('reads an approval the harness marked as answered, whatever row follows it', 
 })->with(['harness_superseded', 'harness_ended_by_start', 'harness_replaced']);
 
 // ---------------------------------------------------------------------------
-// G-403: the replay keeps every result of calls that share an id.
+// Two calls that share an id: the second result names the same call.
 // ---------------------------------------------------------------------------
 
-it('replays every result of two calls that share an id but not their tool or arguments', function (string $shape): void {
+it('stores nothing of a batch in which two calls share an id', function (string $shape): void {
     [$first, $second] = match ($shape) {
         'gated + gated' => [['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]],
         'ungated + gated' => [['echo', ['text' => 'hi']], ['weather', ['city' => 'Rome']]],
         'ungated + ungated' => [['echo', ['text' => 'one']], ['echo', ['text' => 'two']]],
     };
     $thread = r14Session()->thread();
-    $thread->record([
+    $stored = r14Try(fn () => $thread->record([
         new UserMessage('Go.'),
-        new AssistantMessage('', [new ToolCall('dup', $first[0], $first[1]), new ToolCall('dup', $second[0], $second[1])]),
-        new ToolResultMessage([new ToolResult('dup', $first[0], $first[1], 'first')]),
-        new ToolResultMessage([new ToolResult('dup', $second[0], $second[1], 'second')]),
+        new AssistantMessage('', [new ToolCall('dup', $first[0], $first[1], 'dup'), new ToolCall('dup', $second[0], $second[1], 'dup')]),
+        new ToolResultMessage([new ToolResult('dup', $first[0], $first[1], 'first', 'dup')]),
+        new ToolResultMessage([new ToolResult('dup', $second[0], $second[1], 'second', 'dup')]),
         new AssistantMessage('Both done.'),
-    ]);
-    G360::text('Next.');
+    ]));
 
+    expect($stored)->toBe(DuplicateToolCallId::class)
+        ->and(r14Rows())->toBe([]);
+
+    G360::text('Next.');
     r14Session()->send('And then?');
 
-    expect(array_map(fn (array $r): string => $r[3], r14Replay(r14Session()->thread())))->toBe(['first', 'second'])
-        ->and(array_sum(r14OutputCounts(G360::lastRequest())))->toBe(2);
+    expect(array_sum(r14OutputCounts(G360::lastRequest())))->toBe(0)
+        ->and($this->ran)->toBe([]);
 })->with(['gated + gated', 'ungated + gated', 'ungated + ungated']);
 
 // ---------------------------------------------------------------------------
@@ -368,7 +374,7 @@ it('replays each result once after a new message replaced a step with a result o
     r14Session()->send('And then?');
 
     expect(r14OutputCounts(G360::lastRequest()))->toBe(['call_echo' => 1, 'call_paris' => 1])
-        ->and(r14Outcomes())->toBe(['call_echo' => ['echo:hi'], 'call_paris' => [R14_REPLACED]]);
+        ->and(r14Outcomes())->toBe(['call_echo' => ['echo:hi'], 'call_paris' => [R14_NO_ANSWER]]);
 });
 
 // ---------------------------------------------------------------------------
@@ -460,17 +466,25 @@ it('records a host row that supersedes nothing while a run holds the lock', func
 });
 
 // Channel: the once-per-segment replay leaving out a result that is not a
-// repeat. Results with the same id, tool AND arguments are one call's to the
-// fold whether or not their rows are consecutive, exactly as before; results
-// that differ in any of the three are all replayed.
+// repeat. A second result for a call is refused across a system row as it is
+// in the next row; one result for each call is replayed.
 it('treats rows across a system row exactly as consecutive rows when it replays them', function (): void {
     $thread = r14Session()->thread();
-    $step = new AssistantMessage('', [new ToolCall('c', 'echo', ['text' => 'a']), new ToolCall('d', 'echo', ['text' => 'b'])]);
-    $thread->record([new UserMessage('Go.'), $step,
-        new ToolResultMessage([new ToolResult('c', 'echo', ['text' => 'a'], 'first')]),
-        new SystemMessage('A note.'),
-        new ToolResultMessage([new ToolResult('c', 'echo', ['text' => 'a'], 'first'), new ToolResult('d', 'echo', ['text' => 'b'], 'second')]),
-        new AssistantMessage('Done.')]);
+    $batch = static function (bool $twice): array {
+        $first = new ToolResult('c', 'echo', ['text' => 'a'], 'first', 'c');
+
+        return [new UserMessage('Go.'),
+            new AssistantMessage('', [new ToolCall('c', 'echo', ['text' => 'a'], 'c'), new ToolCall('d', 'echo', ['text' => 'b'], 'd')]),
+            new ToolResultMessage([$first]),
+            new SystemMessage('A note.'),
+            new ToolResultMessage([...($twice ? [$first] : []), new ToolResult('d', 'echo', ['text' => 'b'], 'second', 'd')]),
+            new AssistantMessage('Done.')];
+    };
+
+    expect(r14Try(fn () => $thread->record($batch(true))))->toBe(DuplicateToolCallId::class)
+        ->and(r14Rows())->toBe([]);
+
+    $thread->record($batch(false));
 
     expect(array_map(fn (array $r): string => $r[1].'='.$r[3], r14Replay(r14Session()->thread())))->toBe(['c=first', 'd=second']);
 });
