@@ -222,11 +222,33 @@ it('does not send a result the application recorded with the id of a run to an e
     }
 })->with(['OpenAI chat completions', 'Anthropic']);
 
-// The same when a run stores the result, and the application gave the next
-// step the id of that run.
-it('does not send the result a run stored behind two later steps to an earlier call that was refused', function (string $format): void {
+// The later step asks again for the call that was refused: its approval is
+// refused, and nothing runs that could store a result.
+it('refuses an approval of a refused call recorded again, and sends the first step with its denial', function (string $format): void {
     paySession()->thread()->record([new UserMessage('go')]);
     leftOutStep('fc_1', 'call_0', 'ALICE', 'apr_0');
+    paySession()->decide([new ToolApprovalResponse('apr_0', false, 'Stop.')]);
+    leftOutStep('fc_1', 'call_1', 'ALICE', 'apr_1');
+    $told = payAnswer('decide()', [['apr_1', true]]);
+    expect($told)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and($told->code())->toBe('approval_not_pending')
+        ->and($told->notRecorded)->toBe(['apr_1' => 'not_waiting'])
+        ->and($this->paid)->toBe([]);
+
+    hostCallSentOn($this, $format);
+    foreach (['next', 'again'] as $turn) {
+        expect(hostCallNext())->toBeNull()
+            ->and(hostCallRead($this))->toBe([['fc_1', 'Stop.']])
+            ->and($this->paid)->toBe([]);
+    }
+})->with(['OpenAI chat completions', 'Anthropic']);
+
+// The same when a run stores the result, and the application gave the next
+// step the id of that run. The first call pays someone else, so the second is
+// a call of its own.
+it('does not send the result a run stored behind two later steps to an earlier call that was refused', function (string $format): void {
+    paySession()->thread()->record([new UserMessage('go')]);
+    leftOutStep('fc_1', 'call_0', 'DAVE', 'apr_0');
     paySession()->decide([new ToolApprovalResponse('apr_0', false, 'Stop.')]);
     leftOutStep('fc_1', 'call_1', 'ALICE', 'apr_1');
     $this->during = static function (): void {
