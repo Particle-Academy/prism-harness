@@ -2405,7 +2405,7 @@ class Session
      * runner start ended the call before any resume acted on it, so it never
      * ran), `interrupted` (approved, and its call was started but never got
      * a result: it may have run, and it is never run again; G-387 round 15),
-     * or `unknown` (this thread never issued it). An approval in a
+     * or `unknown` (no step of this thread asks for it). An approval in a
      * cancelled run never reads `pending`. A denial stored after the approved
      * call had started, or had its result, did not stop it: the approval
      * never reads `denied` for that.
@@ -2414,8 +2414,7 @@ class Session
     {
         // Read, never created: a read the tool-resolution view allows.
         $thread = Thread::existingAt($this->address());
-        $runId = $thread?->approvalRunId($approvalId);
-        if ($thread === null || $runId === null) {
+        if ($thread === null || ($thread->approvalRunId($approvalId) === null && ! $thread->askedByApplication($approvalId))) {
             return 'unknown';
         }
         $decided = $thread->reportedDecisions();

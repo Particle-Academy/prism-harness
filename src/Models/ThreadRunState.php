@@ -1015,6 +1015,28 @@ trait ThreadRunState
     }
 
     /**
+     * Whether a step the application recorded asks for this approval: a
+     * question about a call of its own row, which a request sends. One in a
+     * row that is left out, or that names no call of its row, does not count.
+     *
+     * @internal Read for an approval's status.
+     */
+    public function askedByApplication(string $approvalId): bool
+    {
+        return $this->readOnce(function () use ($approvalId): bool {
+            $stored = $this->askingRow($approvalId);
+            $step = $stored === null || isset($this->unreplayableRows()['omit'][(int) $stored->position]) ? null : self::storedMessage($stored);
+            if ($approvalId === '' || ! $step instanceof AssistantMessage || ! self::recordedByHost($step)) {
+                return false;
+            }
+            $calls = array_map(static fn (ToolCall $call): string => $call->id, $step->toolCalls);
+
+            return array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => $request->approvalId === $approvalId
+                && in_array($request->toolCallId, $calls, true)) !== [];
+        });
+    }
+
+    /**
      * The runs that began to act on the answers to the paused step while the
      * call of this approval stayed open: those that stored the start of a
      * call behind the step, or a message of their own. None once the call has
