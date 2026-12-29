@@ -69,7 +69,7 @@ it('leaves the result of a call with that call when another one has its id and n
     }
 
     expect($paid)->toBe(0)
-        ->and(count(array_filter($results, static fn (array $result): bool => $result[0] === $ran)))->toBe($asked === $ran ? 2 : 1, (string) json_encode($results))
+        ->and(count(array_filter($results, static fn (array $result): bool => $result[0] === $ran)))->toBe($asked === $ran ? 2 : 1)
         ->and($results)->toBe([[$ran, 'PAID'], [$asked, 'Tool call was not run because another call in this step has the same id']]);
 })->with([
     'two numbers written differently' => ['numbers-written-differently', '{"to":"1"}', '{"to":"01"}'],

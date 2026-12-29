@@ -197,21 +197,7 @@ uses()->afterEach(function (): void {
 // test runs in one process: a lock a test takes and never releases must not
 // count as held in the tests after it. Cleared before as well, because a
 // failure above ends the after-checks of its test.
-uses()->beforeEach(function (): void {
-    harnessPrintHeldLocks('before '.static::class.'::'.$this->nameWithDataSet());
-    harnessForgetHeldLocks();
-})->afterEach(function (): void {
-    harnessPrintHeldLocks('after '.static::class.'::'.$this->nameWithDataSet());
-    harnessForgetHeldLocks();
-})->in(__DIR__);
-
-function harnessPrintHeldLocks(string $when): void
-{
-    $held = (new ReflectionProperty(Session::class, 'held'))->getValue();
-    if ($held !== []) {
-        fwrite(STDERR, PHP_EOL."[held-lock] {$when} | ".json_encode($held).PHP_EOL);
-    }
-}
+uses()->beforeEach(fn () => harnessForgetHeldLocks())->afterEach(fn () => harnessForgetHeldLocks())->in(__DIR__);
 
 function harnessForgetHeldLocks(): void
 {
