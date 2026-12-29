@@ -2430,7 +2430,11 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return $this->deciding(function () use ($messages, $runId, $toolNames, $outside, $answers, $endSteps, $newOutcomes, $decisions, $facts): self {
+        //
+        // Asked before the write: a tool source may be slow, or write itself.
+        $unsupplied = $this->unsuppliedNames($messages);
+
+        return $this->deciding(function () use ($messages, $runId, $toolNames, $outside, $answers, $endSteps, $newOutcomes, $decisions, $facts, $unsupplied): self {
             self::assertLease($facts['lease'] ?? null);
             if ($facts !== null && $runId !== null) {
                 $this->removeJournal($facts['journal'], $runId);
@@ -2484,6 +2488,9 @@ class Thread extends Model implements ThreadContract
                     // own approval requests name, so the next turn
                     // resolves it instead of sending its calls unanswered.
                     $payload['harness_tool_names'] = array_values(array_unique($toolNames ?? self::requestedToolNames($message)));
+                    // The calls no tool stood behind as the question was
+                    // asked: a yes to one never runs a tool registered later.
+                    $payload[self::UNSUPPLIED_AT_PARK] = self::unsuppliedCalls($message, $unsupplied);
                 }
                 if ($decisions || (! $outside && $message instanceof AssistantMessage && $this->asksFirst($message))) {
                     // Written by a version that records a call's start: with

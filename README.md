@@ -2510,6 +2510,13 @@ runs with no further model step, and the next `advance()` blocks the plan.
   starts the call. An approval for it can be accepted without an error, but it has no effect: the model
   reads `Tool call has no stored result, it may have run`. A denial still counts, and the model reads
   its reason. Store the question in the message that holds the call.
+- When your application stores a step that asks about a call, the harness notes whether the session
+  offers a tool of that name at that moment. When it does not, the call never runs, also after a yes,
+  after a new message and when you register the tool later: the model reads
+  `Tool call was not run because its tool is not offered`. Register the tool, and choose the mode that
+  lists it, before you store the question. When a tool source fails at that moment, `record()` fails
+  with its error and stores nothing. On a thread you reached without its session, the harness notes it
+  only when nothing registered for the thread's agent could supply the tool.
 - When your application stores a step itself and runs one of its calls, the harness does not know that
   the call ran, and an approval given after that can run it again. Store the result of each call your
   application runs before you ask for an approval.

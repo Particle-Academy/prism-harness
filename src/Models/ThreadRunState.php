@@ -6,6 +6,8 @@ namespace Prism\Harness\Models;
 
 use Closure;
 use LogicException;
+use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\BlankTurns;
@@ -17,6 +19,7 @@ use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\StoredAnswer;
 use Prism\Harness\Support\UnsuppliedAtPark;
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -63,7 +66,7 @@ trait ThreadRunState
     /**
      * Whether a tool is in this thread's session's offer now: set by the
      * session that hands the thread out. A thread reached any other way has
-     * none, and every call of a step a run parks on it counts as not supplied.
+     * none (see unsuppliedNames()).
      *
      * @var (Closure(string): bool)|null
      */
@@ -179,9 +182,6 @@ trait ThreadRunState
             // The steps the parked run used, its children included, and
             // what it had left: the count its resume continues.
             $payload = [...$payload, ...($facts['parked'] ?? [])];
-            if ($facts['trusted']) {
-                $payload[self::UNSUPPLIED_AT_PARK] = $this->unsuppliedCalls($message);
-            }
         }
         foreach ($facts['ended'] as $ended) {
             if ($message instanceof ToolResultMessage && $ended['message'] === $message) {
@@ -205,16 +205,53 @@ trait ThreadRunState
     }
 
     /**
-     * The calls of `$step` whose tool no source supplies now, each by its id
-     * and the approval asked for it. With no offer to ask, every call.
+     * The tools the steps of `$messages` ask about that no source supplies
+     * now. The session that handed the thread out answers from its offer; a
+     * source that fails is never read as "not supplied": the write fails.
      *
+     * Without a session only what is certain counts: no registration for the
+     * thread's agent could supply the tool, and it is not one the harness adds
+     * itself. A tool a provider may supply is known only to a session, so
+     * nothing is said of it.
+     *
+     * @param  list<Message>  $messages
+     * @return array<array-key, true> by tool name
+     */
+    private function unsuppliedNames(array $messages): array
+    {
+        $supplied = [];
+        foreach ($messages as $message) {
+            if (! $message instanceof AssistantMessage || $message->toolApprovalRequests === []) {
+                continue;
+            }
+            foreach ($message->toolCalls as $call) {
+                $supplied[$call->name] ??= $this->offerProbe !== null ? ($this->offerProbe)($call->name) : $this->maySupply($call->name);
+            }
+        }
+
+        return array_fill_keys(array_keys(array_filter($supplied, static fn (bool $is): bool => ! $is)), true);
+    }
+
+    /** Whether a tool of this name could be offered to this thread's agent in any session. */
+    private function maySupply(string $name): bool
+    {
+        return app(ToolRegistry::class)->forAgent($this->agent_id)->mayProvide($name)
+            || $name === 'skill_read' || in_array($name, PlanMachine::TOOLS, true)
+            || app(ModeRegistry::class)->forAgent($this->agent_id)->declaresSubagent($name);
+    }
+
+    /**
+     * The calls of `$step` whose tool `$unsupplied` names, each by its id and
+     * the approval asked for it.
+     *
+     * @param  array<array-key, true>  $unsupplied  see unsuppliedNames()
      * @return list<array{tool_call_id: string, approval_id: string|null}>
      */
-    private function unsuppliedCalls(AssistantMessage $step): array
+    private static function unsuppliedCalls(AssistantMessage $step, array $unsupplied): array
     {
         $entries = [];
         foreach ($step->toolCalls as $call) {
-            if ($this->offerProbe !== null && ($this->offerProbe)($call->name)) {
+            if (! isset($unsupplied[$call->name])) {
                 continue;
             }
             $asked = array_values(array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => $request->toolCallId === $call->id));
@@ -581,7 +618,9 @@ trait ThreadRunState
 
     /**
      * The ids of the paused step's calls whose tool was not supplied when the
-     * step was stored. Only what the runtime itself wrote is read as such.
+     * step was stored. The harness writes that beside the message on every
+     * step that asks, whoever records it: nothing in the message can set it.
+     * A step stored without it names none.
      *
      * @param  array{assistant: AssistantMessage, position: int, open: list<ToolCall>, run_id: ?string, payload: array<array-key, mixed>, trusted: bool}  $step
      * @return array<string, true>
@@ -589,7 +628,7 @@ trait ThreadRunState
     private static function unsuppliedIds(array $step): array
     {
         $calls = array_values($step['assistant']->toolCalls);
-        $named = app(UnsuppliedAtPark::class)->named($step['trusted'] ? $step['payload'] : [], $calls, $step['position']);
+        $named = app(UnsuppliedAtPark::class)->named($step['payload'], $calls, $step['position']);
         $ids = [];
         foreach ($calls as $at => $call) {
             if ($named[$at] ?? true) {
