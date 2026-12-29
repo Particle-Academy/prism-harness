@@ -1318,7 +1318,15 @@ it('writes no decision for a resumer whose lease lapsed after its pending check,
 
     expect($fired)->toBeTrue()
         ->and($second)->toBe('recorded')
-        ->and($first)->toBe('lock_lost', (string) json_encode(['ran' => $this->ran, 'decisions' => r18DecisionRows($approval), 'events' => $events, 'first' => $firstApproves, 'second' => $secondApproves, 'path' => $path]))
+        // decide() judges and writes in one go, before the session's lock: it
+        // finds the other worker's decision. An approval that decision already
+        // settled adds nothing, a denial of a call that ran is refused. The
+        // stream, whose lock lapsed, finds its lock lost.
+        ->and($first)->toBe(match (true) {
+            ! $firstApproves => 'approval_not_pending',
+            $path === 'decide' => 'recorded',
+            default => 'lock_lost',
+        })
         // ONE decision for the approval: the lapsed resumer wrote none.
         ->and(r18DecisionRows($approval))->toBe([['approved' => $secondApproves]])
         // ONE audit event, the second's: a refused decision is never announced.
