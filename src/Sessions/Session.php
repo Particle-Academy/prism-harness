@@ -2042,6 +2042,10 @@ class Session
      * waiting on reads as settled-cancelled ({@see self::approvalStatus()}),
      * and deciding one is refused.
      *
+     * So is a run that ended while the thread still waits: the one that asked,
+     * and the session's last run, which may have ended before it carried the
+     * answers out. No later run starts those calls.
+     *
      * A run that ENDED (failed or completed) while its step was held on
      * tools that outlast their turn (G-391.6) keeps its status: only its held
      * tools are cancelled. Cancelling an ended run's held tools takes the
@@ -2089,6 +2093,12 @@ class Session
             }
             if ($run === null) {
                 return CancelOutcome::NoTurn;
+            }
+            $last = ($run['id'] ?? null) === $runId;
+            if (! $last && ($run['status'] ?? null) !== 'running' && $this->stepWaitsFor($runId, false)) {
+                // An earlier run asked what the thread still waits on, and the
+                // run after it ended without carrying the answers out.
+                $run = ['id' => $runId];
             }
             if (($run['id'] ?? null) !== $runId) {
                 $history = is_array($state['run_history'] ?? null) ? $state['run_history'] : [];
@@ -2141,7 +2151,7 @@ class Session
 
                 return CancelOutcome::NotRunning;
             }
-            if ($requested || $status === 'cancelled' || ! $this->parkedOn($runId)) {
+            if ($requested || ! $this->stepWaitsFor($runId, $last)) {
                 return CancelOutcome::NotRunning;
             }
             // Parked on a person: no process is running it, so it is settled
@@ -2150,8 +2160,11 @@ class Session
             $this->cancelTreeOf($runId);
             $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                 $this->agent(), $tag('turn_id'), 'parked');
-            $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
-                $this->agent(), $tag('turn_id'));
+            // A run that ended cancelled on its own ledger has announced that.
+            if ($status !== 'cancelled') {
+                $events[] = new RunCancelled($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
+                    $this->agent(), $tag('turn_id'));
+            }
 
             return CancelOutcome::Ok;
         });
@@ -2558,6 +2571,26 @@ class Session
     private function parkedOn(string $runId): bool
     {
         return in_array($runId, $this->waitingRuns(), true);
+    }
+
+    /**
+     * Whether the thread still waits on a question run `$runId` asked, or on
+     * an answer nothing carried out yet, and no cancel ended it. `$last`: the
+     * session's last run, stopped for the whole step, whoever asked. A
+     * question the application stored counts for it only once it is answered.
+     */
+    private function stepWaitsFor(string $runId, bool $last): bool
+    {
+        $thread = $this->thread();
+        $decided = $thread->decidedApprovalIdsAwaitingResult();
+        foreach ([...$thread->pendingApprovalIds(), ...$decided] as $approvalId) {
+            $asker = $thread->approvalRunId($approvalId);
+            if (($asker === $runId || ($last && ($asker !== null || in_array($approvalId, $decided, true)))) && ! $this->approvalCancelled($approvalId, $thread)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return list<string> the runs that asked what the thread still waits on, as their own rows name them */

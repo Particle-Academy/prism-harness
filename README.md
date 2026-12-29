@@ -1407,6 +1407,9 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   not started yet when it was carrying out several: the model reads `Not run: the run was
   cancelled.` for each. What is asked after the cancel is not affected. A cancel on the ledger
   of a `RunContext` stops that run only, and a later run can carry its approved calls out.
+  Where a later run ended without carrying the answers out, `cancel()` takes the id of the run that
+  asked or of that later run. Do not wrap a turn in a database transaction of your own: a run stores
+  each step as it goes, and other processes have to see it.
   A durable store of your own that reads from a database snapshot should implement
   `ReadsCurrentState`, as the database store does, so that a cancel is seen up to the start of a call.
 - **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error

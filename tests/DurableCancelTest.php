@@ -32,6 +32,7 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Stores\DatabaseSessionStore;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Subagents\RunLedger;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\PendingTool;
@@ -1183,6 +1184,79 @@ it('starts no call when the cancel record cannot be locked, and leaves its appro
         g285Turn('send', $prompt);
         expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
     }
+});
+
+// The run that asked has ended, and so has one that began to carry the answers
+// out and did not finish. A Stop by either id ends what still waits.
+it('cancels the waiting step of a session whose last run ended without carrying it out', function (string $way, string $by): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    $asking = g285RunId();
+    dropAfterTheAnswer(g285Worker(), $asked, [true, true]);
+    $store = new RefusesACurrentRead(DB::connection());
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store, $store, runtime: app(AgentRuntime::class));
+    $context = RunContext::root('host_run', new RunBudget(20));
+    $this->during['search'] = function () use ($way, $store, $context): void {
+        match ($way) {
+            'cancelled on its ledger' => $context->ledger->cancel(RunLedger::CANCELLED),
+            'stopped by the application' => $context->ledger->cancel('the person closed the window'),
+            'failed' => $store->refuses = true,
+        };
+    };
+    $ended = null;
+    try {
+        $session->send('', null, [], $context);
+    } catch (Throwable $ended) {
+    }
+    $last = g285RunId();
+    expect($ended)->not->toBeNull()
+        ->and($last)->not->toBe($asking)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(g285Web()->run()['status'])->toBe($way === 'cancelled on its ledger' ? 'cancelled' : 'failed')
+        // The yes still stands: without a Stop the next turn carries it out.
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('approved');
+    $this->events = [];
+    $runId = $by === 'the run that asked' ? $asking : $last;
+
+    expect(g285Cancel(g285Web(), 'run_'.str_repeat('e', 24)))->toBe(CancelOutcome::Refused)
+        ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok)
+        ->and(g285Cancel(g285Web(), $asking))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Cancel(g285Web(), $last))->toBe(CancelOutcome::NotRunning)
+        // A run that ended cancelled has said so already.
+        ->and(g285EventNames($this->events))->toBe($way === 'cancelled on its ledger' && $runId === $last ? ['RunCancelRequested'] : ['RunCancelRequested', 'RunCancelled'])
+        ->and($this->events[0]->runId)->toBe($runId)
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled')
+        ->and(fn () => g285Worker()->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    $this->during = [];
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(G360::outputs()['call_g360_2'])->toBe(RUN_WAS_CANCELLED);
+})->with(['cancelled on its ledger', 'stopped by the application', 'failed'])->with(['the run that asked', 'the last run']);
+
+it('leaves the question of a running run alone when an ended one is cancelled', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    g285Worker()->send('go');
+    $asking = g285RunId();
+    $outcome = null;
+    $this->during['search'] = function () use (&$outcome, $asking): void {
+        $outcome = g285Cancel(g285Web(), $asking);
+    };
+    G360::calls([['search', ['query' => 'lions']], ['weather', ['city' => 'Rome']]]);
+    $asked = g285Worker()->send('Something else')->pendingApprovals();
+    expect($outcome)->toBe(CancelOutcome::NotRunning)
+        ->and($asked)->toHaveCount(1)
+        // Nothing of the ended run waits any more, and the new question is not its own.
+        ->and(g285Cancel(g285Web(), $asking))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Web()->approvalStatus($asked[0]->approvalId))->toBe('pending');
+
+    G360::text('Sunny.');
+    g285Worker()->approve($asked[0]->approvalId);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::NotRunning);
 });
 
 // A child answers in a session of its own. In a tree the application built,
