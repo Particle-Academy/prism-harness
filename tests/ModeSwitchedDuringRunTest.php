@@ -640,11 +640,11 @@ function helperYes(string $form, string $id): void
 /** The subagent makes one request of its own, and the turn that carries the yes out one more. */
 function expectHelperStarts(bool $starts, string $id): void
 {
-    $test = test();
+    $case = test();
     $sent = $starts ? 3 : 2;
-    expect($test->sent)->toHaveCount($sent)
-        ->and($test->ran)->toBe([])
-        ->and(str_contains($test->sent[$sent - 1], SWITCHED_AWAY))->toBe(! $starts);
+    expect($case->sent)->toHaveCount($sent)
+        ->and($case->ran)->toBe([])
+        ->and(str_contains($case->sent[$sent - 1], SWITCHED_AWAY))->toBe(! $starts);
     if (! $starts) {
         $late = null;
         try {
@@ -652,11 +652,11 @@ function expectHelperStarts(bool $starts, string $id): void
         } catch (ApprovalNotPending $refused) {
             $late = $refused->notRecorded;
         }
-        expect($late)->toBe([$id => 'call_answered'])->and($test->sent)->toHaveCount($sent);
+        expect($late)->toBe([$id => 'call_answered'])->and($case->sent)->toHaveCount($sent);
     }
     switchedTurn('send');
 
-    expect($test->sent)->toHaveCount($sent + 1)->and($test->ran)->toBe([]);
+    expect($case->sent)->toHaveCount($sent + 1)->and($case->ran)->toBe([]);
 }
 
 // The mode can be switched between a question and the turn that carries the
