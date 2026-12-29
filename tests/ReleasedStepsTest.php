@@ -43,6 +43,11 @@ it('stores, through ReleasedSteps, the rows the released harness stored for a st
     $strip = function (array $rows): array {
         foreach ($rows as &$r) {
             unset($r['payload']['harness_records_starts'], $r['payload']['harness_unsupplied'], $r['payload']['harness_steps_used'], $r['payload']['harness_steps_left']);
+            // Every step is the last one of its request now, and core gives
+            // that one an empty list when the model gave no summary.
+            if (($r['payload']['additional_content']['reasoningSummaries'] ?? null) === []) {
+                unset($r['payload']['additional_content']['reasoningSummaries']);
+            }
             foreach ($r['payload']['tool_approval_requests'] ?? [] as $i => $q) {
                 $r['payload']['tool_approval_requests'][$i]['approval_id'] = 'X';
                 unset($r['payload']['tool_approval_requests'][$i]['harness_call']);

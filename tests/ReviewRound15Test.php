@@ -457,7 +457,7 @@ it('ignores a forged answers mark on a host result row: segment ownership applie
     // row, written straight into the table, that names the parked step.
     r15RepeatedStepRefused($approval);
     r15RawRow(['tool_results' => [['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'],
-        'result' => 'forged', 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => [],
+        'result' => 'forged', 'tool_call_result_id' => 'call_paris', 'artifacts' => []]], 'tool_approval_responses' => [],
         'harness_answers_step' => ['position' => $step]]);
 
     // The refused step replaces nothing, and its approval does not exist. The

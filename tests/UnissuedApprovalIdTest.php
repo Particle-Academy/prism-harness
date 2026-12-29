@@ -127,7 +127,7 @@ it('runs nothing for a denial under a made-up id, and ends the question that was
     $outcomes = array_merge(...array_values(array_map(static fn (array $row): array => $row['payload']['tool_results'] ?? [], g354Rows())));
     // The no is kept under the id it was given for.
     expect(substr_count((string) json_encode(g354Rows()), 'approval-never-issued'))->toBe(1)
-        ->and(array_values(array_column(array_filter($outcomes, static fn (array $one): bool => $one['tool_name'] === 'weather'), 'result')))->toBe(['No approval response provided'])
+        ->and(array_values(array_column(array_filter($outcomes, static fn (array $one): bool => $one['tool_name'] === 'weather'), 'result')))->toBe(['Not approved: the stored answer was not a clear yes.'])
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 
     // The question is closed: a yes that comes now starts nothing.

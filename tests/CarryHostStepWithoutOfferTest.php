@@ -448,15 +448,17 @@ it('answers an unasked gated call of a host step when its step is resolved', fun
         carryhostOfferSession()->send('Something else.');
     }
     carryhostOfferSession()->send('Next question.');
+    carryhostOfferSession()->send('Another question.');
 
     // The application stored this step and may have run its call itself, so
-    // the model is told that.
+    // the model is told that, in every request alike. It is no outcome, and
+    // none is stored: the application can still record the real one.
     $text = 'Tool call has no stored result, it may have run';
     $outcomes = carryhostStoredOutcomes();
     $all = array_merge(...array_values(carryhostStoredOutcomes()));
     expect($this->ran)->toBe($then === 'resume' ? ['Paris', 'Rome'] : ['Paris'])
-        ->and(carryhostSentOutputs(array_slice($this->requests, $sent), 'h2'))->toBe([$text])
-        ->and($outcomes['h2'] ?? [])->toBe([$text])
+        ->and(array_map(static fn (array $request): array => carryhostSentOutputs([$request], 'h2'), array_slice($this->requests, $sent)))->toBe([[$text], [$text], [$text]])
+        ->and($outcomes['h2'] ?? [])->toBe([])
         ->and($all)->not->toContain('Tool call was interrupted, it may have run')
         ->and(carryhostOfferOrphans($this->requests))->toBe([])
         ->and($this->rejected)->toBe(0)

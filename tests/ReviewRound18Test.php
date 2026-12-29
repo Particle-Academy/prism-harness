@@ -532,7 +532,7 @@ it('reads the trust column again until it is there: a missing column is never ca
 // never reported "replaced": a resume still has it to act on.
 // ---------------------------------------------------------------------------
 
-it('reports parked elsewhere, never replaced, when a newer step was decided while the turn stopped (F2, A15)', function (bool $approved): void {
+it('reports parked elsewhere, never replaced, when a newer step was decided while the turn stopped (F2, A15)', function (bool $approved, bool $byThePerson): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $wrote = false;
     Event::listen(RunFinished::class, function () use (&$wrote, $approved): void {
@@ -554,19 +554,21 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
         ->and($this->ran)->toBe([]);
 
     // A yes in a row the application wrote starts no call. The person's own
-    // yes runs it, once.
-    G360::text('Done.');
-    r18Session()->send('');
-    expect($this->ran)->toBe([]);
-    if ($approved) {
+    // yes runs it, once, when it comes before the next turn. That turn closes
+    // the call, and the model reads that it may have run.
+    if ($byThePerson) {
         G360::text('Ran.');
         r18Session()->approve('apr_newer');
         expect($this->ran)->toBe(['Rome']);
-        G360::text('Again.');
-        r18Session()->send('');
-        expect($this->ran)->toBe(['Rome']);
     }
-})->with(['approved' => true, 'denied' => false]);
+    G360::text('Done.');
+    r18Session()->send('');
+    expect($this->ran)->toBe($byThePerson ? ['Rome'] : []);
+    if ($approved && ! $byThePerson) {
+        expect(r18Try(fn () => r18Session()->approve('apr_newer')))->toBe('approval_not_pending')
+            ->and($this->ran)->toBe([]);
+    }
+})->with(['approved' => [true, false], 'approved, and by the person before the next turn' => [true, true], 'denied' => [false, false]]);
 
 it('reads a copy of an in-flight call from a request body alone (invariant 9 oracle)', function (): void {
     $call = fn (string $id, array $args): array => ['type' => 'function_call', 'call_id' => $id, 'name' => 't', 'arguments' => json_encode($args)];
@@ -587,7 +589,7 @@ it('reads a copy of an in-flight call from a request body alone (invariant 9 ora
 // never voided by the run's next model step.
 // ---------------------------------------------------------------------------
 
-it('takes no further model step over a newer step whose approval was decided meanwhile (A16, A18)', function (bool $approved): void {
+it('takes no further model step over a newer step whose approval was decided meanwhile (A16, A18)', function (bool $approved, bool $byThePerson): void {
     G360::calls([['echo', ['text' => 'outer'], 'call_outer']]);
     $this->during = function () use ($approved): void {
         $thread = r18Session()->thread();
@@ -602,23 +604,24 @@ it('takes no further model step over a newer step whose approval was decided mea
     // The run stopped before its next model step, RAISING parked_elsewhere
     // (found during the run; A7): the newer step stays as it is. A yes in a
     // row the application wrote starts no call; the person's own yes runs it,
-    // once.
+    // once, when it comes before the next turn, which closes the call.
     expect($outcome)->toBe('run_not_permitted:parked_elsewhere')
         ->and($this->ran)->toBe(['outer'])
         ->and(r18Session()->thread()->storedMessages()->get()->map(fn (ThreadMessage $row): string => (string) ($row->payload['content'] ?? ''))->all())->not->toContain('Outer done.');
-    // The scripted reply left over from the run that stopped, then this one's.
-    G360::text('Done.');
-    r18Session()->send('');
-    expect($this->ran)->toBe(['outer']);
-    if ($approved) {
+    // The scripted reply left over from the run that stopped comes first.
+    if ($byThePerson) {
         G360::text('Ran.');
         r18Session()->approve('apr_newer');
         expect($this->ran)->toBe(['outer', 'Rome']);
-        G360::text('Again.');
-        r18Session()->send('');
-        expect($this->ran)->toBe(['outer', 'Rome']);
     }
-})->with(['approved' => true, 'denied' => false]);
+    G360::text('Done.');
+    r18Session()->send('');
+    expect($this->ran)->toBe($byThePerson ? ['outer', 'Rome'] : ['outer']);
+    if ($approved && ! $byThePerson) {
+        expect(r18Try(fn () => r18Session()->approve('apr_newer')))->toBe('approval_not_pending')
+            ->and($this->ran)->toBe(['outer']);
+    }
+})->with(['approved' => [true, false], 'approved, and by the person before the next turn' => [true, true], 'denied' => [false, false]]);
 
 it('runs its own next step whole when a host step with an ungated call was written while a tool ran (A16)', function (bool $gatedToo): void {
     G360::calls([['echo', ['text' => 'one'], 'u1']]);
@@ -679,17 +682,22 @@ it('reads an ungated call of a released step with no started row as interrupted,
         ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call has no stored result, it may have run'])
         ->and(SentRequests::since())->toBe([]);
 
-    // A9, decided: the resume stores that answer as the call's ONE outcome
-    // (decision 7, the first result stands). A host that has the call's real
-    // result records it BEFORE any resume (README); one recorded after is
-    // not sent.
-    expect(r18Outcomes()['u1'] ?? [])->toBe(['Tool call has no stored result, it may have run']);
+    // That answer is no outcome and none is stored: every later turn reads the
+    // same, until the host records the call's real result.
+    foreach (['Later.', 'Later again.'] as $reply) {
+        expect(r18Outcomes()['u1'] ?? [])->toBe([]);
+        G360::text($reply);
+        r18Session()->send('And?');
+        expect(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call has no stored result, it may have run'])
+            ->and($this->ran)->toBe(['Paris']);
+    }
     r18Session()->thread()->record([new ToolResultMessage([
         new ToolResult('u1', 'echo', ['text' => 'one'], 'echo:one (host)', 'u1'),
     ])]);
     G360::text('Again.');
     r18Session()->send('And now?');
-    expect(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call has no stored result, it may have run'])
+    expect(r18SentOutputs()['u1'] ?? null)->toBe(['echo:one (host)'])
+        ->and($this->ran)->toBe(['Paris'])
         ->and(SentRequests::since())->toBe([]);
 });
 
@@ -777,9 +785,10 @@ it('keeps the answer that arrives while a parking turn stops, and acts on it in 
 
     // The parking turn still holds the session's lock in its end events: the
     // concurrent resume is refused, but the person's answer is kept, and the
-    // next turn acts on it, once.
+    // next turn acts on it, once. The turn waits for that resume, with
+    // nothing left to decide.
     expect($concurrent)->toBe('locked')
-        ->and($response->awaitingApproval())->toBeFalse()
+        ->and($response->awaitingApproval())->toBeTrue()
         ->and($response->pendingApprovals())->toBe([])
         ->and($response->decidedAwaitingResume)->toBeTrue()
         ->and($this->ran)->toBe([]);

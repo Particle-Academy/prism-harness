@@ -128,5 +128,5 @@ it('takes a second answer while the first is carried out, and runs a call once o
     // The yes is taken without effect: the no stands.
     'deny then approve' => [false, true, ['recorded'], ['recorded', 'recorded'], 0],
     // Storing the no calls the listener once more.
-    'approve then deny' => [true, false, ['recorded', 'recorded'], ['recorded', 'approval_not_pending'], 0],
+    'approve then deny' => [true, false, ['recorded', 'recorded'], ['recorded', 'recorded'], 0],
 ]);

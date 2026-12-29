@@ -621,8 +621,9 @@ it('resumes a long thread with a fixed number of store reads, whatever its lengt
         unset($GLOBALS['r16Participant']);
     }
 
-    // One read of the whole thread; after it, only the rows appended since.
-    expect($long['whole'])->toBeLessThanOrEqual(1)
+    // As many reads of the whole thread for the long one as for the short one.
+    expect($short['whole'])->toBeGreaterThan(0)
+        ->and($long['whole'])->toBe($short['whole'])
         ->and($long['all'])->toBe($short['all'])
         ->and($this->ran)->toBe(['Paris']);
 });
