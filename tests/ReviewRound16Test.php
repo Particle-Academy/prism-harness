@@ -349,9 +349,9 @@ it('gives every call of a step no longer paused that has no outcome one in the r
     $thread = r16Session()->thread();
     $thread->record([
         new UserMessage('Go.'),
-        new AssistantMessage('', [new ToolCall('u1', 'echo', ['text' => 'a']), new ToolCall('c1', 'weather', ['city' => 'Rome'])], [],
+        new AssistantMessage('', [new ToolCall('u1', 'echo', ['text' => 'a'], 'u1'), new ToolCall('c1', 'weather', ['city' => 'Rome'], 'c1')], [],
             [new ToolApprovalRequest('apr_c1', 'c1')]),
-        new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Rome'], 'Sunny in Rome')], [new ToolApprovalResponse('apr_c1', true)]),
+        new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Rome'], 'Sunny in Rome', 'c1')], [new ToolApprovalResponse('apr_c1', true)]),
         new AssistantMessage('Done.'),
     ]);
 
@@ -441,7 +441,7 @@ it('ignores a forged binding on a host step: its request binds the call it shows
     $thread = r16Session()->thread();
     r16Raw('user', ['content' => 'Go.', 'additional_content' => [], 'additional_attributes' => []]);
     r16Raw('assistant', ['content' => '', 'tool_calls' => [['id' => 'call_h', 'name' => 'weather', 'arguments' => ['city' => 'Oslo'],
-        'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null]], 'additional_content' => [],
+        'result_id' => 'call_h', 'reasoning_id' => null, 'reasoning_summary' => null]], 'additional_content' => [],
         'tool_approval_requests' => [['approval_id' => 'apr_h', 'tool_call_id' => 'call_h',
             'harness_call' => ['tool_name' => 'weather', 'args_digest' => 'sha256:'.str_repeat('0', 64)]]],
         'harness_tool_names' => ['weather']], $runId);

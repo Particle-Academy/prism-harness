@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
@@ -292,12 +293,12 @@ it('reads an approval the harness marked as answered, whatever row follows it', 
     $thread = r14Session()->thread();
     $thread->record([
         new UserMessage('Weather?'),
-        new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'])], [], [new ToolApprovalRequest('apr_r14', 'call_paris')]),
+        new AssistantMessage('', [new ToolCall('call_paris', 'weather', ['city' => 'Paris'], 'call_paris')], [], [new ToolApprovalRequest('apr_r14', 'call_paris')]),
     ], toolNames: ['weather']);
     $thread->storedMessages()->create([
         'position' => (int) $thread->storedMessages()->max('position') + 1, 'type' => 'tool_result', 'run_id' => null,
         'payload' => ['tool_results' => [['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'args' => ['city' => 'Paris'],
-            'result' => R14_REPLACED, 'tool_call_result_id' => null, 'artifacts' => []]], 'tool_approval_responses' => [],
+            'result' => R14_REPLACED, 'tool_call_result_id' => 'call_paris', 'artifacts' => []]], 'tool_approval_responses' => [],
             $mark => ['approval_ids' => ['apr_r14']]],
     ]);
     G360::text('Done.');
@@ -312,29 +313,32 @@ it('reads an approval the harness marked as answered, whatever row follows it', 
 })->with(['harness_superseded', 'harness_ended_by_start', 'harness_replaced']);
 
 // ---------------------------------------------------------------------------
-// G-403: the replay keeps every result of calls that share an id.
+// Two calls that share an id: the second result names the same call.
 // ---------------------------------------------------------------------------
 
-it('replays every result of two calls that share an id but not their tool or arguments', function (string $shape): void {
+it('stores nothing of a batch in which two calls share an id', function (string $shape): void {
     [$first, $second] = match ($shape) {
         'gated + gated' => [['weather', ['city' => 'Paris']], ['weather', ['city' => 'Rome']]],
         'ungated + gated' => [['echo', ['text' => 'hi']], ['weather', ['city' => 'Rome']]],
         'ungated + ungated' => [['echo', ['text' => 'one']], ['echo', ['text' => 'two']]],
     };
     $thread = r14Session()->thread();
-    $thread->record([
+    $stored = r14Try(fn () => $thread->record([
         new UserMessage('Go.'),
-        new AssistantMessage('', [new ToolCall('dup', $first[0], $first[1]), new ToolCall('dup', $second[0], $second[1])]),
-        new ToolResultMessage([new ToolResult('dup', $first[0], $first[1], 'first')]),
-        new ToolResultMessage([new ToolResult('dup', $second[0], $second[1], 'second')]),
+        new AssistantMessage('', [new ToolCall('dup', $first[0], $first[1], 'dup'), new ToolCall('dup', $second[0], $second[1], 'dup')]),
+        new ToolResultMessage([new ToolResult('dup', $first[0], $first[1], 'first', 'dup')]),
+        new ToolResultMessage([new ToolResult('dup', $second[0], $second[1], 'second', 'dup')]),
         new AssistantMessage('Both done.'),
-    ]);
-    G360::text('Next.');
+    ]));
 
+    expect($stored)->toBe(DuplicateToolCallId::class)
+        ->and(r14Rows())->toBe([]);
+
+    G360::text('Next.');
     r14Session()->send('And then?');
 
-    expect(array_map(fn (array $r): string => $r[3], r14Replay(r14Session()->thread())))->toBe(['first', 'second'])
-        ->and(array_sum(r14OutputCounts(G360::lastRequest())))->toBe(2);
+    expect(array_sum(r14OutputCounts(G360::lastRequest())))->toBe(0)
+        ->and($this->ran)->toBe([]);
 })->with(['gated + gated', 'ungated + gated', 'ungated + ungated']);
 
 // ---------------------------------------------------------------------------
@@ -462,17 +466,25 @@ it('records a host row that supersedes nothing while a run holds the lock', func
 });
 
 // Channel: the once-per-segment replay leaving out a result that is not a
-// repeat. Results with the same id, tool AND arguments are one call's to the
-// fold whether or not their rows are consecutive, exactly as before; results
-// that differ in any of the three are all replayed.
+// repeat. A second result for a call is refused across a system row as it is
+// in the next row; one result for each call is replayed.
 it('treats rows across a system row exactly as consecutive rows when it replays them', function (): void {
     $thread = r14Session()->thread();
-    $step = new AssistantMessage('', [new ToolCall('c', 'echo', ['text' => 'a']), new ToolCall('d', 'echo', ['text' => 'b'])]);
-    $thread->record([new UserMessage('Go.'), $step,
-        new ToolResultMessage([new ToolResult('c', 'echo', ['text' => 'a'], 'first')]),
-        new SystemMessage('A note.'),
-        new ToolResultMessage([new ToolResult('c', 'echo', ['text' => 'a'], 'first'), new ToolResult('d', 'echo', ['text' => 'b'], 'second')]),
-        new AssistantMessage('Done.')]);
+    $batch = static function (bool $twice): array {
+        $first = new ToolResult('c', 'echo', ['text' => 'a'], 'first', 'c');
+
+        return [new UserMessage('Go.'),
+            new AssistantMessage('', [new ToolCall('c', 'echo', ['text' => 'a'], 'c'), new ToolCall('d', 'echo', ['text' => 'b'], 'd')]),
+            new ToolResultMessage([$first]),
+            new SystemMessage('A note.'),
+            new ToolResultMessage([...($twice ? [$first] : []), new ToolResult('d', 'echo', ['text' => 'b'], 'second', 'd')]),
+            new AssistantMessage('Done.')];
+    };
+
+    expect(r14Try(fn () => $thread->record($batch(true))))->toBe(DuplicateToolCallId::class)
+        ->and(r14Rows())->toBe([]);
+
+    $thread->record($batch(false));
 
     expect(array_map(fn (array $r): string => $r[1].'='.$r[3], r14Replay(r14Session()->thread())))->toBe(['c=first', 'd=second']);
 });
