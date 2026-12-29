@@ -1163,7 +1163,7 @@ it('recognises a subagent child\'s own deadline, though the child runs inside it
     $cases = [];
     foreach (['send' => false, 'stream' => true] as $shape => $stream) {
         $cases["$shape parent, the child's step deadline"] = [$stream, null, 30, 'failed',
-            'The subagent failed with Prism\\Harness\\Exceptions\\StepDeadlineExceeded. The details are in the application log.'];
+            'The [run_child] subagent failed before it made a call.'];
         $cases["$shape parent, the tree's remaining time"] = [$stream, 60, null, 'exhausted', 'the subagent stopped: its run budget is spent'];
     }
 

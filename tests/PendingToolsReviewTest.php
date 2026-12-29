@@ -458,7 +458,7 @@ it('tells the model a cancelled call that never started was not run, and starts 
         }
     }
     expect(probe()->starts)->toBe(0)
-        ->and($results['write_report'] ?? null)->toStartWith('Not run: the run was cancelled')
+        ->and($results['write_report'] ?? null)->toStartWith('Not run: this run was stopped before this call was started.')
         ->and($session->pendingTools())->toBe([])
         ->and($session->run()['status'])->toBe('cancelled');
 });

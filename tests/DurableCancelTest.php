@@ -165,7 +165,7 @@ it('stops a run from another process at the next tool, and lets the running tool
         // And no next model step was requested.
         ->and(Http::recorded())->toHaveCount(1)
         ->and(g285Web()->run()['status'])->toBe('cancelled')
-        ->and(G360::threadText())->toContain('Not run: the run was cancelled.')
+        ->and(G360::threadText())->toContain('Not run: this run was stopped before this call was started.')
         ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
     [$requested, $cancelled] = $this->events;
     expect($requested->runId)->toBe($cancelled->runId)
@@ -253,7 +253,7 @@ it('keeps the executed tool call when a streamed step is cancelled during a tool
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
         ->and(g285Web()->run()['status'])->toBe('cancelled')
         ->and(G360::threadText())->toContain('Found it')
-        ->and(G360::threadText())->toContain('Not run: the run was cancelled.')
+        ->and(G360::threadText())->toContain('Not run: this run was stopped before this call was started.')
         ->and(Http::recorded())->toHaveCount(1);
 })->with(['send', 'streamSteps', 'stream']);
 

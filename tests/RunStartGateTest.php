@@ -175,8 +175,8 @@ function sgAnswered(): void
 
 /**
  * Make the child's pending approval one nobody can answer: a person cancels
- * the run parked on it. (A recorded decision no longer does: a decided call
- * a resume could still act on holds the child, G-387 round 10.)
+ * the run parked on it. (A recorded decision does not: the next start of the
+ * child carries it out.)
  */
 function sgUnanswerable(): void
 {
@@ -254,7 +254,7 @@ function sgExpectRefused(SubagentResult $result, string $outcome): void
 it('refuses through the tool, writing nothing, a task that is not text or is blank', function (mixed $task): void {
     $turn = sgToolTurn($task);
 
-    expect($turn['outputs'])->toContain('"outcome":"denied"')
+    expect($turn['outputs'])->toContain('The [worker] subagent did not start: its task has to be text.')
         ->and($turn['requests'])->toBe(2)
         ->and($turn['after'])->toBe($turn['before']);
 })->with(['a number' => [42], 'null' => [null], 'blank' => [" \u{3000}\u{200B}"]]);
@@ -619,7 +619,7 @@ it('fails closed, writing nothing, when a gate read throws', function (string $n
     sgRoot()->send('Go');
     G360::$onRequest = null;
 
-    expect(implode(' ', G360::outputs()))->toContain('failed with')
+    expect(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed before it made a call.')
         ->and(sgSent())->not->toContain('SECRET-host')
         ->and(sgRequests())->toBe(2)
         ->and($after)->toBe($before);
@@ -1020,7 +1020,6 @@ it('refuses a run budget whose cost or time limit is not a finite non-negative n
     'config cost infinite' => [fn () => RunBudget::fromArray(['max_cost_usd' => INF])],
     'config cost negative' => [fn () => RunBudget::fromArray(['max_cost_usd' => '-2'])],
     'config seconds negative' => [fn () => RunBudget::fromArray(['max_seconds' => -5])],
-    'config seconds not whole' => [fn () => RunBudget::fromArray(['max_seconds' => 1.5])],
     'config seconds overflow' => [fn () => RunBudget::fromArray(['max_seconds' => '1e999'])],
 ]);
 
@@ -1528,7 +1527,6 @@ it('refuses a cost or time limit in config that is not a finite non-negative num
     'cost -INF' => ['max_cost_usd', '-INF'],
     'cost comma' => ['max_cost_usd', '0,50'],
     'cost word' => ['max_cost_usd', 'none'],
-    'cost empty' => ['max_cost_usd', ''],
     'cost bool' => ['max_cost_usd', true],
     'seconds NAN' => ['max_seconds', 'NAN'],
     'seconds INF' => ['max_seconds', 'INF'],
@@ -1536,6 +1534,11 @@ it('refuses a cost or time limit in config that is not a finite non-negative num
     'seconds comma' => ['max_seconds', '0,50'],
     'seconds word' => ['max_seconds', 'soon'],
 ]);
+
+it('cuts a part of a second off, and reads an empty text as no limit', function (): void {
+    expect(RunBudget::fromArray(['max_seconds' => 1.5])->maxSeconds)->toBe(1)
+        ->and(RunBudget::fromArray(['max_cost_usd' => ''])->maxCostUsd)->toBeNull();
+});
 
 it('reads a quoted number in config as that number, never as no limit', function (): void {
     $budget = RunBudget::fromArray(['max_cost_usd' => '0.50', 'max_seconds' => '60']);
@@ -1625,28 +1628,27 @@ it('keeps a child in its confirmed run tree after a failed start whose undo fail
         ->and(sgRequests())->toBe($requests);
 });
 
-// Item 2 (Py I3): a model must not void a person's decision by delegating.
-// A decided approval no resume has acted on yet blocks a start exactly like
-// an answerable pending one; a host resume then runs the approved call once.
-it('refuses a re-delegation into a child whose person decided an approval no resume acted on', function (string $entry): void {
+// A model must not void a person's decision by delegating: a start carries
+// out an answer that is stored and not acted on yet, before the child reads
+// its new task.
+it('carries out the stored yes of a child that is started again, once', function (string $entry): void {
     sgParkedChild();
     sgAnswered();
-    $records = sgDurable();
 
     if ($entry === 'tool') {
-        $out = sgRedelegate('Start over');
-        expect($out)->toContain('"outcome":"denied"')->and($out)->toContain('waiting on a person');
+        expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"');
     } else {
         G360::$queue = [];
+        G360::text('Child done.');
         sgPad(3);
         $root = 'run_'.str_repeat('b', 24);
         $result = sgRunner()->run(sgWorker(3), sgRoot(), RunContext::root($root, new RunBudget(8)), $root, 'Start over');
-        expect($result->outcome->value)->toBe('denied')->and((string) $result->reason)->toContain('waiting on a person');
+        expect($result->outcome->value)->toBe('completed');
     }
-    expect(sgDurable())->toBe($records)
-        ->and($this->ran['weather'])->toBe(0);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(sgSent())->toContain('Start over');
 
-    // The host resumes: the approved call runs, once.
+    // The host resumes: the approved call does not run again.
     G360::$queue = [];
     G360::text('Child done.');
     G360::text('Child done.');
@@ -1659,7 +1661,7 @@ it('refuses a re-delegation into a child whose person decided an approval no res
     expect($this->ran['weather'])->toBe(1);
 })->with(['tool', 'runner']);
 
-it('re-checks decided approvals under the lock before commit (b)', function (): void {
+it('carries out an answer stored between the gate and commit (b), read again under the lock', function (): void {
     G360::calls([['worker', ['task' => 'Go']]]);
     G360::text('Done.');
     G360::text('Asked.');
@@ -1671,29 +1673,27 @@ it('re-checks decided approvals under the lock before commit (b)', function (): 
     for ($i = 0; $i < 4; $i++) {
         G360::text('Pad.');
     }
-    $records = null;
+    $decided = false;
     $armed = false;
     $key = sgChild()->key();
-    G360::$onRequest = function () use (&$armed, &$records, $key): void {
+    G360::$onRequest = function () use (&$armed, &$decided, $key): void {
         if ($armed) {
             return;
         }
         $armed = true;
         // Another process: a host turn parks, and a person decides, before (b).
-        sgAfterQuery('lock:'.$key, function () use (&$records): void {
+        sgAfterQuery('lock:'.$key, function () use (&$decided): void {
             sgChild()->send('Check the weather');
             sgAnswered();
-            $records = sgDurable();
+            $decided = true;
         });
     };
     sgRoot()->send('Go');
     G360::$onRequest = null;
 
-    expect($records)->not->toBeNull()
-        ->and(implode(' ', G360::outputs()))->toContain('"outcome":"denied"')
-        ->and(implode(' ', G360::outputs()))->toContain('waiting on a person')
-        ->and(sgDurable())->toBe($records)
-        ->and($this->ran['weather'])->toBe(0);
+    expect($decided)->toBeTrue()
+        ->and(implode(' ', G360::outputs()))->not->toContain('"outcome":"denied"')
+        ->and($this->ran['weather'])->toBe(1);
 });
 
 // Item 3 (Py I2): the session mode (b) writes is provisional like the rest.
@@ -1775,7 +1775,7 @@ it('cleans up a failed start when host code throws an Error, and frames it by a 
 
     expect(implode(' ', G360::outputs()))->toContain('"outcome":"failed"')
         ->and(implode(' ', G360::outputs()))->not->toContain('SECRET')
-        ->and(implode(' ', G360::outputs()))->toContain('failed with '.$label.'.')
+        ->and(implode(' ', G360::outputs()))->toContain('The [worker] subagent failed before it made a call.')
         ->and($events)->toBe([$label])
         ->and(sgApproveCode($dead))->toBe('child_binding_missing')
         ->and(sgRedelegate())->toContain('"outcome":"completed"');
@@ -1922,7 +1922,7 @@ it('names an anonymous host exception by its parent class, never its source path
     sgRoot()->send('Next question');
     $next = (string) Http::recorded()[count(Http::recorded()) - 1][0]->body();
 
-    expect($output)->toContain('The subagent failed with RuntimeException.')
+    expect($output)->toContain('The [worker] subagent failed before it made a call.')
         ->and($run)->toContain('"failure":"RuntimeException"')
         ->and($events)->toContain('RuntimeException');
     foreach (['tool result' => $output, 'rows' => $rows, 'run row' => $run, 'next request' => $next, 'events' => implode(' ', $events)] as $text) {
@@ -1974,12 +1974,12 @@ it('reads garbage confirmed refs on an unconfirmed record as no refs, and the re
         ->and($this->ran['weather'])->toBe(0);
 })->with(['text' => ['garbage'], 'a list' => [[1, 2]], 'a forged tree shape' => [['tree' => ['session' => 1]]]]);
 
-// A decided call holds the child only until a resume acts on it (or nobody
-// could): once the host resumes it, the next delegation starts the child.
-it('lets a re-delegation start a child once a resume acted on the decided call', function (): void {
+// A stored answer is carried out once, whichever turn comes to it first.
+it('runs a decided call once over two starts and a host turn', function (): void {
     sgParkedChild();
     sgAnswered();
-    expect(sgRedelegate('Start over'))->toContain('"outcome":"denied"');
+    expect(sgRedelegate('Start over'))->toContain('"outcome":"completed"')
+        ->and($this->ran['weather'])->toBe(1);
     G360::$queue = [];
     G360::text('Child done.');
     sgFreshChild()->send('');
@@ -2470,7 +2470,7 @@ it('fails a runner start whose RunStarted listener throws an Error, and leaves t
         sgRoot()->send('Go');
         $out = implode(' ', G360::outputs());
         expect($out)->toContain('"outcome":"failed"')
-            ->and($out)->toContain('failed with Error.')
+            ->and($out)->toContain('The [worker] subagent failed before it made a call.')
             ->and($out)->not->toContain('SECRET');
     } else {
         G360::$queue = [];
