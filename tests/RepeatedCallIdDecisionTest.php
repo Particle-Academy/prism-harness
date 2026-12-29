@@ -4,12 +4,18 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\UnresolvedToolResult;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\SystemMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 use Tests\Support\ReleasedSteps;
 
@@ -189,3 +195,49 @@ it('refuses such a step when it is received: nothing is stored, no gated call ru
     expect(sharedCallIdSession()->send('Again?')->text())->toBe('Done.')
         ->and(sharedCallIdSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
 });
+
+// A row the application stores between an approval and its run, or after the
+// run, never makes an approved call run again, over any number of resumes on
+// any path. A reply or a message of the application ends the calls that have
+// not started, and a system row ends nothing. A result that names no call of
+// the conversation is refused, and nothing of it is stored.
+it('never runs an approved call twice when a row is written between its decision, its run and later resumes', function (string $insert, string $when): void {
+    sharedCallIdFake('call_paris', 'call_rome');
+    $pending = sharedCallIdSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    expect($pending)->toHaveCount(2);
+    $approve = sharedCallIdDecisions($pending, [true, true]);
+    if ($when === 'after the run') {
+        sharedCallIdSession()->decide($approve);
+        expect($this->ran)->toBe(['Paris', 'Rome']);
+    } else {
+        sharedCallIdSession()->thread()->recordDecisions(new ToolResultMessage([], $approve));
+        expect($this->ran)->toBe([]);
+    }
+
+    $rows = sharedCallIdSession()->thread()->storedMessages()->count();
+    $record = fn () => sharedCallIdSession()->thread()->record([match ($insert) {
+        'an assistant row' => new AssistantMessage('An answer written after the park.'),
+        'a user row' => new UserMessage('A message written after the park.'),
+        'a system row' => new SystemMessage('A system row written after the park.'),
+        'a tool row' => new ToolResultMessage([new ToolResult('other', 'weather', ['city' => 'Oslo'], 'Cold')]),
+    }]);
+    if ($insert === 'a tool row') {
+        expect($record)->toThrow(UnresolvedToolResult::class)
+            ->and(sharedCallIdSession()->thread()->storedMessages()->count())->toBe($rows);
+    } else {
+        $record();
+    }
+
+    for ($i = 0; $i < 2; $i++) {
+        sharedCallIdSession()->send('');
+        iterator_to_array(sharedCallIdSession()->streamSteps(''), false);
+        try {
+            sharedCallIdSession()->decide($approve);
+        } catch (ApprovalNotPending) {
+            // Nothing waits for it: answered, or the conversation went on.
+        }
+    }
+
+    $runs = $when === 'after the run' || in_array($insert, ['a system row', 'a tool row'], true);
+    expect($this->ran)->toBe($runs ? ['Paris', 'Rome'] : []);
+})->with(['an assistant row', 'a user row', 'a system row', 'a tool row'])->with(['between the decision and its resume', 'after the run']);
