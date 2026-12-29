@@ -8,8 +8,11 @@ use Prism\Harness\Exceptions\PolicyCheckFailed;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\AgentMode;
 use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Plans\PlanMachine;
+use Prism\Harness\Plans\Plans;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
+use Prism\Harness\Subagents\AskedSubagents;
 use Prism\Harness\Support\RunningStep;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
@@ -24,6 +27,11 @@ use Throwable;
  * does not offer does not run, and one the current mode asks approval for
  * waits for a person. A switch adds no tool to a run and takes no approval
  * away: the run's own offer and its own rules still hold.
+ *
+ * A subagent, the skill reader and a plan tool are added by the harness, from
+ * what a mode declares, and "*" in the mode's tools does not stand for them:
+ * the current mode has to add the same one. A subagent declared differently
+ * there is another subagent, and a skill the mode does not have is not read.
  *
  * It stands in for the tool (see DelegatingTool), also for one canWrap()
  * leaves alone: such a tool would keep the mode the run began in. Whoever
@@ -47,8 +55,11 @@ final class CurrentModeTool extends DelegatingTool
 
     private string $runId;
 
-    /** Whether this is a subagent: it asks on its own whether the run may go on. */
-    private bool $delegates;
+    /** @var array<string, string|int|float|bool|null>|false|null the declaration of the subagent this is, null for any other tool. A subagent asks on its own whether the run may go on. */
+    private array|false|null $subagent = null;
+
+    /** Whether this is a plan tool. */
+    private bool $plans = false;
 
     /** @var array{0: array<int|string, mixed>, 1: string|null}|null the call admitsCall() was asked about, and what it reads instead of running */
     private ?array $asked = null;
@@ -58,12 +69,13 @@ final class CurrentModeTool extends DelegatingTool
      * that is not eligible is left as it is: core does not offer it.
      *
      * @param  list<Tool>  $tools
-     * @param  string  $mode  the mode the run began in
-     * @param  list<string>  $subagents  the names of the tools that are subagents
+     * @param  AgentMode  $mode  the mode the run began in, whose offer they are
      * @return list<Tool>
      */
-    public static function all(array $tools, string $sessionKey, ?string $agent, string $mode, string $runId, array $subagents): array
+    public static function all(array $tools, string $sessionKey, ?string $agent, AgentMode $mode, string $runId): array
     {
+        $subagents = AskedSubagents::of($mode, $agent);
+
         return array_map(static function (Tool $tool) use ($sessionKey, $agent, $mode, $runId, $subagents): Tool {
             if ($tool instanceof LaravelMcpTool && ! $tool->eligibleForRegistration()) {
                 return $tool;
@@ -72,9 +84,10 @@ final class CurrentModeTool extends DelegatingTool
             $asking->adopt($tool);
             $asking->sessionKey = $sessionKey;
             $asking->agent = $agent;
-            $asking->mode = $mode;
+            $asking->mode = $mode->name;
             $asking->runId = $runId;
-            $asking->delegates = in_array($tool->name(), $subagents, true);
+            $asking->plans = self::addsPlanTool($mode, $tool->name());
+            $asking->subagent = $asking->plans ? null : ($subagents[$tool->name()] ?? null);
 
             return $asking;
         }, $tools);
@@ -88,7 +101,7 @@ final class CurrentModeTool extends DelegatingTool
     public function admitsCall(array $arguments): bool
     {
         $this->asked = null;
-        $this->asked = [$arguments, $this->notOffered($this->switched()) ?? $this->refusedByPolicy($arguments)];
+        $this->asked = [$arguments, $this->notOffered($this->switched(), $arguments) ?? $this->refusedByPolicy($arguments)];
 
         return $this->asked[1] === null;
     }
@@ -97,7 +110,7 @@ final class CurrentModeTool extends DelegatingTool
     public function stillAdmitsCall(): bool
     {
         if ($this->asked !== null) {
-            $this->asked[1] ??= $this->notOffered($this->switched());
+            $this->asked[1] ??= $this->notOffered($this->switched(), $this->asked[0]);
         }
 
         return ($this->asked[1] ?? null) === null;
@@ -117,8 +130,8 @@ final class CurrentModeTool extends DelegatingTool
         // Whether the run was stopped is asked last: a policy can have taken
         // its time. For an approved call that was asked before its start.
         $refused = $asked !== null && $asked[0] === $args
-            ? $asked[1] ?? $this->notOffered($this->switched())
-            : $this->refusedByMode() ?? $this->refusedByPolicy($args) ?? $this->refusedByMode() ?? $this->refusedByStop();
+            ? $asked[1] ?? $this->notOffered($this->switched(), $args)
+            : $this->refusedByMode($args) ?? $this->refusedByPolicy($args) ?? $this->refusedByMode($args) ?? $this->refusedByStop();
         $place = $refused === null ? RunningStep::entered($this->runId, $this->inner->name(), $args, array_keys($this->inner->parameters())) : null;
         $output = $refused ?? $this->inner->handle(...$args);
         RunningStep::completed($this->runId, $this->inner->name(), $args, $output, $place);
@@ -142,26 +155,32 @@ final class CurrentModeTool extends DelegatingTool
      * condition says now.
      *
      * @phpstan-impure the stored mode is read each time
+     *
+     * @param  array<int|string, mixed>  $args
      */
-    private function refusedByMode(): ?string
+    private function refusedByMode(array $args): ?string
     {
         $current = $this->switched();
 
-        return $this->notOffered($current) ?? ($current instanceof AgentMode && $current->needsApproval($this->inner->name())
+        return $this->notOffered($current, $args) ?? ($current instanceof AgentMode && $current->needsApproval($this->inner->name())
             ? ToolRefusals::record($this->runId, $this->inner->name(), sprintf(self::ASKS_NOW, $this->inner->name())) : null);
     }
 
     /** What the call reads when the run was cancelled, or its time is over. */
     private function refusedByStop(): ?string
     {
-        return ! $this->delegates && RunningStep::stopped($this->runId)
+        return $this->subagent === null && RunningStep::stopped($this->runId)
             ? ToolRefusals::record($this->runId, $this->inner->name(), RunningStep::NOT_STARTED) : null;
     }
 
-    /** What the call reads when the mode, as switched() gives it, does not offer the tool. */
-    private function notOffered(AgentMode|false|null $current): ?string
+    /**
+     * What the call reads when the mode, as switched() gives it, does not offer the tool.
+     *
+     * @param  array<int|string, mixed>  $args
+     */
+    private function notOffered(AgentMode|false|null $current, array $args): ?string
     {
-        return $current === false || ($current !== null && ! $this->offeredBy($current))
+        return $current === false || ($current !== null && ! $this->offeredBy($current, $args))
             ? ToolRefusals::record($this->runId, $this->inner->name(), Thread::NOT_OFFERED_RESULT) : null;
     }
 
@@ -169,7 +188,7 @@ final class CurrentModeTool extends DelegatingTool
     public function needsApproval(array $arguments = []): bool
     {
         $current = $this->switched();
-        $waits = $current === null ? $this->inner->needsApproval($arguments) : ($current !== false && $this->offeredBy($current)
+        $waits = $current === null ? $this->inner->needsApproval($arguments) : ($current !== false && $this->offeredBy($current, $arguments)
             && ($current->needsApproval($this->inner->name()) || $this->inner->needsApproval($arguments)));
         if ($waits) {
             RunningStep::waits($this->runId, $this->inner->name(), $arguments);
@@ -219,12 +238,31 @@ final class CurrentModeTool extends DelegatingTool
         }
     }
 
-    private function offeredBy(AgentMode $mode): bool
+    /** @param  array<int|string, mixed>|null  $args  the call's; null: whatever the call is */
+    private function offeredBy(AgentMode $mode, ?array $args = null): bool
     {
         $name = $this->inner->name();
+        if ($this->plans) {
+            return self::addsPlanTool($mode, $name);
+        }
+        $subagent = AskedSubagents::of($mode, $this->agent)[$name] ?? null;
+        if ($this->subagent !== null) {
+            return AskedSubagents::equal($this->subagent, $subagent);
+        }
+        if ($name === 'skill_read') {
+            // Every tool of this name is the harness's reader, with the skills
+            // of its mode. A named agent lists it as a tool.
+            return ($this->agent === null || in_array($name, $mode->tools, true)) && $mode->skills !== []
+                && ($args === null || in_array($args['skill'] ?? $args[0] ?? null, $mode->skills, true));
+        }
 
-        return in_array('*', $mode->tools, true) || in_array($name, $mode->tools, true)
-            // A named agent lists its skill reader and subagents as tools.
-            || ($this->agent === null && (($name === 'skill_read' && $mode->skills !== []) || isset($mode->subagents[$name])));
+        // Where the mode adds one of its own under this name, the name stands for that one.
+        return $subagent === null && ! self::addsPlanTool($mode, $name)
+            && (in_array('*', $mode->tools, true) || in_array($name, $mode->tools, true));
+    }
+
+    private static function addsPlanTool(AgentMode $mode, string $name): bool
+    {
+        return $mode->plans && in_array($name, PlanMachine::TOOLS, true) && app(Plans::class)->enabled();
     }
 }

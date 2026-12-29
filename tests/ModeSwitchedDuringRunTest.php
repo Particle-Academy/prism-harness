@@ -562,6 +562,7 @@ function helperModes(): void
         $modes[$name] = [...$base, 'requires_approval' => $asks, 'subagents' => ['helper' => $declared]];
     }
     $modes['the same declaration, not asked for'] = [...$base, 'subagents' => ['helper' => $helper]];
+    $modes['the same declaration, once more'] = $modes['the same declaration, not asked for'];
     $modes['no helper'] = $base;
     foreach ($modes as $name => $mode) {
         config()->set("prism-harness.agent.modes.{$name}", $mode);
@@ -777,3 +778,162 @@ it('carries out an answer to a step the application recorded under the declarati
     // The request of the subagent, and that of the turn.
     expect($this->sent)->toHaveCount(2)->and($this->sent[1])->not->toContain(SWITCHED_AWAY);
 });
+
+/** What the last call answered in the given request reads. */
+function switchedOutput(int $request): string
+{
+    $outputs = array_filter(json_decode(test()->sent[$request], true)['input'], fn (array $item): bool => ($item['type'] ?? null) === 'function_call_output');
+
+    return (string) (end($outputs)['output'] ?? '');
+}
+
+// "*" in the tools of a mode stands for the registered tools. A mode offers
+// the subagents, skills and plan tools it lists itself.
+it('starts a subagent under the mode switched to while the model answered only when that mode declares it the same way', function (string $form, ?string $agent, string $to, bool $starts): void {
+    helperModes();
+    $this->agent = $agent;
+    switchedSession()->usingMode('the same declaration, not asked for');
+    $this->replies = [['helper']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode($to)];
+    switchedTurn($form);
+
+    // The subagent makes one request of its own.
+    $sent = $starts ? 3 : 2;
+    expect($this->sent)->toHaveCount($sent)
+        ->and(switchedOutput($sent - 1) === SWITCHED_AWAY)->toBe(! $starts);
+})->with(['send', 'sendStructured', 'stream', 'streamSteps'])->with(['the general agent' => [null], 'a named agent' => ['support']])->with([
+    'the same declaration' => ['the same declaration, once more', true],
+    'another child mode' => ['another child mode', false],
+    'another budget' => ['another budget', false],
+    'a cost limit' => ['a cost limit', false],
+    'another description' => ['another description', false],
+    'another conversation' => ['another conversation', false],
+    'no subagent' => ['no helper', false],
+]);
+
+it('starts no subagent under a mode with every registered tool, and no tool in the place of a subagent of its name', function (string $form, string $from, string $to, array $ran): void {
+    helperModes();
+    registeredHelper($this);
+    config()->set('prism-harness.agent.modes.a registered tool.requires_approval', []);
+    config()->set('prism-harness.agent.modes.the registered tool too.requires_approval', []);
+    switchedSession()->usingMode($from);
+    $this->replies = [['helper']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode($to)];
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe($ran)
+        ->and(switchedOutput(1))->toBe($ran === [] ? SWITCHED_AWAY : 'ok');
+})->with(['send', 'stream'])->with([
+    'a subagent, every tool' => ['the same declaration, not asked for', 'also wide', []],
+    'a subagent, a registered tool' => ['the same declaration, not asked for', 'a registered tool', []],
+    'a registered tool, a subagent' => ['a registered tool', 'the same declaration, not asked for', []],
+    'a registered tool, which stays one' => ['a registered tool', 'the registered tool too', ['helper']],
+    'a registered tool, every tool' => ['a registered tool', 'also wide', ['helper']],
+]);
+
+it('asks before it starts a subagent the mode switched to asks about, and starts it once', function (?string $agent): void {
+    helperModes();
+    $this->agent = $agent;
+    switchedSession()->usingMode('the same declaration, not asked for');
+    $this->replies = [['helper']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode('the same declaration')];
+    switchedTurn('send');
+    expect($this->sent)->toHaveCount(1)->and(switchedQuestions())->toHaveCount(1);
+    switchedYes('decide', switchedQuestions());
+
+    expect($this->sent)->toHaveCount(3)->and(switchedOutput(2))->not->toBe(SWITCHED_AWAY);
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount(4);
+})->with(['the general agent' => [null], 'a named agent' => ['support']]);
+
+it('starts an approved subagent only when the mode an earlier approved call switched to declares it the same way', function (string $form, ?string $agent, ?string $to, bool $starts): void {
+    helperModes();
+    $this->agent = $agent;
+    switchedSession()->usingMode('asks helper');
+    $this->replies = [['pay', 'helper']];
+    switchedTurn('send');
+    $ids = switchedQuestions();
+    expect($ids)->toHaveCount(2);
+    $this->to = $to;
+    switchedYes($form, $ids);
+
+    $sent = $starts ? 3 : 2;
+    expect($this->sent)->toHaveCount($sent)
+        ->and($this->ran)->toBe(['pay'])
+        ->and(switchedOutput($sent - 1) === SWITCHED_AWAY)->toBe(! $starts);
+})->with(['decide', 'streamDecision'])->with(['the general agent' => [null], 'a named agent' => ['support']])->with([
+    'no switch' => [null, true],
+    'the same declaration' => ['the same declaration', true],
+    'another child mode' => ['another child mode', false],
+    'another budget' => ['another budget', false],
+    'no subagent' => ['no helper', false],
+]);
+
+it('reads a skill only under a mode that has it', function (string $form, ?string $agent, string $to, bool $reads): void {
+    $base = config('prism-harness.agent.modes.wide');
+    foreach ([
+        'the skill' => ['skills' => ['remotion']],
+        'the skill and another' => ['skills' => ['captions', 'remotion']],
+        'another skill' => ['skills' => ['captions']],
+        'no skills' => [],
+        'every tool' => ['tools' => ['*']],
+        'every tool, another skill' => ['tools' => ['*'], 'skills' => ['captions']],
+    ] as $name => $mode) {
+        config()->set("prism-harness.agent.modes.{$name}", [...$base, ...$mode]);
+        if (! isset($mode['tools'])) {
+            // A named agent lists the skill reader as a tool.
+            config()->set("prism-harness.agents.support.modes.{$name}", [...$base, ...$mode, 'tools' => [...$base['tools'], 'skill_read']]);
+        }
+    }
+    config()->set('prism-harness.agents.support.modes.every tool', [...$base, 'skills' => ['remotion']]);
+    config()->set('prism-harness.agents.support.modes.every tool, another skill', [...$base, 'skills' => ['captions']]);
+    $this->agent = $agent;
+    switchedSession()->usingMode('the skill');
+    $this->replies = [['skill_read']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode($to)];
+    switchedTurn($form);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and(str_contains(switchedOutput(1), 'Router for all Remotion skills'))->toBe($reads)
+        ->and(switchedOutput(1) === SWITCHED_AWAY)->toBe(! $reads);
+})->with(['send', 'sendStructured', 'stream', 'streamSteps'])->with(['the general agent' => [null], 'a named agent' => ['support']])->with([
+    'no switch' => ['the skill', true],
+    'a mode with it and another' => ['the skill and another', true],
+    'a mode with another' => ['another skill', false],
+    'a mode without skills' => ['no skills', false],
+    // For the named agent: a mode that does not list the reader.
+    'every tool, no skills' => ['every tool', false],
+    'every tool, another skill' => ['every tool, another skill', false],
+]);
+
+it('calls a plan tool only under a mode with plans', function (string $form, ?string $agent, string $to, bool $calls): void {
+    config()->set('prism-harness.plans.enabled', true);
+    $base = config('prism-harness.agent.modes.wide');
+    foreach (['plans' => true, 'plans too' => true, 'no plans' => false] as $name => $plans) {
+        foreach (['agent', 'agents.support'] as $at) {
+            config()->set("prism-harness.{$at}.modes.{$name}", [...$base, 'plans' => $plans]);
+        }
+    }
+    config()->set('prism-harness.agent.modes.also wide, plans', [...$base, 'tools' => ['*'], 'plans' => true]);
+    $this->agent = $agent;
+    switchedSession()->usingMode('plans');
+    $this->replies = [['plan_complete_step']];
+    $this->meanwhile = [fn () => switchedSession()->usingMode($to)];
+    switchedTurn($form);
+
+    // The tool itself says that there is no such step.
+    expect($this->sent)->toHaveCount(2)
+        ->and(str_contains(switchedOutput(1), '[plan.'))->toBe($calls)
+        ->and(switchedOutput(1) === SWITCHED_AWAY)->toBe(! $calls);
+})->with(['send', 'stream'])->with([
+    'no switch' => [null, 'plans', true],
+    'a mode with plans' => [null, 'plans too', true],
+    'a mode without plans' => [null, 'no plans', false],
+    'every tool, with plans' => [null, 'also wide, plans', true],
+    'every tool, without plans' => [null, 'also wide', false],
+    'a named agent, no switch' => ['support', 'plans', true],
+    'a named agent, a mode with plans' => ['support', 'plans too', true],
+    'a named agent, a mode without plans' => ['support', 'no plans', false],
+]);

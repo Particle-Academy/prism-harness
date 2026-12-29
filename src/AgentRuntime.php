@@ -5350,7 +5350,7 @@ final readonly class AgentRuntime
             fn (string $name): ?string => isset($offered[$name]) && $this->askedForTheSame($session, $mode, $declared[$name] ?? null, $name) ? null : Thread::NOT_OFFERED_RESULT, $runId);
 
         // Asked again before each call: the mode can be switched during the run.
-        return CurrentModeTool::all($tools, $session->key(), $session->agent(), $mode->name, $runId, array_keys($mode->subagents));
+        return CurrentModeTool::all($tools, $session->key(), $session->agent(), $mode, $runId);
     }
 
     /**
