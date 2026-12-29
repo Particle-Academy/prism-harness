@@ -144,8 +144,8 @@ final class CallPairing
     /**
      * Whether every call has a result of its own among `$results`.
      *
-     * @param  list<ToolCall>  $calls
-     * @param  list<ToolResult>  $results
+     * @param  array<int, ToolCall>  $calls
+     * @param  array<int, ToolResult>  $results
      */
     public static function allAnswered(array $calls, array $results): bool
     {
@@ -153,21 +153,24 @@ final class CallPairing
     }
 
     /**
-     * @param  list<ToolCall>  $calls
+     * Counted from zero, whatever the keys: core keeps a call at its place in
+     * the provider's output, after a reasoning item from 1 on.
+     *
+     * @param  array<int, ToolCall>  $calls
      * @return list<array{0: string, 1: string, 2?: ?string}>
      */
     public static function ofCalls(array $calls): array
     {
-        return array_map(static fn (ToolCall $call): array => [$call->id, $call->name, self::digest($call->argumentsForResult())], $calls);
+        return array_map(static fn (ToolCall $call): array => [$call->id, $call->name, self::digest($call->argumentsForResult())], array_values($calls));
     }
 
     /**
-     * @param  list<ToolResult>  $results
+     * @param  array<int, ToolResult>  $results
      * @return list<array{0: string, 1: string, 2?: ?string}>
      */
     public static function ofResults(array $results): array
     {
-        return array_map(static fn (ToolResult $result): array => [$result->toolCallId, $result->toolName, self::digest($result->args)], $results);
+        return array_map(static fn (ToolResult $result): array => [$result->toolCallId, $result->toolName, self::digest($result->args)], array_values($results));
     }
 
     /**
