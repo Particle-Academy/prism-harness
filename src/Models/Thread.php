@@ -1547,7 +1547,8 @@ class Thread extends Model implements ThreadContract
 
     /**
      * Refuse rows to record when a tool result row among them answers no
-     * call of the conversation (see answersACall()), with nothing written.
+     * call of the conversation (see answersACall()), or a call that a row
+     * before it among them has answered, with nothing written.
      *
      * @param  list<Message>  $messages
      *
@@ -1558,7 +1559,13 @@ class Thread extends Model implements ThreadContract
     {
         $calls = null;
         $reused = null;
+        $given = [];
         foreach ($messages as $message) {
+            // Where results pair by name a later step can use a call id again:
+            // a result behind it is for that step.
+            foreach ($message instanceof AssistantMessage ? $message->toolCalls : [] as $call) {
+                unset($given['id:'.$call->id], $given['key:'.($call->resultId ?? $call->id)]);
+            }
             if ($message instanceof AssistantMessage && $message->toolCalls !== [] && ! PairingFormat::byName($this->replayProvider())) {
                 $keys = array_map(fn (ToolCall $call): string => $this->pairingKey($call), $message->toolCalls);
                 $session = $this->sessionKeyOrNull();
@@ -1581,7 +1588,34 @@ class Thread extends Model implements ThreadContract
             if ($message instanceof ToolResultMessage && ! $this->answersACall($message, $calls ??= $this->replayedCallKeys($this->unreplayableRows()['omit']))) {
                 throw UnresolvedToolResult::recorded();
             }
+            if ($message instanceof ToolResultMessage) {
+                $names = self::callsNamedBy($message);
+                if (array_intersect_key($names, $given) !== []) {
+                    throw DuplicateToolCallId::answeredTwice();
+                }
+                $given += $names;
+            }
         }
+    }
+
+    /**
+     * The ids the results of `$row` name their calls by, each kind apart.
+     *
+     * @return array<string, true>
+     */
+    private static function callsNamedBy(ToolResultMessage $row): array
+    {
+        $names = [];
+        foreach ($row->toolResults as $result) {
+            if (! EmptyCallId::is($result->toolCallId)) {
+                $names['id:'.$result->toolCallId] = true;
+            }
+            if ($result->toolCallResultId !== null && ! EmptyCallId::is($result->toolCallResultId)) {
+                $names['key:'.$result->toolCallResultId] = true;
+            }
+        }
+
+        return $names;
     }
 
     /**
