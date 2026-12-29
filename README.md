@@ -1857,8 +1857,9 @@ A resume that arrives while a turn is still running on the session is refused wi
 and writes nothing: the session lock is held for the whole turn.
 
 **Run the package migrations before you deploy this version.** The harness records which rows its
-own runtime wrote in the `harness_written` column, and until that column exists no run starts
-(`RunNotPermitted`, code `schema_not_migrated`).
+own runtime wrote in the `harness_written` column, and each run's lease in the
+`harness_run_leases` table. No run starts until the column `harness_written` and the table
+`harness_run_leases` exist (`RunNotPermitted`, code `schema_not_migrated`).
 
 Once a start has committed, a stop that lands later (a cancel, say) stops its model
 steps but not the start: the task is recorded on the child and the run ends with that stop. The gate is pinned across the three languages by the
@@ -2713,9 +2714,9 @@ Restart every worker after running the migrations as well: a worker that started
 `harness_written` column existed keeps checking for it, and starts runs only once it is there.
 A run's lease is also recorded in the `harness_run_leases` table, on the thread tables'
 database, and each row the runtime writes checks it in the same transaction as the write: a run
-whose lease lapsed, or that another worker took, writes nothing. No run starts until that table
-exists (`RunNotPermitted`, code `schema_not_migrated`), so run the package migrations before
-deploying. Take a session's lock through the session, never through the store's own fenced
+whose lease lapsed, or that another worker took, writes nothing. No run starts until the column
+`harness_written` and the table `harness_run_leases` exist (`RunNotPermitted`, code
+`schema_not_migrated`), so run the package migrations before deploying. Take a session's lock through the session, never through the store's own fenced
 lock: only the session records the run lease. Checking the lease never writes the session's
 state, and the runtime writes its own keys into the state as stored at the write (in the
 store's write step, for the bundled database and Redis stores), so a model, mode or capability
