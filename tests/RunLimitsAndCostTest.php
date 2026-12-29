@@ -431,4 +431,4 @@ it('starts no further approved call once the configured time is over', function 
 it('starts every approved call when the configured time is not over', function (string $turn): void {
     expect(limitApproved($turn, 60))->toBeNull()->and($this->ran)->toBe(2);
     Http::assertSentCount(1);
-})->with(['send', 'streamDecision']);
+})->with(['send', 'structured', 'stream', 'decide', 'streamDecision']);

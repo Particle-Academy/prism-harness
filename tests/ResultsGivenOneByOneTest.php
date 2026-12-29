@@ -92,6 +92,22 @@ it('does not start a call that a person denies after the result before it was gi
         ->and(payTold($this))->toBe(['call_1' => 'PAID ALICE', 'call_2' => 'Stop.', 'call_3' => 'PAID CAROL']);
 })->with('one by one')->with('one by one, limits');
 
+it('runs calls of one tool with equal arguments once for each approval', function (string $way, bool $capped, bool $denied): void {
+    $this->names = ['ALICE', 'ALICE', 'ALICE'];
+    $approvals = payAsk();
+    $first = true;
+    foreach (oneByOneStream($way, $approvals, $capped) as $event) {
+        if ($denied && $first && oneByOneIsResult($event)) {
+            $first = false;
+            payStore('tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => $approvals[1], 'approved' => false, 'reason' => 'Stop.']]]);
+        }
+    }
+
+    expect($this->paid)->toBe($denied ? ['ALICE', 'ALICE'] : ['ALICE', 'ALICE', 'ALICE'])
+        ->and(oneByOneStored())->toBe(['fc_1' => ['PAID ALICE'], 'fc_2' => [$denied ? 'Stop.' : 'PAID ALICE'], 'fc_3' => ['PAID ALICE']])
+        ->and(payTold($this))->toBe(['call_1' => 'PAID ALICE', 'call_2' => $denied ? 'Stop.' : 'PAID ALICE', 'call_3' => 'PAID ALICE']);
+})->with('one by one')->with('one by one, limits')->with(['every call approved' => [false], 'the second denied meanwhile' => [true]]);
+
 it('starts no further call when the stream is not read past a result, and the next turn runs each of the others once', function (string $way, bool $capped): void {
     $stream = oneByOneStream($way, payAsk(), $capped);
     foreach ($stream as $event) {

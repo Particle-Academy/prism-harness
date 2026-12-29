@@ -4943,7 +4943,7 @@ final readonly class AgentRuntime
     {
         /** @var list<string> $marked */
         $marked = [];
-        /** @var array<string, int> $approvedRuns */
+        /** @var array<string, array{int, int}> $approvedRuns by arguments: runs without a stored result, and how many approved calls waited when the last one began */
         $approvedRuns = [];
         // What the policy decides on: the server as the REGISTRY knows it, so
         // a provider's tool is scoped to its provider whatever it claims.
@@ -4953,14 +4953,18 @@ final readonly class AgentRuntime
             $index = array_search($digest, $marked, true);
             if ($index === false) {
                 // Not marked by the policy, so it runs only on a person's
-                // recorded approval, and once for each one.
-                $used = $approvedRuns[$digest] ?? 0;
-                if ($used >= $session->thread()->approvedCallsAwaitingResult($tool->name(), $digest, $runId)) {
+                // recorded approval, and once for each one. A streamed turn
+                // stores a result before the next call starts: that call no
+                // longer waits, so its run no longer counts against the others.
+                $waiting = $session->thread()->approvedCallsAwaitingResult($tool->name(), $digest, $runId);
+                [$used, $before] = $approvedRuns[$digest] ?? [0, $waiting];
+                $used = max(0, $used - max(0, $before - $waiting));
+                if ($used >= $waiting) {
                     $this->emitToolDecision(ToolDenied::class, $session, $runId, $tool, $tool->name(), $args, 'policy');
 
                     return 'Not run: this call needs approval, and none is recorded.';
                 }
-                $approvedRuns[$digest] = $used + 1;
+                $approvedRuns[$digest] = [$used + 1, $waiting];
 
                 return null;
             }
