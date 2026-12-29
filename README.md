@@ -1849,6 +1849,8 @@ approval. This reaches you in one of two ways: RAISED, as `RunNotPermitted` with
 `parked_elsewhere`, when the run finds the newer step before a model step; or RETURNED, as
 `$response->stoppedBecause === 'parked_elsewhere'`, when it is found after the turn's last step.
 `stoppedBecause` reads `replaced` when the turn's own step was replaced and nothing waits.
+When `parked_elsewhere` is raised, the message you sent with that turn may not be stored: once the
+question is decided, send it again.
 
 A response lists only the approvals still pending when it returns, and only while the paused step
 is the one that turn wrote. When every approval of its step was decided before it returned,

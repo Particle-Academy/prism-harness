@@ -16,12 +16,12 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// A denial recorded for an approval before its call starts is final; one that
-// comes after the call ran is refused. Its call never runs,
-// whatever decision is recorded before or after it, on the write path and
-// when the thread is read back: an approval followed by a denial runs
-// nothing (the denial revokes it), and a denial followed by an approval runs
-// nothing. The same decision sent again records nothing.
+// A denial recorded for an approval before its call starts is final: that
+// call never runs, whatever decision is recorded before or after the denial,
+// on the write path and when the thread is read back. An approval followed by
+// such a denial runs nothing (the denial revokes it), and a denial followed
+// by an approval runs nothing. A denial that comes after the call ran is
+// refused. The same decision sent again records nothing.
 
 beforeEach(function (): void {
     Http::preventStrayRequests();

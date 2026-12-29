@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Gate;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Context\CompactionOutcome;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Events\RunResumed;
 use Prism\Harness\Events\RunStarted;
@@ -200,7 +201,7 @@ it('starts an approved call once, and stores its start and its result once, when
     ->with(['before the turn reads', 'after the turn read'])
     ->with(['no limit' => [false], 'a limit on the cost' => [true]]);
 
-it('stores a new message once, with what is attached to it, and starts no call that was asked about and approved while its turn began', function (): void {
+it('stores no new message, and starts no call, when a question was asked and approved while its turn began', function (): void {
     $this->names = [];
     paySession()->send('hello');
     $happened = 0;
@@ -212,15 +213,30 @@ it('stores a new message once, with what is attached to it, and starts no call t
         $thread->recordDecisions(new ToolResultMessage([], [new ToolApprovalResponse('apr_1', true)]));
     });
 
-    iterator_to_array(paySession()->stream('next', additionalContent: [Image::fromBase64('UE5HQllURVM=', 'image/png')]), false);
+    $ended = null;
+    try {
+        iterator_to_array(paySession()->stream('next', additionalContent: [Image::fromBase64('UE5HQllURVM=', 'image/png')]), false);
+    } catch (HasErrorCode $failure) {
+        $ended = $failure->code();
+    }
 
     $messages = DB::table('harness_thread_messages')->where('type', 'user')->orderBy('position')->pluck('payload')
         ->map(static fn (string $payload): array => json_decode($payload, true))
         ->map(static fn (array $payload): array => [$payload['content'], count($payload['additional_content'])])->all();
     expect($happened)->toBe(1)
+        ->and($ended)->toBe('parked_elsewhere')
         ->and($this->paid)->toBe([])
         ->and(whileReadingStored()['starts'])->toBe([])
-        ->and($messages)->toBe([['hello', 0], ['next', 1]]);
+        ->and($messages)->toBe([['hello', 0]])
+        ->and(payStored())->toBe([['apr_1', true]]);
+
+    // The approval is kept: the next turn runs the call, and no later one does.
+    paySession()->send('next');
+    expect($this->paid)->toBe(['ALICE']);
+
+    paySession()->send('last');
+    expect($this->paid)->toBe(['ALICE'])
+        ->and(whileReadingStored())->toBe(['starts' => ['fc_1'], 'results' => ['PAID ALICE']]);
 });
 
 it('pays each of two calls at most once, and stores one result for each that has one, when a system message is stored behind them', function (string $way, string $ends): void {
