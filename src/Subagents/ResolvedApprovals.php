@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Subagents;
 
+use Prism\Harness\Support\StoredStepCheck;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -136,7 +137,9 @@ final class ResolvedApprovals
      * $messages with only what is new in their result messages: without the
      * results in $stored, and without what those result messages of $history
      * hold that core replaced by its merged one. One stored result stands for
-     * one result: a second one with the same text is new.
+     * one result: a second one with the same text is new. So is one with other
+     * arguments: calls of one step can share an id, and only their arguments
+     * tell whose result it is.
      *
      * @param  list<Message>  $messages  what the history does not hold
      * @param  list<ToolResult>  $stored
@@ -157,6 +160,8 @@ final class ResolvedApprovals
         if ($stored === [] && $answers === []) {
             return $messages;
         }
+        // Through JSON, as they are stored: 1.0 is read back as 1.
+        $arguments = static fn (ToolResult $result): string => StoredStepCheck::canonical(json_decode((string) json_encode($result->args), true));
         $rest = [];
         foreach ($messages as $message) {
             if (! $message instanceof ToolResultMessage) {
@@ -168,7 +173,8 @@ final class ResolvedApprovals
             foreach ($message->toolResults as $result) {
                 foreach ($stored as $at => $one) {
                     if ([$one->toolCallId, $one->toolName, $one->toolCallResultId, $one->result]
-                        === [$result->toolCallId, $result->toolName, $result->toolCallResultId, $result->result]) {
+                        === [$result->toolCallId, $result->toolName, $result->toolCallResultId, $result->result]
+                        && $arguments($one) === $arguments($result)) {
                         unset($stored[$at]);
 
                         continue 2;

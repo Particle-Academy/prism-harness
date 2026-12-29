@@ -7,8 +7,11 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\ResolvedApprovals;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Fixtures\Participant;
 
 // Two stored calls of one tool can have one id, and then only their arguments
@@ -75,3 +78,79 @@ it('leaves the result of a call with that call when another one has its id and n
     'the names stored in another order' => ['two-names', '{"note":"x","to":"1"}', '{"note":"x","to":"2"}', true],
     'a whole amount stored without its fraction' => ['whole-amount', '{"amount":2.5}', '{"amount":1}'],
 ]);
+
+// The resolution puts every result of the step into one message. What was
+// stored before is left out, and what stays must name the other payment.
+it('leaves out the stored result of the call with its arguments when two calls have one id and one text', function (array $stored, array $new): void {
+    $result = static fn (array $arguments): ToolResult => new ToolResult('pay', 'pay', $arguments, 'PAID');
+    $history = new ToolResultMessage([$result($stored)]);
+    foreach ([[$stored, $new], [$new, $stored]] as $order) {
+        $merged = new ToolResultMessage(array_map($result, $order));
+        $rest = ResolvedApprovals::withoutStored([$merged], [], [$history], [$merged]);
+
+        expect($rest)->toHaveCount(1)
+            ->and(array_map(static fn (ToolResult $one): array => [$one->args, $one->result], $rest[0]->toolResults))->toBe([[$new, 'PAID']]);
+    }
+
+    // Each of the two stored: nothing is new, in either order.
+    $both = new ToolResultMessage([$result($new), $result($stored)]);
+    $merged = new ToolResultMessage([$result($stored), $result($new)]);
+    expect(ResolvedApprovals::withoutStored([$merged], [], [$both], [$merged]))->toBe([]);
+})->with([
+    'two numbers' => [['to' => '2'], ['to' => '1']],
+    'two numbers written differently' => [['to' => '01'], ['to' => '1']],
+    'one of two names differs' => [['note' => 'x', 'to' => '2'], ['note' => 'x', 'to' => '1']],
+]);
+
+it('takes a stored result for the same one when only the order of the names or the fraction of a whole number differs', function (): void {
+    $history = new ToolResultMessage([new ToolResult('pay', 'pay', ['to' => '1', 'amount' => 1], 'PAID')]);
+    $merged = new ToolResultMessage([new ToolResult('pay', 'pay', ['amount' => 1.0, 'to' => '1'], 'PAID')]);
+
+    expect(ResolvedApprovals::withoutStored([$merged], [], [$history], [$merged]))->toBe([]);
+});
+
+it('stores two payments under one id once each, with their own arguments, and pays nothing again', function (): void {
+    Http::preventStrayRequests();
+    config()->set('prism.providers.groq.api_key', 'k');
+    config()->set('prism-harness.agent.provider', 'groq');
+    config()->set('prism-harness.agent.model', 'm');
+    config()->set('prism-harness.agent.modes.chat.tools', ['pay', 'ask']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['ask']);
+    $ran = [];
+    foreach (['pay', 'ask'] as $name) {
+        app(ToolRegistry::class)->register((new Tool)->as($name)->for('Pay.')->withStringParameter('to', 'Who')
+            ->using(function (string $to) use (&$ran, $name): string {
+                $ran[] = $name.':'.$to;
+
+                return 'PAID';
+            }));
+    }
+    Http::fake(fn () => Http::response(['id' => 'chat_2', 'object' => 'chat.completion', 'created' => 1, 'model' => 'm', 'choices' => [['index' => 0, 'finish_reason' => 'stop', 'message' => ['role' => 'assistant', 'content' => 'done']]], 'usage' => ['prompt_tokens' => 1, 'completion_tokens' => 1, 'total_tokens' => 2]]));
+    $session = static fn (): Session => app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
+    $call = static fn (string $id, string $name, string $to): array => ['id' => $id, 'name' => $name, 'arguments' => ['to' => $to], 'result_id' => null, 'reasoning_id' => null, 'reasoning_summary' => null];
+    $paid = static fn (string $to): array => ['tool_call_id' => 'call_1', 'tool_name' => 'pay', 'args' => ['to' => $to], 'result' => 'PAID', 'tool_call_result_id' => null, 'artifacts' => []];
+    foreach ([
+        ['user', ['content' => 'go', 'additional_content' => [], 'additional_attributes' => []]],
+        ['assistant', ['content' => '', 'tool_calls' => [$call('call_1', 'pay', '1'), $call('call_1', 'pay', '2'), $call('call_2', 'ask', '3')], 'additional_content' => (object) [],
+            'tool_approval_requests' => [['approval_id' => 'apr_ask', 'tool_call_id' => 'call_2', 'arguments_format' => 1]], 'harness_tool_names' => ['pay', 'ask']]],
+        ['tool_result', ['tool_results' => [$paid('2'), $paid('1')], 'tool_approval_responses' => [], 'harness_answers_step' => ['position' => 2]]],
+        ['tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => 'apr_ask', 'approved' => true, 'reason' => null]]]],
+    ] as $at => [$type, $payload]) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $session()->thread()->getKey(), 'position' => $at + 1, 'type' => $type, 'payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'created_at' => now(), 'updated_at' => now()]);
+    }
+
+    $session()->send('');
+    $session()->send('next');
+
+    $results = [];
+    foreach (DB::table('harness_thread_messages')->where('type', 'tool_result')->orderBy('position')->pluck('payload') as $payload) {
+        foreach (json_decode((string) $payload, true)['tool_results'] as $result) {
+            if ($result['tool_name'] === 'pay') {
+                $results[] = [$result['args'], $result['result']];
+            }
+        }
+    }
+    expect($results)->toBe([[['to' => '2'], 'PAID'], [['to' => '1'], 'PAID']])
+        ->and(array_filter($ran, static fn (string $one): bool => str_starts_with($one, 'pay:')))->toBe([])
+        ->and(count($ran))->toBeLessThanOrEqual(1);
+});
