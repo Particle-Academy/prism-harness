@@ -3840,7 +3840,9 @@ class Thread extends Model implements ThreadContract
      * approval. No resolution answers such a call (core resolves a requested
      * call only for a tool it is offered that asks for approval), so every
      * later request would send it unanswered. A person who denied the call
-     * and gave a reason is quoted instead. Returns whether a row was written.
+     * and gave a reason is quoted instead, and a call of the application's
+     * step that a person denied without one reads that it was denied.
+     * Returns whether a row was written.
      *
      * @internal Called before a run reads the conversation.
      *
@@ -3861,8 +3863,9 @@ class Thread extends Model implements ThreadContract
         foreach (self::callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
             $reason = isset($requested[$call->id]) ? $named[$call->name] = $outcome($call->name) : null;
             if ($reason === self::NOT_GATED_RESULT && self::recordedByHost($step['assistant'])) {
-                // The application recorded the step: it may have run the call.
-                $reason = self::INTERRUPTED_RESULT;
+                // The application recorded the step: it may have run the call,
+                // unless a person refused it. What is stored is what is sent.
+                $reason = $this->settledCalls($this->unreplayableRows()['omit'], [])['texts'][$step['position']][$call->id] ?? self::INTERRUPTED_RESULT;
             }
             if ($reason !== null) {
                 $denials ??= $this->denialReasons($step['assistant']);

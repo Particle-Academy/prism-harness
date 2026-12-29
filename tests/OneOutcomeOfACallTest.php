@@ -5,7 +5,14 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Prism\Harness\Events\ApprovalNotCarriedOut;
+use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
+use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
+use Prism\Prism\ValueObjects\ToolCall;
 
 require_once __DIR__.'/Support/AskedPayments.php';
 
@@ -142,3 +149,31 @@ it('keeps two equal results of two calls', function (): void {
     expect($this->paid)->toBe([])
         ->and(oneStored())->toBe(['PAID ALICE', 'PAID ALICE']);
 });
+
+it('stores once that a person denied a call of the application\'s step whose tool takes no approval', function (bool $beside, string $way): void {
+    $looked = 0;
+    app(ToolRegistry::class)->register((new Tool)->as('look')->for('Look.')->withStringParameter('at', 'What')->using(function (string $at) use (&$looked): string {
+        $looked++;
+
+        return "SAW {$at}";
+    }));
+    config()->set('prism-harness.agent.modes.chat.tools', ['pay', 'look']);
+    app()->forgetInstance(ModeRegistry::class);
+    paySession()->thread()->record([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('fc_1', 'look', ['at' => 'x'], 'call_1'), ...($beside ? [new ToolCall('fc_2', 'pay', ['to' => 'ALICE'], 'call_2')] : [])], [],
+            [new ToolApprovalRequest('apr_1', 'fc_1'), ...($beside ? [new ToolApprovalRequest('apr_2', 'fc_2')] : [])]),
+    ]);
+
+    $told = payAnswer($way, [['apr_1', false], ...($beside ? [['apr_2', true]] : [])]);
+    $first = payTold($this);
+    paySession()->send('Go on.');
+
+    $outcomes = ['call_1' => 'User denied tool execution', ...($beside ? ['call_2' => 'PAID ALICE'] : [])];
+    expect($told)->toBeNull()
+        ->and($looked)->toBe(0)
+        ->and($this->paid)->toBe($beside ? ['ALICE'] : [])
+        ->and(oneStored())->toBe(array_values($outcomes))
+        ->and($first)->toBe($outcomes)
+        ->and(payTold($this))->toBe($outcomes);
+})->with(['alone' => [false], 'beside an approved call' => [true]])->with(['decide()', 'streamDecision()']);
