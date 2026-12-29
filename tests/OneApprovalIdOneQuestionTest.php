@@ -8,10 +8,14 @@ use Prism\Harness\Context\KeepRecentTurns;
 use Prism\Harness\Context\SummarisingCompaction;
 use Prism\Harness\Contracts\CompactionStrategy;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Models\Thread;
+use Prism\Harness\Sessions\Session;
 use Prism\Prism\Enums\Provider;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Support\ReplyAfterApproval;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 
 require_once __DIR__.'/Support/AskedPayments.php';
 
@@ -342,3 +346,58 @@ it('reads a question with something the model said beside it as a reply', functi
         ->and($told->notRecorded)->toBe([$alice => 'conversation_went_on'])
         ->and($this->paid)->toBe([]);
 })->with('shared answers')->with(ReplyAfterApproval::CONTENT_KEYS);
+
+/**
+ * The conversation: a reply, the question about ALICE's call, the step with
+ * that call, and the same question again.
+ *
+ * @param  bool  $own  whether the step holds the question too
+ */
+function sharedAroundTheStep(object $test, bool $own): string
+{
+    $test->names = ['ALICE'];
+    [$alice] = payAsk();
+    $step = DB::table('harness_thread_messages')->where('type', 'assistant')->first(['id', 'payload']);
+    payStore('assistant', ['content' => 'One moment.', 'tool_calls' => [], 'additional_content' => [], 'tool_approval_requests' => []]);
+    sharedAsk($alice, 'fc_1');
+    $payload = json_decode((string) $step->payload, true);
+    if (! $own) {
+        $payload['tool_approval_requests'] = [];
+    }
+    DB::table('harness_thread_messages')->where('id', $step->id)->update([
+        'position' => (int) DB::table('harness_thread_messages')->max('position') + 1,
+        'payload' => json_encode($payload, JSON_THROW_ON_ERROR),
+    ]);
+    sharedAsk($alice, 'fc_1');
+
+    return $alice;
+}
+
+it('starts no call whose question also stands before its step, and ends each turn with one request', function (bool $own, string $way): void {
+    $alice = sharedAroundTheStep($this, $own);
+    $requests = count($this->requests);
+
+    if ($way === 'record()') {
+        paySession()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($alice, true)])]);
+    } else {
+        $told = payAnswer('decide()', [[$alice, true]]);
+        if ($own) {
+            expect($told)->toBeInstanceOf(ApprovalNotPending::class)
+                ->and($told->notRecorded)->toBe([$alice => 'several_questions'])
+                ->and(payStored())->toBe([]);
+        } else {
+            // The answer is stored, and decide() goes on with a turn of its own.
+            expect($told)->toBeNull();
+            $requests++;
+        }
+    }
+    expect($this->paid)->toBe([])
+        ->and($this->requests)->toHaveCount($requests);
+
+    foreach (['', 'x'] as $prompt) {
+        expect(paySession()->send($prompt)->text())->toBe('done')
+            ->and($this->paid)->toBe([])
+            ->and($this->requests)->toHaveCount(++$requests)
+            ->and(payTold($this))->toBe(['call_1' => $own ? Session::REPEATED_CALL_ID_REASON : Thread::INTERRUPTED_RESULT]);
+    }
+})->with(['the step holds the question too' => [true], 'the step holds no question' => [false]])->with(['decide()', 'record()']);

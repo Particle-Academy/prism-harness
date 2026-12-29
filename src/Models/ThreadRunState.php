@@ -1002,8 +1002,9 @@ trait ThreadRunState
     }
 
     /**
-     * The run that asked for an approval, or null when no row of this thread
-     * did, or an application's row.
+     * The run named by the row that asks for an approval, also where the
+     * application recorded that row. Null when no row of this thread asks, or
+     * when the row was recorded without a run id.
      *
      * @internal
      */

@@ -46,6 +46,7 @@ use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
@@ -3110,21 +3111,24 @@ it('starts an approved call later only when the run that was to carry the answer
  * run stores nothing behind that step.
  *
  * @param  Closure(string): void  $then  given the id of the run
+ * @param  (Closure(string): ?string)|null  $names  called before the step is stored, gives the run id it is stored with
  */
-function askedByTheApplicationMeanwhile(Closure $then): void
+function askedByTheApplicationMeanwhile(Closure $then, ?Closure $names = null): void
 {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     $done = false;
-    G360::$onRequest = function () use ($then, &$done): void {
+    G360::$onRequest = function () use ($then, $names, &$done): void {
         if ($done) {
             return;
         }
         $done = true;
+        $run = g285RunId();
+        $named = $names === null ? null : $names($run);
         g285Web()->thread()->record([
             new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
                 toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
-        ]);
-        $then(g285RunId());
+        ], $named);
+        $then($run);
     };
     G360::$queue[] = G360::FAIL;
     $ended = null;
@@ -3138,9 +3142,9 @@ function askedByTheApplicationMeanwhile(Closure $then): void
 }
 
 /** A person answers while the run goes on: the answer is stored, and nothing acts on it yet. */
-function answeredMeanwhile(string $approvalId): void
+function answeredMeanwhile(string $approvalId, ?Session $session = null): void
 {
-    (fn () => $this->recordDecisions([new ToolApprovalResponse($approvalId, true)]))->call(g285Web());
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($approvalId, true)]))->call($session ?? g285Web());
 }
 
 it('ends with a second Stop what a person answered after the first', function (string $first): void {
@@ -3189,6 +3193,45 @@ it('leaves a question open that nobody answered before the second Stop, and star
     }
 });
 
+/** The application's question is ended: a yes to it is refused, and no later turn starts its call. */
+function expectOwnQuestionEnded(): void
+{
+    expect(g285Web()->approvalStatus('own_apr_1'))->toBe('cancelled')
+        ->and(fn () => g285Worker()->approve('own_apr_1'))->toThrow(ApprovalNotPending::class)
+        ->and(test()->ran['weather'])->toBe(0);
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect(test()->ran['weather'])->toBe(0)
+            ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('cancelled');
+    }
+}
+
+it('ends with a Stop a question the application stored with a run id, whichever run that is', function (string $named): void {
+    $seen = [];
+    askedByTheApplicationMeanwhile(function (string $run) use (&$seen): void {
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+        $seen[] = g285Cancel(g285Web(), $run);
+    }, fn (string $run): string => $named === 'the stopped run' ? $run : 'run_'.str_repeat('1', 24));
+    expect($seen)->toBe(['pending', CancelOutcome::Ok]);
+
+    expectOwnQuestionEnded();
+})->with(['the stopped run', 'another run']);
+
+it('takes no yes to a question the application stores after the Stop with the id of the stopped run', function (): void {
+    $seen = [];
+    askedByTheApplicationMeanwhile(function () use (&$seen): void {
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+    }, function (string $run) use (&$seen): string {
+        $seen[] = g285Cancel(g285Web(), $run);
+
+        return $run;
+    });
+    expect($seen)->toBe([CancelOutcome::Ok, 'cancelled']);
+
+    expectOwnQuestionEnded();
+});
+
 it('starts what a person answered during a run once when nobody stopped the run', function (): void {
     askedByTheApplicationMeanwhile(fn (string $run) => answeredMeanwhile('own_apr_1'));
     expect($this->ran['weather'])->toBe(0)
@@ -3201,8 +3244,8 @@ it('starts what a person answered during a run once when nobody stopped the run'
     }
 });
 
-/** A subagent asked about one call and a person said yes; nothing acted on it yet. Returns its approval id. */
-function subagentWithAStoredYes(): string
+/** The root can start one subagent, whose one tool needs a yes. */
+function withASubagentThatAsks(): void
 {
     config()->set('prism-harness.agent.modes.op_runner', [
         'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
@@ -3211,6 +3254,12 @@ function subagentWithAStoredYes(): string
     config()->set('prism-harness.agent.modes.chat.subagents', [
         'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
     ]);
+}
+
+/** A subagent asked about one call and a person said yes; nothing acted on it yet. Returns its approval id. */
+function subagentWithAStoredYes(): string
+{
+    withASubagentThatAsks();
     G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
     G360::calls([['weather', ['city' => 'Detroit']]]);
     G360::text('Root done.');
@@ -3283,6 +3332,113 @@ it('carries the stored yes out once when nobody stops the subagent\'s start', fu
         expect(g285Turn('send', $task))->toBeNull()
             ->and($this->ran['weather'])->toBe(1)
             ->and(g285ChildWeb()->approvalStatus($asked))->toBe('approved');
+    }
+});
+
+/**
+ * A subagent that waits for nothing is started again. While that start waits
+ * for the provider, the application stores a step of its own with a question
+ * on the subagent's session, a yes to it is stored, and `$then` happens. The
+ * provider then fails, so the start stores nothing and is undone.
+ *
+ * The session takes no decision before the start has stored its task: it is
+ * refused, and nothing is stored. 'a decision' is the row a decision leaves
+ * that was checked before the start and is written during it.
+ *
+ * @param  Closure(string): void  $then  given the id of the start
+ */
+function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
+{
+    withASubagentThatAsks();
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::text('Child done.');
+    G360::text('Root done.');
+    g285Worker()->send('go');
+    $before = g285ChildWeb()->run()['id'] ?? null;
+    $start = null;
+    $refused = null;
+    $done = false;
+    Event::listen(RunStarted::class, function (RunStarted $event) use (&$start): void {
+        if ($event->sessionKey === g285ChildWeb()->key()) {
+            $start ??= $event->runId;
+        }
+    });
+    G360::$onRequest = function () use ($stored, $then, $before, &$start, &$refused, &$done): void {
+        if ($start === null || $done) {
+            return;
+        }
+        $done = true;
+        g285ChildWeb()->thread()->record([
+            new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
+                toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+        ]);
+        try {
+            answeredMeanwhile('own_apr_1', g285ChildWeb());
+        } catch (RunNotPermitted $refusal) {
+            $refused = [$refusal->code(), g285ChildWeb()->approvalStatus('own_apr_1')];
+        }
+        $yes = new ToolResultMessage([], [new ToolApprovalResponse('own_apr_1', true)]);
+        $stored === 'record()'
+            ? g285ChildWeb()->thread()->record([$yes])
+            : g285ChildWeb()->thread()->recordDecisions($yes, $before);
+        $then($start);
+    };
+    G360::calls([['run_op', ['task' => 'Again']]]);
+    G360::$queue[] = G360::FAIL;
+    G360::text('Root done.');
+    g285Turn('send', 'again');
+    G360::$onRequest = null;
+    G360::$queue = [];
+
+    expect($done)->toBeTrue()
+        ->and($refused)->toBe(['child_binding_missing', 'pending'])
+        ->and($before)->not->toBeNull()
+        ->and(g285ChildWeb()->run()['id'] ?? null)->toBe($before)
+        ->and(g285ChildWeb()->thread()->storedMessages()->where('run_id', $start)->exists())->toBeFalse()
+        ->and(test()->ran['weather'])->toBe(0);
+}
+
+/** One turn on the subagent's own session. */
+function subagentTurn(string $prompt): ?RunNotPermitted
+{
+    G360::$queue = [];
+    G360::text('Fine.');
+    try {
+        theSubagent()->send($prompt);
+    } catch (RunNotPermitted $refused) {
+        return $refused;
+    }
+
+    return null;
+}
+
+it('starts no call that was answered while a subagent started, when that start was stopped and then failed', function (string $stored): void {
+    $outcome = null;
+    answeredWhileTheSubagentStarts($stored, function (string $start) use (&$outcome): void {
+        $outcome = g285Cancel(g285ChildWeb(), $start);
+    });
+    expect($outcome)->toBe(CancelOutcome::Ok);
+
+    $refused = subagentTurn('');
+    expect($this->ran['weather'])->toBe(0);
+    if ($stored === 'a decision') {
+        expect($refused?->code())->toBe('run_cancelled')
+            ->and(g285ChildWeb()->approvalStatus('own_apr_1'))->toBe('cancelled');
+    }
+
+    subagentTurn('Something else');
+    expect($this->ran['weather'])->toBe(0);
+})->with(['a decision', 'record()']);
+
+// A yes stored with record() starts no call of a step the application stored
+// itself: only a decision does.
+it('starts a call that was answered while a subagent started once when nobody stopped that start', function (): void {
+    answeredWhileTheSubagentStarts('a decision', function (): void {});
+    expect(g285ChildWeb()->approvalStatus('own_apr_1'))->toBe('approved');
+
+    foreach (['', 'Something else'] as $prompt) {
+        subagentTurn($prompt);
+        expect($this->ran['weather'])->toBe(1);
     }
 });
 
