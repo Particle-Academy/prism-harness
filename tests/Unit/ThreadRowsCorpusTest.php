@@ -203,10 +203,12 @@ it('folds thr-0009 as decided: the later result replaces, the denial stands', fu
     expect(json_encode(corpusRows($case), $flags))->toBe(json_encode($expected, $flags));
 });
 
-it('agrees with both ports on every row', function (): void {
+it('agrees with both ports on every row but the two it names', function (): void {
+    // This package keeps the results of a step together, and replays a late decision as it is stored.
+    $differ = ['thr-0017', 'thr-0029'];
     foreach (threadRowsCorpus()['cases'] as $case) {
-        expect([$case['rows']['ts'], $case['rows']['py']])
-            ->toBe([$case['rows']['php'], $case['rows']['php']], $case['id'])
-            ->and($case['agrees'])->toBeTrue();
+        $php = $case['rows']['php'];
+        expect([$case['rows']['ts'] === $php, $case['rows']['py'] === $php, $case['agrees']])
+            ->toBe(array_fill(0, 3, ! in_array($case['id'], $differ, true)), $case['id']);
     }
 });

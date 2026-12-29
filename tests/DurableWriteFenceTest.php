@@ -401,7 +401,8 @@ it('returns no run tree hold when a stale start is undone, and the start fails o
     expect($fence->stale)->toBeTrue()
         ->and(json_decode((string) $tree, true)['holds'] ?? [])->not->toBe([])
         ->and(runTreeBytes())->toBe($tree)
-        ->and(implode("\n", G360::outputs()))->toContain('SessionLockLost');
+        ->and(implode("\n", G360::outputs()))->toContain('subagent failed before it made a call.')
+        ->and(implode("\n", G360::outputs()))->not->toContain('SessionLockLost');
 })->with([':child', ':thread-link']);
 
 /** A plans session over the G360 fake, the session's plan key, and the run's last error. */

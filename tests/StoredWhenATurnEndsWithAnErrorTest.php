@@ -562,13 +562,13 @@ it('keeps the own error of a turn that had lost the session too, as the one befo
         ->and(StartedToolCalls::of($error))->toBe(ENDED_STARTED.'crash [toolu_1].');
 })->with('ended forms');
 
-it('names the calls beside the error of a turn that ended well but had lost the session', function (string $form): void {
+it('names the calls beside the error of a turn that had lost the session', function (string $form): void {
     $this->inside = endedLoseTheLock(...);
     $this->replies = [[endedCall('toolu_1', 'look', 'Paris')]];
     $error = endedTurn($form, 'go');
 
     expect($error)->toBeInstanceOf(SessionLockLost::class)->and($error->getPrevious())->toBeNull()
-        ->and($this->sent)->toHaveCount(2)
+        ->and($this->sent)->toHaveCount(1)
         ->and(StartedToolCalls::of($error))->toBe(ENDED_STARTED.'look [toolu_1].');
 })->with('ended forms');
 

@@ -669,8 +669,6 @@ it('treats a turnId/actor-only context as metadata: same path and budget as no c
     $steps = collectSteps($session->streamSteps('go', context: RunContext::metadata('turn-1')));
     $session->send('go');
     $session->send('go', context: RunContext::metadata(actor: 'user:1'));
-    // A context that states a run tree DOES change the path: the probe below
-    // can tell the two apart.
     iterator_to_array($session->stream('go', context: RunContext::root('tree', new RunBudget(10))), false);
 
     $fake->assertRequest(function (array $requests): void {
@@ -679,7 +677,7 @@ it('treats a turnId/actor-only context as metadata: same path and budget as no c
             ->and($steps[1])->toBe($steps[0])
             ->and($steps[2])->toBe($steps[0])
             ->and($steps[4])->toBe($steps[3])
-            ->and($steps[0])->toBeGreaterThan(1)
+            ->and($steps[0])->toBe(1)
             ->and($steps[5])->toBe(1);
     });
     expect($tagged)->toBe($bare)

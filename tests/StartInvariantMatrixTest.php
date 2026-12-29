@@ -144,14 +144,17 @@ function imExpected(): array
         // call under the old request (#92), a host copy with altered
         // arguments under the kept request (the binding), each then
         // approved; and a RAW started row for A0's call naming the parked
-        // run's id (a run id is never a trust signal). Whatever the phase,
-        // nothing a copy holds runs, and the forged row changes no reader.
-        'g408 copy' => 'nothing ran', 'mixed copy' => 'nothing ran', 'altered copy' => 'nothing ran', 'forged started rid' => 'unchanged'];
+        // run's id. Whatever the phase, nothing a copy holds runs. The started
+        // row is believed on any row, because it only stops a call: while A0 is
+        // open it ends it, and it never starts one.
+        'g408 copy' => 'nothing ran', 'mixed copy' => 'nothing ran', 'altered copy' => 'nothing ran',
+        'forged started rid' => 'changed: [["A0"],"pending",[]] => [[],"superseded",[]]'];
     $refused = ['host turn' => 'child_binding_missing', 'resume' => 'child_binding_missing',
         'recordApproval' => 'child_binding_missing', 'cancel' => 'ok', 'second start' => 'completed', ...$hostRows];
-    // The child's lock is held by the start: every turn and decision waits,
-    // a second start included (framed `failed`, nothing written).
-    $locked = ['host turn' => 'locked', 'resume' => 'locked', 'recordApproval' => 'locked', 'cancel' => 'ok', 'second start' => 'failed',
+    // The child's lock is held by the start: every turn waits, a second start
+    // included (framed `failed`, nothing written). A decision is judged before
+    // the lock is asked for, so the person reads the real reason.
+    $locked = ['host turn' => 'locked', 'resume' => 'locked', 'recordApproval' => 'child_binding_missing', 'cancel' => 'ok', 'second start' => 'failed',
         ...$hostRows];
     $ownLocked = ['own decision' => 'locked', 'own resume' => 'locked', 'own new message' => 'locked'];
     $ownRefused = ['own decision' => 'child_binding_missing', 'own resume' => 'child_binding_missing',
@@ -163,8 +166,9 @@ function imExpected(): array
     $mark = [['tool_results', 'tool_approval_responses', 'harness_ended_by_start', 'harness_answers_step'], ['approval_ids' => ['A0']]];
     $ended = ['approval' => ['superseded', 'undecided', 'not pending'], 'offer' => ['echo', 'probe', 'weather'], 'paused' => 'none',
         'mark' => [$mark]];
-    // Once A0 is ended nothing is parked: a host row supersedes nothing, so it needs no lock.
-    $endedHostRow = $hostRows;
+    // Once A0 is ended nothing is parked: a host row supersedes nothing, so it
+    // needs no lock, a started row changes nothing, and nobody waits for a decision.
+    $endedHostRow = [...$hostRows, 'forged started rid' => 'unchanged', 'recordApproval' => 'not_pending'];
     // Once the start's run has ended, neither the parked run nor the start's own can be cancelled.
     $over = ['cancel' => 'not-running', 'cancel S' => 'not-running'];
     $after = [...$prior, ...$started, ...$ended, 'run' => ['S', 'completed'],
@@ -187,7 +191,7 @@ function imExpected(): array
         // Round 13: inside a RunFinished listener for the start's run. The
         // run is completed and its records confirmed; the lock is still held.
         'at RunFinished(S)|outside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'completed'], ...$locked, ...$over, ...$endedHostRow],
-        'at RunFinished(S)|inside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'completed'], ...$ownLocked],
+        'at RunFinished(S)|inside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'completed'], ...$ownLocked, 'own decision' => 'not_pending'],
         'after the task row|outside' => $after,
         'after the task row|inside' => $afterInside,
         // Round 13: a completed start followed by more turns stands. Its
@@ -198,16 +202,16 @@ function imExpected(): array
         'after more turns|inside' => [...$afterInside, 'run' => ['other', 'completed'],
             'own resume' => 'run_not_permitted', 'own new message' => 'run_not_permitted'],
         'at RunFailed(S), undone|outside' => [...$prior, ...$locked, ...$unstarted],
-        'at RunFailed(S), undone|inside' => [...$prior, ...$ownLocked, ...$unstarted],
+        'at RunFailed(S), undone|inside' => [...$prior, ...$ownLocked, 'own decision' => 'child_binding_missing', ...$unstarted],
         'after a failed start, undone|outside' => [...$prior, ...$refused, ...$unstarted],
         'after a failed start, undone|inside' => [...$prior, ...$ownRefused, ...$unstarted],
         'at RunFailed(S), undo failed|outside' => [...$prior, ...$locked, 'provisional' => true, ...$unstarted],
-        'at RunFailed(S), undo failed|inside' => [...$prior, ...$ownLocked, 'provisional' => true, ...$unstarted],
+        'at RunFailed(S), undo failed|inside' => [...$prior, ...$ownLocked, 'own decision' => 'child_binding_missing', 'provisional' => true, ...$unstarted],
         'after a failed start, undo failed|outside' => [...$prior, ...$refused, 'provisional' => true, ...$unstarted],
         'after a failed start, undo failed|inside' => [...$prior, ...$ownRefused, 'provisional' => true, ...$unstarted],
         // Round 13: a start that fails AFTER its task row happened, and stands.
         'at RunFailed(S), kept|outside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'failed'], ...$locked, ...$over, ...$endedHostRow],
-        'at RunFailed(S), kept|inside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'failed'], ...$ownLocked],
+        'at RunFailed(S), kept|inside' => [...$prior, ...$started, ...$ended, 'run' => ['S', 'failed'], ...$ownLocked, 'own decision' => 'not_pending'],
         'after a failed start, kept|outside' => [...$after, 'run' => ['S', 'failed']],
         'after a failed start, kept|inside' => [...$afterInside, 'run' => ['S', 'failed']],
         // Round 13: a person cancels the start's run inside it, before its
@@ -229,7 +233,7 @@ function imPhases(string $scenario): array
         'after the task row|outside', 'after the task row|inside'];
 
     return match ($scenario) {
-        'completes', 'repeated ids', 'mixed repeated' => $completes,
+        'completes' => $completes,
         'completes+' => [...$completes, 'after more turns|outside', 'after more turns|inside'],
         'fails, undone' => ['before the gate|outside', 'after (b)|outside', 'at RunStarted(S)|outside', 'during its run|inside',
             'during its run|outside', 'at RunFailed(S), undone|outside', 'at RunFailed(S), undone|inside',
@@ -246,25 +250,16 @@ function imPhases(string $scenario): array
 }
 
 /**
- * The expected value of `$cell` in `$scenario`. On `repeated ids` the child
- * was parked on TWO calls sharing one id (A0 and A1): A1 reads exactly as A0
- * in every cell, and the mark names both, in call order.
+ * The expected value of `$cell`.
  *
  * @return array<string, mixed>
  */
-function imExpectedIn(string $scenario, string $cell): array
+function imExpectedIn(string $cell): array
 {
     $want = imExpected()[$cell];
     if (str_ends_with($cell, '|inside')) {
         // Cancelling the start's run is an action taken from outside it.
         unset($want['cancel S']);
-    }
-    if ($scenario === 'repeated ids') {
-        $want['approval1'] = $want['approval'];
-        if (array_key_exists('recordApproval', $want)) {
-            $want['recordApproval1'] = $want['recordApproval'];
-        }
-        $want['mark'] = array_map(fn (array $mark): array => [$mark[0], ['approval_ids' => ['A0', 'A1']]], $want['mark']);
     }
 
     return $want;
@@ -288,9 +283,6 @@ final class ImIds
 
     public static ?string $a0 = null;
 
-    /** The second approval of a `repeated ids` step (round 13). */
-    public static ?string $a1 = null;
-
     public static bool $outside = false;
 
     /** How many times the weather tool ran (round 16). */
@@ -299,13 +291,13 @@ final class ImIds
 
 /**
  * The ended marks stored on the child's thread, RAW (round 13): each marked
- * row's keys in order and its mark, the approval ids named A0 / A1.
+ * row's keys in order and its mark, the approval id named A0.
  *
  * @return list<array{0: list<string>, 1: mixed}>
  */
 function imMarks(Session $session): array
 {
-    $names = array_filter([(string) ImIds::$a0 => 'A0', (string) ImIds::$a1 => 'A1'], fn (string $key): bool => $key !== '', ARRAY_FILTER_USE_KEY);
+    $names = array_filter([(string) ImIds::$a0 => 'A0'], fn (string $key): bool => $key !== '', ARRAY_FILTER_USE_KEY);
     $marks = [];
     foreach ($session->thread()->storedMessages()->where('type', 'tool_result')->orderBy('position')->get() as $row) {
         $payload = $row->payload;
@@ -360,9 +352,6 @@ function imRead(Session $session, bool $offer): array
         'policy' => app(ModeRegistry::class)->forAgent($session->agent())->resolve($session->mode())->needsApproval('weather'),
         'mark' => imMarks($session),
     ];
-    if (ImIds::$a1 !== null) {
-        $read['approval1'] = imApproval($session, ImIds::$a1);
-    }
     if ($offer) {
         ImIds::$outside = true;
         try {
@@ -470,11 +459,6 @@ function imOutside(): array
     $read['cancel'] = imRolledBack(fn (): string => imChild()->cancel((string) ImIds::$r0)->value);
     // Round 13: a person cancelling the START's own run, from outside it.
     $read['cancel S'] = ImIds::$s === null ? 'no run' : imRolledBack(fn (): string => imChild()->cancel((string) ImIds::$s)->value);
-    if (ImIds::$a1 !== null) {
-        $read['recordApproval1'] = imRolledBack(function (): void {
-            imChild()->approve((string) ImIds::$a1);
-        });
-    }
     $read['second start'] = imRolledBack(fn (): string => imSecondStart());
     $read['host row'] = imRolledBack(function (): void {
         imChild()->thread()->record([new UserMessage('A host row.')]);
@@ -529,7 +513,8 @@ function imCopyThenApprove(string $copy): string
 
 /**
  * Round 16 (item 8): a RAW started row for A0's call carrying the parked
- * run's id: 'unchanged' when every reader reads as it did before it.
+ * run's id: 'unchanged' when every reader reads as it did before it, else
+ * what they read before and after, the approval id named A0.
  */
 function imForgedStarted(): string
 {
@@ -545,14 +530,14 @@ function imForgedStarted(): string
             'harness_started' => ['tool_call_id' => $callId, 'tool_name' => 'weather', 'approval_id' => (string) ImIds::$a0],
             'harness_answers_step' => ['position' => (int) ($step?->position ?? 0)]]]);
 
-    return $read() === $before ? 'unchanged' : 'changed: '.$before.' => '.$read();
+    return $read() === $before ? 'unchanged' : 'changed: '.str_replace((string) ImIds::$a0, 'A0', $before.' => '.$read());
 }
 
 /**
  * The child parks on A0 in run r0; its binding is lost; the host sets it to
- * `chat`. On `repeated ids` it parks on TWO gated weather calls sharing one
- * id (A0 and A1, G-392); on `mixed repeated` on a gated weather call that
- * shares its id with an ungated echo call that ran at step time (round 13).
+ * `chat`. On `repeated ids` its model gives TWO gated weather calls one id; on
+ * `mixed repeated` a gated weather call and an ungated echo call. Such a step
+ * is refused on arrival, and there is no A0.
  */
 function imPrior(string $scenario): void
 {
@@ -577,7 +562,6 @@ function imPrior(string $scenario): void
     imRoot()->send('Go');
     $pending = imChild()->thread()->pendingApprovalIds();
     ImIds::$a0 = $pending[0] ?? 'apr_none';
-    ImIds::$a1 = $scenario === 'repeated ids' ? ($pending[1] ?? 'apr_none') : null;
     DB::table('harness_session_state')->where('key', imChild()->key().':child')->delete();
     imChild()->usingMode('chat');
     foreach ([PrismHarness::class, AgentRuntime::class, SubagentRunner::class, RunTrees::class, Plans::class] as $class) {
@@ -586,7 +570,7 @@ function imPrior(string $scenario): void
 }
 
 it('holds every child-state reader at every phase of a runner start, inside and outside its run', function (string $scenario): void {
-    ImIds::$r0 = ImIds::$s = ImIds::$a0 = ImIds::$a1 = null;
+    ImIds::$r0 = ImIds::$s = ImIds::$a0 = null;
     imPrior($scenario);
     $seen = [];
     $kept = null;
@@ -688,7 +672,7 @@ it('holds every child-state reader at every phase of a runner start, inside and 
 
     G360::$queue = [];
     G360::calls([['worker', ['task' => 'Start over']]]);
-    if (in_array($scenario, ['completes', 'completes+', 'repeated ids', 'mixed repeated'], true)) {
+    if (in_array($scenario, ['completes', 'completes+'], true)) {
         G360::calls([['danger', ['text' => 'now']]]);
         G360::text('Child done.');
     } elseif ($scenario === 'fails after the task row') {
@@ -720,7 +704,7 @@ it('holds every child-state reader at every phase of a runner start, inside and 
     }
 
     $after = match ($scenario) {
-        'completes', 'repeated ids', 'mixed repeated' => 'after the task row',
+        'completes' => 'after the task row',
         'completes+' => 'after more turns',
         'fails, undone' => 'after a failed start, undone',
         'fails, undo fails' => 'after a failed start, undo failed',
@@ -732,7 +716,7 @@ it('holds every child-state reader at every phase of a runner start, inside and 
 
     $diff = [];
     foreach (imPhases($scenario) as $cell) {
-        $want = imExpectedIn($scenario, $cell);
+        $want = imExpectedIn($cell);
         $got = $seen[$cell] ?? 'never read';
         foreach ($want as $reader => $value) {
             $actual = is_array($got) ? (array_key_exists($reader, $got) ? $got[$reader] : 'missing') : $got;
@@ -747,7 +731,30 @@ it('holds every child-state reader at every phase of a runner start, inside and 
         ->and($this->ran['weather'])->toBe(0);
 })->with(['completes', 'fails, undone', 'fails, undo fails',
     // Round 13.
-    'completes+', 'repeated ids', 'mixed repeated', 'fails after the task row', 'cancelled']);
+    'completes+', 'fails after the task row', 'cancelled']);
+
+it('holds nothing of a child whose step gave one id to two calls', function (string $scenario): void {
+    ImIds::$r0 = ImIds::$s = ImIds::$a0 = null;
+    imPrior($scenario);
+
+    $child = imChild();
+    $run = $child->run();
+    $steps = $child->thread()->storedMessages()->where('type', 'assistant')->get()
+        ->filter(fn ($row): bool => ($row->payload['tool_calls'] ?? []) !== []);
+    expect($steps)->toHaveCount(0)
+        ->and($child->thread()->pendingApprovalIds())->toBe([])
+        ->and([$run['id'] ?? null, $run['status'] ?? null])->toBe([null, null])
+        ->and(imApproval($child, (string) ImIds::$a0))->toBe(['unknown', 'undecided', 'not pending'])
+        ->and($child->thread()->pausedStepsUsed()[0])->toBe('none')
+        ->and(imMarks($child))->toBe([]);
+
+    // A start that lands behind it completes and has nothing to end.
+    G360::$queue = [];
+    G360::text('Child done.');
+    expect(imSecondStart())->toBe('completed')
+        ->and(imMarks(imChild()))->toBe([])
+        ->and($this->ran)->toBe(['weather' => 0, 'danger' => 0]);
+})->with(['repeated ids', 'mixed repeated']);
 
 // Round 12 (the TS review's S5): two starts of the same child in ONE parent
 // step run one after the other. Each records its own task row, the second

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
-use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -15,6 +14,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
+use Tests\Support\RefusedCopy;
 use Tests\Support\SentRequests;
 
 // Carried from release/0.26.x (a136489) onto the 0.27 main.
@@ -157,13 +157,15 @@ it('answers every call of a host step recorded without its tool offer', function
 
     $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     carryhostOfferSession()->approve($id);
-    $hostApproval = carryhostOfferRecord($shape);
-    if ($resume === 'approve' && $shape === 'a copy of the resolved step') {
-        // Adapted: on the main a request whose approval id an EARLIER step
-        // issued is not a request (round 15), so this decision is refused by
-        // design. What is sent afterwards is still the property under test.
-        expect(fn () => carryhostOfferSession()->approve($hostApproval))->toThrow(ApprovalNotPending::class);
-    } elseif ($resume === 'approve') {
+    // No two steps sent share a call id: a copy of the resolved step is refused
+    // when recorded, with nothing stored. Its own approval is then approved a
+    // second time, which starts nothing.
+    $hostApproval = $id;
+    $refused = RefusedCopy::code(carryhostOfferSession()->thread(), function () use (&$hostApproval, $shape): void {
+        $hostApproval = carryhostOfferRecord($shape);
+    });
+    expect($refused)->toBe($shape === 'a copy of the resolved step' ? 'duplicate_tool_call_id' : null);
+    if ($resume === 'approve') {
         carryhostOfferSession()->approve($hostApproval);
     } else {
         carryhostOfferSession()->send('');
@@ -172,12 +174,11 @@ it('answers every call of a host step recorded without its tool offer', function
 
     // Paris ran on its own approval. The host's call runs only when its own
     // request is approved and its tool is offered; a copy never runs again.
-    // Adapted (round 18, A2): a host request for a tool the mode does not
-    // gate is answered as any request, by a person: approved, it runs once.
+    // A call of a tool that takes no approval may have run where the step was
+    // made, so a yes does not run it here.
     $expected = match (true) {
         $resume !== 'approve' => ['Paris'],
         $shape === 'a new step with its own request' => ['Paris', 'Rome'],
-        $shape === 'a step requesting a tool that takes no approval' => ['Paris', 'clock:Rome'],
         default => ['Paris'],
     };
 
@@ -294,7 +295,8 @@ it('never runs an approved call whose tool was not supplied when it parked, once
     $sent = count($this->requests);
     carryhostOfferSession()->send($then === 'resume' ? '' : 'Something else.');
 
-    $text = $then === 'resume' ? Thread::NOT_OFFERED_RESULT : 'Tool call was not run because a later step replaced it';
+    // The approved call is settled before the new message, for its own reason.
+    $text = Thread::NOT_OFFERED_RESULT;
     expect($this->ran)->toBe(['Paris'])
         ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$text])
         ->and(carryhostSentOutputs(array_slice($this->requests, $sent), 'h1'))->toBe([$text])
@@ -323,7 +325,7 @@ it('never lets what a host passes make an unsupplied-at-park call runnable (G-49
         ->and(SentRequests::since())->toBe([]);
 })->with(['a claimed offer', 'a claimed flag', 'a thread reached without its session']);
 
-it('keeps E2 for a legacy parked step stored without the flag: run when the tool is supplied at the resume, not offered when it is not (G-493, c)', function (bool $registered): void {
+it('never runs a host call without a record of its tools, whether or not the tool is supplied at the resume', function (bool $registered): void {
     config()->set('prism-harness.agent.provider', 'openai');
     config()->set('prism-harness.agent.model', 'gpt-4o');
     $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
@@ -346,25 +348,31 @@ it('keeps E2 for a legacy parked step stored without the flag: run when the tool
     }
     carryhostOfferSession()->send('');
 
-    expect($this->ran)->toBe($registered ? ['Paris', 'phantom:Rome'] : ['Paris'])
-        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$registered ? 'boo' : Thread::NOT_OFFERED_RESULT])
+    // The tool takes no approval, and nothing says whether it was offered: the
+    // call may have run where the step was made.
+    expect($this->ran)->toBe(['Paris'])
+        ->and(carryhostStoredOutcomes()['h1'] ?? [])->toBe([$registered ? 'Tool call has no stored result, it may have run' : Thread::NOT_OFFERED_RESULT])
         ->and(SentRequests::since())->toBe([]);
 })->with(['supplied at the resume' => true, 'not supplied at the resume' => false]);
 
-// A host step that carries an exact COPY of an earlier call beside a call of
-// its own is read with the copy dropped. What it stores at the park about
-// unsupplied tools names the calls of the step AS IT IS READ, so a copy of
-// a call whose tool was not supplied never makes the step's other calls fail
-// closed, and a new call whose tool was not supplied is still never run.
+// A host step that carries an exact copy of an earlier call beside a call of
+// its own is refused whole. Recorded without the copy, the step keeps its own
+// record of the tools that were not supplied: an earlier call whose tool was
+// not supplied never makes this step's call fail closed, and a new call whose
+// tool was not supplied is still never run.
 
-/** Answer a host step asking about `phantom` (listed, unregistered), then park a second host step carrying its exact copy beside `$call`. */
+/** Answer a host step asking about `phantom` (listed, unregistered), have a step with its exact copy beside `$call` refused, then park a step with `$call` alone. */
 function carryhostCopyBesideNewCall(ToolCall $call): void
 {
     $id = carryhostOfferSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     carryhostOfferSession()->approve($id);
     carryhostOfferSession()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1')], [], [new ToolApprovalRequest('apr_h1', 'h1')])]);
     carryhostOfferSession()->send('');
-    carryhostOfferSession()->thread()->record([new AssistantMessage('', [new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1'), $call], [], [new ToolApprovalRequest('apr_new', $call->id)])]);
+    $thread = carryhostOfferSession()->thread();
+    $step = fn (ToolCall ...$calls): AssistantMessage => new AssistantMessage('', array_values($calls), [], [new ToolApprovalRequest('apr_new', $call->id)]);
+    expect(RefusedCopy::code($thread, fn () => $thread->record([$step(new ToolCall('h1', 'phantom', ['city' => 'Rome'], 'h1'), $call)])))->toBe('duplicate_tool_call_id')
+        ->and(carryhostOfferSession()->thread()->pendingApprovalIds())->toBe([]);
+    $thread->record([$step($call)]);
 }
 
 /** @return mixed the supplied-at-park record of the last stored step */
@@ -376,7 +384,7 @@ function carryhostLastStepRecord(): mixed
     return $row->payload[Thread::UNSUPPLIED_AT_PARK] ?? '<absent>';
 }
 
-it('runs the supplied call of a host step that also carries a copy of an earlier call whose tool was not supplied', function (string $provider): void {
+it('runs the supplied call of a host step behind an earlier call whose tool was not supplied', function (string $provider): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
     carryhostCopyBesideNewCall(new ToolCall('h2', 'weather', ['city' => 'Oslo'], 'h2'));
@@ -395,7 +403,7 @@ it('runs the supplied call of a host step that also carries a copy of an earlier
         ->and($record)->toBe([]);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
 
-it('never runs a new call whose tool was not supplied beside a copy of an earlier one, once the tool is registered', function (string $provider): void {
+it('never runs a new call whose tool was not supplied, behind an earlier one, once the tool is registered', function (string $provider): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
     carryhostCopyBesideNewCall(new ToolCall('h3', 'phantom', ['city' => 'Milan'], 'h3'));
@@ -419,13 +427,11 @@ it('never runs a new call whose tool was not supplied beside a copy of an earlie
         ->and($record)->toBe([['tool_call_id' => 'h3', 'approval_id' => 'apr_new']]);
 })->with(['OpenAI' => 'openai', 'Anthropic' => 'anthropic']);
 
-// A gated call in a host step that no person was asked about never ran: it
-// needs an approval and none was requested. When the step is resolved it is
-// answered as core answers a gated call with no approval response (or as
-// replaced, when a new message replaces its step), never as interrupted ("it
-// may have run"), and never sent to the model unanswered.
+// A gated call in a host step that no person was asked about is not run here.
+// When the step is resolved it gets one answer, and it is never sent to the
+// model unanswered.
 
-it('answers an unasked gated call of a host step as never run when its step is resolved', function (string $provider, string $then): void {
+it('answers an unasked gated call of a host step when its step is resolved', function (string $provider, string $then): void {
     config()->set('prism-harness.agent.provider', $provider);
     config()->set('prism-harness.agent.model', $provider === 'openai' ? 'gpt-4o' : 'claude-sonnet-5-5');
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather', 'clock']);
@@ -443,9 +449,9 @@ it('answers an unasked gated call of a host step as never run when its step is r
     }
     carryhostOfferSession()->send('Next question.');
 
-    // A new message replaces the step: its unasked call is answered as
-    // replaced, a sentence that already says it was not run.
-    $text = $then === 'resume' ? 'No approval response provided' : Thread::SUPERSEDED_RESULT;
+    // The application stored this step and may have run its call itself, so
+    // the model is told that.
+    $text = 'Tool call has no stored result, it may have run';
     $outcomes = carryhostStoredOutcomes();
     $all = array_merge(...array_values(carryhostStoredOutcomes()));
     expect($this->ran)->toBe($then === 'resume' ? ['Paris', 'Rome'] : ['Paris'])

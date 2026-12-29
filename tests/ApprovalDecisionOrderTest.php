@@ -16,16 +16,9 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Tests\Fixtures\Participant;
 
 // Two decisions on one approval id, in every order, with the order FORCED: the
-// second is made while the first holds the session lock (inside it, after its
-// pending check), is refused there with SessionLocked having written nothing,
-// and is retried once the first returns. The same four orders are pinned in the
-// TypeScript and Python ports.
-//
-// One row differs from the ports, by design of this entry point: approve()
-// records AND resumes inside one locked section, so the approved call has run
-// before any later decision can take the lock. A deny that follows finds
-// nothing pending or revocable. The ports' recordApproval() records only, so
-// there a deny that follows still revokes the approve (any deny is final).
+// second is made right after the first is stored, before its call starts, and
+// is made again once the first returns. The second answer is stored before the
+// call starts, and a stored no stops a call that has not started.
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -95,13 +88,13 @@ function decisionOrderRecorded(): array
     return $recorded;
 }
 
-it('serialises two decisions on one approval id, and a deny never follows a call that ran', function (bool $first, bool $second, array $outcomes, array $recorded, int $ran): void {
+it('takes a second answer while the first is carried out, and runs a call once or, once a no is stored, not at all', function (bool $first, bool $second, array $during, array $outcomes, int $ran): void {
     $id = decisionOrderSession()->send('What time is the game, and do I need a coat?')->pendingApprovals()[0]->approvalId;
 
     $inside = [];
     $listener = function () use ($id, $second, &$inside): void {
         if ($inside === []) {
-            // The leader holds the lock here, past its pending check.
+            // The first answer is stored here, and its call has not started.
             $inside[] = decisionOrderDecide($id, $second);
         }
     };
@@ -109,18 +102,28 @@ it('serialises two decisions on one approval id, and a deny never follows a call
     Event::listen(ToolDenied::class, $listener);
 
     $leader = decisionOrderDecide($id, $first);
-    // The follower, made while the leader held the lock, wrote nothing.
-    expect($inside)->toBe(['session_locked']);
+    expect($inside)->toBe($during);
 
     $follower = decisionOrderDecide($id, $second);
 
-    expect([$leader, $follower])->toBe($outcomes)
-        ->and(decisionOrderRecorded())->toBe($recorded)
-        ->and($this->ran)->toBe(['search' => 1, 'weather' => $ran]);
+    $recorded = decisionOrderRecorded();
+    expect($this->ran)->toBe(['search' => 1, 'weather' => $ran])
+        ->and([$leader, $follower])->toBe($outcomes)
+        ->and($recorded)->not->toBe([]);
+    if ($first && $second) {
+        expect($recorded)->not->toContain(false);
+    } elseif ($first) {
+        expect($recorded)->toContain(false);
+    } else {
+        // The no comes first, and no yes stands before a no.
+        $yes = array_search(true, $recorded, true);
+        expect($recorded[0])->toBeFalse()
+            ->and($yes === false ? [] : array_slice($recorded, $yes))->not->toContain(false);
+    }
 })->with([
-    'approve, approve' => [true, true, ['recorded', 'approval_not_pending'], [true], 1],
-    'deny, deny' => [false, false, ['recorded', 'approval_not_pending'], [false], 0],
-    'deny then approve' => [false, true, ['recorded', 'approval_not_pending'], [false], 0],
-    // approve() ran the call inside its own lock; nothing is left to revoke.
-    'approve then deny' => [true, false, ['recorded', 'approval_not_pending'], [true], 1],
+    'approve, approve' => [true, true, ['recorded'], ['recorded', 'recorded'], 1],
+    'deny, deny' => [false, false, ['recorded'], ['recorded', 'approval_not_pending'], 0],
+    'deny then approve' => [false, true, ['recorded'], ['recorded', 'approval_not_pending'], 0],
+    // Storing the no calls the listener once more.
+    'approve then deny' => [true, false, ['recorded', 'recorded'], ['recorded', 'approval_not_pending'], 0],
 ]);

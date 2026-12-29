@@ -94,7 +94,7 @@ it('refuses a made-up id while a call is pending, and the real one still works a
     $rows = g354Rows();
 
     expect(fn () => g354DecisionPaths()[$path](g354Session(), 'approval-never-issued'))
-        ->toThrow(ApprovalNotPending::class, 'approval-never-issued');
+        ->toThrow(ApprovalNotPending::class, 'A decision named an approval no step of this conversation is waiting on, so no decision was recorded.');
 
     // Nothing sent, nothing written, nothing run.
     expect(Http::recorded())->toHaveCount(1)
@@ -108,7 +108,23 @@ it('refuses a made-up id while a call is pending, and the real one still works a
         ->and($resumed->awaitingApproval())->toBeFalse()
         ->and(g354OutputsSent(1)['call_huHZrdh8RFUy8a8Uqbb2qV1x'])->toBe('The weather will be 75 and sunny')
         ->and(array_values(g354OutputsSent(1)))->not->toContain('No approval response provided');
-})->with(['approve', 'deny', 'decide', 'streamDecision']);
+})->with(['approve', 'decide', 'streamDecision']);
+
+it('runs nothing for a denial under a made-up id, and ends the question that was open', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    $pending = g354Session()->send('What time is the game, and do I need a coat?')->pendingApprovals()[0];
+
+    g354Session()->deny('approval-never-issued', 'no');
+
+    $outcomes = array_merge(...array_values(array_map(static fn (array $row): array => $row['payload']['tool_results'] ?? [], g354Rows())));
+    expect(json_encode(g354Rows()))->not->toContain('approval-never-issued')
+        ->and(array_values(array_column(array_filter($outcomes, static fn (array $one): bool => $one['tool_name'] === 'weather'), 'result')))->toBe(['No approval response provided'])
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+
+    // The question is closed: a yes that comes now starts nothing.
+    expect(fn () => g354Session()->approve($pending))->toThrow(ApprovalNotPending::class)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
 
 it('refuses a made-up id alongside the real one, and records neither', function (): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
@@ -164,33 +180,54 @@ it('keeps the real id working exactly as before', function (): void {
         ->and(array_column(g354Rows(), 'type'))->toBe(['user', 'assistant', 'tool_result', 'tool_result', 'tool_result', 'tool_result', 'assistant']);
 });
 
-it('refuses a repeat of an id that was already answered: no request, nothing written', function (string $path): void {
+it('runs nothing for a repeat of an id that was already answered', function (string $path): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     $pending = g354Session()->send('What time is the game, and do I need a coat?')->pendingApprovals()[0];
     g354Session()->approve($pending);
     $rows = g354Rows();
+    // Every result and every answer stored, in order.
+    $stored = static fn (): array => array_merge(...array_values(array_map(static fn (array $row): array => [
+        ...$row['payload']['tool_results'] ?? [], ...$row['payload']['tool_approval_responses'] ?? [],
+    ], g354Rows())));
+    $before = $stored();
 
     expect(Http::recorded())->toHaveCount(2);
 
-    expect(fn () => g354DecisionPaths()[$path](g354Session(), $pending->approvalId))
-        ->toThrow(ApprovalNotPending::class);
-
-    expect(Http::recorded())->toHaveCount(2)
-        ->and(g354Rows())->toBe($rows)
-        ->and($this->ran)->toBe(['search' => 1, 'weather' => 1]);
+    if ($path === 'deny') {
+        // The call ran, so a no comes too late for it.
+        expect(fn () => g354DecisionPaths()[$path](g354Session(), $pending->approvalId))
+            ->toThrow(ApprovalNotPending::class);
+        expect(Http::recorded())->toHaveCount(2)
+            ->and(g354Rows())->toBe($rows);
+    } else {
+        // The same yes again is taken as a resume.
+        g354DecisionPaths()[$path](g354Session(), $pending->approvalId);
+        expect(Http::recorded())->toHaveCount(3)
+            ->and($stored())->toBe($before);
+    }
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
 })->with(['approve', 'deny', 'decide', 'streamDecision']);
 
-it('refuses the same id twice in one batch', function (): void {
+it('lets the no stand when one batch has a no and a yes for one id', function (): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     $pending = g354Session()->send('What time is the game, and do I need a coat?')->pendingApprovals()[0];
-    $rows = g354Rows();
+    $answers = static fn (): array => array_column(array_merge(...array_values(array_map(static fn (array $row): array => $row['payload']['tool_approval_responses'] ?? [], g354Rows()))), 'approved');
 
-    expect(fn () => g354Session()->decide([
+    g354Session()->decide([
         new ToolApprovalResponse($pending->approvalId, false, 'no'),
         new ToolApprovalResponse($pending->approvalId, true),
-    ]))->toThrow(ApprovalNotPending::class);
+    ]);
 
-    expect(Http::recorded())->toHaveCount(1)
-        ->and(g354Rows())->toBe($rows)
+    expect($answers())->toBe([false])
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+
+    // Nothing that follows runs the call.
+    g354Session()->send('');
+    try {
+        g354Session()->approve($pending->approvalId);
+    } catch (ApprovalNotPending) {
+        // Refused aloud, or taken without effect: the no stands.
+    }
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 });

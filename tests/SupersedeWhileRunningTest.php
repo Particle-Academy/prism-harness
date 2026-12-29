@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\PrismHarness;
@@ -159,11 +160,18 @@ it('keeps one outcome when a host tool records a later tool-call step while the 
     };
     $this->duplicate = null;
 
-    supersedeRunningResumes()[$resume](supersedeRunningSession(), $approvalId);
+    $ended = null;
+    try {
+        supersedeRunningResumes()[$resume](supersedeRunningSession(), $approvalId);
+    } catch (HasErrorCode $e) {
+        $ended = $e->code();
+    }
 
     // Never refused for the lock: the running call's result rows name its
-    // step.
+    // step. A later step that waits for a person ends the run that finds it.
     expect($this->refused)->toBeNull()
+        ->and($ended)->toBe($laterId === 'c1' ? null : 'parked_elsewhere')
+        ->and(supersedeRunningSession()->thread()->pendingApprovalIds())->toBe($laterId === 'c1' ? [] : ['apr_later'])
         ->and($this->duplicate)->toBe($laterId === 'c1' ? ['duplicate_tool_call_id', 'A recorded step reuses the id of a call that is still running, so nothing was recorded.'] : null)
         ->and($this->ran)->toBe(['Paris'])
         ->and(supersedeRunningOutcomes())->toBe(['Sunny in Paris']);

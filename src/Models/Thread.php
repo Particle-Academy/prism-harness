@@ -3608,8 +3608,9 @@ class Thread extends Model implements ThreadContract
 
     /**
      * Whether the step asks for approval, and no stored step asked for any of
-     * its approvals before. A copy of an earlier step asks for nothing new,
-     * so it says nothing about whether the earlier step's calls ran.
+     * its approvals before. One that names an approval asked for before asks
+     * for nothing new, so it says nothing about whether the calls of the
+     * earlier step ran.
      */
     private function asksFirst(AssistantMessage $step): bool
     {

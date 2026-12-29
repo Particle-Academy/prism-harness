@@ -10,6 +10,7 @@ use Prism\Harness\Events\PlanUpdated;
 use Prism\Harness\Exceptions\PlanRefused;
 use Prism\Harness\Exceptions\PlansDisabled;
 use Prism\Harness\Exceptions\SessionLocked;
+use Prism\Harness\Exceptions\UnreplayableStoredContent;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\PlanMachine;
@@ -237,10 +238,13 @@ it('does not activate a draft whose stored call was changed after the person saw
     $payload['tool_calls'][0]['arguments'] = g360Draft(G360::steps(3, 'Other'));
     $row->payload = $payload;
     $row->save();
+    $status = g360Plan()['status'];
 
     G360::text('ok');
-    G360::session()->approve($pending->approvalId);
-    expect(g360Plan()['status'])->not->toBe('active');
+    // The changed call no longer matches what the provider sent: refused aloud.
+    expect(fn () => G360::session()->approve($pending->approvalId))->toThrow(UnreplayableStoredContent::class)
+        ->and(g360Plan()['status'])->not->toBe('active')
+        ->and(g360Plan()['status'])->toBe($status);
 });
 
 it('does not activate a draft from a stored request without the arguments marker', function (): void {

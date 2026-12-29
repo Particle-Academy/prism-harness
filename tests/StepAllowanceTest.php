@@ -1094,8 +1094,9 @@ function g387PutDelegation(Session $child, mixed $state): void
 it('frames a store failure in the runner pre-checks, so no exception text reaches the model', function (): void {
     g387Delegating();
     g387Child('worker')->thread();
-    Thread::retrieved(function (Thread $thread): void {
-        if (str_contains((string) $thread->scope, '::sub::')) {
+    $armed = true;
+    Thread::retrieved(function (Thread $thread) use (&$armed): void {
+        if ($armed && str_contains((string) $thread->scope, '::sub::')) {
             throw new RuntimeException('SECRET-host=db.internal key=sk-live-123');
         }
     });
@@ -1103,7 +1104,11 @@ it('frames a store failure in the runner pre-checks, so no exception text reache
     G360::text('Handled.');
     g387Pad();
 
-    g387Root()->send('Go');
+    try {
+        g387Root()->send('Go');
+    } finally {
+        $armed = false;
+    }
 
     $outputs = implode(' ', G360::outputs());
     expect(g387Sent())->not->toContain('SECRET-host')

@@ -129,7 +129,7 @@ it('keeps the running call\'s result its own when a host tool records a later to
     $approvalId = namesStepSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $this->during = fn () => namesStepSession()->thread()->record([namesStepLater($laterId)], null, ['weather']);
 
-    namesStepResumes()[$resume](namesStepSession(), $approvalId);
+    $ended = namesStepCode(fn () => namesStepResumes()[$resume](namesStepSession(), $approvalId));
     // The later step is decided by its own approval. One reusing the running
     // call's id was refused when recorded, so its approval is not pending.
     $later = namesStepCode(fn () => namesStepSession()->decide([new ToolApprovalResponse('apr_later', false, 'not this')]));
@@ -138,7 +138,9 @@ it('keeps the running call\'s result its own when a host tool records a later to
     }
 
     // A host step reusing the running call's id is refused when recorded.
+    // One with its own id waits for a person, so the run that finds it ends.
     expect($this->thrown)->toBe($laterId === 'c1' ? DuplicateToolCallId::class : null)
+        ->and($ended)->toBe($laterId === 'c1' ? null : 'parked_elsewhere')
         ->and($later)->toBe($laterId === 'c1' ? 'approval_not_pending' : null)
         ->and($this->ran)->toBe(['Paris'])
         ->and(namesStepOutcomes('Paris'))->toBe(['Sunny in Paris'])

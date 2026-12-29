@@ -1011,7 +1011,7 @@ it('refuses the turn that would run an approved call of a step that uses an earl
         ->and(str_contains((string) json_encode($this->requests), 'DONE BY HAND'))->toBe($way !== 'a denial');
 })->with(['gemini', 'vertex', 'ollama'])->with(['a denial', 'a result of the application']);
 
-it('stores a result under both ids of its call, or one of the harness, again when it answers another call of the step', function (string $provider, bool $harness): void {
+it('stores a result under both ids of its call, or one of the harness, once when a run answers another call of the step', function (string $provider, bool $harness): void {
     namedSetUp($this, $provider);
     payStore('user', ['content' => 'go']);
     [$ann, $bob] = namedStep(['fc_1', 'pay', ['to' => 'ANN'], 'call_1'], ['fc_2', 'pay', ['to' => 'BOB'], 'call_2']);
@@ -1025,7 +1025,7 @@ it('stores a result under both ids of its call, or one of the harness, again whe
 
         namedOutcome($this, ['BOB'], [['ANN', ['FROM THE APP']], ['BOB', ['PAID BOB']]]);
     }
-    expect(namedStoredTimes())->toBe(2);
+    expect(namedStoredTimes())->toBe(1);
 })->with(['openai', 'gemini'])->with(['of the application' => [false], 'of the harness' => [true]]);
 
 it('never stores the output of an earlier call again when a run answers a later step with its id', function (string $provider, string $form, string $read): void {

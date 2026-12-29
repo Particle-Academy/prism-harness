@@ -35,9 +35,8 @@ use Tests\Support\G360;
 //  - G-404: an approved call that is running never also gets a "replaced"
 //    denial (PR1, PR2). Round 14 refused the superseding host row with the
 //    session lock; round 15 replaced that lock with the write-ahead started
-//    row, so the host row is recorded and the call is answered-in-progress. A new message writes the replaced denials
-//    and its own user row in ONE write (W1), and no decision lands in
-//    between (W2). Every pending reader honours the harness's marks.
+//    row, so the host row is recorded and the call is answered-in-progress. A new message ends the open question
+//    before its turn (W1), and no decision lands in between (W2). Every pending reader honours the harness's marks.
 //  - G-403: the replay keeps every result of calls that share an id.
 //  - Item 5: the replay emits each result once, in its own segment.
 //  - G-406: only the runtime's own record call is inside a run, never a
@@ -48,6 +47,8 @@ use Tests\Support\G360;
 // process: G360 refuses stray requests and fakes every one from here.
 
 const R14_REPLACED = 'Tool call was not run because a later step replaced it';
+
+const R14_NO_ANSWER = 'No approval response provided';
 
 beforeEach(function (): void {
     G360::reset();
@@ -224,7 +225,7 @@ it('refuses a new message sent while an approved call is running, so the call ke
         ->and(r14Session()->approvalStatus($approval))->not->toBe('superseded');
 });
 
-it('writes a new message and the denials of the step it replaces in one write, so a decision after a failed turn is refused (W1)', function (string $path): void {
+it('ends the question when the turn with a new message fails, so a decision after it is refused', function (string $path): void {
     $approval = r14Park();
     G360::$queue[] = G360::FAIL;
 
@@ -238,15 +239,15 @@ it('writes a new message and the denials of the step it replaces in one write, s
     $decision = r14Try(fn () => r14Session()->decide([new ToolApprovalResponse($approval, true)]));
 
     expect($turn)->toBe(RuntimeException::class)
-        // The replaced denial, then the message that replaced the step.
-        ->and(r14Rows())->toBe(['user', 'assistant', 'replaced', 'user'])
+        // The question is ended; the message of a failed turn is not stored.
+        ->and(r14Rows())->toBe(['user', 'assistant', 'tool_result'])
         ->and($decision)->toBe('approval_not_pending')
         ->and($this->ran)->toBe([])
-        ->and(r14Outcomes())->toBe(['call_paris' => [R14_REPLACED]])
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]])
         ->and(r14Session()->thread()->pendingApprovalIds())->toBe([]);
 })->with(['send', 'streamSteps', 'sendStructured']);
 
-it('records neither the denials nor the message when that one write fails, so the step stays decidable (W1, store failure)', function (): void {
+it('runs nothing for a decision after the write of a new message failed', function (): void {
     $approval = r14Park();
     DB::statement("CREATE TRIGGER r14_no_user BEFORE INSERT ON harness_thread_messages
         WHEN NEW.type = 'user' BEGIN SELECT RAISE(ABORT, 'outage'); END");
@@ -254,11 +255,12 @@ it('records neither the denials nor the message when that one write fails, so th
     DB::statement('DROP TRIGGER r14_no_user');
     G360::text('Done.');
 
-    r14Session()->decide([new ToolApprovalResponse($approval, true)]);
+    $decision = r14Try(fn () => r14Session()->decide([new ToolApprovalResponse($approval, true)]));
 
     expect($turn)->not->toBe('recorded')
-        ->and($this->ran)->toBe(['Paris'])
-        ->and(r14Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
+        ->and($decision)->toBe('approval_not_pending')
+        ->and($this->ran)->toBe([])
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]]);
 });
 
 it('records no decision between a new message\'s denials and its turn (W2)', function (string $path): void {
@@ -280,7 +282,7 @@ it('records no decision between a new message\'s denials and its turn (W2)', fun
     expect($decision)->toBeIn(['locked', 'approval_not_pending'])
         ->and(r14Session()->thread()->approvalDecisions())->toBe([])
         ->and($this->ran)->toBe([])
-        ->and(r14Outcomes())->toBe(['call_paris' => [R14_REPLACED]]);
+        ->and(r14Outcomes())->toBe(['call_paris' => [R14_NO_ANSWER]]);
 })->with(['decide', 'streamDecision', 'approve']);
 
 // Every reader of what is pending honours the harness's own marks: a step
@@ -368,7 +370,7 @@ it('replays each result once after a new message replaced a step with a result o
     r14Session()->send('And then?');
 
     expect(r14OutputCounts(G360::lastRequest()))->toBe(['call_echo' => 1, 'call_paris' => 1])
-        ->and(r14Outcomes())->toBe(['call_echo' => ['echo:hi'], 'call_paris' => [R14_REPLACED]]);
+        ->and(r14Outcomes())->toBe(['call_echo' => ['echo:hi'], 'call_paris' => [R14_NO_ANSWER]]);
 });
 
 // ---------------------------------------------------------------------------

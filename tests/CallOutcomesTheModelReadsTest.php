@@ -714,11 +714,11 @@ it('sends one answer for each call, and changes no stored row', function (string
     'openai, asked, yes, a stored result without its tool name' => ['openai', null, ['asked', 'yes', 'a stored result without its tool name'], [], null,
         'call_1 pay ALICE | call_1: Tool call has no stored result, it may have run'],
     // "Anything that cannot be stored or rebuilt faithfully throws
-    // `UnmappableContent`". It has no code, so its class is named here.
+    // `UnmappableContent`". Its code is named here.
     'openai, asked, yes, a start of an unknown type' => ['openai', null, ['asked', 'yes', 'a start of an unknown type'], [], null,
-        'not sent: Prism\Harness\Exceptions\UnmappableContent'],
+        'not sent: unmappable_content'],
     'openai, asked, yes, a stored result of an unknown type' => ['openai', null, ['asked', 'yes', 'a stored result of an unknown type'], [], null,
-        'not sent: Prism\Harness\Exceptions\UnmappableContent'],
+        'not sent: unmappable_content'],
     'openai, asked for two, yes to both, a result beside one without its ids' => ['openai', null, ['asked for two', 'yes to both', 'a result beside one without its ids'], [], null,
         'call_1 pay ALICE | call_2 pay BOB | call_1: FROM THE APP | call_2: Tool call has no stored result, it may have run'],
     'openai, asked for two, yes to both, a result of the harness beside one without its ids' => ['openai', null, ['asked for two', 'yes to both', 'a result of the harness beside one without its ids'], [], null,

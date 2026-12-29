@@ -175,5 +175,7 @@ it('starts no approved call of a run that was cancelled before', function (strin
 
     stoppedSession()->send('again');
 
-    expect($this->ran)->toBe([1, 2])->and(stoppedMessages())->toBe(['again']);
+    // An answer given to a run that is cancelled already is refused, and not kept.
+    expect($this->ran)->toBe(in_array($turn, ['decide', 'streamDecision'], true) ? [] : [1, 2])
+        ->and(stoppedMessages())->toBe(['again']);
 })->with('stopped turns');

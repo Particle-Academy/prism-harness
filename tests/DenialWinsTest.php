@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\PrismHarness;
@@ -15,7 +16,8 @@ use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
 
-// A denial recorded for an approval is final. Its call never runs,
+// A denial recorded for an approval before its call starts is final; one that
+// comes after the call ran is refused. Its call never runs,
 // whatever decision is recorded before or after it, on the write path and
 // when the thread is read back: an approval followed by a denial runs
 // nothing (the denial revokes it), and a denial followed by an approval runs
@@ -82,21 +84,32 @@ function denialWinsPaths(): array
     ];
 }
 
-it('runs nothing when a denial and an approval are recorded across a failed turn, in either order', function (string $path, bool $first): void {
+it('runs nothing when a denial comes first across a stopped turn, and refuses a denial that comes after the call ran', function (string $path, bool $first): void {
     config()->set('prism-harness.agent.modes.chat.max_steps', 1);
     $approvalId = denialWinsSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
 
     try {
         denialWinsPaths()[$path](denialWinsSession(), new ToolApprovalResponse($approvalId, $first));
     } catch (RunNotPermitted) {
-        // The turn failed before it acted on the decision.
+        // The turn acted on the decision, and stopped before a further model step.
     }
     config()->set('prism-harness.agent.modes.chat.max_steps', 8);
     app()->forgetInstance(ModeRegistry::class);
     app()->forgetInstance(AgentRuntime::class);
     app()->forgetInstance(PrismHarness::class);
 
-    denialWinsPaths()[$path](denialWinsSession(), new ToolApprovalResponse($approvalId, ! $first));
+    if ($first) {
+        // The approved call was carried out before the turn stopped.
+        expect($this->ran)->toBe(['Paris'])
+            ->and(fn () => denialWinsPaths()[$path](denialWinsSession(), new ToolApprovalResponse($approvalId, false)))->toThrow(ApprovalNotPending::class);
+        denialWinsSession()->send('');
+
+        expect($this->ran)->toBe(['Paris'])
+            ->and(denialWinsStored($approvalId))->toBe([true]);
+
+        return;
+    }
+    denialWinsPaths()[$path](denialWinsSession(), new ToolApprovalResponse($approvalId, true));
     denialWinsSession()->send('');
 
     expect($this->ran)->toBe([])
@@ -143,10 +156,10 @@ it('records nothing for the same decision sent again', function (bool $approved)
         try {
             denialWinsSession()->decide([new ToolApprovalResponse($approvalId, $approved)]);
         } catch (RunNotPermitted) {
-            // The turn failed before it acted on the decision.
+            // The turn acted on the decision, and stopped before a further model step.
         }
     }
 
     expect(denialWinsStored($approvalId))->toBe([$approved])
-        ->and($this->ran)->toBe([]);
+        ->and($this->ran)->toBe($approved ? ['Paris'] : []);
 })->with(['an approval' => [true], 'a denial' => [false]]);

@@ -128,9 +128,12 @@ function storedItemKindsOnWire(string $provider, array $body): array
 function storedItemKindsExpect(string $provider, mixed $item, string $expected, array $alongside = []): void
 {
     $outcome = storedItemKindsSend($provider, [...$alongside, $item]);
+    // The arguments of a call are written anew: their value is compared, not their text.
+    $read = static fn (mixed $entry): mixed => is_array($entry) && is_string($entry['arguments'] ?? null)
+        ? [...$entry, 'arguments' => json_decode($entry['arguments'], true, flags: JSON_THROW_ON_ERROR)] : $entry;
     if (in_array($expected, ['replayed', 'provider_run_replayed'], true)) {
         expect($outcome['code'])->toBeNull()->and($outcome['requests'])->toBe(1)
-            ->and(storedItemKindsOnWire($provider, $outcome['body']))->toContain($item);
+            ->and(array_map($read, storedItemKindsOnWire($provider, $outcome['body'])))->toContain($read($item));
     } elseif ($expected === 'provider_run_not_sent') {
         expect($outcome['code'])->toBeNull()->and($outcome['requests'])->toBe(1)
             ->and(json_encode($outcome['body']))->not->toContain(json_encode($item['type']));

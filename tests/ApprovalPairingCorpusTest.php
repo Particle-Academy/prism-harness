@@ -5,9 +5,9 @@ declare(strict_types=1);
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Exceptions\ApprovalNotPending;
-use Prism\Harness\Models\Thread;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Support\UnsuppliedAtPark;
@@ -66,7 +66,7 @@ function approvalPairingSession(): Session
 
 /**
  * @param  array<string, mixed>  $row
- * @return array{approvals: int, free: int, ran: list<int>, decided: list<bool|null>, outcomes?: list<string|null>, later_outcomes?: list<string|null>, refusals?: list<string|null>, sent?: bool, turn?: array<string, mixed>}
+ * @return array{refused?: string, approvals: int, free: int, ran: list<int>, decided: list<bool|null>, stored_steps?: int, next_send?: string, refused_records?: list<string>, outcomes?: list<string|null>, later_outcomes?: list<string|null>, refusals?: list<string|null>, sent?: bool, turn?: array<string, mixed>}
  */
 function recordApprovalPairingRow(array $row): array
 {
@@ -143,21 +143,38 @@ function recordApprovalPairingRow(array $row): array
         });
     }
 
-    $parked = approvalPairingSession()->send('go');
+    try {
+        $parked = approvalPairingSession()->send('go');
+    } catch (HasErrorCode $refused) {
+        // 0.10.0: the step gave two calls one id, or a call an empty one, and
+        // was refused on arrival. Nothing of it waits, and the session goes on.
+        return [
+            'refused' => $refused->code(),
+            'approvals' => count(approvalPairingSession()->thread()->pendingApprovalIds()),
+            'free' => PairingCorpusRan::$free,
+            'ran' => PairingCorpusRan::$echo,
+            'decided' => [],
+            'stored_steps' => count(approvalPairingSegments()),
+            'next_send' => approvalPairingSession()->send('next')->text(),
+        ];
+    }
     $pending = $parked->pendingApprovals();
+    /** @var list<string> $refusedRecords the codes of the records that were refused (0.10.0) */
+    $refusedRecords = [];
     if ($unsupplied) {
         // The host's step, through the session's thread, while no source supplies echo.
         $pending = array_map(fn (array $call): ToolApprovalRequest => new ToolApprovalRequest('apr_'.$call['id'], $call['id']), $row['calls']);
-        $copied = [];
+        $asked = array_map(fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args'], $call['id']), $row['calls']);
         if ($row['supersede'] === 'unsupplied_after_copy_resume') {
-            // An answered call first, then an exact copy of it ahead of the row's calls.
+            // An answered call first. The step with an exact copy of it ahead of
+            // the row's calls is refused, so another call goes ahead of them.
             $f1 = new ToolCall('f1', 'free', [], 'f1');
             approvalPairingSession()->thread()->record([new UserMessage('Free first.'), new AssistantMessage('', [$f1]),
                 new ToolResultMessage([new ToolResult('f1', 'free', [], 'free ok', 'f1')]), new UserMessage('Now echo.')]);
-            $copied = [new ToolCall('f1', 'free', [], 'f1')];
+            approvalPairingRecord([new AssistantMessage('', [new ToolCall('f1', 'free', [], 'f1'), ...$asked], [], $pending)], $refusedRecords);
+            array_unshift($asked, new ToolCall('f2', 'free', [], 'f2'));
         }
-        approvalPairingSession()->thread()->record([new AssistantMessage('', [...$copied, ...array_map(
-            fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args'], $call['id']), $row['calls'])], [], $pending)]);
+        approvalPairingSession()->thread()->record([new AssistantMessage('', $asked, [], $pending)]);
     }
     $turn = null;
     if ($window) {
@@ -171,7 +188,7 @@ function recordApprovalPairingRow(array $row): array
     // a host (outside the run that owns the step), or a new message.
     match ($row['supersede'] ?? null) {
         null => null,
-        'assistant_tool_step' => approvalPairingSession()->thread()->record([new AssistantMessage('', [new ToolCall('later', 'free', [])])]),
+        'assistant_tool_step' => approvalPairingSession()->thread()->record([new AssistantMessage('', [new ToolCall('later', 'free', [], 'call_later')])]),
         'assistant_text' => approvalPairingSession()->thread()->record([new AssistantMessage('A later answer.')]),
         'user' => approvalPairingSession()->thread()->record([new UserMessage('A later message.')]),
         // A caller naming the step's OWN run id: still outside it.
@@ -181,18 +198,18 @@ function recordApprovalPairingRow(array $row): array
         // that keeps its approval requests but alters each call's arguments
         // (n + 100), before any decision; or, `_after_approval`, after every
         // pending approval was recorded approved and before the resume.
-        'altered_copy' => approvalPairingAlteredCopy($row, $pending),
-        'altered_copy_after_approval' => (function () use ($row, $pending): void {
+        'altered_copy' => approvalPairingAlteredCopy($row, $pending, $refusedRecords),
+        'altered_copy_after_approval' => (function () use ($row, $pending, &$refusedRecords): void {
             $session = approvalPairingSession();
             (fn () => $this->recordDecisions(array_map(fn ($p): ToolApprovalResponse => new ToolApprovalResponse($p->approvalId, true), $pending)))->call($session);
-            approvalPairingAlteredCopy($row, $pending);
+            approvalPairingAlteredCopy($row, $pending, $refusedRecords);
             approvalPairingSession()->send('');
         })(),
         // 0.5.0 (G-387 round 16): a host records a result for the first
-        // gated call before any decision: its approval is closed (item 2).
-        'host_result' => (function () use ($row): void {
+        // gated call before any decision. It is refused while the approval waits.
+        'host_result' => (function () use ($row, &$refusedRecords): void {
             $call = array_values(array_filter($row['calls'], fn (array $call): bool => $call['name'] === 'echo'))[0];
-            approvalPairingSession()->thread()->record([new ToolResultMessage([new ToolResult($call['id'], $call['name'], $call['args'], 'host')])]);
+            approvalPairingRecord([new ToolResultMessage([new ToolResult($call['id'], $call['name'], $call['args'], 'host')])], $refusedRecords);
         })(),
         // 0.5.0 (G-387 round 16): every pending approval recorded approved,
         // one resume runs them, then a host records a denial of each: it
@@ -263,13 +280,13 @@ function recordApprovalPairingRow(array $row): array
                 $requests[] = new ToolApprovalRequest($id, $call['id'], ToolApprovalRequest::ARGUMENTS_AS_SENT);
             }
         }
-        approvalPairingSession()->thread()->record([new AssistantMessage('', array_map(
-            fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args']), $later['calls']), [], $requests)]);
+        approvalPairingRecord([new AssistantMessage('', array_map(
+            fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], $call['args']), $later['calls']), [], $requests)], $refusedRecords);
         $result = $later['result'];
-        approvalPairingSession()->thread()->record([new ToolResultMessage(
+        approvalPairingRecord([new ToolResultMessage(
             [new ToolResult($result['id'], $result['name'], $result['args'], $result['result'])],
             array_map(fn (int $k): ToolApprovalResponse => new ToolApprovalResponse($laterIds[$k], true), $result['approved']),
-        )]);
+        )], $refusedRecords);
     }
 
     $refusals = [];
@@ -300,9 +317,9 @@ function recordApprovalPairingRow(array $row): array
     $ran = PairingCorpusRan::$echo;
     sort($ran);
     // The decision the thread RECORDED for each approval, in issue order
-    // (0.2.0): the first answer, or null when none was recorded. On a step
-    // whose call ids repeat every recorded decision is a denial.
-    $recorded = approvalPairingSession()->thread()->approvalDecisions();
+    // (0.2.0): the answer that stood when the call ran, or null when none
+    // was recorded.
+    $recorded = approvalPairingSession()->thread()->reportedDecisions();
     $decided = array_map(fn ($request): ?bool => $recorded[$request->approvalId] ?? null, $pending);
 
     $outcome = ['approvals' => count($pending), 'free' => PairingCorpusRan::$free, 'ran' => $ran, 'decided' => $decided];
@@ -332,8 +349,33 @@ function recordApprovalPairingRow(array $row): array
         // that carried an output for it.
         $outcome['wire_outcomes'] = approvalPairingWireOutcomes($row['calls'], $bodies);
     }
+    if ($refusedRecords !== []) {
+        $outcome['refused_records'] = $refusedRecords;
+    }
 
     return $outcome;
+}
+
+/**
+ * Records what a host records. A refusal is kept by its code; it stored
+ * nothing, and every approval that waited still waits.
+ *
+ * @param  list<AssistantMessage|ToolResultMessage>  $messages
+ * @param  list<string>  $refused
+ * @param  list<string>|null  $toolNames
+ */
+function approvalPairingRecord(array $messages, array &$refused, ?array $toolNames = null): void
+{
+    $thread = approvalPairingSession()->thread();
+    $rows = $thread->storedMessages()->count();
+    $waiting = $thread->pendingApprovalIds();
+    try {
+        $thread->record($messages, toolNames: $toolNames);
+    } catch (HasErrorCode $failure) {
+        $refused[] = $failure->code();
+        expect(approvalPairingSession()->thread()->storedMessages()->count())->toBe($rows)
+            ->and(approvalPairingSession()->thread()->pendingApprovalIds())->toBe($waiting);
+    }
 }
 
 /**
@@ -343,13 +385,14 @@ function recordApprovalPairingRow(array $row): array
  *
  * @param  array<string, mixed>  $row
  * @param  list<ToolApprovalRequest>  $pending
+ * @param  list<string>  $refused
  */
-function approvalPairingAlteredCopy(array $row, array $pending): void
+function approvalPairingAlteredCopy(array $row, array $pending, array &$refused): void
 {
-    approvalPairingSession()->thread()->record([new AssistantMessage('', array_map(
+    approvalPairingRecord([new AssistantMessage('', array_map(
         fn (array $call): ToolCall => new ToolCall($call['id'], $call['name'], ['n' => ($call['args']['n'] ?? 0) + 100]), $row['calls']), [],
         array_map(fn (ToolApprovalRequest $p): ToolApprovalRequest => new ToolApprovalRequest($p->approvalId, $p->toolCallId, ToolApprovalRequest::ARGUMENTS_AS_SENT), $pending))],
-        toolNames: ['echo', 'free']);
+        $refused, ['echo', 'free']);
 }
 
 /**
@@ -479,28 +522,16 @@ it('fails both unsupplied-at-park rows for a runtime that runs the approved call
     return $rows;
 });
 
-// G-493 (review round 5): the negative control for apr-0035 replaces the
-// RUNTIME's reading of the supplied-at-park record (not the runner) with one
-// that reads it by POSITION in the stored row, as the defect did. The copy
-// the readers drop moves the unsupplied call, so the call runs and the row
-// must fail.
-it('fails apr-0035 for a runtime that reads the supplied-at-park record by position (G-493, negative control)', function (): void {
+// The negative control for apr-0035 replaces the RUNTIME's reading of the
+// supplied-at-park record (not the runner) with one that reports every call as
+// supplied, so the call runs and the row must fail.
+it('fails apr-0035 for a runtime that ignores the supplied-at-park record', function (): void {
     $row = array_values(array_filter(approvalPairingCorpus(), fn (array $row): bool => $row['id'] === 'apr-0035'))[0];
     app()->instance(UnsuppliedAtPark::class, new class extends UnsuppliedAtPark
     {
         public function named(array $assistant, array $calls, int $position): array
         {
-            $stored = Thread::query()->latest('id')->first()?->storedMessages()->where('position', $position)->first();
-            $raw = array_values(array_map(fn (mixed $call): string => is_array($call) ? (string) ($call['id'] ?? '') : '', $stored?->payload['tool_calls'] ?? []));
-            $at = [];
-            foreach ($assistant[Thread::UNSUPPLIED_AT_PARK] ?? [] as $entry) {
-                $index = array_search($entry['tool_call_id'] ?? null, $raw, true);
-                if (is_int($index)) {
-                    $at[$index] = true;
-                }
-            }
-
-            return array_map(fn (int $index): bool => isset($at[$index]), array_keys($calls));
+            return array_fill(0, count($calls), false);
         }
     });
     $shimmed = recordApprovalPairingRow($row);

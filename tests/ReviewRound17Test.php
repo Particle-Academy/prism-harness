@@ -11,6 +11,7 @@ use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\RunStepped;
 use Prism\Harness\Events\ToolApprovalAsked;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
@@ -332,7 +333,7 @@ function r17Marked(string $mark, string $approval, int $step): array
     }];
 }
 
-it('honours no harness mark on a schema without the trust column, and starts no run there', function (string $mark, string $runIdKind): void {
+it('believes only a mark that stops a call on a schema without the trust column, and starts no run there', function (string $mark, string $runIdKind): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r17Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $step = (int) r17Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
@@ -343,14 +344,16 @@ it('honours no harness mark on a schema without the trust column, and starts no 
             'no run id' => null, 'the parked run id' => $parkedRun, default => 'run_'.str_repeat('0', 24),
         });
 
-        // Nothing changed: still pending, and no run starts to act on it.
+        // Still pending unless the mark only stops the call, and no run
+        // starts to act on it.
+        $stops = $mark === 'harness_replaced' || ($mark === 'harness_started' && $runIdKind !== 'no run id');
         $pending = r17Session()->thread()->pendingApprovalIds();
         G360::text('Done.');
         $decision = r17Try(fn () => r17Session()->decide([new ToolApprovalResponse($approval, true)]));
         $send = r17Try(fn () => r17Session()->send('Anything?'));
 
-        expect($pending)->toBe([$approval])
-            ->and($decision)->toBe('run_not_permitted:schema_not_migrated')
+        expect($pending)->toBe($stops ? [] : [$approval])
+            ->and($decision)->toBe($stops ? 'approval_not_pending' : 'run_not_permitted:schema_not_migrated')
             ->and($send)->toBe('run_not_permitted:schema_not_migrated')
             ->and($this->ran)->toBe([])
             ->and(SentRequests::count())->toBe(1);
@@ -530,21 +533,21 @@ it('says precisely why an approved call did not start: a denial that stands for 
     r17Session()->decide([new ToolApprovalResponse($paris, true), new ToolApprovalResponse($rome, true)]);
 
     expect($this->ran)->toBe(['Paris'])
-        ->and(r17Outcomes()['call_rome'] ?? [])->toBe([Thread::START_DENIED]);
+        ->and(r17Outcomes()['call_rome'] ?? [])->toBe(['No.']);
 });
 
 // ---------------------------------------------------------------------------
 // DECISIONS 7 and 8 (coordinator, from Py #94).
 // ---------------------------------------------------------------------------
 
-it('sends the model the result the outcome readers count: the FIRST of two same-key results (decision 7)', function (): void {
+it('refuses a second result for a call that has one, and sends the model the first', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r17Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     G360::text('Done.');
     r17Session()->decide([new ToolApprovalResponse($approval, true)]);
     // A host row, then a later result with the SAME key (id, tool, arguments).
     r17Session()->thread()->record([new UserMessage('Host row.')]);
-    r17Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Rainy in Paris')])]);
+    $second = r17Try(fn () => r17Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Rainy in Paris', 'call_paris')])]));
 
     $sent = [];
     foreach (r17Session()->thread()->messages() as $message) {
@@ -554,8 +557,10 @@ it('sends the model the result the outcome readers count: the FIRST of two same-
             }
         }
     }
-    // The outcome the readers count is the first; the model is told the same.
-    expect(r17Outcomes()['call_paris'])->toBe(['Sunny in Paris', 'Rainy in Paris'])
+    // A call has one outcome: the second is refused, and the model is told the first.
+    expect($second)->toStartWith(DuplicateToolCallId::class.':')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r17Outcomes()['call_paris'])->toBe(['Sunny in Paris'])
         ->and(r17Session()->approvalStatus($approval))->toBe('approved')
         ->and($sent)->toBe(['Sunny in Paris']);
     G360::text('Later.');

@@ -13,9 +13,11 @@ use Prism\Harness\Events\RunFinished;
 use Prism\Harness\Events\ToolApproved;
 use Prism\Harness\Events\ToolDenied;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Exceptions\UnresolvedToolResult;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Modes\ModeRegistry;
@@ -25,7 +27,6 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\MessageMapper;
-use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
@@ -38,6 +39,7 @@ use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Support\G360;
+use Tests\Support\RefusedCopy;
 use Tests\Support\SentRequests;
 
 // G-387 round 18 (PHP, the reference): G-418 (no sent request carries one
@@ -138,7 +140,7 @@ function r18SentOutputs(): array
     return $out;
 }
 
-/** The step the run parked on, re-recorded by a host exactly as stored (provider content included). */
+/** A host records the step the run parked on again, exactly as stored (provider content included). It is refused and nothing is stored. */
 function r18HostCopiesTheStep(): void
 {
     $thread = r18Session()->thread();
@@ -146,7 +148,7 @@ function r18HostCopiesTheStep(): void
         ->first(fn (ThreadMessage $row): bool => ($row->payload['tool_calls'] ?? []) !== []);
     $payload = $step->payload;
     unset($payload['harness_tool_names'], $payload['harness_steps_used'], $payload['harness_steps_left']);
-    $thread->record([MessageMapper::fromArray('assistant', $payload)]);
+    expect(RefusedCopy::code($thread, fn () => $thread->record([MessageMapper::fromArray('assistant', $payload)])))->toBe('duplicate_tool_call_id');
 }
 
 /** A step with a reasoning item before its call: every provider item id is the test's own. */
@@ -178,7 +180,7 @@ it('parks on a gated call a reasoning model makes after its reasoning item, and 
 });
 
 // ---------------------------------------------------------------------------
-// G-418: an exact host copy of a step never sends an item id twice.
+// An exact host copy of a step is refused, so no item id is sent twice.
 // ---------------------------------------------------------------------------
 
 it('never sends one provider item id twice when a host records an exact copy of a step (G-418)', function (string $when): void {
@@ -188,6 +190,7 @@ it('never sends one provider item id twice when a host records an exact copy of 
     $approval = $parked->pendingApprovals()[0]->approvalId;
     if ($when === 'before the decision') {
         r18HostCopiesTheStep();
+        expect(r18Session()->approvalStatus($approval))->toBe('pending');
     }
     G360::text('Done.');
     $decided = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)]));
@@ -203,7 +206,7 @@ it('never sends one provider item id twice when a host records an exact copy of 
         ->and(SentRequests::since())->toBe([])
         ->and(SentRequests::duplicatesOfReplay(r18Session()->thread()->messages()))->toBe([])
         ->and(SentRequests::ofReplay(r18Session()->thread()->messages()))->toBe([]);
-    // Either way the copy is no row: the decision applies to the parked step.
+    // Either way the copy is refused: the decision applies to the parked step.
     expect($decided)->toBe('recorded')->and($this->ran)->toBe(['Paris']);
     if ($when === 'after the decision') {
         expect(r18SentOutputs())->toBe(['call_p' => ['Sunny in Paris']]);
@@ -258,7 +261,7 @@ it('writes no row of a turn whose run lost its session lease, and the call keeps
 
     G360::text('Later.');
     r18Session()->send('Later?');
-    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call has no stored result, it may have run']])
         ->and($this->ran)->toBe(['Paris'])
         ->and(SentRequests::since())->toBe([]);
 })->with(['decide', 'streamDecision']);
@@ -276,7 +279,7 @@ function r18HostAsksAboutEcho(): void
     ]);
 }
 
-it('never runs a tool a host step asked about without a person, in the resolution or the continuation (A2)', function (bool $approved, string $path): void {
+it('never runs a call of a host step whose tool takes no approval, and asks a person before the model may call that tool', function (bool $approved, string $path): void {
     r18HostAsksAboutEcho();
     // The model, resumed, calls the tool again.
     G360::calls([['echo', ['text' => 'again'], 'call_again']]);
@@ -287,28 +290,27 @@ it('never runs a tool a host step asked about without a person, in the resolutio
         : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse('apr_e', $approved)]), false);
     $result = r18Try($run);
 
-    // The resolution answers the request as the person decided; the
+    // The tool takes no approval here, so the call may have run where the step
+    // was made: a yes does not run it, and a no is what the model reads. The
     // continuation's call parks on a new approval and does not run.
     expect($result)->toBe('recorded')
-        ->and($this->ran)->toBe($approved ? ['x'] : [])
+        ->and($this->ran)->toBe([])
         ->and(r18Session()->thread()->pendingApprovalCalls())->toHaveCount(1)
         ->and(SentRequests::since())->toBe([]);
-    if (! $approved) {
-        expect(r18Outcomes()['call_e'] ?? [])->toBe(['User denied tool execution']);
-    }
+    expect(r18Outcomes()['call_e'] ?? [])->toBe([$approved ? 'Tool call has no stored result, it may have run' : 'User denied tool execution']);
 
     // A person approves the new call: it runs, once.
     $pending = r18Session()->thread()->pendingApprovalIds();
     G360::text('Finished.');
     r18Session()->decide([new ToolApprovalResponse($pending[0], true)]);
-    expect($this->ran)->toBe($approved ? ['x', 'again'] : ['again']);
+    expect($this->ran)->toBe(['again']);
 })->with([true, false])->with(['decide', 'streamDecision']);
 
 // ---------------------------------------------------------------------------
 // A3: what is sent uses the readers' assignment.
 // ---------------------------------------------------------------------------
 
-it('sends only the first result the readers assign to each call (A3)', function (): void {
+it('takes one result under an id that two calls share, and refuses the next (A3)', function (): void {
     $thread = r18Session()->thread();
     $thread->record([new UserMessage('Two echoes.')]);
     $harnessRow = function (string $type, array $payload) use ($thread): void {
@@ -323,18 +325,21 @@ it('sends only the first result the readers assign to each call (A3)', function 
         ['id' => 'x', 'name' => 'echo', 'arguments' => ['text' => 'two'], 'result_id' => 'x', 'reasoning_id' => null, 'reasoning_summary' => null],
     ], 'additional_content' => [], 'tool_approval_requests' => []]);
     $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'nine'], 'r9', 'x')])]);
-    $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]);
+    $rows = $thread->storedMessages()->count();
+    $second = r18Try(fn () => $thread->record([new ToolResultMessage([new ToolResult('x', 'echo', ['text' => 'one'], 'r1', 'x')])]));
+    $after = $thread->storedMessages()->count();
     G360::text('Done.');
     r18Session()->send('Next?');
 
-    // The readers: row 1 answers A, row 2 is A's again, B has no outcome
-    // (the new message gives it its replaced denial). The model is sent
-    // exactly that: never row 2's result as B's.
-    expect(r18SentOutputs())->toBe(['x' => ['r9', 'Tool call was not run because a later step replaced it']])
+    // The second result under the id is refused with nothing stored, and the
+    // model never reads it.
+    expect($second)->toStartWith(DuplicateToolCallId::class.':')
+        ->and($after)->toBe($rows)
+        ->and(r18SentOutputs()['x'] ?? [])->not->toContain('r1')
         ->and($this->ran)->toBe([]);
 });
 
-it('gives a kept host call the result computed for its own arguments, never its dropped copy\'s (ruling 6)', function (): void {
+it('gives each host call the result computed for its own arguments', function (): void {
     $thread = r18Session()->thread();
     $thread->record([new UserMessage('Echo a.')]);
     $harnessRow = function (string $type, array $payload) use ($thread): void {
@@ -345,20 +350,29 @@ it('gives a kept host call the result computed for its own arguments, never its 
     $harnessRow('assistant', ['content' => '', 'tool_calls' => [
         ['id' => 'h1', 'name' => 'echo', 'arguments' => ['text' => 'a'], 'result_id' => 'h1', 'reasoning_id' => null, 'reasoning_summary' => null],
     ], 'additional_content' => [], 'tool_approval_requests' => []]);
-    // A host step while the runtime call is still open: an exact copy of it
-    // (dropped) and a call with other arguments (kept); its results list
-    // the copy's result first.
-    $thread->record([
+    // A host step while the runtime call is still open, with the open call's
+    // id: refused whole, its results too.
+    expect(RefusedCopy::code($thread, fn () => $thread->record([
         new AssistantMessage('', [new ToolCall('h1', 'echo', ['text' => 'a'], 'h1'), new ToolCall('h1', 'echo', ['text' => 'b'], 'h1')]),
         new ToolResultMessage([
             new ToolResult('h1', 'echo', ['text' => 'a'], 'r1', 'h1'),
             new ToolResult('h1', 'echo', ['text' => 'b'], 'r2', 'h1'),
         ]),
+    ])))->toBe('duplicate_tool_call_id');
+    // The same step with ids of its own; the results stand in the other order.
+    $thread->record([
+        new AssistantMessage('', [new ToolCall('h2', 'echo', ['text' => 'a'], 'h2'), new ToolCall('h3', 'echo', ['text' => 'b'], 'h3')]),
+        new ToolResultMessage([
+            new ToolResult('h3', 'echo', ['text' => 'b'], 'r2', 'h3'),
+            new ToolResult('h2', 'echo', ['text' => 'a'], 'r1', 'h2'),
+        ]),
     ]);
     G360::text('Done.');
     r18Session()->send('Next?');
 
-    expect(r18SentOutputs())->toBe(['h1' => ['Tool call was not run because a later step replaced it', 'r2']])
+    $sent = r18SentOutputs();
+    ksort($sent);
+    expect($sent)->toBe(['h1' => ['Tool call was not run because a later step replaced it'], 'h2' => ['r1'], 'h3' => ['r2']])
         ->and($this->ran)->toBe([]);
 });
 
@@ -414,7 +428,7 @@ it('never runs again a call v0.26.11 started before the upgrade (F1)', function 
     if ($started) {
         // Started and never finished: it may have run, so it never runs again.
         expect($this->ran)->toBe([])
-            ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']]);
+            ->and(r18SentOutputs())->toBe(['call_paris' => ['Tool call has no stored result, it may have run']]);
     } else {
         // Approved and never started: the resume runs it, once.
         expect($this->ran)->toBe(['Paris']);
@@ -491,10 +505,19 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
         ->and($response->stoppedBecause)->toBe('parked_elsewhere')
         ->and($this->ran)->toBe([]);
 
-    // The next resume acts on the newer step, as decided.
+    // A yes in a row the application wrote starts no call. The person's own
+    // yes runs it, once.
     G360::text('Done.');
     r18Session()->send('');
-    expect($this->ran)->toBe($approved ? ['Rome'] : []);
+    expect($this->ran)->toBe([]);
+    if ($approved) {
+        G360::text('Ran.');
+        r18Session()->approve('apr_newer');
+        expect($this->ran)->toBe(['Rome']);
+        G360::text('Again.');
+        r18Session()->send('');
+        expect($this->ran)->toBe(['Rome']);
+    }
 })->with(['approved' => true, 'denied' => false]);
 
 it('reads a copy of an in-flight call from a request body alone (invariant 9 oracle)', function (): void {
@@ -529,14 +552,24 @@ it('takes no further model step over a newer step whose approval was decided mea
     $outcome = r18Try(fn () => r18Session()->send('Echo outer.'));
 
     // The run stopped before its next model step, RAISING parked_elsewhere
-    // (found during the run; A7): the person's decision on the newer step
-    // stands, and the next resume acts on it.
+    // (found during the run; A7): the newer step stays as it is. A yes in a
+    // row the application wrote starts no call; the person's own yes runs it,
+    // once.
     expect($outcome)->toBe('run_not_permitted:parked_elsewhere')
         ->and($this->ran)->toBe(['outer'])
         ->and(r18Session()->thread()->storedMessages()->get()->map(fn (ThreadMessage $row): string => (string) ($row->payload['content'] ?? ''))->all())->not->toContain('Outer done.');
+    // The scripted reply left over from the run that stopped, then this one's.
     G360::text('Done.');
     r18Session()->send('');
-    expect($this->ran)->toBe($approved ? ['outer', 'Rome'] : ['outer']);
+    expect($this->ran)->toBe(['outer']);
+    if ($approved) {
+        G360::text('Ran.');
+        r18Session()->approve('apr_newer');
+        expect($this->ran)->toBe(['outer', 'Rome']);
+        G360::text('Again.');
+        r18Session()->send('');
+        expect($this->ran)->toBe(['outer', 'Rome']);
+    }
 })->with(['approved' => true, 'denied' => false]);
 
 it('runs its own next step whole when a host step with an ungated call was written while a tool ran (A16)', function (bool $gatedToo): void {
@@ -561,21 +594,23 @@ it('runs its own next step whole when a host step with an ungated call was writt
 
 it('never hides an ungated call that ran behind a result a host wrote while the step ran (A19, proof of absence)', function (string $path): void {
     G360::calls([['echo', ['text' => 'one'], 'u1'], ['echo', ['text' => 'two'], 'u2']]);
-    $this->during = function (): void {
+    $host = null;
+    $this->during = function () use (&$host): void {
         // While u1 runs, a host records u2's result.
-        r18Session()->thread()->record([new ToolResultMessage([
+        $host = r18Try(fn () => r18Session()->thread()->record([new ToolResultMessage([
             new ToolResult('u2', 'echo', ['text' => 'two'], 'host says two', 'u2'),
-        ])]);
+        ])]));
     };
     G360::text('Done.');
 
     $path === 'send' ? r18Session()->send('Go.') : iterator_to_array(r18Session()->stream('Go.'), false);
 
-    // PHP stores a step after its ungated calls ran, so the host's row is
-    // stored BEFORE the step and is no outcome of it (it answers no call of
-    // the step before it either): u2 runs, once, and the model is sent its
-    // real result; never a result for a call that ran hidden behind another.
-    expect($this->ran)->toBe(['one', 'two'])
+    // PHP stores a step after its ungated calls ran, so the host's result
+    // answers no stored call and is refused: u2 runs, once, and the model is
+    // sent its real result; never a result for a call that ran hidden behind
+    // another.
+    expect($host)->toStartWith(UnresolvedToolResult::class.':')
+        ->and($this->ran)->toBe(['one', 'two'])
         ->and(r18SentOutputs())->toBe(['u1' => ['echo:one'], 'u2' => ['echo:two']])
         ->and(SentRequests::since())->toBe([]);
 })->with(['send', 'stream']);
@@ -593,20 +628,20 @@ it('reads an ungated call of a released step with no started row as interrupted,
     r18Session()->decide([new ToolApprovalResponse('apr_old', true)]);
 
     expect($this->ran)->toBe(['Paris'])
-        ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run'])
+        ->and(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call has no stored result, it may have run'])
         ->and(SentRequests::since())->toBe([]);
 
     // A9, decided: the resume stores that answer as the call's ONE outcome
     // (decision 7, the first result stands). A host that has the call's real
     // result records it BEFORE any resume (README); one recorded after is
     // not sent.
-    expect(r18Outcomes()['u1'] ?? [])->toBe(['Tool call was interrupted, it may have run']);
+    expect(r18Outcomes()['u1'] ?? [])->toBe(['Tool call has no stored result, it may have run']);
     r18Session()->thread()->record([new ToolResultMessage([
         new ToolResult('u1', 'echo', ['text' => 'one'], 'echo:one (host)', 'u1'),
     ])]);
     G360::text('Again.');
     r18Session()->send('And now?');
-    expect(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call was interrupted, it may have run'])
+    expect(r18SentOutputs()['u1'] ?? null)->toBe(['Tool call has no stored result, it may have run'])
         ->and(SentRequests::since())->toBe([]);
 });
 
@@ -640,8 +675,9 @@ it('writes nothing when a resume arrives while a live turn runs its calls: the s
 
     // The live turn holds the session's lock from its start to its end, so
     // a concurrent resume is refused with SessionLocked and writes no row;
-    // a lock that LAPSES mid-turn is fenced (G-414, section 3).
-    expect($concurrent)->toBe('locked')
+    // a lock that LAPSES mid-turn is fenced. A decision on
+    // an approval nobody waits for is judged before the lock is asked for.
+    expect($concurrent)->toBe($path === 'send' ? 'locked' : 'approval_not_pending')
         ->and($rows[1])->toBe($rows[0])
         ->and($parked->pendingApprovals())->toHaveCount(1)
         ->and($this->ran)->toBe(['one']);
@@ -678,7 +714,7 @@ it('lists a request as still pending only while its own step is the paused one, 
         ->and($this->ran)->toBe([]);
 })->with(['undecided' => false, 'decided meanwhile' => true]);
 
-it('refuses a resume that arrives while a parking turn stops, and the turn still lists its request (A14)', function (): void {
+it('keeps the answer that arrives while a parking turn stops, and acts on it in the next turn', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $concurrent = null;
     Event::listen(RunFinished::class, function () use (&$concurrent): void {
@@ -692,15 +728,15 @@ it('refuses a resume that arrives while a parking turn stops, and the turn still
     Event::forget(RunFinished::class);
 
     // The parking turn still holds the session's lock in its end events: the
-    // concurrent resume is refused and writes nothing, so it cannot resolve
-    // the step in the window. A person decides it afterwards, once.
+    // concurrent resume is refused, but the person's answer is kept, and the
+    // next turn acts on it, once.
     expect($concurrent)->toBe('locked')
-        ->and($response->awaitingApproval())->toBeTrue()
-        ->and($response->pendingApprovals())->toHaveCount(1)
-        ->and($response->decidedAwaitingResume)->toBeFalse()
+        ->and($response->awaitingApproval())->toBeFalse()
+        ->and($response->pendingApprovals())->toBe([])
+        ->and($response->decidedAwaitingResume)->toBeTrue()
         ->and($this->ran)->toBe([]);
     G360::text('Done.');
-    r18Session()->decide([new ToolApprovalResponse($response->pendingApprovals()[0]->approvalId, true)]);
+    r18Session()->send('');
     expect($this->ran)->toBe(['Paris'])
         ->and(r18Outcomes()['call_paris'])->toHaveCount(1);
 });
@@ -718,12 +754,12 @@ it('never lets the continuation of a step with no trusted offer run a denied or 
 
     $path === 'decide' ? r18Session()->decide($decisions) : iterator_to_array(r18Session()->streamDecision($decisions), false);
 
-    // The resolution answers each request as decided (the tool is offered so
-    // core's resolution, and a stream's tool_result step, answer it); every
+    // The resolution answers each request as decided. The unanswered call may
+    // have run where the step was made, and the model reads that. Every
     // tool the step asked about needs a person for the whole resumed run, so
     // the continuation's call parks and does not run.
     expect($this->ran)->toBe(['Paris'])
-        ->and(r18Outcomes())->toBe(['call_e' => [$echo === 'denied' ? 'User denied tool execution' : 'No approval response provided'], 'call_w' => ['Sunny in Paris']])
+        ->and(r18Outcomes())->toBe(['call_e' => [$echo === 'denied' ? 'User denied tool execution' : 'Tool call has no stored result, it may have run'], 'call_w' => ['Sunny in Paris']])
         ->and(G360::offered(0))->toEqualCanonicalizing(['echo', 'weather'])
         ->and(r18Session()->thread()->pendingApprovalCalls())->toHaveCount(1)
         ->and(SentRequests::since())->toBe([]);
@@ -742,13 +778,11 @@ it('answers the open call of a host step at the tail in every request it sends, 
     r18Session()->send($prompt);
 
     // The tail call has no request and no result, and the harness never ran
-    // it. A resume reads it as interrupted (it may have run where the host
-    // ran it). A new message supersedes the step, and the supersede's stored
-    // answer is its one outcome: replaced, as for every open call of a
-    // superseded step (rounds 13-17). A host that ran it records its result
-    // first (A9). Every request answers it; the harness never runs it.
+    // it: it may have run where the host made the step. A host that ran it
+    // records its result first (A9). Every request answers it; the harness
+    // never runs it.
     expect($this->ran)->toBe([])
-        ->and(G360::outputs())->toBe(['call_h' => $prompt === '' ? 'Tool call was interrupted, it may have run' : 'Tool call was not run because a later step replaced it'])
+        ->and(G360::outputs())->toBe(['call_h' => 'Tool call has no stored result, it may have run'])
         ->and(SentRequests::since())->toBe([]);
 })->with(['a resume' => '', 'a new message' => 'And now?']);
 
@@ -882,7 +916,7 @@ it('refuses the turn\'s write when the lease lapses and another worker takes the
 
     G360::text('Later.');
     r18Session()->send('Later?');
-    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call has no stored result, it may have run']])
         ->and($this->ran)->toBe(['Paris'])
         ->and(SentRequests::since())->toBe([]);
 })->with(['decide', 'streamDecision']);
@@ -938,8 +972,8 @@ it('never sends again a call a host step re-asks under its id after its answer, 
     r18Session()->decide([new ToolApprovalResponse('apr_g1', true)]);
     expect($this->ran)->toBe(['Paris']);
 
-    // The host re-asks the ANSWERED call under its id: a copy, never a step.
-    $thread->record([new UserMessage('And now?'), $ask('apr_g2')]);
+    // The host re-asks the answered call under its id: refused, with the message beside it.
+    expect(RefusedCopy::code($thread, fn () => $thread->record([new UserMessage('And now?'), $ask('apr_g2')])))->toBe('duplicate_tool_call_id');
     expect(r18Session()->thread()->pendingApprovalIds())->toBe([])
         ->and(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_g2', true)])))->not->toBe('recorded');
 
@@ -1119,9 +1153,12 @@ it('refuses a second resume of the same run while the first still holds its leas
     expect($concurrent)->toBe('locked')
         ->and($decided)->toBe('recorded')
         ->and($this->ran)->toBe(['Paris'])
-        ->and(r18Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
-        ->and(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
-        ->and($this->ran)->toBe(['Paris']);
+        ->and(r18Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
+    // The same yes again is taken as a resume, and runs nothing.
+    G360::text('Again.');
+    expect(r18Try(fn () => r18Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('recorded')
+        ->and($this->ran)->toBe(['Paris'])
+        ->and(r18Outcomes())->toBe(['call_paris' => ['Sunny in Paris']]);
 })->with(['decide', 'streamDecision'])->with(['decide', 'streamDecision']);
 
 it('never lets a second resumer of the same run ride the first one\'s lease once it lapsed: the first writes nothing more, the call runs once, its run state is not the stale run\'s (G-472, cross-port F1/F2)', function (string $first, string $second): void {
@@ -1147,11 +1184,10 @@ it('never lets a second resumer of the same run ride the first one\'s lease once
     $outcomes = r18Outcomes();
     $run = r18Session()->run();
 
-    // The second resumer finds the decision already taken (the call has
-    // its started row) and resumes nothing; the first, past its lease,
-    // writes neither its result nor its end, so the run is not marked
-    // finished by a worker that no longer holds it.
-    expect($concurrent)->toBe('approval_not_pending')
+    // The second resumer finds the call started, starts nothing, and goes on;
+    // the first, past its lease, writes neither its result nor its end, so the
+    // run is not marked finished by a worker that no longer holds it.
+    expect($concurrent)->toBe('recorded')
         ->and($decided)->toBe('lock_lost')
         ->and($this->ran)->toBe(['Paris'])
         ->and($outcomes)->toBe([])
@@ -1162,11 +1198,11 @@ it('never lets a second resumer of the same run ride the first one\'s lease once
     // The next turn answers the call once, as interrupted; it never runs again.
     G360::text('Later.');
     r18Session()->send('Later?');
-    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call was interrupted, it may have run']])
+    expect(r18SentOutputs())->toBe(['call_paris' => ['Tool call has no stored result, it may have run']])
         ->and($this->ran)->toBe(['Paris']);
 })->with(['decide', 'streamDecision'])->with(['decide', 'streamDecision']);
 
-it('reads a host copy of the parked or answered step as no step, whatever form its arguments take, and runs the call once (G-472, cross-port F3)', function (string $state, mixed $arguments): void {
+it('refuses a host copy of the parked or answered step, whatever form its arguments take, and runs the call once', function (string $state, mixed $arguments): void {
     r18ReasoningStep();
     $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     if ($state === 'answered') {
@@ -1181,7 +1217,10 @@ it('reads a host copy of the parked or answered step as no step, whatever form i
     unset($payload['harness_tool_names'], $payload['harness_steps_used'], $payload['harness_steps_left']);
     $payload['tool_calls'][0]['arguments'] = $arguments;
     $payload['tool_approval_requests'] = [['approval_id' => 'apr_copy', 'tool_call_id' => $payload['tool_calls'][0]['id']]];
-    $thread->record([MessageMapper::fromArray('assistant', $payload)]);
+    expect(RefusedCopy::code($thread, fn () => $thread->record([MessageMapper::fromArray('assistant', $payload)])))->toBe('duplicate_tool_call_id');
+    if ($state === 'open') {
+        expect(r18Session()->approvalStatus($approval))->toBe('pending');
+    }
 
     $copy = r18Try(fn () => r18Session()->decide([new ToolApprovalResponse('apr_copy', true)]));
     G360::text('Sunny.');
@@ -1459,13 +1498,14 @@ it('stores a model call core accepts as the object it ran with, and none of the 
     'spaced object' => ['{ "zone" :  "UTC" }', '{"zone":"UTC"}'],
 ])->with(['send', 'streamSteps']);
 
-it('reads a host copy stored as {} of a model call that arrived as "0" or "null" as a copy, and sends the id once (G-472, keying)', function (string $raw): void {
+it('refuses a host copy stored as {} of a model call that arrived as "0" or "null", and sends the id once', function (string $raw): void {
     $ran = [];
     r18Clock($ran);
     G360::raw([['id' => 'fc_c', 'type' => 'function_call', 'status' => 'completed', 'arguments' => $raw, 'call_id' => 'call_c', 'name' => 'clock']]);
     G360::text('Noon.');
     r18Session()->send('Time?');
-    r18Session()->thread()->record([new AssistantMessage('', [new ToolCall('fc_c', 'clock', [], 'call_c')])]);
+    $thread = r18Session()->thread();
+    expect(RefusedCopy::code($thread, fn () => $thread->record([new AssistantMessage('', [new ToolCall('fc_c', 'clock', [], 'call_c')])])))->toBe('duplicate_tool_call_id');
     G360::text('Still noon.');
     r18Session()->send('And now?');
 
@@ -1541,7 +1581,9 @@ it('carries no unusable argument text in any event or stream step (G-472, review
         ->and(array_values(array_filter($steps, fn (string $s): bool => str_contains($s, 'SECRETRAW'))))->toBe([]);
 })->with(['SECRETRAW not json {', '"SECRETRAW"', '["SECRETRAW"]', '{"text":"SECRETRAW']);
 
-it('reads a host {} copy of a call an earlier build stored with its raw "0" or "null" text as a copy (G-472, keying of stored rows)', function (string $raw): void {
+it('sends a call an earlier build stored with its raw "0", "null" or "[]" text once, when a {} copy of it is stored behind it', function (string $raw): void {
+    $ran = [];
+    r18Clock($ran);
     $rows = [
         ['position' => 1, 'type' => 'user', 'run_id' => null, 'harness' => true, 'payload' => ['content' => 'Time?', 'additional_content' => [], 'additional_attributes' => []]],
         ['position' => 2, 'type' => 'assistant', 'run_id' => null, 'harness' => true, 'payload' => ['content' => '',
@@ -1555,8 +1597,21 @@ it('reads a host {} copy of a call an earlier build stored with its raw "0" or "
             'additional_content' => [], 'tool_approval_requests' => []]],
     ];
 
+    $thread = r18Session()->thread();
+    foreach ($rows as $row) {
+        DB::table('harness_thread_messages')->insert(['thread_id' => $thread->getKey(), 'position' => $row['position'], 'type' => $row['type'],
+            'run_id' => $row['run_id'], 'harness_written' => $row['harness'], 'payload' => json_encode($row['payload']), 'created_at' => now(), 'updated_at' => now()]);
+    }
+    G360::text('Still noon.');
+    r18Session()->send('And now?');
+
     // Core runs "0" and "null" with no arguments: the host's {} is the same call.
-    expect(array_column(ProviderItems::withoutCopiedCalls($rows), 'position'))->toBe([1, 2, 3]);
+    $calls = array_values(array_filter(G360::lastRequest()['input'] ?? [], fn (array $item): bool => ($item['type'] ?? null) === 'function_call'));
+    expect(array_column($calls, 'call_id'))->toBe(['call_c'])
+        ->and(r18SentOutputs())->toBe(['call_c' => ['noon']])
+        ->and($ran)->toBe([])
+        ->and(SentRequests::duplicatesSince())->toBe([])
+        ->and(SentRequests::since())->toBe([]);
 })->with(['zero' => ['0'], 'null' => ['null'], 'empty list' => ['[]']]);
 
 // ---------------------------------------------------------------------------
@@ -1692,10 +1747,9 @@ it('writes the supplied-at-park flag only with the leased park write (G-493, b)'
     }
 })->with(['a held lease' => false, 'a lease that lapses as the park is written' => true]);
 
-// G-493 (review round 5, G1): the supplied-at-park record names each call by
-// its identity, never by its position in the row: a copy the readers drop
-// from the step (here an exact copy of an earlier answered call, placed
-// first) must not move the record onto another call. Red first.
+// The supplied-at-park record names each call by its identity, never by its
+// position in the row: another call in front of it must not move the record
+// onto a call it is not about.
 
 /** `later`: listed and gated, registered by no source until `r18RegisterLater()`. */
 function r18LaterListed(): void
@@ -1732,7 +1786,7 @@ function r18OutputsFor(string $callId): array
     return array_values(array_unique($outputs));
 }
 
-it('never runs an unsupplied-at-park call when an earlier call of its step is a copy the readers drop (G-493, review G1)', function (string $resume): void {
+it('never runs an unsupplied-at-park call behind another call of its step', function (string $resume): void {
     r18LaterListed();
     r18Session()->thread()->record([
         new UserMessage('Echo first.'),
@@ -1740,10 +1794,14 @@ it('never runs an unsupplied-at-park call when an earlier call of its step is a 
         new ToolResultMessage([new ToolResult('call_e', 'echo', ['text' => 'a'], 'echo:a', 'call_e')]),
         new UserMessage('Now later.'),
     ]);
-    r18Session()->thread()->record([new AssistantMessage('', [
-        new ToolCall('call_e', 'echo', ['text' => 'a'], 'call_e'),
+    $step = fn (string $first): AssistantMessage => new AssistantMessage('', [
+        new ToolCall($first, 'echo', ['text' => 'a'], $first),
         new ToolCall('call_l', 'later', ['x' => 'boom'], 'call_l'),
-    ], toolApprovalRequests: [new ToolApprovalRequest('apr_l', 'call_l')])]);
+    ], toolApprovalRequests: [new ToolApprovalRequest('apr_l', 'call_l')]);
+    $thread = r18Session()->thread();
+    expect(RefusedCopy::code($thread, fn () => $thread->record([$step('call_e')])))->toBe('duplicate_tool_call_id')
+        ->and(r18Session()->thread()->pendingApprovalIds())->toBe([]);
+    $thread->record([$step('call_e2')]);
     r18RegisterLater($this->ran);
     G360::text('Resolved.');
     G360::text('Again.');
@@ -1853,7 +1911,7 @@ it('seals the three provider lists and stores any other additional content byte 
     expect($content['output_items'][0]['arguments'])->toBe(']')
         ->and($content['content_blocks'][0]['input'])->toBe(']')
         ->and($content['tool_calls'][0]['function']['arguments'])->toBe(']')
-        ->and(array_diff_key($content, array_flip(['output_items', 'content_blocks', 'tool_calls'])))->toBe($extra)
+        ->and(array_diff_key($content, array_flip(['output_items', 'content_blocks', 'tool_calls'])))->toBe([...$extra, 'harness_host_row' => true])
         ->and((string) $stored)->toContain((string) json_encode($extra['raw_response']));
 });
 

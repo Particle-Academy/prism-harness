@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Events\RunStarted;
 use Prism\Harness\Exceptions\ApprovalNotPending;
+use Prism\Harness\Exceptions\ApprovalPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
@@ -54,7 +55,7 @@ use Tests\Support\G360;
 // fakes every one from here.
 
 const R16_REPLACED = 'Tool call was not run because a later step replaced it';
-const R16_INTERRUPTED = 'Tool call was interrupted, it may have run';
+const R16_INTERRUPTED = 'Tool call has no stored result, it may have run';
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
@@ -166,6 +167,19 @@ function r16ReplayedDecisions(string $approval): array
     return $out;
 }
 
+/** The tool outputs of the last request, by call id. @return array<string, list<string>> */
+function r16SentOutputs(): array
+{
+    $out = [];
+    foreach (G360::lastRequest()['input'] ?? [] as $item) {
+        if (($item['type'] ?? null) === 'function_call_output') {
+            $out[$item['call_id']][] = (string) $item['output'];
+        }
+    }
+
+    return $out;
+}
+
 /** The run id of the parked step. */
 function r16ParkedRun(): string
 {
@@ -195,7 +209,7 @@ function r16RequestAnswersEveryCall(): bool
 // 1 + 10. A decision counts only while its call has no started row and no outcome.
 // ---------------------------------------------------------------------------
 
-it('ignores a raw denial recorded while an approved call runs: the call ran, and every reader says approved', function (): void {
+it('says approved for a call that ran, when a raw denial was recorded while it ran', function (): void {
     $approval = r16Park();
     $this->during = function () use ($approval): void {
         r16Raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => $approval, 'approved' => false, 'reason' => 'No.']]]);
@@ -207,11 +221,16 @@ it('ignores a raw denial recorded while an approved call runs: the call ran, and
     expect($this->ran)->toBe(['Paris'])
         ->and(r16Outcomes())->toBe(['call_paris' => ['Sunny in Paris']])
         ->and(r16Session()->approvalStatus($approval))->toBe('approved')
-        ->and(r16Session()->thread()->approvalDecisions())->toBe([$approval => true])
-        ->and(r16ReplayedDecisions($approval))->not->toContain(false);
+        ->and(r16Session()->thread()->reportedDecisions())->toBe([$approval => true])
+        ->and(r16SentOutputs())->toBe(['call_paris' => ['Sunny in Paris']]);
+    // The late denial stays stored. The model still reads the call's own result.
+    G360::text('Again.');
+    r16Session()->send('Thanks.');
+    expect(r16SentOutputs())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and($this->ran)->toBe(['Paris']);
 });
 
-it('ignores a raw denial recorded after an approved call ran, on every reader and in the replay (item 10)', function (): void {
+it('says approved for a call that ran, when a raw denial was recorded after it ran', function (): void {
     $approval = r16Park();
     G360::text('Done.');
     r16Session()->decide([new ToolApprovalResponse($approval, true)]);
@@ -219,12 +238,13 @@ it('ignores a raw denial recorded after an approved call ran, on every reader an
     r16Raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [['approval_id' => $approval, 'approved' => false, 'reason' => 'Late.']]]);
 
     expect(r16Session()->approvalStatus($approval))->toBe('approved')
-        ->and(r16Session()->thread()->approvalDecisions())->toBe([$approval => true])
+        ->and(r16Session()->thread()->reportedDecisions())->toBe([$approval => true])
         ->and(r16ReplayedDecisions($approval))->not->toBeEmpty()
-        ->and(r16ReplayedDecisions($approval))->not->toContain(false);
+        ->and(r16SentOutputs())->toBe(['call_paris' => ['Sunny in Paris']]);
     G360::text('Again.');
     r16Session()->send('Thanks.');
-    expect($this->ran)->toBe(['Paris']);
+    expect(r16SentOutputs())->toBe(['call_paris' => ['Sunny in Paris']])
+        ->and($this->ran)->toBe(['Paris']);
 });
 
 it('replays a denial that stood when its call was resolved, never an approval recorded after the outcome (item 10)', function (): void {
@@ -244,10 +264,14 @@ it('replays a denial that stood when its call was resolved, never an approval re
 // 2. A closed call's approval is never pending.
 // ---------------------------------------------------------------------------
 
-it('never lists an approval as pending once its call has an outcome, and refuses a decision on it', function (string $how): void {
+it('never lists an approval as pending once its call has an outcome, and refuses a result for a call that waits', function (string $how): void {
     $approval = r16Park();
     if ($how === 'a host result') {
-        r16Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Done by hand.')])]);
+        $rows = r16Session()->thread()->storedMessages()->count();
+        $recorded = r16Try(fn () => r16Session()->thread()->record([new ToolResultMessage([new ToolResult('call_paris', 'weather', ['city' => 'Paris'], 'Done by hand.')])]));
+        expect($recorded)->toBe(ApprovalPending::class)
+            ->and(r16Session()->thread()->storedMessages()->count())->toBe($rows)
+            ->and(r16Session()->thread()->pendingApprovalIds())->toBe([$approval]);
     } else {
         // A raw started row the harness wrote, with no result: interrupted.
         $step = (int) r16Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
@@ -263,8 +287,8 @@ it('never lists an approval as pending once its call has an outcome, and refuses
     $decision = r16Try(fn () => r16Session()->decide([new ToolApprovalResponse($approval, true)]));
 
     expect(r16Session()->thread()->pendingApprovalIds())->toBe([])
-        ->and($decision)->toBe('approval_not_pending')
-        ->and($this->ran)->toBe([]);
+        ->and($decision)->toBe($how === 'a host result' ? 'recorded' : 'approval_not_pending')
+        ->and($this->ran)->toBe($how === 'a host result' ? ['Paris'] : []);
 })->with(['a host result', 'a started row']);
 
 // ---------------------------------------------------------------------------
@@ -367,10 +391,12 @@ it('stops a run before another model step once a newer step on its session waits
 });
 
 // ---------------------------------------------------------------------------
-// 4. One trust signal: a mark on any row the runtime did not write is ignored.
+// 4. A mark on a row the runtime did not write never starts a call. Two marks
+//    that released versions wrote without the trust column are believed on any
+//    row: they can only stop a call.
 // ---------------------------------------------------------------------------
 
-it('ignores every harness mark on a host row, whatever run id it carries', function (string $mark, string $runIdKind): void {
+it('believes a mark that only stops a call on any row, and no other mark', function (string $mark, string $runIdKind): void {
     $approval = r16Park();
     $step = (int) r16Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
     $runId = match ($runIdKind) {
@@ -387,6 +413,15 @@ it('ignores every harness mark on a host row, whatever run id it carries', funct
         'harness_answers_step' => ['harness_answers_step' => ['position' => $step]],
     }];
     r16Raw('tool_result', $payload, $runId);
+
+    if ($mark === 'harness_replaced' || ($mark === 'harness_started' && $runIdKind !== 'no run id')) {
+        expect(r16Session()->thread()->pendingApprovalIds())->toBe([])
+            ->and(r16Session()->approvalStatus($approval))->toBe('superseded')
+            ->and(r16Try(fn () => r16Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
+            ->and($this->ran)->toBe([]);
+
+        return;
+    }
 
     // Nothing changed: still pending, decidable, and the call runs once.
     expect(r16Session()->thread()->pendingApprovalIds())->toBe([$approval])
@@ -428,19 +463,17 @@ it('never lets a raw write set the trust column: only the runtime marks a row as
         ->and((bool) $rows->firstWhere('type', 'assistant')->harness_written)->toBeTrue();
 });
 
-it('ignores a forged started row on an undecided approval: it stays pending and runs once when approved (T1e)', function (): void {
+it('believes a started row under any run id on an undecided approval: its call does not run', function (): void {
     $approval = r16Park();
     $step = (int) r16Session()->thread()->storedMessages()->where('type', 'assistant')->max('position');
     r16Raw('tool_result', ['tool_results' => [], 'tool_approval_responses' => [],
         'harness_started' => ['tool_call_id' => 'call_paris', 'tool_name' => 'weather', 'approval_id' => $approval],
         'harness_answers_step' => ['position' => $step]], 'zz');
 
-    expect(r16Session()->approvalStatus($approval))->toBe('pending');
-    G360::text('Done.');
-    r16Session()->decide([new ToolApprovalResponse($approval, true)]);
-
-    expect($this->ran)->toBe(['Paris'])
-        ->and(r16Session()->approvalStatus($approval))->toBe('approved');
+    expect(r16Session()->thread()->pendingApprovalIds())->toBe([])
+        ->and(r16Session()->approvalStatus($approval))->toBe('superseded')
+        ->and(r16Try(fn () => r16Session()->decide([new ToolApprovalResponse($approval, true)])))->toBe('approval_not_pending')
+        ->and($this->ran)->toBe([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -523,7 +556,8 @@ it('never puts a session key in the error a tool deciding on its own session mee
     foreach (Http::recorded() as [$request]) {
         $sent .= (string) $request->body();
     }
-    expect($thrown)->toBeInstanceOf(SessionLocked::class)
+    // A no for a call that is running is judged before the lock is asked for.
+    expect($thrown)->toBeInstanceOf(ApprovalNotPending::class)
         ->and($thrown->getMessage())->not->toContain($key)
         ->and($thrown->getMessage())->not->toContain('lock:')
         ->and(G360::threadText().$sent)->not->toContain($key);

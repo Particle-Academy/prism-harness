@@ -868,7 +868,7 @@ it('reads a real Guzzle timeout by its class, not only its message', function (s
     'could not connect' => [ConnectException::class, false],
 ]);
 
-it('reads a Guzzle timeout by its handler errno 28, whatever its message says', function (int $errno, bool $deadline): void {
+it('reads a timeout by what core passes on, never by an errno it dropped', function (int $errno, bool $deadline): void {
     Http::preventStrayRequests();
     $now = 0.0;
     StreamDeadline::useClock(function () use (&$now): float {
@@ -893,8 +893,9 @@ it('reads a Guzzle timeout by its handler errno 28, whatever its message says', 
         };
     }]);
     $caught = null;
+    $session = deadlineSession()->withStepDeadline(120);
     try {
-        deadlineSession()->withStepDeadline(120)->send('go');
+        $session->send('go');
     } catch (Throwable $thrown) {
         $caught = $thrown;
     }
@@ -905,8 +906,12 @@ it('reads a Guzzle timeout by its handler errno 28, whatever its message says', 
     } else {
         expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class);
     }
+    if ($errno === 28) {
+        expect($session->run()['status'] ?? null)->toBe('failed')
+            ->and($session->run() ?? [])->not->toHaveKey('deadline_failure');
+    }
 })->with([
-    'errno 28, a timeout' => [28, true],
+    'errno 28 that the message does not show' => [28, false],
     'errno 7, could not connect' => [7, false],
 ]);
 
@@ -938,21 +943,31 @@ function deadlineRunWithFailingTool(bool $stream, ?int $maxSeconds, int $deadlin
         })->withoutErrorHandling();
     in_array('fetch_page', $tools->names(), true) ? $tools->replace($tool, 'legacy') : $tools->register($tool);
     config()->set('prism-harness.agent.modes.chat.tools', ['fetch_page']);
+    // Each reply gives its call an id of its own, as a provider does.
+    $count = 0;
     if ($stream) {
-        $events = [
-            ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
-            ['content_block_start', ['type' => 'content_block_start', 'index' => 0, 'content_block' => ['type' => 'tool_use', 'id' => 'tu_1', 'name' => 'fetch_page', 'input' => new stdClass]]],
-            ['content_block_delta', ['type' => 'content_block_delta', 'index' => 0, 'delta' => ['type' => 'input_json_delta', 'partial_json' => '{"url":"https://x.test"}']]],
-            ['content_block_stop', ['type' => 'content_block_stop', 'index' => 0]],
-            ['message_delta', ['type' => 'message_delta', 'delta' => ['stop_reason' => 'tool_use'], 'usage' => ['output_tokens' => 2]]],
-            ['message_stop', ['type' => 'message_stop']],
-        ];
-        $sse = implode('', array_map(fn (array $e): string => 'event: '.$e[0]."\ndata: ".json_encode($e[1])."\n\n", $events));
-        Http::fake(['*' => Http::response($sse, 200, ['Content-Type' => 'text/event-stream'])]);
+        Http::fake(['*' => function () use (&$count) {
+            $count++;
+            $events = [
+                ['message_start', ['type' => 'message_start', 'message' => ['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5', 'content' => [], 'stop_reason' => null, 'usage' => ['input_tokens' => 5, 'output_tokens' => 1]]]],
+                ['content_block_start', ['type' => 'content_block_start', 'index' => 0, 'content_block' => ['type' => 'tool_use', 'id' => 'tu_'.$count, 'name' => 'fetch_page', 'input' => new stdClass]]],
+                ['content_block_delta', ['type' => 'content_block_delta', 'index' => 0, 'delta' => ['type' => 'input_json_delta', 'partial_json' => '{"url":"https://x.test"}']]],
+                ['content_block_stop', ['type' => 'content_block_stop', 'index' => 0]],
+                ['message_delta', ['type' => 'message_delta', 'delta' => ['stop_reason' => 'tool_use'], 'usage' => ['output_tokens' => 2]]],
+                ['message_stop', ['type' => 'message_stop']],
+            ];
+            $sse = implode('', array_map(fn (array $e): string => 'event: '.$e[0]."\ndata: ".json_encode($e[1])."\n\n", $events));
+
+            return Http::response($sse, 200, ['Content-Type' => 'text/event-stream']);
+        }]);
     } else {
-        Http::fake(['*' => Http::response((string) json_encode(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
-            'content' => [['type' => 'tool_use', 'id' => 'tu_1', 'name' => 'fetch_page', 'input' => ['url' => 'https://x.test']]],
-            'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]), 200)]);
+        Http::fake(['*' => function () use (&$count) {
+            $count++;
+
+            return Http::response((string) json_encode(['id' => 'msg_1', 'type' => 'message', 'role' => 'assistant', 'model' => 'claude-sonnet-5-5',
+                'content' => [['type' => 'tool_use', 'id' => 'tu_'.$count, 'name' => 'fetch_page', 'input' => ['url' => 'https://x.test']]],
+                'stop_reason' => 'tool_use', 'stop_sequence' => null, 'usage' => ['input_tokens' => 3, 'output_tokens' => 2]]), 200);
+        }]);
     }
     $session = deadlineSession()->withStepDeadline($deadline);
     $context = $maxSeconds === null ? null : RunContext::root('tool-'.($stream ? 's' : 'n').$maxSeconds.'-'.$deadline, new RunBudget(10, maxSeconds: $maxSeconds));
@@ -1052,22 +1067,21 @@ it('leaves the operator\'s own bound firing as the failure it is, not the run\'s
     'the stream deadline' => [fn () => throw new PrismStreamDeadlineExceededException(300.0, 300.5), 300.5, PrismStreamDeadlineExceededException::class],
 ]);
 
-it('never reads a deadline out of an exception built where no step was sending (a Fiber, or before the run)', function (int $requested, ?int $maxSeconds, bool $inFiber): void {
+it('names a timeout after the passed deadline as the deadline, wherever the exception was built', function (int $requested, ?int $maxSeconds, bool $inFiber): void {
     $session = deadlineSession()->withStepDeadline($requested);
     $context = $maxSeconds === null ? null : RunContext::root('prebuilt-'.$requested.($inFiber ? 'f' : 'p'), new RunBudget(10, maxSeconds: $maxSeconds));
-    // Built BEFORE the step, and thrown by its transport: a timeout in name,
-    // but its trace never reaches a step frame. PHP keeps the frames of
-    // whoever starts or resumes a Fiber, so this Fiber runs before the step.
+    // Built BEFORE the step, and thrown by its transport. Core's cleaned error
+    // no longer says where it was built, and the deadline had passed.
     $built = $inFiber
         ? (new Fiber(fn () => Fiber::suspend(new ConnectionException('cURL error 28: Operation timed out'))))->start()
         : new ConnectionException('cURL error 28: Operation timed out');
 
     [$caught, $failed] = deadlineSendFailingLate($session, $context, fn () => throw $built, 1000.0);
 
-    expect($caught)->toBeInstanceOf(ConnectionException::class)
+    expect($caught)->toBeInstanceOf($maxSeconds === null ? StepDeadlineExceeded::class : RunNotPermitted::class)
         ->and($failed)->toHaveCount(1)
         ->and($session->run()['status'] ?? null)->toBe('failed')
-        ->and($session->run())->not->toHaveKey('deadline_failure');
+        ->and($session->run()['deadline_failure'] ?? null)->toBe(ConnectionException::class);
 })->with([
     'step-bound, built in a Fiber' => [120, null, true],
     'run-bound, built in a Fiber' => [840, 60, true],
@@ -1172,7 +1186,7 @@ it('recognises a subagent child\'s own deadline, though the child runs inside it
 
 // -- G-430 review round 6: another step run inside this step's own work ----------
 
-it('never takes another step\'s failure, run inside this step\'s transport, as this step\'s deadline', function (bool $stream, bool $inFiber): void {
+it('ends a streamed step as its own deadline when that has passed, also when another step inside its transport failed, and a sent step never', function (bool $stream, bool $inFiber): void {
     config()->set('prism-harness.agent.step_deadline', null);
     config()->set('prism-harness.agent.max_seconds', null);
     $harness = app(PrismHarness::class);
@@ -1211,10 +1225,16 @@ it('never takes another step\'s failure, run inside this step\'s transport, as t
 
     expect($calls)->toBe(2)
         ->and($caught)->not->toBeNull()
-        ->and($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
         ->and($caught)->not->toBeInstanceOf(RunNotPermitted::class)
-        ->and($session->run()['status'] ?? null)->toBe('failed')
-        ->and($session->run())->not->toHaveKey('deadline_failure');
+        ->and($session->run()['status'] ?? null)->toBe('failed');
+    if ($stream) {
+        // Core judges a stream: a transport failure after the passed deadline is the deadline.
+        expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class)
+            ->and($session->run())->toHaveKey('deadline_failure');
+    } else {
+        expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class)
+            ->and($session->run())->not->toHaveKey('deadline_failure');
+    }
 })->with([
     'send' => [false, false],
     'stream' => [true, false],
@@ -1272,7 +1292,7 @@ it('still judges a step run inside another step\'s transport against its OWN dea
     'streamed, parent with a deadline' => [true, true],
 ]);
 
-it('fails closed on a cause chain longer than it reads: not the step\'s deadline', function (): void {
+it('names a timeout after the passed deadline as the deadline, however long its chain of causes', function (): void {
     [$caught] = deadlineSendFailingLate(deadlineSession()->withStepDeadline(120), null, function (): never {
         $chain = new RuntimeException('root');
         for ($i = 0; $i < 9; $i++) {
@@ -1282,7 +1302,7 @@ it('fails closed on a cause chain longer than it reads: not the step\'s deadline
         throw new ConnectionException('cURL error 28: Operation timed out', 0, $chain);
     }, 1000.0);
 
-    expect($caught)->toBeInstanceOf(ConnectionException::class);
+    expect($caught)->toBeInstanceOf(StepDeadlineExceeded::class);
 });
 
 // -- G-430 review round 8: identified by run, judged by the stack at catch time --
