@@ -64,7 +64,9 @@ final readonly class BudgetedCalls
         $approved = new ApprovedTools;
         try {
             do {
-                $run->ledger->assertCallAvailable($run->budget);
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
+                $run->ledger->assertResolutionAvailable($run->budget);
                 $approved->resolve($generation, $resolved, $started);
                 // No further model step once a newer step on the session waits on approval (round 16).
                 // The binding the run is on, and the conversation as it may receive it (G-391.6).
@@ -181,7 +183,9 @@ final readonly class BudgetedCalls
         $approved = new ApprovedTools;
         try {
             do {
-                $run->ledger->assertCallAvailable($run->budget);
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
+                $run->ledger->assertResolutionAvailable($run->budget);
                 $approved->resolve($generation, $resolved, $started);
                 // No further model step once a newer step on the session waits on approval (round 16).
                 // The binding the run is on, and the conversation as it may receive it (G-391.6).
@@ -326,7 +330,9 @@ final readonly class BudgetedCalls
         $approved = new ApprovedTools;
         try {
             do {
-                $run->ledger->assertCallAvailable($run->budget);
+                // Not the step limit: a run parked on its last step still carries out
+                // the stored answers, and the check after them stops it.
+                $run->ledger->assertResolutionAvailable($run->budget);
                 foreach ($approved->resolve($generation, $resolved, $started) as $event) {
                     yield $event;
                 }

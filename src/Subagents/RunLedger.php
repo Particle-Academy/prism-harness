@@ -317,6 +317,35 @@ final class RunLedger
     }
 
     /**
+     * Checks cancellation, time and the tool-call count before a person's
+     * stored answers are carried out, but neither the step limit nor cost:
+     * carrying one out makes no model call. A run parked on its last step
+     * still runs the calls it was approved for and stores their results,
+     * then stops with no model step after them. The model call after them is
+     * admitted by {@see self::assertCallAvailable()}.
+     */
+    public function assertResolutionAvailable(RunBudget $budget): void
+    {
+        $this->guarded(function () use ($budget): void {
+            $stop = $this->exhaustionNow(self::forResolution($budget));
+            if ($stop !== null) {
+                throw $stop === self::CANCELLED && $this->cancelled ? RunNotPermitted::cancelled() : RunNotPermitted::exhausted($this->stopText($stop));
+            }
+        });
+    }
+
+    /**
+     * Whether steps or cost are the only thing this run has spent: it has
+     * spent something, and a stored answer may still be carried out. The same
+     * rule as {@see self::assertResolutionAvailable()}.
+     */
+    public function onlyStepsSpent(RunBudget $budget): bool
+    {
+        return $this->guarded(fn (): bool => $this->exhaustionNow($budget) !== null
+            && $this->exhaustionNow(self::forResolution($budget)) === null);
+    }
+
+    /**
      * Why acting on recorded decisions may not proceed now (a cancel, time,
      * the tool-call count), or null. The check a decision is refused on
      * before it is recorded, and the one the resume makes before it acts.

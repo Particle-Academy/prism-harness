@@ -355,6 +355,7 @@ final readonly class AgentRuntime
             $runId = 'run_'.bin2hex(random_bytes(12));
             $undo = null;
             $delegation = null;
+            $answers = false;
 
             try {
                 // A runner start runs in the mode its declaration names; the
@@ -379,7 +380,7 @@ final readonly class AgentRuntime
                     if ($start === null || $child === null) {
                         throw new \LogicException('A runner start begins only through the start gate.');
                     }
-                    [$undo, $delegation] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId);
+                    [$undo, $delegation, $answers] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId);
                     // From here until its run ends, the start's own run reads
                     // what (b) committed on this Session object (G-387); every
                     // other reader keeps the provisional rule. Only a view
@@ -485,7 +486,7 @@ final readonly class AgentRuntime
                 $budget = $run->budget;
                 $unwatch = $this->watchCancel($session, $runId, $run, $resumedFrom);
                 try {
-                    return $this->sendRun($session, $prompt, $toolNames, $attachments, $runId, $mode, $provider, $model, $run, $budget, $start !== null);
+                    return $this->sendRun($session, $prompt, $toolNames, $attachments, $runId, $mode, $provider, $model, $run, $budget, $start !== null, $answers);
                 } finally {
                     $unwatch();
                 }
@@ -774,6 +775,18 @@ final readonly class AgentRuntime
     }
 
     /**
+     * A run that has spent only its steps or its cost, and that resumes calls
+     * a person has answered and that have no result yet, still carries those
+     * answers out: it runs the approved calls and stores every result, and
+     * the step check after that stops it with no model step. Refused here,
+     * every later resume would be refused the same way.
+     */
+    private function actsOnDecisionsFirst(Session $session, RunContext $run, RunBudget $budget, string $prompt): bool
+    {
+        return $prompt === '' && $run->ledger->onlyStepsSpent($budget) && $session->thread()->decidedCallsAwaitingResult();
+    }
+
+    /**
      * Refuse, BEFORE a decision is recorded, one the resuming turn could not
      * act on at all (G-387): run the checks that turn would run first. A
      * linked child that lost its binding, or a supplied context that is
@@ -822,15 +835,15 @@ final readonly class AgentRuntime
      * ending (failed on its budget, or cancelled), on send, structured and
      * the step stream (G-387), which used to end a spent run three different
      * ways. A capped run's own cost is admitted by its call reservation; its
-     * step allowance is checked here like any other run's. A decision a
-     * person recorded is not acted on and stays; only a call whose outcome
-     * is settled already gets it.
+     * step allowance is checked here like any other run's. A run that
+     * resumes a person's stored answer is not refused for its steps or its
+     * cost: it carries the answer out first.
      */
-    private function refuseSpentRun(Session $session, string $runId, RunContext $run, RunBudget $budget): void
+    private function refuseSpentRun(Session $session, string $runId, RunContext $run, RunBudget $budget, string $prompt): void
     {
         $stop = $run->ledger->exhaustion($run->capped()
             ? new RunBudget($budget->maxSteps, maxSeconds: $budget->maxSeconds, maxToolCalls: $budget->maxToolCalls) : $budget);
-        if ($stop !== null) {
+        if ($stop !== null && ! $this->actsOnDecisionsFirst($session, $run, $budget, $prompt)) {
             $refusal = $run->ledger->refusal($stop);
             $this->endSettledCalls($session, $runId);
             $this->endRun($session, $runId, $run, $refusal->code() === 'run_cancelled' ? 'cancelled' : 'budget');
@@ -843,7 +856,7 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
      */
-    private function sendRun(Session $session, string $prompt, ?array $toolNames, array $attachments, string $runId, AgentMode $mode, string $provider, string $model, RunContext $run, RunBudget $budget, bool $committedStart = false): AgentResponse
+    private function sendRun(Session $session, string $prompt, ?array $toolNames, array $attachments, string $runId, AgentMode $mode, string $provider, string $model, RunContext $run, RunBudget $budget, bool $committedStart = false, bool $answers = false): AgentResponse
     {
         event(new RunStarted(
             sessionKey: $session->key(),
@@ -860,19 +873,20 @@ final readonly class AgentRuntime
         // stop that landed since only stops its model steps (the loop's
         // gate), it never refuses the start (G-387).
         if (! $committedStart) {
-            $this->refuseSpentRun($session, $runId, $run, $budget);
+            $this->refuseSpentRun($session, $runId, $run, $budget, $prompt);
         }
 
         try {
             $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
             $run = $this->observedRun($run);
             $this->assertMeteredCompaction($run);
-            // A runner start acts on NO recorded decision (G-387): the
-            // calls the child was parked on are ended with its task row,
-            // never run, so a decision recorded before it (one a bare
-            // resume would refuse) is never acted on by a delegation. A step
+            // A runner start first carries out the answers a person had
+            // stored when it was committed ($answers), as any turn with a
+            // message does. Otherwise the calls the child was parked on are
+            // ended with its task row and never run: nobody can answer them,
+            // and an answer stored since then is not carried out. A step
             // that repeats a call id is ended as in any other run.
-            $ending = $committedStart && ! $session->thread()->pausedStepRepeatsCallIds();
+            $ending = $committedStart && ! $answers && ! $session->thread()->pausedStepRepeatsCallIds();
             $ended = $ending ? $this->endForStart($session, $runId) : null;
             if (! $ending) {
                 $this->endRepeatedIdStep($session, $runId);
@@ -1006,7 +1020,7 @@ final readonly class AgentRuntime
             // and the calls the child was parked on end with it (G-387).
             // Guarded: the run is failed below whatever this does.
             try {
-                if ($committedStart && $prompt !== '' && $failure instanceof RunNotPermitted
+                if ($committedStart && ! $answers && $prompt !== '' && $failure instanceof RunNotPermitted
                     && ! $session->thread()->storedMessages()->where('run_id', $runId)->exists()) {
                     if (! isset($this->startEnds[$runId]) && ! $session->thread()->pausedStepRepeatsCallIds()) {
                         $this->endForStart($session, $runId);
@@ -1187,7 +1201,7 @@ final readonly class AgentRuntime
             harnessAgent: $session->agent(),
         ));
 
-        $this->refuseSpentRun($session, $runId, $run, $budget);
+        $this->refuseSpentRun($session, $runId, $run, $budget, $prompt);
 
         try {
             $blank = $this->blankTurnsFor($session, $mode, $runId, $run);
@@ -1703,7 +1717,7 @@ final readonly class AgentRuntime
                 $this->rememberSeq($session, $runId, $tagger);
             });
         try {
-            $this->refuseSpentRun($session, $runId, $run, $run->budget);
+            $this->refuseSpentRun($session, $runId, $run, $run->budget, $prompt);
         } catch (Throwable $refused) {
             $unwatch();
             $this->closeRun($session, $runId, $run, $refused);
@@ -1870,7 +1884,7 @@ final readonly class AgentRuntime
         // The same refusal as every other path, before anything is recorded:
         // no user row, and no result closing an approval still pending.
         try {
-            $this->refuseSpentRun($session, $runId, $run, $run->budget);
+            $this->refuseSpentRun($session, $runId, $run, $run->budget, $prompt);
         } catch (Throwable $refused) {
             $unwatch();
             $this->closeRun($session, $runId, $run, $refused);
@@ -5109,8 +5123,11 @@ final readonly class AgentRuntime
      */
     private function settled(Session $session, array $tools, AgentMode $mode, string $runId, ?array &$closed = null, ?RunContext $run = null, bool $closes = true): array
     {
-        // Before any question is closed: a run refused here leaves each one open.
-        $run?->ledger->assertCallAvailable($run->budget);
+        // Before any question is closed: a run refused here leaves each one
+        // open. One that only has a stored answer to carry out goes on.
+        if ($run !== null && ! $this->actsOnDecisionsFirst($session, $run, $run->budget, '')) {
+            $run->ledger->assertCallAvailable($run->budget);
+        }
         $offered = [];
         foreach ($tools as $tool) {
             $offered[$tool->name()] = $tool->hasApprovalConfigured();
@@ -5423,7 +5440,8 @@ final readonly class AgentRuntime
      *                                       on it. Returned with the delegation id, which the start's own run
      *                                       claims its steps from before its task row exists.
      * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}  $start
-     * @return array{0: Closure(): void, 1: string}
+     *                                                                                                                    The third value says whether the start carries out stored answers.
+     * @return array{0: Closure(): void, 1: string, 2: bool}
      */
     private function commitRunnerStart(Session $session, array $membership, array $facts, ChildBinding $child, array $start, string $runId): array
     {
@@ -5449,6 +5467,7 @@ final readonly class AgentRuntime
                 $trees->treeCancelled($session, $savedTree),
             );
             $mode = $start['mode'];
+            $answers = false;
             $undo = $trees->commitChild($session, $delegation, $ceiling,
                 static function () use ($session, $child, $membership, $refs, $ceiling, $delegation, $mode, $runId): Closure {
                     // What (b) replaces, read inside its lock.
@@ -5482,10 +5501,14 @@ final readonly class AgentRuntime
                 },
                 // A host turn may have parked an approval a person can answer
                 // since the gate read the child: never dismissed by a start.
-                function () use ($session): void {
+                function () use ($session, &$answers): void {
                     if ($this->childPending($session) === 'answerable') {
                         throw RunNotPermitted::childWaiting();
                     }
+                    // Read before this start's own records replace the child's:
+                    // what the child was started under says whether an answer
+                    // to it still counts.
+                    $answers = $this->holdsAnswers($session);
                 });
             if ($undo === null) {
                 throw RunNotPermitted::childBusy();
@@ -5502,7 +5525,7 @@ final readonly class AgentRuntime
             } finally {
                 $release();
             }
-        }, $delegation];
+        }, $delegation, $answers];
     }
 
     /**
@@ -5551,9 +5574,10 @@ final readonly class AgentRuntime
      * Whether the child has an approval a person could still answer
      * (`answerable`: one whose run was not cancelled, on a child whose
      * decision would be accepted, its binding saved and its run tree not
-     * cancelled; or one a person decided that a resume could still act on,
-     * G-387), one nobody can answer (`unanswerable`, which does not hold
-     * the child for ever), or none. Reads only.
+     * cancelled), one nobody can answer (`unanswerable`, which does not hold
+     * the child for ever), or none. An answer already stored does not hold
+     * the child: a start carries it out ({@see self::holdsAnswers()}). Reads
+     * only.
      *
      * Only the refusals that MEAN nobody can answer (no saved binding, a
      * cancelled run tree) read as `unanswerable`. Any other failure of the
@@ -5569,33 +5593,47 @@ final readonly class AgentRuntime
     public function childPending(Session $child): string
     {
         $thread = Thread::existingAt($child->address());
-        if ($thread === null) {
-            return 'none';
-        }
-        $pending = array_filter($thread->pendingApprovalIds(),
+        $pending = $thread === null ? [] : array_filter($thread->pendingApprovalIds(),
             static fn (string $id): bool => $child->approvalStatus($id) === 'pending');
-        // A decision a person recorded that no resume has acted on yet holds
-        // the child exactly as a pending approval does (G-387): a start
-        // would end the call, and a model must not void a person's decision
-        // by delegating. Not one whose run was cancelled.
-        $decided = array_filter($thread->decidedApprovalIdsAwaitingResult(),
-            static fn (string $id): bool => ! $child->cancelRequestedFor((string) $thread->approvalRunId($id)));
-        if ($pending === [] && $decided === []) {
+        if ($pending === []) {
             return 'none';
         }
+
+        return $this->answersCount($child) ? 'answerable' : 'unanswerable';
+    }
+
+    /**
+     * Whether a person has answered every question the child waits on and
+     * nothing has carried the answers out yet. A start does so first, as any
+     * turn with a message does: the approved calls run, the denied ones read
+     * the denial, and then the child reads its task. Not for an answer whose
+     * run was cancelled, nor on a child whose answers would be refused.
+     */
+    private function holdsAnswers(Session $child): bool
+    {
+        $thread = Thread::existingAt($child->address());
+        $decided = $thread === null ? [] : array_filter($thread->decidedApprovalIdsAwaitingResult(),
+            static fn (string $id): bool => ! $child->cancelRequestedFor((string) $thread->approvalRunId($id)));
+
+        return $decided !== [] && $this->answersCount($child);
+    }
+
+    /** Whether an answer to a question of the child would be accepted. */
+    private function answersCount(Session $child): bool
+    {
         try {
             // The checks a decision on it would be refused by.
             $this->assertDecisionsActionable($child, null);
             app(RunTrees::class)->assertDecisionsFunded($child, null);
         } catch (RunNotPermitted $refused) {
             if (in_array($refused->code(), ['child_binding_missing', 'run_cancelled'], true)) {
-                return 'unanswerable';
+                return false;
             }
 
             throw $refused;
         }
 
-        return 'answerable';
+        return true;
     }
 
     /**
