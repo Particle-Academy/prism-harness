@@ -24,7 +24,7 @@ final class ToolRegistry
     /** @var array<string, Closure(Session): Tool> */
     private array $factories = [];
 
-    /** @var array<string, array{provider: Closure(Session): iterable<Tool>, owner: string}> */
+    /** @var array<string, array{provider: Closure(Session): iterable<Tool>, owner: string, names: list<string>|null}> */
     private array $providers = [];
 
     /** @var array<string, array{owner: string, source: string}> */
@@ -93,8 +93,11 @@ final class ToolRegistry
         return $this;
     }
 
-    /** @param Closure(Session): iterable<Tool> $provider */
-    public function registerProvider(Closure $provider, ?string $owner = null, ?string $name = null): self
+    /**
+     * @param  Closure(Session): iterable<Tool>  $provider
+     * @param  list<string>|null  $names  every tool name it can ever supply; null: known only when it runs
+     */
+    public function registerProvider(Closure $provider, ?string $owner = null, ?string $name = null, ?array $names = null): self
     {
         $label = RegistrationOwner::label($owner, $this->agent);
         $id = $name ?? ($this->agent === null ? 'provider:'.count($this->providers) : null);
@@ -104,7 +107,7 @@ final class ToolRegistry
         if ($this->strict() && isset($this->providers[$id])) {
             throw new RegistrationCollision($this->agent, $id, $this->providers[$id]['owner'], $label);
         }
-        $this->providers[$id] = ['provider' => $provider, 'owner' => $label];
+        $this->providers[$id] = ['provider' => $provider, 'owner' => $label, 'names' => $names];
 
         return $this;
     }
@@ -135,7 +138,7 @@ final class ToolRegistry
         if (! isset($this->providers[$name]) || $this->providers[$name]['owner'] !== $predecessorOwner) {
             throw new LogicException('Replacement must name the registered predecessor owner.');
         }
-        $this->providers[$name] = ['provider' => $provider, 'owner' => $label];
+        $this->providers[$name] = ['provider' => $provider, 'owner' => $label, 'names' => null];
 
         return $this;
     }
@@ -202,14 +205,16 @@ final class ToolRegistry
 
     /**
      * Whether a tool of this name could be offered: registered by name, or
-     * any provider is registered (a provider's names are known only when it
-     * runs). False only when no source could supply it.
+     * by a provider that names it or names none (its names are then known
+     * only when it runs). False only when no source could supply it.
      *
      * @internal
      */
     public function mayProvide(string $name): bool
     {
-        return isset($this->metadata[$name]) || $this->providers !== [] || ($this->root?->mayProvide($name) ?? false);
+        return isset($this->metadata[$name])
+            || array_filter($this->providers, static fn (array $one): bool => $one['names'] === null || in_array($name, $one['names'], true)) !== []
+            || ($this->root?->mayProvide($name) ?? false);
     }
 
     /**

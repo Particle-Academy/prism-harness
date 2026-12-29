@@ -42,6 +42,8 @@ use Throwable;
  */
 final class ContextRecallTool
 {
+    public const NAME = 'recall_context';
+
     public function __construct(
         private readonly ContextRecall $recall,
         private readonly int $budget = 1000,
@@ -67,7 +69,7 @@ final class ContextRecallTool
         $scope = $session->agent() === null && ! $session->isReadOnlyResolution()
             ? (string) $session->thread()->getKey() : null;
 
-        return ToolFactory::as('recall_context')
+        return ToolFactory::as(self::NAME)
             ->for(
                 'Look up detail from EARLIER in this conversation that is no longer '
                 .'in your context. Use it when you need to check something you were '
