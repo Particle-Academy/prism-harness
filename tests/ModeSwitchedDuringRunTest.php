@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CompleteOutcome;
+use Prism\Harness\Enums\InjectOutcome;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
@@ -459,8 +460,10 @@ function switchedHelper(): Session
     return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::helper');
 }
 
-// The runner starts the subagent in its own mode. Its task is stored with its
-// first reply, so the switch is made during that reply or during the next one.
+// The runner starts the subagent in its own mode. Its task is stored when its
+// turn ends, or before its next request once a person's message is delivered
+// there. So the switch is made during the first reply, or during the one
+// behind such a message.
 it('follows a switch of a subagent\'s own session while the model of the subagent answers', function (bool $stored, bool $lastingOnly, bool $known, ?string $to): void {
     config()->set('prism-harness.agent.modes.child.tools', ['wipe', 'switch']);
     config()->set('prism-harness.agent.modes.with helper.subagents.helper.max_steps', 5);
@@ -470,9 +473,13 @@ it('follows a switch of a subagent\'s own session while the model of the subagen
         switchedHelper()->usingMode($to);
     }
     $tasks = null;
+    $said = null;
+    $say = static function () use (&$said): void {
+        $said = switchedHelper()->inject((string) (switchedHelper()->run()['id'] ?? ''), 'Go on.');
+    };
     $switch = static function () use ($lastingOnly, $to, &$tasks): void {
         $helper = switchedHelper();
-        $tasks = $helper->thread()->storedMessages()->where('type', 'user')->count();
+        $tasks = $helper->thread()->storedMessages()->where('type', 'user')->where('payload', 'not like', '%Go on.%')->count();
         if ($to === null) {
             return;
         }
@@ -480,11 +487,12 @@ it('follows a switch of a subagent\'s own session while the model of the subagen
     };
     // The second request is the first of the subagent.
     $this->replies = $stored ? [['helper'], ['switch'], ['wipe']] : [['helper'], ['wipe']];
-    $this->meanwhile = [$stored ? 2 : 1 => $switch];
+    $this->meanwhile = $stored ? [1 => $say, 2 => $switch] : [1 => $switch];
     switchedTurn('send');
 
     $first = $stored ? ['switch'] : [];
-    expect($tasks)->toBe($stored ? 1 : 0)
+    expect($said)->toBe($stored ? InjectOutcome::Queued : null)
+        ->and($tasks)->toBe($stored ? 1 : 0)
         ->and($this->ran)->toBe($to === null ? [...$first, 'wipe'] : $first)
         // A subagent that waits for a person sends nothing more itself.
         ->and($this->sent)->toHaveCount(count($first) + ($to === 'asking' ? 3 : 4))
