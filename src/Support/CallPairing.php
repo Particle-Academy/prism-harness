@@ -171,31 +171,6 @@ final class CallPairing
     }
 
     /**
-     * Stored `tool_calls` (or `tool_results`, with `$id` = tool_call_id and
-     * `$name` = tool_name) as [id, tool name]; a missing or odd value reads
-     * as the empty string, which is an id like any other.
-     *
-     * @return list<array{0: string, 1: string, 2?: ?string}>
-     */
-    public static function ofStored(mixed $entries, string $id, string $name): array
-    {
-        $out = [];
-        foreach (is_array($entries) ? array_values($entries) : [] as $entry) {
-            if (! is_array($entry)) {
-                // Kept in place, so an index is the entry's position.
-                $out[] = ['', ''];
-
-                continue;
-            }
-            $arguments = $entry[$id === 'id' ? 'arguments' : 'args'] ?? null;
-            $out[] = [is_scalar($entry[$id] ?? null) ? (string) $entry[$id] : '', is_string($entry[$name] ?? null) ? $entry[$name] : '',
-                $arguments === null ? null : self::digest(ProviderItems::canonicalArguments($arguments))];
-        }
-
-        return $out;
-    }
-
-    /**
      * @param  list<array{0: string, 1: string, 2?: ?string}>  $calls
      * @param  array<int, true>  $taken
      */

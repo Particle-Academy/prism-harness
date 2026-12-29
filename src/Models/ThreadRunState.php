@@ -15,7 +15,6 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\StoredAnswer;
-use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\UnsuppliedAtPark;
 use Prism\Harness\Tools\CanonicalJson;
 use Prism\Prism\Contracts\Message;
@@ -301,7 +300,7 @@ trait ThreadRunState
         }
         $arguments = is_array($journal['args'] ?? null) ? $journal['args'] : [];
         $position = (int) $stored->position;
-        $call = new ToolCall(ThreadView::JOURNAL_ITEM_ID.$position, $journal['tool_name'], $arguments, ThreadView::JOURNAL_CALL_ID.$position);
+        $call = new ToolCall(StepRows::JOURNAL_ITEM_ID.$position, $journal['tool_name'], $arguments, StepRows::JOURNAL_CALL_ID.$position);
 
         return [
             new AssistantMessage('', [$call]),

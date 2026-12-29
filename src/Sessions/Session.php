@@ -51,7 +51,6 @@ use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\StoredAnswer;
-use Prism\Harness\Support\ThreadReads;
 use Prism\Harness\Tasks\StoreTaskSource;
 use Prism\Harness\Tools\PendingTools;
 use Prism\Prism\Contracts\Schema;
@@ -2819,17 +2818,14 @@ class Session
         $this->lease = ['key' => $key, 'token' => $token];
         $this->leaseTtl = $ttlSeconds;
         $released = false;
-        // Read once while held, as fencedLock() does (G-387 round 16).
-        $leave = ThreadReads::enter();
         $held = self::$held[$key] ?? null;
         self::$held[$key] = ['answering' => null];
 
-        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released, $leave, $held): void {
+        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released, $held): void {
             if ($released) {
                 return;
             }
             $released = true;
-            $leave();
             $this->writeFence = $previous;
             $this->mergeFence = $previousMerge;
             $this->lease = $previousLease;
@@ -2885,9 +2881,7 @@ class Session
             try {
                 $owned();
 
-                // The thread is read once while the lock is held, then only
-                // what was appended since (G-387 round 16, ThreadReads).
-                return ThreadReads::scoped(fn (): mixed => $callback($this));
+                return $callback($this);
             } finally {
                 $this->writeFence = $previous;
                 $this->mergeFence = $previousMerge;
