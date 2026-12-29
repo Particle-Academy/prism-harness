@@ -9,7 +9,6 @@ use Prism\Harness\Exceptions\DuplicateToolCallId;
 use Prism\Harness\Exceptions\InvalidToolCallId;
 use Prism\Harness\Exceptions\UnavailableToolCall;
 use Prism\Harness\Exceptions\UnreplayableStoredContent;
-use Prism\Prism\Enums\Provider;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
 use Prism\Prism\Streaming\Events\StepStartEvent;
 use Prism\Prism\Streaming\Events\StreamEvent;

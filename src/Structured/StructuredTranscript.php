@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Prism\Harness\Structured;
 
 use Prism\Harness\Exceptions\DuplicateToolCallId;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\RunningStep;
 use Prism\Harness\Support\StepCallIds;
 use Prism\Prism\Contracts\Message;
@@ -45,9 +46,10 @@ final class StructuredTranscript
     /**
      * @param  bool  $ran  whether the run started any call
      * @param  list<string>  $offered  the names of the tools the run offered
+     * @param  BlankTurns|null  $blank  the blank turns the run asked again after (G-391.3)
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = []): array
+    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null): array
     {
         // A step whose calls repeat an id is refused before anything of the
         // turn is stored, including a step whose calls are not written below
@@ -62,6 +64,9 @@ final class StructuredTranscript
         }
 
         $messages = [];
+        // In order: the SAME message objects the requests carried, so they are
+        // recorded flagged and replayed as they were sent.
+        $continued = $blank?->continued() ?? [];
 
         if ($prompt instanceof UserMessage) {
             $messages[] = $prompt;
@@ -71,6 +76,15 @@ final class StructuredTranscript
         // and what it got back. The last step is the answer, appended below
         // with the document on it.
         foreach ($response->steps->slice(0, -1) as $step) {
+            // A step that called nothing and did not end the run was a blank
+            // end_turn the run continued after.
+            if ($step->toolCalls === [] && $continued !== []) {
+                [$assistant, $continuation] = array_shift($continued);
+                $messages[] = $assistant;
+                $messages[] = $continuation;
+
+                continue;
+            }
             $messages[] = new AssistantMessage($step->text, $step->toolCalls, $step->additionalContent);
 
             if ($step->toolResults !== []) {
@@ -100,11 +114,14 @@ final class StructuredTranscript
         // holds one: the last step's tool blocks or items are its calls, and
         // were written with that step above, or never ran.
         $content = self::withoutCalls($response->additionalContent);
-        $messages[] = new AssistantMessage(
+        $answer = new AssistantMessage(
             $response->text,
             [],
             $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
         );
+        // Flagged when the run ended on a blank turn.
+        $blank?->flagFinal([$answer]);
+        $messages[] = $answer;
 
         return $messages;
     }

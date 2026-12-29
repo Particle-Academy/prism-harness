@@ -4898,6 +4898,10 @@ class Thread extends Model implements ThreadContract
     {
         $key = $this->sessionKeyOrNull();
         if ($key !== null) {
+            // A run that holds the session says itself what it sends to.
+            if (Session::sendingTo($key) !== null) {
+                return Session::sendingTo($key);
+            }
             $store = app(SessionStoreManager::class)->ephemeral();
             $state = $store->get($key.':ephemeral') ?? $store->get($key);
             if (is_array($state) && is_string($state['provider'] ?? null) && $state['provider'] !== '') {

@@ -18,6 +18,7 @@ use Prism\Harness\Support\StoredAnswer;
 use Prism\Harness\Support\ThreadView;
 use Prism\Harness\Support\UnsuppliedAtPark;
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
@@ -596,14 +597,127 @@ trait ThreadRunState
         }
         $asked = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step['assistant']->toolApprovalRequests), true);
         $repeated = $this->pausedStepRepeatsCallIds();
-        // Only what the runtime itself wrote is read as such.
-        $unsupplied = app(UnsuppliedAtPark::class)->named($step['trusted'] ? $step['payload'] : [], $step['open'], $step['position']);
+        $unsupplied = self::unsuppliedIds($step);
         $calls = [];
-        foreach ($step['open'] as $at => $call) {
-            $calls[] = ['call' => $call, 'asked' => isset($asked[$call->id]), 'unsupplied' => $unsupplied[$at] ?? true, 'repeated' => $repeated];
+        foreach ($step['open'] as $call) {
+            $calls[] = ['call' => $call, 'asked' => isset($asked[$call->id]), 'unsupplied' => isset($unsupplied[$call->id]), 'repeated' => $repeated];
         }
 
         return $calls;
+    }
+
+    /**
+     * The ids of the paused step's calls whose tool was not supplied when the
+     * step was stored. Only what the runtime itself wrote is read as such.
+     *
+     * @param  array{assistant: AssistantMessage, position: int, open: list<ToolCall>, run_id: ?string, payload: array<array-key, mixed>, trusted: bool}  $step
+     * @return array<string, true>
+     */
+    private static function unsuppliedIds(array $step): array
+    {
+        $calls = array_values($step['assistant']->toolCalls);
+        $named = app(UnsuppliedAtPark::class)->named($step['trusted'] ? $step['payload'] : [], $calls, $step['position']);
+        $ids = [];
+        foreach ($calls as $at => $call) {
+            if ($named[$at] ?? true) {
+                $ids[$call->id] = true;
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * The paused step as the conversation reads it: its message, and the
+     * results its calls have, in order. Empty when nothing is paused.
+     *
+     * @internal
+     *
+     * @return list<Message>
+     */
+    public function pausedStepMessages(): array
+    {
+        return $this->readOnce(function (): array {
+            $step = $this->waitingStep() === null ? null : $this->resolvableStep();
+            if ($step === null) {
+                return [];
+            }
+
+            return $step['results'] === [] ? [$step['assistant']] : [$step['assistant'], new ToolResultMessage($step['results'])];
+        });
+    }
+
+    /**
+     * The open calls of the paused step that may have run: nobody was asked
+     * about them, their approval has to be given again, or the application
+     * stored the step itself and may have run them.
+     *
+     * @internal
+     *
+     * @return list<string> their call ids
+     */
+    public function openCallsThatMayHaveRun(): array
+    {
+        return $this->readOnce(function (): array {
+            $step = $this->waitingStep();
+            if ($step === null) {
+                return [];
+            }
+            $byHost = array_fill_keys($this->hostApprovalIdsThatMayHaveRun(), true);
+            $asked = [];
+            foreach ($step['assistant']->toolApprovalRequests as $request) {
+                $asked[$request->toolCallId] = ($asked[$request->toolCallId] ?? false) || isset($byHost[$request->approvalId]);
+            }
+            $again = array_fill_keys(array_values($this->approvalsToGiveAgain()), true);
+            $ids = [];
+            foreach ($step['open'] as $call) {
+                if (($asked[$call->id] ?? true) || isset($again[$call->id])) {
+                    $ids[] = $call->id;
+                }
+            }
+
+            return $ids;
+        });
+    }
+
+    /**
+     * Gives each open call of the paused step whose tool was not supplied
+     * when the step was stored its one outcome: the reason of its denial, or
+     * that it was not offered. A person may have been asked about it, but no
+     * tool stood behind the question, and one registered since is another
+     * tool. A call whose approval has to be given again is left alone.
+     *
+     * @internal
+     *
+     * @return bool whether a call got its outcome
+     */
+    public function endCallsNotSupplied(string $runId, bool $locked = false): bool
+    {
+        $step = $this->waitingStep();
+        $unsupplied = $step === null ? [] : self::unsuppliedIds($step);
+        if ($step === null || $unsupplied === []) {
+            return false;
+        }
+        $asked = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step['assistant']->toolApprovalRequests), true);
+        $again = array_fill_keys(array_values($this->approvalsToGiveAgain()), true);
+        $denials = null;
+        $results = [];
+        foreach ($step['open'] as $call) {
+            if (! isset($unsupplied[$call->id], $asked[$call->id]) || isset($again[$call->id])) {
+                continue;
+            }
+            $denials ??= $this->denialReasons($step['assistant']);
+            $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $denials[$call->id] ?? self::NOT_OFFERED_RESULT, $call->resultId);
+        }
+        if ($results === []) {
+            return false;
+        }
+        if (! $locked) {
+            return $this->deciding(fn (): bool => $this->endCallsNotSupplied($runId, true));
+        }
+        $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $step['position'], false, true);
+
+        return true;
     }
 
     /**

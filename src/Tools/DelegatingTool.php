@@ -76,6 +76,44 @@ abstract class DelegatingTool extends Tool
         return true;
     }
 
+    /**
+     * The layer of the given class in front of the tool, or null.
+     *
+     * @internal
+     *
+     * @template TLayer of Tool
+     *
+     * @param  class-string<TLayer>  $class
+     * @return TLayer|null
+     */
+    public static function layer(Tool $tool, string $class): ?Tool
+    {
+        while (! $tool instanceof $class) {
+            if (! $tool instanceof self) {
+                return null;
+            }
+            $tool = $tool->inner;
+        }
+
+        return $tool;
+    }
+
+    /**
+     * The tool behind those of these layers that stand in front of it.
+     *
+     * @internal
+     *
+     * @param  class-string<self>  ...$layers  none: every layer
+     */
+    public static function beneath(Tool $tool, string ...$layers): Tool
+    {
+        while ($tool instanceof self && ($layers === [] || in_array($tool::class, $layers, true))) {
+            $tool = $tool->inner;
+        }
+
+        return $tool;
+    }
+
     protected function adopt(Tool $tool): void
     {
         foreach ((new ReflectionClass(Tool::class))->getProperties() as $property) {

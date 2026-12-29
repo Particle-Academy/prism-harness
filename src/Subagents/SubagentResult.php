@@ -6,7 +6,6 @@ namespace Prism\Harness\Subagents;
 
 use JsonException;
 use Prism\Harness\Flow\HarnessToolInvoker;
-use Prism\Harness\Support\ClassLabel;
 
 /**
  * What a nested run hands back to its parent — as DATA, never as instructions.

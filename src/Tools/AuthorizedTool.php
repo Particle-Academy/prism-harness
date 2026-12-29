@@ -148,6 +148,8 @@ final class AuthorizedTool
      */
     public static function ask(Tool $tool, array $arguments): ?string
     {
+        // What stands in front of the policies asks nothing of them.
+        $tool = DelegatingTool::beneath($tool, CancelGuardedTool::class, GatedTool::class);
         if ($tool instanceof GuardedTool) {
             return $tool->check()->ask($arguments);
         }

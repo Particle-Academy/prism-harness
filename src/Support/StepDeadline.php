@@ -15,7 +15,7 @@ use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunLedger;
 use Prism\Harness\Subagents\StepCalls;
-use Prism\Harness\Tools\CancelGuardedTool;
+use Prism\Harness\Tools\DelegatingTool;
 use Prism\Prism\Concerns\CallsTools;
 use Prism\Prism\Exceptions\PrismStreamDeadlineExceededException;
 use Prism\Prism\Streaming\Events\StepFinishEvent;
@@ -364,7 +364,7 @@ final class StepDeadline
     {
         $class = $frame['class'] ?? null;
         $function = $frame['function'] ?? null;
-        if ($class === CancelGuardedTool::class) {
+        if (is_string($class) && is_a($class, DelegatingTool::class, true)) {
             return true;
         }
         if (! is_string($class) || ! is_string($function) || ! in_array($function, self::TOOL_FRAMES, true) || ! method_exists($class, $function)) {

@@ -2991,7 +2991,7 @@ class Session
      * The session locks this process holds, by session key, with the step
      * position the run holding each one is answering.
      *
-     * @var array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string, running?: array<string, true>}>
+     * @var array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string, provider?: string, running?: array<string, true>}>
      */
     private static array $held = [];
 
@@ -3005,6 +3005,20 @@ class Session
     public static function answering(string $key): ?int
     {
         return self::$held[$key]['answering'] ?? null;
+    }
+
+    /** @internal The provider the run holding `$key` sends to, once it is known. */
+    public static function sendingTo(string $key): ?string
+    {
+        return self::$held[$key]['provider'] ?? null;
+    }
+
+    /** @internal Record the provider the run holding `$key` sends to: its mode or its start can name another than the session. */
+    public static function rememberProvider(string $key, string $provider): void
+    {
+        if (isset(self::$held[$key])) {
+            self::$held[$key]['provider'] = $provider;
+        }
     }
 
     /** @internal Record the step the run holding `$key` is answering. */
