@@ -72,6 +72,7 @@ use Prism\Harness\Subagents\ApprovedTools;
 use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\CallBudget;
 use Prism\Harness\Subagents\ChildBinding;
+use Prism\Harness\Subagents\ResolvedApprovals;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Subagents\RunContext;
@@ -1846,11 +1847,7 @@ final readonly class AgentRuntime
                             $awaitingApproval = true;
                         }
                     }
-                }, function (array $messages) use ($session, &$history, $runId, $offer, &$recorded): void {
-                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
-                    $history = $messages;
-                    $recorded = true;
-                }, $this->starter($session, $runId, $run), $gate, new TurnCallIds($session), $fallback, $blank));
+                }, $this->resolutionOf($session, $history, $runId, $offer, $recorded), $this->starter($session, $runId, $run), $gate, new TurnCallIds($session), $fallback, $blank));
         } catch (Throwable $failure) {
             $ended = true;
 
@@ -2011,11 +2008,7 @@ final readonly class AgentRuntime
                             $awaitingApproval = true;
                         }
                     }
-                }, function (array $messages) use ($session, &$history, $runId, $offer, &$recorded): void {
-                    $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
-                    $history = $messages;
-                    $recorded = true;
-                }, $this->starter($session, $runId, $run), $gate, new TurnCallIds($session), $fallback, $blank));
+                }, $this->resolutionOf($session, $history, $runId, $offer, $recorded), $this->starter($session, $runId, $run), $gate, new TurnCallIds($session), $fallback, $blank));
         } catch (Throwable $failure) {
             $ended = true;
 
@@ -3486,6 +3479,35 @@ final readonly class AgentRuntime
             throw $refused;
         }
         $this->storeTurn($session, $received, $runId, $tools, $person);
+    }
+
+    /**
+     * What stores the resolution of a streamed turn: each result it is given
+     * alone, then what is left of the messages.
+     *
+     * @param  list<Message>  $history  what the run sent so far
+     * @return Closure(list<Message>, ?ToolResultMessage=): void
+     */
+    private function resolutionOf(Session $session, array &$history, string $runId, ToolOffer $offer, bool &$recorded): Closure
+    {
+        $stored = [];
+
+        return function (array $messages, ?ToolResultMessage $result = null) use ($session, &$history, $runId, $offer, &$recorded, &$stored): void {
+            if ($result instanceof ToolResultMessage) {
+                if (ToolResultRuns::withoutUnstored([$result]) !== []) {
+                    $this->recordTurn($session, [$result], $runId, $offer->current());
+                }
+                $stored = [...$stored, ...$result->toolResults];
+
+                return;
+            }
+            $new = ResolvedApprovals::withoutStored($this->newMessageObjects($messages, $history), $stored, $history);
+            if ($new !== []) {
+                $this->recordTurn($session, $new, $runId, $offer->current());
+                $recorded = true;
+            }
+            [$history, $stored] = [$messages, []];
+        };
     }
 
     /**

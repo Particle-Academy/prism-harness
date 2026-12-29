@@ -28,6 +28,7 @@ use Prism\Prism\Text\PendingRequest as TextPending;
 use Prism\Prism\Text\Request as TextRequest;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
@@ -72,8 +73,8 @@ final class ApprovedTools
     }
 
     /**
-     * Asked right before an approved call runs, while resolve() drains the
-     * resolver. Static because core's executeToolCall() is.
+     * Asked right before an approved call runs, while core's resolver
+     * works. Static because core's executeToolCall() is.
      *
      * @var (Closure(ToolCall, Closure(): bool): ?string)|null
      */
@@ -108,6 +109,30 @@ final class ApprovedTools
      */
     public function resolve(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): array
     {
+        return iterator_to_array($this->resolution($generation, $record, $started, false), false);
+    }
+
+    /**
+     * The same for a stream: what a call returned is stored and given out
+     * before the next approved call starts, so a denial given then stops that
+     * call, and one the stream is not read to does not start.
+     *
+     * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record  with a result message: only that is stored, and the rest follows
+     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started  as for resolve()
+     * @return Generator<int, StreamEvent>
+     */
+    public function resolveOneByOne(TextPending|StructuredPending $generation, Closure $record, ?Closure $started = null): Generator
+    {
+        yield from $this->resolution($generation, $record, $started, true);
+    }
+
+    /**
+     * @param  Closure(list<Message>, ?ToolResultMessage=):void  $record
+     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     * @return Generator<int, StreamEvent>
+     */
+    private function resolution(TextPending|StructuredPending $generation, Closure $record, ?Closure $started, bool $oneByOne): Generator
+    {
         $this->announce();
         $request = $generation->toRequest();
         $before = $request->messages();
@@ -120,9 +145,12 @@ final class ApprovedTools
             $request = $generation->toRequest();
         }
         // Consume ONLY the resolution events. Core merges after yielding its
-        // results; exposing them before that merge/writeback could replay a
-        // side effect if the consumer abandons the generator at that yield.
+        // results, and a consumer can abandon the generator at any yield: a
+        // result is stored before it is given out, with core's merge or, when
+        // another call can still start, on its own.
         $events = [];
+        $resolved = [];
+        $given = [];
         $announcement = new ResolutionAnnouncement(
             $request,
             $generation instanceof StructuredPending ? [TelemetryOperation::Structured] : [TelemetryOperation::Text, TelemetryOperation::Stream],
@@ -130,23 +158,44 @@ final class ApprovedTools
             $request->model(),
         );
         $this->announcement = $announcement;
-        $outer = self::$starter;
-        self::$starter = $started;
         try {
-            $this->collect($request, $announcement, $events);
+            $gave = false;
+            foreach ($this->resolving($request, $announcement, $started) as $event) {
+                $events[] = $event;
+                if ($event instanceof ToolResultEvent) {
+                    $resolved[] = $event->toolResult;
+                    $new = $oneByOne && ResolvedApprovals::anotherCanStart($before, $resolved)
+                        ? ResolvedApprovals::merged($before, array_slice($resolved, count($given)))
+                        : null;
+                    $gave = $new !== null;
+                    if ($new !== null) {
+                        $result = $new[count($new) - 1];
+                        assert($result instanceof ToolResultMessage);
+                        try {
+                            $record([], $result);
+                        } catch (RunNotPermitted $parked) {
+                            // Stored, and the run ends there.
+                            $given = $resolved;
+
+                            throw self::$stopped = $parked;
+                        }
+                        $given = $resolved;
+                    }
+                }
+                if ($gave) {
+                    [$out, $events] = [$events, []];
+                    foreach ($out as $ready) {
+                        yield $ready;
+                    }
+                }
+            }
         } catch (Throwable $failure) {
             // A tool that throws its own exception (one built
             // withoutErrorHandling()) stops the resolution before core merges
             // anything. The calls resolved before it have run, so their
             // results are recorded first, as one tool result row with only
             // what is new; otherwise the next resume would run them again.
-            $resolved = [];
-            foreach ($events as $event) {
-                if ($event instanceof ToolResultEvent) {
-                    $resolved[] = $event->toolResult;
-                }
-            }
-            $partial = ResolvedApprovals::merged($request->messages(), $resolved);
+            $partial = ResolvedApprovals::merged($request->messages(), array_slice($resolved, count($given))) ?? ($given === [] ? null : $request->messages());
             if ($partial !== null) {
                 try {
                     // A call still waits then, and a new message stored behind
@@ -164,7 +213,6 @@ final class ApprovedTools
 
             throw $failure;
         } finally {
-            self::$starter = $outer;
             self::$stopped = null;
         }
         if ($request->messages() !== $before) {
@@ -174,8 +222,9 @@ final class ApprovedTools
             $record($merged);
             $generation->withMessages($merged);
         }
-
-        return $events;
+        foreach ($events as $event) {
+            yield $event;
+        }
     }
 
     /**
@@ -380,46 +429,48 @@ final class ApprovedTools
     }
 
     /**
-     * Run core's resolver to the end with no telemetry context visible to it,
-     * collecting its events; the reports it would have dispatched are
-     * collected by {@see self::executeToolCall()} and
-     * {@see self::failedToolExecution()}.
+     * Core's resolver, one event at a time. What it needs around it is there
+     * only while it works, never while its reader has an event.
      *
-     * @param  list<StreamEvent>  $events
-     *
-     * @param-out list<StreamEvent> $events
+     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     * @return Generator<int, StreamEvent>
      */
-    private function collect(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, array &$events): void
+    private function resolving(TextRequest|StructuredRequest $request, ResolutionAnnouncement $announcement, ?Closure $started): Generator
     {
+        $resolver = $this->resolveToolApprovalsAndYieldEvents($request, EventID::generate());
+        self::advance($resolver->rewind(...), $announcement, $started);
+        while ($resolver->valid()) {
+            yield $resolver->current();
+            self::advance($resolver->next(...), $announcement, $started);
+        }
+    }
+
+    /**
+     * Take core's resolver to its next event with no telemetry context visible
+     * to it; the reports it would have dispatched are collected by
+     * {@see self::executeToolCall()} and {@see self::failedToolExecution()}.
+     *
+     * @param  Closure(): void  $advance
+     * @param  (Closure(ToolCall, Closure(): bool): ?string)|null  $started
+     */
+    private static function advance(Closure $advance, ResolutionAnnouncement $announcement, ?Closure $started): void
+    {
+        $outer = self::$starter;
+        self::$starter = $started;
         $previous = Telemetry::enabled() ? app(ContextStack::class) : null;
         if ($previous !== null) {
             app()->instance(ContextStack::class, new ContextStack);
         }
         self::$resolving[] = $announcement;
         try {
-            self::drain($this->resolveToolApprovalsAndYieldEvents($request, EventID::generate()), $events);
+            $advance();
         } finally {
+            self::$starter = $outer;
             self::$resolving = array_values(array_filter(self::$resolving,
                 static fn (ResolutionAnnouncement $resolving): bool => $resolving !== $announcement));
             if ($previous !== null) {
                 app()->instance(ContextStack::class, $previous);
             }
-        }
-    }
-
-    /**
-     * Collect the resolver's events into $events as they come, so that what
-     * was resolved before a failure is still there when the resolver throws.
-     *
-     * @param  Generator<StreamEvent>  $resolver
-     * @param  list<StreamEvent>  $events
-     *
-     * @param-out list<StreamEvent> $events
-     */
-    private static function drain(Generator $resolver, array &$events): void
-    {
-        foreach ($resolver as $event) {
-            $events[] = $event;
         }
     }
 }

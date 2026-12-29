@@ -333,7 +333,7 @@ final readonly class BudgetedCalls
                 // Not the step limit: a run parked on its last step still carries out
                 // the stored answers, and the check after them stops it.
                 $run->ledger->assertResolutionAvailable($run->budget);
-                foreach ($approved->resolve($generation, $resolved, $started) as $event) {
+                foreach ($approved->resolveOneByOne($generation, $resolved, $started) as $event) {
                     yield $event;
                 }
                 $fallback?->bind($generation);

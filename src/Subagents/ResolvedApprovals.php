@@ -86,4 +86,94 @@ final class ResolvedApprovals
 
         return [...$messages, new ToolResultMessage($new)];
     }
+
+    /**
+     * Whether a call of the last assistant step with calls can still start:
+     * its approval is stored behind the step, no denial of it is, and it has
+     * no result, neither there nor in $resolved.
+     *
+     * @param  list<Message>  $messages
+     * @param  list<ToolResult>  $resolved
+     */
+    public static function anotherCanStart(array $messages, array $resolved): bool
+    {
+        $step = null;
+        $done = [];
+        $answers = [];
+        foreach ($messages as $message) {
+            if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                [$step, $done, $answers] = [$message, [], []];
+            } elseif ($message instanceof ToolResultMessage) {
+                $done = [...$done, ...$message->toolResults];
+                foreach ($message->toolApprovalResponses as $response) {
+                    $answers[$response->approvalId] = $response->approved && ($answers[$response->approvalId] ?? true);
+                }
+            }
+        }
+        if ($step === null) {
+            return false;
+        }
+        $approved = [];
+        foreach ($step->toolApprovalRequests as $request) {
+            if ($answers[$request->approvalId] ?? false) {
+                $approved[$request->toolCallId] = true;
+            }
+        }
+        $done = array_count_values(array_map(static fn (ToolResult $result): string => $result->toolCallId, [...$done, ...$resolved]));
+        foreach ($step->toolCalls as $call) {
+            if (($done[$call->id] ?? 0) > 0) {
+                $done[$call->id]--;
+            } elseif (isset($approved[$call->id])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * $messages without the results in $stored, and, when there are any, with
+     * only what is new beside $history in the result messages.
+     *
+     * @param  list<Message>  $messages
+     * @param  list<ToolResult>  $stored
+     * @param  list<Message>  $history
+     * @return list<Message>
+     */
+    public static function withoutStored(array $messages, array $stored, array $history): array
+    {
+        if ($stored === []) {
+            return $messages;
+        }
+        foreach ($history as $message) {
+            if ($message instanceof ToolResultMessage) {
+                $stored = [...$stored, ...$message->toolResults];
+            }
+        }
+        $rest = [];
+        foreach ($messages as $message) {
+            if (! $message instanceof ToolResultMessage) {
+                $rest[] = $message;
+
+                continue;
+            }
+            $new = [];
+            foreach ($message->toolResults as $result) {
+                foreach ($stored as $at => $one) {
+                    if ([$one->toolCallId, $one->toolName, $one->toolCallResultId, $one->result]
+                        === [$result->toolCallId, $result->toolName, $result->toolCallResultId, $result->result]) {
+                        unset($stored[$at]);
+
+                        continue 2;
+                    }
+                }
+                $new[] = $result;
+            }
+            if ($new !== []) {
+                $rest[] = new ToolResultMessage($new);
+            }
+        }
+
+        return $rest;
+    }
 }
