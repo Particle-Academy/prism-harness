@@ -8,8 +8,8 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\ReservedRowKey;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\ThreadReads;
 use Prism\Prism\Contracts\Message;
@@ -93,17 +93,6 @@ class ThreadMessage extends Model
         self::$warned = [];
     }
 
-    protected static function booted(): void
-    {
-        // A row changed or removed in place: what a locked operation kept of
-        // its thread is no longer it (G-387 round 16, ThreadReads).
-        $forget = static function (self $row): void {
-            ThreadReads::forget((int) $row->thread_id);
-        };
-        static::updated($forget);
-        static::deleted($forget);
-    }
-
     /**
      * The payload keys only the harness writes: recovery's marks and the
      * harness origin. A model save of a new row carrying one is refused
@@ -139,6 +128,13 @@ class ThreadMessage extends Model
     {
         static::saving(static fn (self $row) => $row->guardReservedSave());
         static::deleting(static fn (self $row) => $row->guardReservedDelete());
+        // A row changed or removed in place: what a locked operation kept of
+        // its thread is no longer it (see ThreadReads).
+        $forget = static function (self $row): void {
+            ThreadReads::forget((int) $row->thread_id);
+        };
+        static::updated($forget);
+        static::deleted($forget);
     }
 
     /**

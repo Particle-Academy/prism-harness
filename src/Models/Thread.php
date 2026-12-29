@@ -17,6 +17,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use InvalidArgumentException;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Context\NoCompaction;
 use Prism\Harness\Context\ToolPairGuard;
@@ -40,8 +41,11 @@ use Prism\Harness\Sessions\DatabaseAddressIndex;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Sessions\SessionStoreManager;
+use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\EmptyCallId;
 use Prism\Harness\Support\FallbackCalls;
+use Prism\Harness\Support\HostValues;
+use Prism\Harness\Support\InRunRecording;
 use Prism\Harness\Support\LeftOutContent;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PairingFormat;
@@ -97,6 +101,8 @@ use Throwable;
  */
 class Thread extends Model implements ThreadContract
 {
+    use ThreadRunState;
+
     protected $table = 'harness_threads';
 
     /**
@@ -882,6 +888,13 @@ class Thread extends Model implements ThreadContract
                 // calls, are never replayed (see recoverRepeatedIdSteps()).
                 continue;
             }
+            if (($journalled = self::journalledCall($stored)) !== null) {
+                // A call written down before it ran, whose step was never
+                // stored: it is sent as that call, and may have run.
+                array_push($messages, ...$journalled);
+
+                continue;
+            }
             if (isset($interrupted[$position])) {
                 // The call of a started row, or of a result that cannot be
                 // read, that has no result of its own is replayed with one
@@ -961,6 +974,10 @@ class Thread extends Model implements ThreadContract
                         ToolResultRuns::storedOnce($result);
                     }
                 }
+            }
+            if (self::isTrusted($stored) && BlankTurns::isFlaggedBlank((string) $stored->type, $stored->payload)) {
+                // Sent as the placeholder it was sent as in its own run.
+                $message = BlankTurns::placeholder();
             }
             $messages[] = self::withOwnProviderContent($message);
             $positions[$position] = count($messages) - 1;
@@ -1254,11 +1271,28 @@ class Thread extends Model implements ThreadContract
      *
      * @param  iterable<Message>  $messages
      * @param  list<string>|null  $toolNames  the actual offer, stored only beside pending approvals
+     * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked  the runtime's only: stored on the row a run parks on
+     * @param  list<array{message: Message, approvals: list<string>}>  $endedByStart  the runtime's only: the result rows a runner start ended calls with
      *
      * @throws ApprovalNotPending when a denial names no question while the newest step waits for one
      */
-    public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null): self
+    public function record(iterable $messages, ?string $runId = null, ?array $toolNames = null, ?array $parked = null, array $endedByStart = []): self
     {
+        $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
+        // The runtime's own record call, and only that one: claimed on entry,
+        // so a record() an application makes while this write runs is outside,
+        // whatever run id it names.
+        $context = $runId === null ? null : InRunRecording::take($runId);
+        if ($runId !== null && $context !== null) {
+            return $this->recordOfRun($messages, $runId, $toolNames, is_int($context['answers'] ?? null) ? $context['answers'] : null, self::runFacts($context, $parked, $endedByStart));
+        }
+        if ($parked !== null || $endedByStart !== []) {
+            throw new InvalidArgumentException('Only the harness runtime records a parked count or the rows a runner start ended calls with.');
+        }
+        // Each call, request, result and decision as the plain value it is
+        // stored as, before anything reads it.
+        $messages = HostValues::messages($messages);
+        HostValues::assertSerialisable($messages);
         $messages = $this->readOnce(function () use ($messages): array {
             $messages = $this->withCallIdsGiven($this->withResultsNamed($this->withCallsNamed(self::markedAsHost($messages))));
             $this->refuseUnansweringResults($messages);
@@ -1471,10 +1505,12 @@ class Thread extends Model implements ThreadContract
      * harness's own (see approvalsBeforeStartedRows()).
      *
      * @internal The session's decide() and approve() only.
+     *
+     * @param  array{key: string, token: string}|null  $lease  the lease the write needs: once it lapsed, nothing is written
      */
-    public function recordDecisions(ToolResultMessage $decisions, ?string $runId = null): self
+    public function recordDecisions(ToolResultMessage $decisions, ?string $runId = null, ?array $lease = null): self
     {
-        return $this->recordRows([$decisions], $runId, null, outside: true, decisions: true);
+        return $this->recordRows([$decisions], $runId, null, outside: true, decisions: true, facts: $lease === null ? null : self::runFacts(null, lease: $lease));
     }
 
     /**
@@ -1830,6 +1866,16 @@ class Thread extends Model implements ThreadContract
      */
     public function recordForRun(iterable $messages, string $runId, ?array $toolNames = null, ?int $answers = null): self
     {
+        return $this->recordOfRun($messages, $runId, $toolNames, $answers, self::runFacts(InRunRecording::take($runId)));
+    }
+
+    /**
+     * @param  iterable<Message>  $messages
+     * @param  list<string>|null  $toolNames
+     * @param  array<string, mixed>  $facts  see runFacts()
+     */
+    private function recordOfRun(iterable $messages, string $runId, ?array $toolNames, ?int $answers, array $facts): self
+    {
         // Only the run that holds this thread's session writes as a run: from
         // anywhere else this is an ordinary record(), with its lock and its
         // replaced denials.
@@ -1837,15 +1883,15 @@ class Thread extends Model implements ThreadContract
         if ($key === null) {
             // A shared thread has no session, so no run holds it: the
             // harness's own runs write it here, unmarked.
-            return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: true);
+            return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: true, facts: $facts);
         }
-        if (! Session::holdsLock($key)) {
+        if (! Session::holdsLock($key) && ! $facts['trusted']) {
             // Not the run that holds the session: a host's write, marked as
             // record() marks it.
             return $this->recordRows(self::markedAsHost($messages), $runId, $toolNames, outside: true);
         }
 
-        return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: false, answers: $answers);
+        return $this->recordRows(ToolResultRuns::withoutUnstored($messages), $runId, $toolNames, outside: false, answers: $answers, facts: $facts);
     }
 
     /**
@@ -2269,14 +2315,15 @@ class Thread extends Model implements ThreadContract
     /**
      * @param  iterable<Message>  $messages
      * @param  list<string>|null  $toolNames
+     * @param  array<string, mixed>|null  $facts  see runFacts()
      */
-    private function recordRows(iterable $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $decisions = false): self
+    private function recordRows(iterable $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $decisions = false, ?array $facts = null): self
     {
         $messages = is_array($messages) ? array_values($messages) : iterator_to_array($messages, false);
         // A shared thread (no participant) has no session, so no run holds it.
         $key = $this->sessionKeyOrNull();
         if ($key === null || ! $outside || ! $this->wouldSupersedeOpenStep($messages)) {
-            return $this->writeRows($messages, $runId, $toolNames, $outside, $answers, decisions: $decisions);
+            return $this->writeRows($messages, $runId, $toolNames, $outside, $answers, decisions: $decisions, facts: $facts);
         }
         if (Session::holdsLock($key)) {
             // Written from inside the run that holds the session (a host tool
@@ -2362,8 +2409,9 @@ class Thread extends Model implements ThreadContract
     /**
      * @param  list<Message>  $messages
      * @param  list<string>|null  $toolNames
+     * @param  array<string, mixed>|null  $facts  see runFacts()
      */
-    private function writeRows(array $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $endSteps = true, bool $newOutcomes = false, bool $decisions = false): self
+    private function writeRows(array $messages, ?string $runId, ?array $toolNames, bool $outside, ?int $answers = null, bool $endSteps = true, bool $newOutcomes = false, bool $decisions = false, ?array $facts = null): self
     {
         // ATOMIC ACROSS THE WHOLE TURN, and serialised against other recorders.
         //
@@ -2382,7 +2430,11 @@ class Thread extends Model implements ThreadContract
         // A turn that half-writes leaves a tool call with no result, which
         // replays to the model as an unanswered question rather than as an
         // error anyone can see.
-        return $this->deciding(function () use ($messages, $runId, $toolNames, $outside, $answers, $endSteps, $newOutcomes, $decisions): self {
+        return $this->deciding(function () use ($messages, $runId, $toolNames, $outside, $answers, $endSteps, $newOutcomes, $decisions, $facts): self {
+            self::assertLease($facts['lease'] ?? null);
+            if ($facts !== null && $runId !== null) {
+                $this->removeJournal($facts['journal'], $runId);
+            }
             $position = (int) $this->storedMessages()->max('position');
 
             [$messages, $marks, $replacedStep] = $endSteps ? $this->withReplacedStepsEnded($messages, $outside) : [$messages, new \WeakMap, null];
@@ -2445,19 +2497,24 @@ class Thread extends Model implements ThreadContract
                     $payload[self::REPLACED_MARK] = ['approval_ids' => $deferred];
                     $deferred = null;
                 }
+                // A row the harness writes of itself is its own, wherever the
+                // write that needs it comes from.
+                $byHarness = $facts === null ? ! $outside : (bool) $facts['trusted'];
+                if ($message instanceof ToolResultMessage && isset($marks[$message])) {
+                    $byHarness = true;
+                } elseif ($facts !== null) {
+                    [$payload, $byHarness] = $this->withRunFacts($payload, $message, $facts);
+                }
                 $answered = $message instanceof ToolResultMessage && isset($marks[$message]) ? $replacedStep : $target;
                 if ($message instanceof ToolResultMessage && $message->toolResults !== [] && ! $outside && $answered !== null) {
                     // Harness metadata, beside the results: the step these
                     // results answer, wherever the row lands.
                     $payload[self::ANSWERS_STEP] = ['position' => $answered];
                 }
-                $this->storedMessages()->create([
-                    'position' => ++$position,
-                    'type' => MessageMapper::typeOf($message),
-                    'run_id' => $runId,
-                    'payload' => $payload,
-                ]);
+                $this->storeRow(++$position, MessageMapper::typeOf($message), $runId, $payload, $byHarness);
             }
+            // Again just before the write commits.
+            self::assertLease($facts['lease'] ?? null);
 
             return $this->afterRecording();
         });
@@ -2771,7 +2828,7 @@ class Thread extends Model implements ThreadContract
         try {
             $name = Session::modeIn($state, app(SessionStoreManager::class)->durable(), $key);
             $mode = app(ModeRegistry::class)->forAgent($this->agent_id)->resolve($name);
-        } catch (\InvalidArgumentException|\RuntimeException $failure) {
+        } catch (InvalidArgumentException|\RuntimeException $failure) {
             if ($forWrite) {
                 throw $failure;
             }
@@ -2860,15 +2917,17 @@ class Thread extends Model implements ThreadContract
      * @internal The harness runtime only, while its run holds the session.
      *
      * @param  (Closure(): bool)|null  $starts
+     * @param  array{key: string, token: string}|null  $lease  the run's lease: once it lapsed, nothing is written and the call does not run
      */
-    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null): bool|string|ApprovalNotCarriedOut
+    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null, ?array $lease = null): bool|string|ApprovalNotCarriedOut
     {
         $key = $this->sessionKeyOrNull();
         if ($runId === '' || $key === null || ! Session::holdsLock($key)) {
             throw new \LogicException('Only the harness runtime records a started row, inside its run.');
         }
 
-        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts): bool|string|ApprovalNotCarriedOut {
+        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts, $lease): bool|string|ApprovalNotCarriedOut {
+            self::assertLease($lease);
             $step = $this->resolvableStep();
             if ($step === null || $step['position'] !== $position) {
                 return $this->replacedBeforeStart($key, $runId, $position, $call);
@@ -2932,12 +2991,11 @@ class Thread extends Model implements ThreadContract
                 return true;
             }
 
-            $this->storedMessages()->create([
-                'position' => (int) $this->storedMessages()->max('position') + 1,
-                'type' => MessageMapper::TYPE_TOOL_RESULT,
-                'run_id' => $runId,
-                'payload' => self::startedPayload($call->id, $call->name, $approvalId, $position),
-            ]);
+            $this->storeRow((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
+                self::startedPayload($call->id, $call->name, $approvalId, $position), true);
+            // Again just before the write commits: a started row that lands
+            // is the call's licence to run.
+            self::assertLease($lease);
             $this->afterRecording();
 
             return true;
@@ -2996,14 +3054,11 @@ class Thread extends Model implements ThreadContract
         // The row names this step, not the newest one stored under the id of
         // this run, which can be the later one.
         $row = $this->withOwnCallIds(new ToolResultMessage([new ToolResult($call->id, $call->name, $call->argumentsForResult(), $text, $call->resultId)]));
-        $this->storedMessages()->create([
-            'position' => (int) $this->storedMessages()->max('position') + 1,
-            'type' => MessageMapper::TYPE_TOOL_RESULT,
-            'run_id' => $runId,
-            'payload' => [...MessageMapper::toArray($row), self::NEW_OUTCOMES => true,
-                ...($text === self::REPLACED_REASON ? [self::REPLACED_MARK => ['approval_ids' => [(string) $approvalId]]] : []),
-                self::ANSWERS_STEP => ['position' => $position]],
-        ]);
+        $this->storeRow((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId, [
+            ...MessageMapper::toArray($row), self::NEW_OUTCOMES => true,
+            ...($text === self::REPLACED_REASON ? [self::REPLACED_MARK => ['approval_ids' => [(string) $approvalId]]] : []),
+            self::ANSWERS_STEP => ['position' => $position],
+        ], true);
         $this->afterRecording();
 
         return new ApprovalNotCarriedOut($key, $runId, (string) $approvalId, $call->id, $text);
@@ -3344,9 +3399,9 @@ class Thread extends Model implements ThreadContract
      *
      * @return array{assistant: AssistantMessage, results: list<ToolResult>, position: int, unnamed: array<string, true>, started: array<string, true>, replied: ?int, asked: list<ToolApprovalRequest>, decided: array<string, int>, records: bool}|null
      */
-    private function resolvableStep(): ?array
+    private function resolvableStep(?string $exceptStartedBy = null): ?array
     {
-        foreach ($this->stepsNewestFirst() as $step) {
+        foreach ($this->stepsNewestFirst($exceptStartedBy) as $step) {
             return $step;
         }
 
@@ -3364,7 +3419,7 @@ class Thread extends Model implements ThreadContract
      *
      * @return Generator<int, array{assistant: AssistantMessage, results: list<ToolResult>, position: int, unnamed: array<string, true>, started: array<string, true>, replied: ?int, asked: list<ToolApprovalRequest>, decided: array<string, int>, records: bool}>
      */
-    private function stepsNewestFirst(): Generator
+    private function stepsNewestFirst(?string $exceptStartedBy = null): Generator
     {
         $omit = $this->unreplayableRows()['omit'];
         $rows = $started = $asked = $decided = [];
@@ -3426,7 +3481,9 @@ class Thread extends Model implements ThreadContract
                 $replied ??= ReplyAfterApproval::isReply($message) ? (int) $stored->position : null;
             }
             if (($stored->type ?? null) === MessageMapper::TYPE_TOOL_RESULT) {
-                array_push($started, ...self::startedMarks($stored));
+                if ($exceptStartedBy === null || $stored->run_id !== $exceptStartedBy) {
+                    array_push($started, ...self::startedMarks($stored));
+                }
                 if (self::startedMark($stored) !== null) {
                     // A started row the harness wrote carries no result. On any
                     // other row the key is read as if it were absent.
