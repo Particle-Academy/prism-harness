@@ -79,15 +79,46 @@ it('tells the model that called it that a subagent with a waiting call completed
         ->and(array_keys($told))->toBe(['_framing', 'subagent', 'run_id', 'parent_run_id', 'outcome', 'succeeded', 'retryable', 'reason', 'usage', 'content']);
 });
 
-it('closes the question of a subagent that is called again, or carries out an answer stored before', function (?bool $answer, array $paid, string $told): void {
-    if ($answer !== null) {
-        // The answer is stored, its turn does not start: another request holds the subagent's session.
-        $release = waitingChild('chat::sub::helper')->holdFencedLock(30, 0);
-        try {
-            expect(fn () => waitingChild('chat::sub::helper')->decide([new ToolApprovalResponse($this->waiting[0], $answer)]))->toThrow(SessionLocked::class);
-        } finally {
-            $release();
-        }
+it('refuses a call of a subagent whose question has no answer yet, and goes on once a person has answered', function (bool $answer, array $paid, string $answered): void {
+    $rows = waitingChild('chat::sub::helper')->thread()->storedMessages()->count();
+
+    waitingChild('chat')->send('second');
+
+    // Nothing is sent to the subagent, nothing is stored for it, and the question is still open.
+    $told = json_decode(waitingChildTold($this->parent[3])['helper_2'], true, 512, JSON_THROW_ON_ERROR);
+    expect($told['outcome'])->toBe('denied')
+        ->and($told['reason'])->toBe("the subagent is waiting on a person's approval")
+        ->and($this->child)->toHaveCount(1)
+        ->and($this->paid)->toBe([])
+        ->and(waitingChild('chat::sub::helper')->thread()->storedMessages()->count())->toBe($rows)
+        ->and(waitingChild('chat::sub::helper')->thread()->pendingApprovalIds())->toBe($this->waiting);
+
+    // A person answers: the subagent goes on from its question, not from the refused task.
+    waitingChild('chat::sub::helper')->decide([new ToolApprovalResponse($this->waiting[0], $answer)]);
+
+    expect($this->paid)->toBe($paid)
+        ->and($this->child)->toHaveCount(2)
+        ->and(waitingChildTold($this->child[1]))->toBe(['pay_1' => $answered])
+        ->and(json_encode($this->child[1]))->not->toContain('Task 2.');
+
+    // The next call of the subagent starts it again, and the call does not run a second time.
+    waitingChild('chat')->send('third');
+
+    expect($this->paid)->toBe($paid)
+        ->and($this->child)->toHaveCount(3)
+        ->and(json_encode($this->child[2]))->toContain('Task 3.');
+})->with([
+    'a yes' => [true, ['ALICE'], 'PAID ALICE'],
+    'a no' => [false, [], 'User denied tool execution'],
+]);
+
+it('carries out an answer stored before a subagent is called again', function (bool $answer, array $paid, string $told): void {
+    // The answer is stored, its turn does not start: another request holds the subagent's session.
+    $release = waitingChild('chat::sub::helper')->holdFencedLock(30, 0);
+    try {
+        expect(fn () => waitingChild('chat::sub::helper')->decide([new ToolApprovalResponse($this->waiting[0], $answer)]))->toThrow(SessionLocked::class);
+    } finally {
+        $release();
     }
     expect($this->paid)->toBe([]);
 
@@ -98,7 +129,6 @@ it('closes the question of a subagent that is called again, or carries out an an
         ->and(waitingChildTold($this->child[1]))->toBe(['pay_1' => $told])
         ->and(json_encode($this->child[1]))->toContain('Task 2.');
 })->with([
-    'no answer' => [null, [], 'No approval response provided'],
     'a yes' => [true, ['ALICE'], 'PAID ALICE'],
     'a no' => [false, [], 'User denied tool execution'],
 ]);

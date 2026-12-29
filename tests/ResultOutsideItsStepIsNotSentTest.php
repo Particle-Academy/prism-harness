@@ -34,7 +34,7 @@ beforeEach(function (): void {
     $this->ran = 0;
     $ran = &$this->ran;
     app(ToolRegistry::class)->registerMany([(new Tool)->as('gated')->for('Gated.')->withStringParameter('token', 'Token')
-        ->using(function () use (&$ran): string {
+        ->using(function (string $token) use (&$ran): string {
             $ran++;
 
             return 'ran';

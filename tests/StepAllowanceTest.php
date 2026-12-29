@@ -1119,7 +1119,7 @@ it('denies a subagent task that is not a string, never a raw error', function (m
     g387Root()->send('Go');
 
     $outputs = implode(' ', G360::outputs());
-    expect($outputs)->toContain('"outcome":"denied"')
+    expect($outputs)->toContain('The [worker] subagent did not start: its task has to be text.')
         ->and(g387Sent())->not->toContain('Tool execution error');
 })->with(['null' => [null], 'a number' => [42], 'a list' => [['a']]]);
 
