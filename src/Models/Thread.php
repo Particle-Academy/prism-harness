@@ -880,6 +880,8 @@ class Thread extends Model implements ThreadContract
         $byResultCallId = ! PairingFormat::byName($this->replayProvider()) && $this->pairsByResultCallId();
         /** @var list<ToolCall> $stepCalls */
         $stepCalls = [];
+        /** @var array<string, true> $itemIds the ids of the output items sent so far */
+        $itemIds = [];
         foreach ($this->rows() as $stored) {
             $position = (int) $stored->position;
             $narrowed = null;
@@ -980,7 +982,7 @@ class Thread extends Model implements ThreadContract
                 // Sent as the placeholder it was sent as in its own run.
                 $message = BlankTurns::placeholder();
             }
-            $messages[] = self::withOwnProviderContent($message);
+            $messages[] = self::withOwnProviderContent(self::withoutSentItems($message, $itemIds));
             $positions[$position] = count($messages) - 1;
             if (! $message instanceof ToolResultMessage && ($noes = self::answersOf($stored)) !== []) {
                 $messages[] = self::withDenialsRead(self::withDenialsNamed(new ToolResultMessage([], $noes), $asked), $denials);
@@ -1052,6 +1054,35 @@ class Thread extends Model implements ThreadContract
         $outcome = $outcomes[$result->toolCallId."\0".$result->toolName] ?? null;
 
         return $named !== [] && $same !== [] && ($outcome === null || ($outcome === false && is_string($stored->run_id ?? null)));
+    }
+
+    /**
+     * A row the application recorded, without its OpenAI output items when
+     * one of them has the id of an item sent before: a copy of a reply. A
+     * provider refuses a request that holds an item id twice. The row is sent
+     * from its own text and calls then. The ids that are sent are added to
+     * `$sent`.
+     *
+     * @param  array<string, true>  $sent
+     */
+    private static function withoutSentItems(Message $message, array &$sent): Message
+    {
+        $items = $message instanceof AssistantMessage ? ($message->additionalContent['output_items'] ?? null) : null;
+        if (! $message instanceof AssistantMessage || ! is_array($items)) {
+            return $message;
+        }
+        $ids = [];
+        foreach ($items as $item) {
+            if (is_array($item) && is_string($item['id'] ?? null) && $item['id'] !== '') {
+                $ids['id:'.$item['id']] = true;
+            }
+        }
+        if (self::recordedByHost($message) && array_intersect_key($ids, $sent) !== []) {
+            return new AssistantMessage($message->content, $message->toolCalls, array_diff_key($message->additionalContent, ['output_items' => true]), $message->toolApprovalRequests);
+        }
+        $sent += $ids;
+
+        return $message;
     }
 
     /**
