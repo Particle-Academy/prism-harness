@@ -22,6 +22,9 @@ use InvalidArgumentException;
  */
 final readonly class RunBudget
 {
+    /** The largest number of steps that is exact when it is not given as an integer. */
+    private const EXACT = 9007199254740991;
+
     public function __construct(
         public int $maxSteps,
         public ?float $maxCostUsd = null,
@@ -63,7 +66,13 @@ final readonly class RunBudget
      */
     public static function steps(mixed $value): ?int
     {
-        return self::whole($value, 0, 'A step budget must be a whole, non-negative number of steps.');
+        $refusal = 'A step budget must be a whole, non-negative number of steps.';
+        $steps = self::number($value, $refusal);
+        if (! is_int($value) && $steps > self::EXACT) {
+            throw new InvalidArgumentException($refusal);
+        }
+
+        return self::whole($value, 0, $refusal);
     }
 
     /** @internal See steps(). */
