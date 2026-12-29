@@ -1157,11 +1157,11 @@ it('keeps as a provisional mode\'s prior the mode another worker set before the 
     $run->usingMode('chat');
     $fired = false;
     $release = $run->holdFencedLock(30, 0);
-    // Another worker's mode lands just before the start's write opens its
-    // transaction: after anything the start read before writing.
-    $outside = DB::transactionLevel();
-    DB::beforeExecuting(function () use (&$fired, $outside): void {
-        if ($fired || DB::transactionLevel() <= $outside) {
+    // Another worker's mode lands just before the start's write takes the
+    // lock every change of a mode is made under: after anything the start
+    // read before writing.
+    DB::beforeExecuting(function (string $query, array $bindings) use (&$fired): void {
+        if ($fired || ! str_starts_with(strtolower($query), 'insert') || array_filter($bindings, static fn (mixed $bound): bool => is_string($bound) && str_starts_with($bound, 'lock:') && str_ends_with($bound, ':mode')) === []) {
             return;
         }
         $fired = true;
