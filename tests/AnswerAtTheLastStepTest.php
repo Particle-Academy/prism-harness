@@ -73,13 +73,13 @@ function lastStepResults(string $scope): array
     return $results;
 }
 
-/** The code a turn was refused with, or null. */
-function lastStepCode(Closure $turn): ?string
+/** The code and the text a turn was refused with, or null. @return array{0: string, 1: string}|null */
+function lastStepRefusal(Closure $turn): ?array
 {
     try {
         $turn();
     } catch (RunNotPermitted $refused) {
-        return $refused->code();
+        return [$refused->code(), $refused->getMessage()];
     }
 
     return null;
@@ -110,20 +110,29 @@ it('stores the result of a call approved at the last step, and runs it once over
     $requests = count(Http::recorded());
     $yes = [new ToolApprovalResponse($approval, true)];
 
-    $stopped = lastStepCode(fn () => $path === 'decide' ? lastStepSession($scope)->decide($yes)
-        : iterator_to_array(lastStepSession($scope)->streamDecision($yes), false));
+    $answer = fn () => $path === 'decide' ? lastStepSession($scope)->decide($yes)
+        : iterator_to_array(lastStepSession($scope)->streamDecision($yes), false);
+    $stopped = lastStepRefusal($answer);
 
     // Carried out, stored, and stopped before a further model step.
-    expect($stopped)->not->toBeNull()
+    expect($stopped[0] ?? null)->toBe('run_not_permitted')
+        ->and($stopped[1] ?? '')->toContain('step budget exhausted')
         ->and($this->paid)->toBe(['ALICE'])
         ->and(lastStepResults($scope))->toBe(['PAID ALICE'])
         ->and(count(Http::recorded()))->toBe($requests);
 
-    // The same answer sent again, an empty turn, and the next message.
+    // The same answer sent again runs nothing, stores nothing and sends nothing.
+    $rows = lastStepSession($scope)->thread()->storedMessages()->count();
+    lastStepRefusal($answer);
+    expect($this->paid)->toBe(['ALICE'])
+        ->and(lastStepSession($scope)->thread()->storedMessages()->count())->toBe($rows)
+        ->and(count(Http::recorded()))->toBe($requests);
+
+    // Nor does an empty turn or the next message run the call again.
     foreach (['', 'And now?'] as $prompt) {
         G360::text('Noted.');
         G360::text('Noted.');
-        lastStepCode(fn () => lastStepSession($scope)->send($prompt));
+        lastStepRefusal(fn () => lastStepSession($scope)->send($prompt));
         expect($this->paid)->toBe(['ALICE'])
             ->and(lastStepResults($scope))->toBe(['PAID ALICE']);
     }
@@ -131,7 +140,7 @@ it('stores the result of a call approved at the last step, and runs it once over
 
 it('does not run the call again when the subagent is started again after its last step', function (): void {
     $approval = lastStepWaiting('chat::sub::helper');
-    lastStepCode(fn () => lastStepSession('chat::sub::helper')->decide([new ToolApprovalResponse($approval, true)]));
+    lastStepRefusal(fn () => lastStepSession('chat::sub::helper')->decide([new ToolApprovalResponse($approval, true)]));
     expect($this->paid)->toBe(['ALICE']);
 
     G360::calls([['helper', ['task' => 'What next?'], 'call_helper_2']]);
@@ -147,14 +156,14 @@ it('stores a no given at the last step, and runs nothing', function (string $sco
     $approval = lastStepWaiting($scope);
     $requests = count(Http::recorded());
 
-    lastStepCode(fn () => lastStepSession($scope)->decide([new ToolApprovalResponse($approval, false)]));
+    lastStepRefusal(fn () => lastStepSession($scope)->decide([new ToolApprovalResponse($approval, false)]));
 
     expect($this->paid)->toBe([])
         ->and(lastStepResults($scope))->toBe(['User denied tool execution'])
         ->and(count(Http::recorded()))->toBe($requests);
 
     G360::text('Noted.');
-    lastStepCode(fn () => lastStepSession($scope)->send('And now?'));
+    lastStepRefusal(fn () => lastStepSession($scope)->send('And now?'));
     expect($this->paid)->toBe([])
         ->and(lastStepResults($scope))->toBe(['User denied tool execution']);
 })->with(['a session' => 'solo', 'a subagent' => 'chat::sub::helper']);
