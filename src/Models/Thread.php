@@ -4324,6 +4324,8 @@ class Thread extends Model implements ThreadContract
     {
         $states = $seen = [];
         $steps = array_reverse(iterator_to_array($this->stepsNewestFirst(), false));
+        // Read once, not for each step.
+        $copies = $this->copiedCalls();
         foreach ($steps as $index => $step) {
             ['assistant' => $assistant, 'asked' => $asked, 'started' => $started] = $step;
             $open = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id, $this->callsWithoutResult($assistant->toolCalls, $step['results'])), true);
@@ -4343,7 +4345,7 @@ class Thread extends Model implements ThreadContract
                 }
             }
             $questions = [...$assistant->toolApprovalRequests, ...$asked];
-            $copied = $this->copiedCalls()[$step['position']] ?? [];
+            $copied = $copies[$step['position']] ?? [];
             $own = array_column(array_map(static fn (ToolApprovalRequest $request): array => [$request->approvalId, $request->toolCallId], $assistant->toolApprovalRequests), 1, 0);
             $elsewhere = array_filter($own, fn (string $call, int|string $approval): bool => $index === count($steps) - 1 && $this->askedElsewhere($step, (string) $approval, $call) !== null, ARRAY_FILTER_USE_BOTH);
             foreach ($questions as $request) {
@@ -5454,7 +5456,8 @@ class Thread extends Model implements ThreadContract
     public function endCopiedCalls(string $runId, bool $locked = false): array
     {
         $step = $this->resolvableStep();
-        $copied = $step === null ? [] : ($this->copiedCalls()[$step['position']] ?? []);
+        // Only a step the application recorded can hold such a call.
+        $copied = $step === null || ! self::recordedByHost($step['assistant']) ? [] : ($this->copiedCalls()[$step['position']] ?? []);
         if ($step === null || $copied === []) {
             return [];
         }
