@@ -1731,8 +1731,9 @@ it('takes the application\'s result for an approved call and does not run it whe
         namedOutcome($this, [], [['ALICE', ['FROM THE APP']]]);
     }
 
-    // The checks after each test read every thread by the settings' provider.
-    config()->set('prism-harness.agent.provider', $other);
+    // The checks after each test read a thread by the settings' provider where
+    // its mode names none: the one of the subagent's parent was sent to $default.
+    config()->set('prism-harness.agent.provider', $who === 'a subagent' ? 'gemini' : $other);
 })->with(['a mode', 'a subagent'])
     ->with(['settings openai, turns gemini' => ['openai', 'gemini'], 'settings gemini, turns openai' => ['gemini', 'openai']])
     ->with(['record()', 'record() with a run id', 'record() beside the yes', 'recordForRun() from outside the run']);
