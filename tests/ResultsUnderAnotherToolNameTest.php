@@ -1588,6 +1588,33 @@ it('carries out a held call after requests that failed, when the other question 
     expect($this->ended)->toBeNull();
 });
 
+it('carries out a held call once on its own yes after requests that failed, when the other question is answered with a no', function (string $way): void {
+    namedSetUp($this, 'openai');
+    namedFinished();
+    [$ann] = namedStep(['fc_1', 'pay', ['to' => 'ANN'], 'call_1']);
+    namedAskAgain('apr_second', about: 'fc_0');
+    namedAnswers([$ann, true]);
+    $answering = Http::getFacadeRoot();
+    Http::swap(new Factory(app('events')));
+    Http::fake(static fn () => Http::response(['error' => ['message' => 'down', 'type' => 'server_error']], 500));
+
+    namedSend($this, '');
+    namedSend($this, '');
+    expect($this->paid)->toBe([])->and($this->ended)->not->toBeNull();
+
+    Http::swap($answering);
+    $this->ended = null;
+    namedAnswers(['apr_second', false]);
+    expect(payAnswer($way, [[$ann, true]]))->toBeNull();
+    foreach (['next', 'again'] as $prompt) {
+        namedSend($this, $prompt);
+
+        // The call the no names ran before all this, and does not run again.
+        namedOutcome($this, ['ANN'], [['CAROL', ['PAID CAROL']], ['ANN', ['PAID ANN']]]);
+    }
+    expect($this->ended)->toBeNull();
+})->with(['decide()', 'streamDecision()']);
+
 it('starts no call under the approval id of a step that is no longer sent', function (bool $again, array $ran): void {
     namedSetUp($this, 'openai');
     payStore('user', ['content' => 'go']);
