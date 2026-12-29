@@ -4489,7 +4489,7 @@ final readonly class AgentRuntime
      */
     private function floatConfig(string $key): ?float
     {
-        return RunBudget::costLimit($this->config[$key] ?? null, $key);
+        return RunBudget::usd($this->config[$key] ?? null);
     }
 
     /**
@@ -4500,7 +4500,7 @@ final readonly class AgentRuntime
     {
         $value = $session === null ? ($this->config[$key] ?? null) : $this->agentValue($session, $key);
 
-        return RunBudget::countLimit($value, $key);
+        return $key === 'max_seconds' ? RunBudget::seconds($value) : RunBudget::outputTokens($value);
     }
 
     /**
@@ -4983,6 +4983,16 @@ final readonly class AgentRuntime
     public function flowRun(?Session $session, RunContext $run): RunContext
     {
         return $this->observedRun($session === null ? $run : $this->boundedAgentRun($session, $run, steps: true));
+    }
+
+    /**
+     * The trusted price of one workflow model call, from the one price list.
+     *
+     * @internal Called by {@see PrismLlmClient}.
+     */
+    public function flowCallBudget(RunContext $run, string $provider, string $model): CallBudget
+    {
+        return CallBudget::forRun($run, $provider, $model, $this->pricing);
     }
 
     /**

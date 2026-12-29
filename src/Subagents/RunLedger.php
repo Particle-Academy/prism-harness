@@ -337,25 +337,6 @@ final class RunLedger
     }
 
     /**
-     * Whether the step limit is the only thing this run has spent: it has
-     * spent something, and acting on recorded decisions is still allowed.
-     *
-     * ONE RULE with {@see self::assertResolutionAvailable()} (G-387): "may it
-     * act on decisions" is answered by the very check the loop makes before
-     * it acts. This used to ask exhaustion() without the step limit, which
-     * counts cost spent with `>=`, while the loop's check admitted cost with
-     * `>`: a run at exactly its cost cap was refused a decision the loop
-     * would have acted on. Acting on a decision makes no provider call, so
-     * neither steps nor cost refuse it; only a cancel, time or the tool-call
-     * count do.
-     */
-    public function onlyStepsSpent(RunBudget $budget): bool
-    {
-        return $this->guarded(fn (): bool => $this->exhaustionNow($budget) !== null
-            && $this->exhaustionNow(self::forResolution($budget)) === null);
-    }
-
-    /**
      * Why acting on recorded decisions may not proceed now (a cancel, time,
      * the tool-call count), or null. The check a decision is refused on
      * before it is recorded, and the one the resume makes before it acts.

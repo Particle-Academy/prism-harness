@@ -580,32 +580,6 @@ trait ThreadRunState
     }
 
     /**
-     * The calls of the paused step without an outcome, each with whether a
-     * person was asked about it, whether its tool was not supplied when the
-     * step parked, and whether the step repeats an id.
-     *
-     * @internal
-     *
-     * @return list<array{call: ToolCall, asked: bool, unsupplied: bool, repeated: bool}>
-     */
-    public function pausedOpenCalls(): array
-    {
-        $step = $this->waitingStep();
-        if ($step === null) {
-            return [];
-        }
-        $asked = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step['assistant']->toolApprovalRequests), true);
-        $repeated = $this->pausedStepRepeatsCallIds();
-        $unsupplied = self::unsuppliedIds($step);
-        $calls = [];
-        foreach ($step['open'] as $call) {
-            $calls[] = ['call' => $call, 'asked' => isset($asked[$call->id]), 'unsupplied' => isset($unsupplied[$call->id]), 'repeated' => $repeated];
-        }
-
-        return $calls;
-    }
-
-    /**
      * The ids of the paused step's calls whose tool was not supplied when the
      * step was stored. Only what the runtime itself wrote is read as such.
      *
