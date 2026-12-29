@@ -955,14 +955,14 @@ final readonly class AgentRuntime
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank)
                 : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->text($generation, $run,
                     function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId, $run), $fallback, $blank);
             $failed = in_array($response->finishReason, [FinishReason::Error, FinishReason::Unknown], true);
@@ -1275,7 +1275,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
                             $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank, $carriesOut)
@@ -1285,7 +1285,7 @@ final readonly class AgentRuntime
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
                             $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
+                        $this->recordTurn($session, $this->newOfResolution($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId, $run), $fallback, $blank);
@@ -3501,13 +3501,27 @@ final readonly class AgentRuntime
 
                 return;
             }
-            $new = ResolvedApprovals::withoutStored($this->newMessageObjects($messages, $history), $stored, $history);
+            $new = $this->newOfResolution($messages, $history, $stored);
             if ($new !== []) {
                 $this->recordTurn($session, $new, $runId, $offer->current());
                 $recorded = true;
             }
             [$history, $stored] = [$messages, []];
         };
+    }
+
+    /**
+     * What a resolution adds to what is stored. Core puts every result and
+     * answer of the step into one message; those stored before are left out.
+     *
+     * @param  list<Message>  $messages  as core left them
+     * @param  list<Message>  $history
+     * @param  list<ToolResult>  $stored  results stored since the history was read
+     * @return list<Message>
+     */
+    private function newOfResolution(array $messages, array $history, array $stored = []): array
+    {
+        return ResolvedApprovals::withoutStored($this->newMessageObjects($messages, $history), $stored, $history, array_map(PortableHistory::original(...), $messages));
     }
 
     /**

@@ -7,6 +7,7 @@ namespace Prism\Harness\Subagents;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolResult;
 
 /**
@@ -132,23 +133,29 @@ final class ResolvedApprovals
     }
 
     /**
-     * $messages without the results in $stored, and, when there are any, with
-     * only what is new beside $history in the result messages.
+     * $messages with only what is new in their result messages: without the
+     * results in $stored, and without what those result messages of $history
+     * hold that core replaced by its merged one. One stored result stands for
+     * one result: a second one with the same text is new.
      *
-     * @param  list<Message>  $messages
+     * @param  list<Message>  $messages  what the history does not hold
      * @param  list<ToolResult>  $stored
      * @param  list<Message>  $history
+     * @param  list<Message>  $sent  the messages as core left them
      * @return list<Message>
      */
-    public static function withoutStored(array $messages, array $stored, array $history): array
+    public static function withoutStored(array $messages, array $stored, array $history, array $sent): array
     {
-        if ($stored === []) {
-            return $messages;
-        }
+        $answers = [];
+        $there = array_fill_keys(array_map(spl_object_id(...), $sent), true);
         foreach ($history as $message) {
-            if ($message instanceof ToolResultMessage) {
+            if ($message instanceof ToolResultMessage && ! isset($there[spl_object_id($message)])) {
                 $stored = [...$stored, ...$message->toolResults];
+                $answers = [...$answers, ...$message->toolApprovalResponses];
             }
+        }
+        if ($stored === [] && $answers === []) {
+            return $messages;
         }
         $rest = [];
         foreach ($messages as $message) {
@@ -169,8 +176,9 @@ final class ResolvedApprovals
                 }
                 $new[] = $result;
             }
-            if ($new !== []) {
-                $rest[] = new ToolResultMessage($new);
+            $given = array_values(array_filter($message->toolApprovalResponses, static fn (ToolApprovalResponse $answer): bool => ! in_array($answer, $answers, true)));
+            if ($new !== [] || $given !== []) {
+                $rest[] = new ToolResultMessage($new, $given);
             }
         }
 
