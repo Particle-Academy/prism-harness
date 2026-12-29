@@ -8,12 +8,14 @@ use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Sessions\SessionStoreManager;
 use Prism\Harness\Subagents\RunBudget;
 use Prism\Harness\Subagents\RunContext;
+use Prism\Harness\Tools\PendingTool;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Events\Telemetry\GenerationStarted;
@@ -753,6 +755,37 @@ it('carries out an answer to a step stored without the declaration only in the m
     'a switch since' => ['a switch', false],
     'another run since' => ['another run', false],
     'its state lost since' => ['a lost state', false],
+]);
+
+// A call beside the question outlasts its turn: the step is stored only once
+// that call has its result, and says what was asked about all the same.
+it('starts an approved subagent of a step that was held only when the mode of the turn declares it the same way', function (string $form, string $to, bool $starts): void {
+    helperModes();
+    $capabilities = new ArrayObject;
+    app(ToolRegistry::class)->register((new Tool)->as('wipe')->for('wipe')->using(static fn (): PendingTool => PendingTool::start(static function (string $capability) use ($capabilities): void {
+        $capabilities[] = $capability;
+    }, 900)));
+    switchedSession()->usingMode('asks helper');
+    $this->replies = [['helper', 'wipe']];
+    switchedTurn('send');
+    expect($capabilities)->toHaveCount(1)
+        ->and(switchedQuestions())->toBe([])
+        ->and(switchedSession()->completeTool($capabilities[0], 'WIPED'))->toBe(CompleteOutcome::Ok);
+    $ids = switchedQuestions();
+    $step = json_decode((string) DB::table('harness_thread_messages')->where('type', 'assistant')->value('payload'), true);
+    expect($ids)->toHaveCount(1)
+        ->and($this->sent)->toHaveCount(1)
+        ->and($step['harness_asked_subagents'])->toHaveCount(1)
+        ->and($step['harness_asked_subagents'][0]['tool'])->toBe('helper')
+        ->and($step['harness_asked_subagents'][0]['subagent']['mode'])->toBe('child');
+
+    switchedSession()->usingMode($to);
+    helperYes($form, $ids[0]);
+
+    expectHelperStarts($starts, $ids[0]);
+})->with(['decide', 'streamDecision', 'a stored answer'])->with([
+    'the same declaration' => ['the same declaration', true],
+    'another budget' => ['another budget', false],
 ]);
 
 it('carries out an answer to a step stored without the declaration about a tool no mode delegates by its name', function (string $to): void {

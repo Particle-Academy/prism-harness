@@ -209,6 +209,27 @@ it('refuses a message of another process while the run holds the session, stores
         ->and($this->told)->toBe([]);
 })->with('behind ways')->with('behind messages');
 
+// The row of the application ends the second call. The message of another
+// process waits for the run all the same.
+it('refuses a message of another process while the run holds the session and a row of the application is stored behind the step', function (string $way, string $kind, string $row): void {
+    $ids = payAsk();
+    $refused = null;
+    $rows = [];
+    $this->during = function () use ($kind, $row, &$refused, &$rows): void {
+        paySession()->thread()->record([$row === 'a text reply' ? new AssistantMessage('Noted.')
+            : new AssistantMessage('Later.', [new ToolCall('fc_9', 'pay', ['to' => 'CAROL'], 'call_9')], [], [new ToolApprovalRequest('apr_9', 'fc_9')])]);
+        $rows[] = DB::table('harness_thread_messages')->count();
+        $refused = behindElsewhere(fn () => paySession()->thread()->record(behindMessage($kind)));
+        $rows[] = DB::table('harness_thread_messages')->count();
+    };
+
+    behindApprove($way, $ids);
+
+    expect($refused)->toBeInstanceOf(SessionLocked::class)
+        ->and($rows[1])->toBe($rows[0])
+        ->and($this->paid)->toBe(['ALICE']);
+})->with('behind ways')->with('behind messages')->with(['a text reply', 'a step with a question']);
+
 it('does not start the second call when another process stored a message after the lock ran out', function (string $way, string $kind): void {
     $ids = payAsk();
     $key = paySession()->key();
