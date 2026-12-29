@@ -406,8 +406,10 @@ final class StepDeadline
      * Whether a transport failure is a timeout: one of Guzzle's timeout
      * exceptions in its chain, cURL's CURLE_OPERATION_TIMEDOUT (28) from the
      * handler context of a Guzzle that carries one, or the message Laravel's
-     * client passes on from Guzzle ("cURL error 28: ..."). Only the transport
-     * chain is read: a cause from anywhere else ends the walk.
+     * client passes on from Guzzle ("cURL error 28: ..."), or the one core puts
+     * in its place, which keeps cURL's number and no previous error ("The
+     * connection to OpenAI failed (cURL error 28)."). Only the transport chain
+     * is read: a cause from anywhere else ends the walk.
      */
     private static function timedOut(ConnectionException $failure): bool
     {
@@ -426,7 +428,7 @@ final class StepDeadline
                     return true;
                 }
             }
-            if (str_starts_with($cause->getMessage(), 'cURL error 28:')) {
+            if (str_starts_with($cause->getMessage(), 'cURL error 28:') || str_ends_with($cause->getMessage(), ' failed (cURL error 28).')) {
                 return true;
             }
         }
