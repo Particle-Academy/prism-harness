@@ -229,7 +229,7 @@ it('sends a stored step without call ids only when each item is one of its calls
     // The harness gives an item the arguments of its call when it stores a step. The other ones are written behind it, by hand.
     $stored = MessageMapper::toArray($step);
     foreach ($items as $at => $item) {
-        $stored['additional_content']['output_items'][$at]['arguments'] = itemIdCall(...$item)['arguments'];
+        $stored['additional_content']->output_items[$at]['arguments'] = itemIdCall(...$item)['arguments'];
     }
     itemIdStore([['user', ['content' => 'Look.', 'additional_content' => []]], ['assistant', $stored], ['tool_result', MessageMapper::toArray($results)]]);
     $marked = app(PrismHarness::class)->recoverRepeatedIdSteps(itemIdSession()->thread(), dryRun: true) !== [];
