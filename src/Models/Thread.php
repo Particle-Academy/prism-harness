@@ -50,6 +50,7 @@ use Prism\Harness\Support\LeftOutContent;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Support\PairingFormat;
 use Prism\Harness\Support\StepCallIds;
+use Prism\Harness\Support\StepRows;
 use Prism\Harness\Support\StoredAnswer;
 use Prism\Harness\Support\StoredStepCheck;
 use Prism\Harness\Support\ToolResultRuns;
@@ -2482,6 +2483,8 @@ class Thread extends Model implements ThreadContract
                     $payload[self::NEW_OUTCOMES] = true;
                 }
                 if ($message instanceof AssistantMessage && $message->toolApprovalRequests !== []) {
+                    // An answer is for the call the person is shown, and no other.
+                    $payload = StepRows::withShownCalls($payload);
                     // Harness metadata on the same durable approval record.
                     // MessageMapper does not send it back to the provider. A
                     // step recorded without its offer is offered the tools its
@@ -2993,6 +2996,11 @@ class Thread extends Model implements ThreadContract
                 // A denial before the step stands too, also in a row that is
                 // not sent: recovery's row, once the step it names is gone.
                 return self::DENIED_RESULT;
+            }
+            $asking = $this->storedMessages()->where('position', $position)->first();
+            if (self::isTrusted($asking) && ! StepRows::isShownCall(is_array($asking?->payload) ? $asking->payload : [], $approvalId, $call)) {
+                // The stored call was changed after the question was asked: the yes was for another call.
+                return false;
             }
             if ($starts !== null && ! $starts()) {
                 return true;

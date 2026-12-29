@@ -265,6 +265,8 @@ and the model reads that message.
 
 Whoever can write an assistant message with tool calls and approval requests decides what a
 later approval runs. Never build such a message from client input or from an imported transcript.
+When the arguments or the tool of a stored call are changed after a run asked about it, the approval does
+not run it: the model reads `Not run: this call is not the one that was approved, or it is no longer open.`
 
 **Addressed by participant *and* scope.** One user holds several unrelated conversations at
 once — a support chat and a coding session are not the same thread — so the scope is part of
