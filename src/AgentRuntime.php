@@ -557,7 +557,8 @@ final readonly class AgentRuntime
      * fixed result and never run (G-387): what a runner start records with
      * its task row in place of acting on them. A decision recorded on one is
      * not acted on. A call that may have run already is never said to have
-     * been ended: it reads that. Null when nothing is open.
+     * been ended: it reads that. One a person stopped before the start reads
+     * that it was stopped. Null when nothing is open.
      */
     private function endedCalls(Session $session): ?ToolResultMessage
     {
@@ -566,9 +567,12 @@ final readonly class AgentRuntime
         if ($ended === null) {
             return null;
         }
-        $mayHaveRun = array_fill_keys($thread->openCallsThatMayHaveRun(), true);
-        $message = new ToolResultMessage(array_map(static fn (ToolResult $result): ToolResult => isset($mayHaveRun[$result->toolCallId])
-            ? new ToolResult($result->toolCallId, $result->toolName, $result->args, Thread::INTERRUPTED_RESULT, $result->toolCallResultId)
+        $texts = array_fill_keys($thread->openCallsThatMayHaveRun(), Thread::INTERRUPTED_RESULT);
+        foreach ($thread->cancelledCalls(static fn (string $id): ?string => $session->approvalStop($id, $thread))[1] as $stopped) {
+            $texts[$stopped->toolCallId] ??= $stopped->result;
+        }
+        $message = new ToolResultMessage(array_map(static fn (ToolResult $result): ToolResult => isset($texts[$result->toolCallId])
+            ? new ToolResult($result->toolCallId, $result->toolName, $result->args, $texts[$result->toolCallId], $result->toolCallResultId)
             : $result, $ended['message']->toolResults));
         // Recorded marked as ended, naming the approvals of the calls it
         // ended, and announced only once it is durable.
@@ -3718,7 +3722,7 @@ final readonly class AgentRuntime
         foreach ($ended as $message) {
             unset($this->endedByStart[$message]);
             foreach ($message->toolResults as $result) {
-                if ($result->result === self::ENDED_BY_START) {
+                if ($result->result !== Thread::INTERRUPTED_RESULT) {
                     $this->emitToolDecision(ToolDenied::class, $session, $runId, $this->declaredTool($session, $result->toolName),
                         $result->toolName, $result->args, 'policy');
                 }

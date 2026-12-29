@@ -4457,7 +4457,32 @@ class Thread extends Model implements ThreadContract
      */
     public function endCancelledCalls(Closure $stopped, string $runId, bool $locked = false): void
     {
-        [$position, $results] = $this->readOnce(function () use ($stopped): array {
+        [$position, $results] = $this->cancelledCalls($stopped);
+        if ($results === []) {
+            return;
+        }
+        if (! $locked) {
+            $this->deciding(function () use ($stopped, $runId): void {
+                $this->endCancelledCalls($stopped, $runId, true);
+            });
+
+            return;
+        }
+        $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $position, false, true);
+    }
+
+    /**
+     * What each open call reads that {@see self::endCancelledCalls()} ends, as
+     * its result, and the position of its step. Reads only.
+     *
+     * @internal
+     *
+     * @param  Closure(string): ?string  $stopped  as endCancelledCalls() takes it
+     * @return array{int, list<ToolResult>}
+     */
+    public function cancelledCalls(Closure $stopped): array
+    {
+        return $this->readOnce(function () use ($stopped): array {
             $step = $this->resolvableStep();
             $results = [];
             foreach ($step === null || $step['assistant']->toolApprovalRequests === [] ? [] : $this->callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
@@ -4476,17 +4501,6 @@ class Thread extends Model implements ThreadContract
 
             return [$step['position'] ?? 0, $results];
         });
-        if ($results === []) {
-            return;
-        }
-        if (! $locked) {
-            $this->deciding(function () use ($stopped, $runId): void {
-                $this->endCancelledCalls($stopped, $runId, true);
-            });
-
-            return;
-        }
-        $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $position, false, true);
     }
 
     /**

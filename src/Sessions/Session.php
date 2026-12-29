@@ -2395,6 +2395,11 @@ class Session
         }
         $decided = $thread->reportedDecisions();
         if (array_key_exists($approvalId, $decided)) {
+            // Stopped before it started, and the call has the outcome that
+            // says so, also where a runner start gave it.
+            if ($decided[$approvalId] && $thread->endedByCancel($approvalId)) {
+                return 'cancelled';
+            }
             // A runner start ended the call, and it never ran (G-387): the
             // decision was never acted on, so the call reads as ended.
             if ($thread->endedByStart($approvalId) || $thread->supersededByLaterStep($approvalId)) {
@@ -2412,10 +2417,9 @@ class Session
             }
 
             // Approved, never started, in a run a person then cancelled: it
-            // never ran and now never will, so it is not `approved`. Also
-            // once the call has the outcome that says so.
-            if ($decided[$approvalId] && ($thread->endedByCancel($approvalId)
-                || (in_array($approvalId, $thread->approvedIdsAwaitingRun(), true) && $this->approvalStop($approvalId, $thread) !== null))) {
+            // never ran and now never will, so it is not `approved`.
+            if ($decided[$approvalId] && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)
+                && $this->approvalStop($approvalId, $thread) !== null) {
                 return 'cancelled';
             }
 
