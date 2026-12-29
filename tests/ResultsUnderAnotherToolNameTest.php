@@ -1629,7 +1629,7 @@ function elsewhereSetUp(object $test, string $who, string $default, string $othe
 }
 
 /** A session as another request would have it. */
-function elsewhereSession(string $scope): Session
+function elsewhereSessionIn(string $scope): Session
 {
     foreach ([AgentRuntime::class, SubagentRunner::class, PrismHarness::class] as $class) {
         app()->forgetInstance($class);
@@ -1642,24 +1642,24 @@ it('takes the application\'s result for an approved call and does not run it whe
     elsewhereSetUp($this, $who, $default, $other);
     $scope = $who === 'a mode' ? 'solo' : 'chat::sub::helper';
     if ($who === 'a mode') {
-        elsewhereSession($scope)->usingMode('paying');
+        elsewhereSessionIn($scope)->usingMode('paying');
     }
-    elsewhereSession($who === 'a mode' ? $scope : 'chat')->send('go');
-    $step = elsewhereSession($scope)->thread()->storedMessages()->where('type', 'assistant')->sole()->payload;
+    elsewhereSessionIn($who === 'a mode' ? $scope : 'chat')->send('go');
+    $step = elsewhereSessionIn($scope)->thread()->storedMessages()->where('type', 'assistant')->sole()->payload;
     $call = $step['tool_calls'][0];
     $approval = $step['tool_approval_requests'][0]['approval_id'];
     expect($this->sentTo)->toBe($who === 'a mode' ? [$other] : [$default, $other, $default]);
 
     // The yes is stored while another request holds the session.
-    $release = elsewhereSession($scope)->holdFencedLock(30, 0);
+    $release = elsewhereSessionIn($scope)->holdFencedLock(30, 0);
     try {
-        expect(fn () => elsewhereSession($scope)->decide([new ToolApprovalResponse($approval, true)]))->toThrow(SessionLocked::class);
+        expect(fn () => elsewhereSessionIn($scope)->decide([new ToolApprovalResponse($approval, true)]))->toThrow(SessionLocked::class);
     } finally {
         $release();
     }
 
     $result = new ToolResult($call['id'], 'pay', ['to' => 'ALICE'], 'FROM THE APP', $call['result_id'] ?? null);
-    $thread = elsewhereSession($scope)->thread();
+    $thread = elsewhereSessionIn($scope)->thread();
     match ($way) {
         'record()' => $thread->record([new ToolResultMessage([$result])]),
         'record() with a run id' => $thread->record([new ToolResultMessage([$result])], 'a-run'),
@@ -1668,9 +1668,9 @@ it('takes the application\'s result for an approved call and does not run it whe
     };
 
     foreach (['next', 'again'] as $prompt) {
-        elsewhereSession($scope)->send($prompt);
+        elsewhereSessionIn($scope)->send($prompt);
 
-        $stored = elsewhereSession($scope)->thread()->storedMessages()->where('type', 'tool_result')->get()
+        $stored = elsewhereSessionIn($scope)->thread()->storedMessages()->where('type', 'tool_result')->get()
             ->flatMap(static fn ($row): array => array_column($row->payload['tool_results'] ?? [], 'result'))->all();
         expect($stored)->toBe(['FROM THE APP'])
             ->and($this->sentTo[count($this->sentTo) - 1])->toBe($other);
