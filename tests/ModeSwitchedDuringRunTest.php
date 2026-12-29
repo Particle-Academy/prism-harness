@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
@@ -21,7 +22,10 @@ use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
+use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 
 // The mode of a session can be switched while one of its runs is going on: by
@@ -534,4 +538,242 @@ it('keeps its mode when its state is lost during the run and its name is that of
     $other->send('go');
 
     expect($lost)->toBeTrue()->and($this->ran)->toBe(['wipe']);
+});
+
+/**
+ * Modes that ask before they delegate to "helper", each with a declaration of
+ * its own, or with none. A named agent lists its subagents as tools.
+ */
+function helperModes(): void
+{
+    $base = config('prism-harness.agent.modes.wide');
+    $helper = ['description' => 'Helps.', 'mode' => 'child', 'max_steps' => 2];
+    $asks = ['pay', 'refund', 'helper'];
+    $modes = ['other child' => config('prism-harness.agent.modes.child')];
+    foreach ([
+        'asks helper' => $helper,
+        'the same declaration' => $helper,
+        'another child mode' => [...$helper, 'mode' => 'other child'],
+        'another budget' => [...$helper, 'max_steps' => 3],
+        'a cost limit' => [...$helper, 'max_cost_usd' => 5],
+        'another description' => [...$helper, 'description' => 'Helps more.'],
+        'another conversation' => [...$helper, 'scope' => 'elsewhere'],
+    ] as $name => $declared) {
+        $modes[$name] = [...$base, 'requires_approval' => $asks, 'subagents' => ['helper' => $declared]];
+    }
+    $modes['the same declaration, not asked for'] = [...$base, 'subagents' => ['helper' => $helper]];
+    $modes['no helper'] = $base;
+    foreach ($modes as $name => $mode) {
+        config()->set("prism-harness.agent.modes.{$name}", $mode);
+        $lists = isset($mode['subagents']) ? ['helper'] : [];
+        config()->set("prism-harness.agents.support.modes.{$name}", [...$mode, 'tools' => [...$mode['tools'], ...$lists]]);
+    }
+    // A named agent lists each of its tools by name.
+    config()->set('prism-harness.agent.modes.every tool, no helper', [...$base, 'tools' => ['*'], 'requires_approval' => $asks]);
+}
+
+/** Registers a tool that is called "helper" too, and two modes that ask before it runs. */
+function registeredHelper(object $test): void
+{
+    app(ToolRegistry::class)->register((new Tool)->as('helper')->for('Helps.')->withStringParameter('task', 'The task')->using(function (string $task) use ($test): string {
+        $test->ran[] = 'helper';
+
+        return 'ok';
+    }));
+    $base = config('prism-harness.agent.modes.wide');
+    foreach (['a registered tool', 'the registered tool too'] as $name) {
+        config()->set("prism-harness.agent.modes.{$name}", [...$base, 'tools' => [...$base['tools'], 'helper'], 'requires_approval' => ['pay', 'refund', 'helper']]);
+    }
+}
+
+/** The question about "helper" a turn in the given mode ends with. */
+function helperAsked(string $mode): string
+{
+    switchedSession()->usingMode($mode);
+    test()->replies = [['helper']];
+    switchedTurn('send');
+    expect(test()->sent)->toHaveCount(1)->and(switchedQuestions())->toHaveCount(1);
+
+    return switchedQuestions()[0];
+}
+
+/** Changes the stored step that asks. */
+function helperStep(Closure $change, bool $marked = true): void
+{
+    $row = DB::table('harness_thread_messages')->where('type', 'assistant')->orderByDesc('position')->first();
+    $payload = $change(json_decode((string) $row->payload, true));
+    expect(DB::table('harness_thread_messages')->where('id', $row->id)->update([
+        'payload' => json_encode($payload, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION),
+        ...($marked ? [] : ['harness_written' => false]),
+    ]))->toBe(1);
+}
+
+/** A step stored without the declaration. */
+function helperStepWithoutDeclaration(): void
+{
+    helperStep(fn (array $payload): array => array_filter($payload, fn (string $key): bool => $key === 'harness_tool_names' || ! str_starts_with($key, 'harness_'), ARRAY_FILTER_USE_KEY), false);
+}
+
+/** Says yes, or stores the yes and lets the next turn carry it out. */
+function helperYes(string $form, string $id): void
+{
+    if ($form !== 'a stored answer') {
+        switchedYes($form, [$id]);
+
+        return;
+    }
+    switchedSession()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($id, true)])]);
+    iterator_to_array(switchedSession()->stream(''), false);
+}
+
+/** The subagent makes one request of its own, and the turn that carries the yes out one more. */
+function expectHelperStarts(bool $starts, string $id): void
+{
+    $test = test();
+    $sent = $starts ? 3 : 2;
+    expect($test->sent)->toHaveCount($sent)
+        ->and($test->ran)->toBe([])
+        ->and(str_contains($test->sent[$sent - 1], SWITCHED_AWAY))->toBe(! $starts);
+    if (! $starts) {
+        $late = null;
+        try {
+            switchedYes('decide', [$id]);
+        } catch (ApprovalNotPending $refused) {
+            $late = $refused->notRecorded;
+        }
+        expect($late)->toBe([$id => 'call_answered'])->and($test->sent)->toHaveCount($sent);
+    }
+    switchedTurn('send');
+
+    expect($test->sent)->toHaveCount($sent + 1)->and($test->ran)->toBe([]);
+}
+
+// The mode can be switched between a question and the turn that carries the
+// answer out. A yes was given for the subagent the question was about.
+it('starts an approved subagent only when the mode of the turn declares it the same way', function (string $form, ?string $agent, string $to, bool $starts): void {
+    helperModes();
+    $this->agent = $agent;
+    $id = helperAsked('asks helper');
+    switchedSession()->usingMode($to);
+    helperYes($form, $id);
+
+    expectHelperStarts($starts, $id);
+})->with(['decide', 'streamDecision', 'a stored answer'])->with(['the general agent' => [null], 'a named agent' => ['support']])->with([
+    'no switch' => ['asks helper', true],
+    'the same declaration' => ['the same declaration', true],
+    'the same declaration, not asked for' => ['the same declaration, not asked for', true],
+    'another child mode' => ['another child mode', false],
+    'another budget' => ['another budget', false],
+    'a cost limit' => ['a cost limit', false],
+    'another description' => ['another description', false],
+    'another conversation' => ['another conversation', false],
+    'no subagent' => ['no helper', false],
+]);
+
+it('starts no approved subagent under a mode that offers every registered tool and does not declare it', function (string $form): void {
+    helperModes();
+    $id = helperAsked('asks helper');
+    switchedSession()->usingMode('every tool, no helper');
+    helperYes($form, $id);
+
+    expectHelperStarts(false, $id);
+})->with(['decide', 'streamDecision', 'a stored answer']);
+
+it('does not take a subagent for a registered tool of its name, nor the tool for the subagent', function (string $form, string $from, string $to, array $ran, bool $away): void {
+    helperModes();
+    registeredHelper($this);
+    $id = helperAsked($from);
+    switchedSession()->usingMode($to);
+    helperYes($form, $id);
+
+    expect($this->sent)->toHaveCount(2)
+        ->and($this->ran)->toBe($ran)
+        ->and(str_contains($this->sent[1], SWITCHED_AWAY))->toBe($away);
+    switchedTurn('send');
+
+    expect($this->sent)->toHaveCount(3)->and($this->ran)->toBe($ran);
+})->with(['decide', 'streamDecision', 'a stored answer'])->with([
+    'asked about the subagent' => ['asks helper', 'a registered tool', [], true],
+    'asked about the tool' => ['a registered tool', 'asks helper', [], true],
+    'asked about the tool, which stays one' => ['a registered tool', 'the registered tool too', ['helper'], false],
+]);
+
+it('reads the declaration a step was stored with as data', function (string $to, bool $starts): void {
+    helperModes();
+    $id = helperAsked('asks helper');
+    // Another language writes the fields in its own order and a number its own way.
+    helperStep(function (array $payload): array {
+        expect($payload['harness_asked_subagents'])->toHaveCount(1);
+        $declared = array_reverse($payload['harness_asked_subagents'][0]['subagent']);
+        $declared['max_steps'] = (float) $declared['max_steps'];
+        $payload['harness_asked_subagents'] = [['subagent' => $declared, 'tool' => 'helper']];
+
+        return $payload;
+    });
+    switchedSession()->usingMode($to);
+    switchedYes('decide', [$id]);
+
+    expectHelperStarts($starts, $id);
+})->with(['the same declaration' => ['the same declaration', true], 'another budget' => ['another budget', false]]);
+
+it('starts no subagent for a step whose declaration cannot be read', function (mixed $stored): void {
+    helperModes();
+    $id = helperAsked('asks helper');
+    helperStep(fn (array $payload): array => [...$payload, 'harness_asked_subagents' => $stored]);
+    switchedYes('decide', [$id]);
+
+    expectHelperStarts(false, $id);
+})->with([
+    'nothing' => [null],
+    'a text' => ['helper'],
+    'no entry' => [[]],
+    'an entry for another tool' => [[['tool' => 'wipe', 'subagent' => null]]],
+    'an entry without a declaration' => [[['tool' => 'helper']]],
+    'no subagent' => [[['tool' => 'helper', 'subagent' => null]]],
+    'a declaration that could not be stored' => [[['tool' => 'helper', 'subagent' => false]]],
+    'a part of the declaration' => [[['tool' => 'helper', 'subagent' => ['mode' => 'child']]]],
+]);
+
+it('carries out an answer to a step stored without the declaration only in the mode it was asked in', function (string $since, bool $starts): void {
+    helperModes();
+    $id = helperAsked('asks helper');
+    helperStepWithoutDeclaration();
+    match ($since) {
+        'nothing' => null,
+        'a switch' => switchedSession()->usingMode('the same declaration'),
+        'another run' => switchedSession()->beginRun('run_between', 'asks helper', 'openai', 'gpt-4o')->completeRun('run_between', 'stop'),
+        'a lost state' => app(SessionStoreManager::class)->ephemeral()->forget(switchedSession()->key().':ephemeral'),
+    };
+    switchedYes('decide', [$id]);
+
+    expectHelperStarts($starts, $id);
+})->with([
+    'nothing since' => ['nothing', true],
+    'a switch since' => ['a switch', false],
+    'another run since' => ['another run', false],
+    'its state lost since' => ['a lost state', false],
+]);
+
+it('carries out an answer to a step stored without the declaration about a tool no mode delegates by its name', function (string $to): void {
+    helperModes();
+    switchedSession()->usingMode('asking');
+    $this->replies = [['wipe']];
+    switchedTurn('send');
+    $ids = switchedQuestions();
+    helperStepWithoutDeclaration();
+    switchedSession()->usingMode($to);
+    switchedYes('decide', $ids);
+
+    expect($ids)->toHaveCount(1)->and($this->ran)->toBe(['wipe'])->and($this->sent)->toHaveCount(2);
+})->with(['no switch' => ['asking'], 'another mode' => ['also wide']]);
+
+it('carries out an answer to a step the application recorded under the declaration of the turn', function (): void {
+    helperModes();
+    switchedSession()->usingMode('asks helper');
+    switchedSession()->thread()->record([new UserMessage('go'), new AssistantMessage('', [new ToolCall('fc_1', 'helper', ['task' => 'help'], 'call_1')], [], [new ToolApprovalRequest('apr_own', 'fc_1')])]);
+    switchedSession()->usingMode('another budget');
+    switchedYes('decide', ['apr_own']);
+
+    // The request of the subagent, and that of the turn.
+    expect($this->sent)->toHaveCount(2)->and($this->sent[1])->not->toContain(SWITCHED_AWAY);
 });

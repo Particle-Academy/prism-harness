@@ -251,7 +251,7 @@ it('never runs an approved call twice when a row is written between its decision
 
 const SHARED_CALL_ID_REPLACED = 'Tool call was not run because a later step replaced it';
 
-/** Store a row past every check, as an earlier version left it. */
+/** Store a row past every check. */
 function sharedCallIdRow(string $type, array $payload, bool $byHarness = false): void
 {
     $thread = sharedCallIdSession()->thread();
@@ -278,10 +278,10 @@ function sharedCallIdResults(): array
     return $results;
 }
 
-// A thread of an earlier version: the person approved the first call, and then
-// the step was replaced. That version stored the outcome of both calls, first
-// without a mark and later with one. Each call keeps that one outcome.
-it('starts no approved call of a step an earlier version stored as replaced', function (string $behind, bool $marked): void {
+// The person approved the first call, and then the step was replaced. The
+// outcome of both calls is stored, without a mark or with one. Each call
+// keeps that one outcome.
+it('starts no approved call of a step stored as replaced', function (string $behind, bool $marked): void {
     sharedCallIdFake('call_paris', 'call_rome');
     $ids = array_map(fn (ToolApprovalRequest $request): string => $request->approvalId, repeatedDecisionReleased());
     $session = sharedCallIdSession();
@@ -422,6 +422,15 @@ it('refuses a yes behind a reply a run wrote after a result of the step was stor
     expect(sharedCallIdResults())->toBe([['Paris', 'Sunny in Paris']])
         ->and(fn () => sharedCallIdSession()->decide([new ToolApprovalResponse($rome, true)]))->toThrow(ApprovalNotPending::class)
         ->and($this->ran)->toBe([]);
+
+    // The question does not stay open: the next message ends it, once.
+    foreach (['And now?', 'Once more?'] as $message) {
+        sharedCallIdSession()->send($message);
+
+        expect(sharedCallIdResults())->toBe([['Paris', 'Sunny in Paris'], ['Rome', 'No approval response provided']])
+            ->and(sharedCallIdSession()->thread()->pendingApprovalIds())->toBe([])
+            ->and($this->ran)->toBe([]);
+    }
 })->with(['the run that stored the result', 'another run']);
 
 it('lets nobody but the runtime write a row as the run that owns the step', function (string $way): void {

@@ -69,6 +69,7 @@ use Prism\Harness\Steps\RunStepTagger;
 use Prism\Harness\Structured\SchemaCheck;
 use Prism\Harness\Structured\StructuredTranscript;
 use Prism\Harness\Subagents\ApprovedTools;
+use Prism\Harness\Subagents\AskedSubagents;
 use Prism\Harness\Subagents\BudgetedCalls;
 use Prism\Harness\Subagents\CallBudget;
 use Prism\Harness\Subagents\ChildBinding;
@@ -250,6 +251,9 @@ final readonly class AgentRuntime
      */
     private \ArrayObject $asking;
 
+    /** @var \ArrayObject<string, array<array-key, mixed>> by run id: the subagents its mode offers, as {@see AskedSubagents::of()} gives them */
+    private \ArrayObject $declaredTo;
+
     /**
      * What each run reads for the calls it holds because another question is
      * open, until the turn is answered (see withoutHeldTexts()).
@@ -306,6 +310,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, array<string, true>> $asking */
         $asking = new \ArrayObject;
         $this->asking = $asking;
+        /** @var \ArrayObject<string, array<array-key, mixed>> $declaredTo */
+        $declaredTo = new \ArrayObject;
+        $this->declaredTo = $declaredTo;
         /** @var \ArrayObject<string, list<ToolResult>> $heldTexts */
         $heldTexts = new \ArrayObject;
         $this->heldTexts = $heldTexts;
@@ -3246,7 +3253,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId], $this->heldTexts[$runId]);
+        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId], $this->declaredTo[$runId], $this->heldTexts[$runId]);
         app(Plans::class)->endWork($runId);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
@@ -3704,7 +3711,7 @@ final readonly class AgentRuntime
         $facts = app(RunTrees::class)->parkFacts($runId);
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $removed = array_column($this->journalAnswered($runId, $messages), 'id');
-        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null, 'asking' => $this->asking[$runId] ?? [], 'plans' => app(Plans::class)->worksOn($runId)];
+        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null, 'asking' => $this->asking[$runId] ?? [], 'plans' => app(Plans::class)->worksOn($runId), 'subagents' => $this->declaredTo[$runId] ?? null];
         self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         RunningStep::stored($runId, $turn);
         unset($this->startEnds[$runId]);
@@ -3841,6 +3848,9 @@ final readonly class AgentRuntime
         $record['parked'] = app(RunTrees::class)->parkFacts($runId);
         $record['asking'] = array_keys($this->asking[$runId] ?? []);
         $record['plans'] = app(Plans::class)->worksOn($runId);
+        if ($step[0] instanceof AssistantMessage && $step[0]->toolApprovalRequests !== [] && isset($this->declaredTo[$runId])) {
+            $record['asked_subagents'] = AskedSubagents::entries(Thread::requestedToolNames($step[0]), $this->declaredTo[$runId]);
+        }
         $ended = [];
         foreach ($step as $index => $message) {
             if ($message instanceof ToolResultMessage && isset($this->endedByStart[$message])) {
@@ -4296,7 +4306,8 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         if ($messages !== []) {
             self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows),
-                ['answers' => null, 'journal' => $journal, 'asking' => array_fill_keys(array_filter(is_array($record['asking'] ?? null) ? $record['asking'] : [], 'is_string'), true), 'plans' => $record['plans'] ?? null]);
+                ['answers' => null, 'journal' => $journal, 'asking' => array_fill_keys(array_filter(is_array($record['asking'] ?? null) ? $record['asking'] : [], 'is_string'), true), 'plans' => $record['plans'] ?? null,
+                    ...(array_key_exists('asked_subagents', $record) ? ['asked_subagents' => $record['asked_subagents']] : [])]);
         }
         $session->runTasks()->releaseHeld($runId);
         $heldCancelled = $session->heldCancelRequestedFor($runId);
@@ -5332,12 +5343,42 @@ final readonly class AgentRuntime
         foreach ($tools as $tool) {
             $offered[$tool->name()] = $tool->hasApprovalConfigured();
         }
+        $declared = AskedSubagents::of($mode, $session->agent());
+        $this->declaredTo[$runId] = $declared;
         // A runner start ends the open calls itself ({@see self::endForStart()}).
         $closed = ! $closes ? [] : $session->thread()->endUnansweredCalls(static fn (string $name): bool => $offered[$name] ?? false,
-            static fn (string $name): ?string => isset($offered[$name]) ? null : Thread::NOT_OFFERED_RESULT, $runId);
+            fn (string $name): ?string => isset($offered[$name]) && $this->askedForTheSame($session, $mode, $declared[$name] ?? null, $name) ? null : Thread::NOT_OFFERED_RESULT, $runId);
 
         // Asked again before each call: the mode can be switched during the run.
         return CurrentModeTool::all($tools, $session->key(), $session->agent(), $mode->name, $runId, array_keys($mode->subagents));
+    }
+
+    /**
+     * Whether the paused step asked about what this turn's mode has under the
+     * name: the same subagent, declared the same way, or a tool that was no
+     * subagent then and is none now. The mode can have been switched between
+     * the question and this turn, and an approval is not for whatever has the
+     * name since.
+     *
+     * A step stored without the declaration does not say what it asked about.
+     * It counts where no mode of the agent declares a subagent of the name, or where the
+     * run that asked is still the last one before this and began in the same
+     * mode. A step the application recorded itself always counts.
+     *
+     * @param  array<string, string|int|float|bool|null>|false|null  $declared  the subagent of this name the mode offers
+     */
+    private function askedForTheSame(Session $session, AgentMode $mode, array|false|null $declared, string $name): bool
+    {
+        $asked = $session->thread()->pausedStepSubagents();
+        if ($asked === null || $asked['host']) {
+            return true;
+        }
+        if ($asked['known']) {
+            return AskedSubagents::same($asked['asked'], $name, $declared);
+        }
+
+        return ($declared === null && ! $this->modes->forAgent($session->agent())->declaresSubagent($name))
+            || $session->modeOfRunBefore($asked['run']) === $mode->name;
     }
 
     /**

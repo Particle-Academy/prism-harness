@@ -3934,9 +3934,11 @@ class Thread extends Model implements ThreadContract
      * The tool names `$step`'s approval requests name, through the calls they
      * ask for. Names a stored offer cannot hold ('' and '*') are left out.
      *
+     * @internal
+     *
      * @return list<string>
      */
-    private static function requestedToolNames(AssistantMessage $step): array
+    public static function requestedToolNames(AssistantMessage $step): array
     {
         $requested = array_fill_keys(array_map(static fn (ToolApprovalRequest $request): string => $request->toolCallId, $step->toolApprovalRequests), true);
         $names = [];

@@ -10,6 +10,7 @@ use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Plans\PlanRefusal;
 use Prism\Harness\Sessions\SessionAddress;
+use Prism\Harness\Subagents\AskedSubagents;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\BlankTurns;
 use Prism\Harness\Support\InjectedInput;
@@ -147,7 +148,7 @@ trait ThreadRunState
      * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked
      * @param  list<array{message: mixed, approvals: list<string>}>  $ended
      * @param  array{key: string, token: string}|null  $lease
-     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>}
+     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>, subagents: array<array-key, mixed>|null, asked_subagents: array{0?: mixed}}
      */
     private static function runFacts(?array $context, ?array $parked = null, array $ended = [], ?array $lease = null): array
     {
@@ -168,6 +169,10 @@ trait ThreadRunState
             'person' => $person,
             'asking' => is_array($context['asking'] ?? null) ? $context['asking'] : [],
             'plans' => self::planSteps($context['plans'] ?? null),
+            // What the run's mode declares; or the list a held step was kept
+            // with, handed on as it is.
+            'subagents' => is_array($context['subagents'] ?? null) ? $context['subagents'] : null,
+            'asked_subagents' => $context !== null && array_key_exists('asked_subagents', $context) ? [$context['asked_subagents']] : [],
         ];
     }
 
@@ -176,7 +181,7 @@ trait ThreadRunState
      * message and never inside it.
      *
      * @param  array<string, mixed>  $payload
-     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>}  $facts
+     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>, subagents: array<array-key, mixed>|null, asked_subagents: array{0?: mixed}}  $facts
      * @return array{0: array<string, mixed>, 1: bool} the payload, and whether the row is the harness's own
      */
     private function withRunFacts(array $payload, object $message, array $facts): array
@@ -191,6 +196,11 @@ trait ThreadRunState
             }
             if ($facts['trusted'] && $facts['plans'] !== []) {
                 $payload[self::ASKED_FOR_PLAN] = $facts['plans'];
+            }
+            if ($facts['asked_subagents'] !== []) {
+                $payload[self::ASKED_SUBAGENTS] = $facts['asked_subagents'][0];
+            } elseif ($facts['subagents'] !== null) {
+                $payload[self::ASKED_SUBAGENTS] = AskedSubagents::entries(self::requestedToolNames($message), $facts['subagents']);
             }
         }
         foreach ($facts['ended'] as $ended) {
@@ -266,6 +276,39 @@ trait ThreadRunState
         $approvalId = $this->pausedApprovalIds()[0] ?? null;
 
         return $approvalId === null ? [] : $this->approvalPlans($approvalId);
+    }
+
+    /**
+     * The payload key of a paused step naming what each tool it asks for was:
+     * which subagent, or none ({@see AskedSubagents}).
+     */
+    public const ASKED_SUBAGENTS = 'harness_asked_subagents';
+
+    /**
+     * What is stored of the subagents the paused step asks for: whether the
+     * application recorded the step, the run that asked, and the list, read
+     * from a row the harness wrote only. `known` is false where there is none.
+     *
+     * @internal
+     *
+     * @return array{host: bool, run: string, known: bool, asked: mixed}|null
+     */
+    public function pausedStepSubagents(): ?array
+    {
+        $step = $this->resolvableStep();
+        if ($step === null) {
+            return null;
+        }
+        $stored = $this->rowAt($step['position']);
+        $payload = self::isTrusted($stored) && is_array($stored->payload ?? null) ? $stored->payload : [];
+        $run = $stored->run_id ?? null;
+
+        return [
+            'host' => self::recordedByHost($step['assistant']),
+            'run' => is_string($run) ? $run : '',
+            'known' => array_key_exists(self::ASKED_SUBAGENTS, $payload),
+            'asked' => $payload[self::ASKED_SUBAGENTS] ?? null,
+        ];
     }
 
     /**

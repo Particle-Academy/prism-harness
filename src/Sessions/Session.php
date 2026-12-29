@@ -128,6 +128,9 @@ class Session
 
     private ?string $resolvedMode = null;
 
+    /** @var array<array-key, mixed>|null the run the last {@see self::beginRun()} replaced */
+    private ?array $runBefore = null;
+
     /**
      * The runner start this Session object is running, while its run lasts
      * (G-387): read by {@see self::ownsStart()}. Shared with the read-only
@@ -1970,6 +1973,7 @@ class Session
             // session, and is brought up to it. One that was lost is put back.
             // It is never overwritten otherwise.
             $state = $this->storedState();
+            $this->runBefore = $this->priorRun($state);
             $switched = is_string($state['mode'] ?? null) ? $state['mode'] : null;
             if ($switched !== null && (($state['mode_kept'] ?? null) !== $switched || $this->durable->get($this->key().':mode') === null)) {
                 $mark = $state[self::MODE_MARK] ?? null;
@@ -1990,6 +1994,19 @@ class Session
         }
 
         return $this;
+    }
+
+    /**
+     * The mode the run `$runId` began in, where it is the run this session's
+     * current one replaced; null when that is not known.
+     *
+     * @internal Read by a run that carries out what an earlier one asked.
+     */
+    public function modeOfRunBefore(string $runId): ?string
+    {
+        $mode = ($this->runBefore['id'] ?? null) === $runId ? ($this->runBefore['mode'] ?? null) : null;
+
+        return is_string($mode) ? $mode : null;
     }
 
     /**
