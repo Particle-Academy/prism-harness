@@ -401,6 +401,14 @@ it('keeps what a call did whose id an earlier turn used', function (string $form
         ->and($this->ran)->toBe($ran);
 })->with(['send', 'sendStructured', 'stream']);
 
+it('asks a provider class once for a turn whose tool calls it answered itself', function (string $form): void {
+    $this->provider->steps = [[new ToolCall('a', 'pay', ['to' => 'ALICE'])], [new ToolCall('b', 'pay', ['to' => 'BOB'])]];
+
+    expect(ownLoopTurn($form, 'go'))->toBeNull()
+        ->and($this->ran)->toBe(['pay ALICE', 'pay BOB'])
+        ->and($this->provider->given)->toHaveCount(1);
+})->with(['send', 'sendStructured']);
+
 it('stores a step whose calls can be told apart as the provider class gave it', function (string $form): void {
     $this->provider->steps = [[new ToolCall('a', 'pay', ['to' => 'ALICE']), new ToolCall('b', 'pay', ['to' => 'BOB'])]];
 

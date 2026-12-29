@@ -138,7 +138,7 @@ final readonly class StepCalls
                     $response->additionalContent), BlankTurns::lastAssistant($combined->messages), $run);
                 $generation->withMessages($continuation === null ? $combined->messages->all()
                     : $blank->continueWith($combined->messages->all(), $continuation));
-            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
@@ -284,7 +284,7 @@ final readonly class StepCalls
                     }
                     $generation->withMessages(array_values($messages));
                 }
-            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $builder->steps->isEmpty() ? $response : ($single !== null && $builder->steps->count() === 1 ? $single : $builder->toResponse());
@@ -468,7 +468,7 @@ final readonly class StepCalls
                 $record($continuation === null ? $messages : [...$messages, $continuation], $response);
                 $generation->withMessages($sent);
             } while ($continuation !== null || $final && ! $failed && $approvals === []
-                && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+                && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
                     || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } catch (Throwable $failure) {
@@ -529,13 +529,15 @@ final readonly class StepCalls
     /** @param list<ToolCall> $calls
      * @param  list<ToolResult>  $results
      */
-    private function continues(FinishReason $finish, array $calls, array $results, bool $stream = false): bool
+    private function continues(FinishReason $finish, array $calls, array $results, bool $endsWithCalls = true): bool
     {
         // Core continues an Anthropic server-tool pause without a local tool call.
         if ($finish === FinishReason::Pause && $calls === []) {
             return true;
         }
-        if (! in_array($finish, $stream ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)
+        // Ollama reports Stop for a step with tool calls, so a step that ends
+        // with its calls goes on whichever of the two it reports.
+        if (! in_array($finish, $endsWithCalls ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)
             || $calls === []) {
             return false;
         }

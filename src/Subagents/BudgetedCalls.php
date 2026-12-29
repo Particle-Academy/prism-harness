@@ -153,7 +153,7 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || (($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
@@ -302,7 +302,7 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
+            } while ($continuation !== null || ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, CallPairing::endsWithCalls($response))
                 && $run->ledger->steps() < $run->budget->maxSteps));
 
             return $builder->steps->isEmpty() ? $response : $builder->toResponse();
@@ -524,7 +524,7 @@ final readonly class BudgetedCalls
                         break;
                     }
                 }
-            } while ($continuation !== null || $final && ! $failed && $approvals === [] && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults, stream: true)
+            } while ($continuation !== null || $final && ! $failed && $approvals === [] && ($this->continues($response->finishReason, $response->toolCalls, $response->toolResults)
                     || ($response->finishReason === FinishReason::Stop && $response->toolCalls === [] && RunHooks::moreInput($run)))
                 && $run->ledger->steps() < $run->budget->maxSteps);
         } finally {
@@ -632,13 +632,14 @@ final readonly class BudgetedCalls
      * @param  array<ToolCall>  $calls
      * @param  array<ToolResult>  $results
      */
-    private function continues(FinishReason $finish, array $calls, array $results, bool $stream = false): bool
+    private function continues(FinishReason $finish, array $calls, array $results, bool $endsWithCalls = true): bool
     {
         // Core 0.123.0's Anthropic stream reports Stop even when maxSteps(1)
         // ends on executed tools; later core reports ToolCalls. Both are allowed
         // by our dependency floor. The pin test checks this real handler seam;
         // complete tool/result pairs, not that finish literal, drive its loop.
-        if ((! in_array($finish, $stream ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)) || $calls === []) {
+        // Ollama reports Stop for a step with tool calls, streamed or not.
+        if ((! in_array($finish, $endsWithCalls ? [FinishReason::ToolCalls, FinishReason::Stop] : [FinishReason::ToolCalls], true)) || $calls === []) {
             return false;
         }
         // Every call needs a result of its OWN, matched by position, never

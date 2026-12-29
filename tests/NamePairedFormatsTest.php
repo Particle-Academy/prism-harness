@@ -125,6 +125,34 @@ it('runs every call of an ordinary name-paired tool loop once, stores the step, 
         ->and($this->ran)->toBe($ran);
 })->with('ordinary name-paired tool loops');
 
+it('gives the model the results of an Ollama step under a cost limit', function (bool $stream): void {
+    config()->set('prism-harness.agent.provider', 'ollama');
+    config()->set('prism-harness.agent.max_cost_usd', 5.0);
+    config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+    config()->set('prism-harness.pricing', ['ollama' => ['m' => ['inputPerMTok' => 1, 'outputPerMTok' => 1, 'toolOverheadTokens' => 300]]]);
+    $this->replies = namePairedReplies('ollama', 'distinct', $stream);
+
+    expect(namePairedTurn($stream, 'go'))->toBeNull()
+        ->and($this->ran)->toBe(['lookup:a', 'other:b'])
+        ->and($this->sent)->toBe(2)
+        ->and(array_slice(array_column(json_decode((string) Http::recorded()->last()[0]->body(), true)['messages'], 'role'), -3))->toBe(['assistant', 'tool', 'tool']);
+})->with(['sent' => false, 'streamed' => true]);
+
+it('sends no further request while a call of an Ollama step waits for a person', function (bool $stream, bool $capped): void {
+    config()->set('prism-harness.agent.provider', 'ollama');
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['other']);
+    if ($capped) {
+        config()->set('prism-harness.agent.max_cost_usd', 5.0);
+        config()->set('prism-harness.agent.max_output_tokens_per_call', 1000);
+        config()->set('prism-harness.pricing', ['ollama' => ['m' => ['inputPerMTok' => 1, 'outputPerMTok' => 1, 'toolOverheadTokens' => 300]]]);
+    }
+    $this->replies = namePairedReplies('ollama', 'distinct', $stream);
+
+    expect(namePairedTurn($stream, 'go'))->toBeNull()
+        ->and($this->ran)->toBe(['lookup:a'])
+        ->and($this->sent)->toBe(1);
+})->with(['sent' => false, 'streamed' => true])->with(['without a limit' => false, 'with a cost limit' => true]);
+
 it('refuses with invalid_tool_call_id a name-paired step with a call of an empty name, and stores nothing', function (string $provider, bool $stream): void {
     config()->set('prism-harness.agent.provider', $provider);
     $this->replies = namePairedReplies($provider, 'empty-name', $stream);

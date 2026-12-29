@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Prism\Harness\Support;
 
 use Prism\Harness\Tools\CanonicalJson;
+use Prism\Prism\Structured\Response as StructuredResponse;
+use Prism\Prism\Text\Response as TextResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Prism\Prism\ValueObjects\ToolResult;
 
@@ -150,6 +152,16 @@ final class CallPairing
     public static function allAnswered(array $calls, array $results): bool
     {
         return ! in_array(false, self::answered(self::ofCalls($calls), [self::ofResults($results)]), true);
+    }
+
+    /**
+     * Whether the last step of a response made a tool call. The calls of a
+     * structured response are those of all its steps: a provider class that
+     * ran its own loop has them beside its final answer.
+     */
+    public static function endsWithCalls(TextResponse|StructuredResponse $response): bool
+    {
+        return ($response->steps->last() ?? $response)->toolCalls !== [];
     }
 
     /**
