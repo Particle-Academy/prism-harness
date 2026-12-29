@@ -3110,21 +3110,24 @@ it('starts an approved call later only when the run that was to carry the answer
  * run stores nothing behind that step.
  *
  * @param  Closure(string): void  $then  given the id of the run
+ * @param  (Closure(string): ?string)|null  $names  called before the step is stored, gives the run id it is stored with
  */
-function askedByTheApplicationMeanwhile(Closure $then): void
+function askedByTheApplicationMeanwhile(Closure $then, ?Closure $names = null): void
 {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
     $done = false;
-    G360::$onRequest = function () use ($then, &$done): void {
+    G360::$onRequest = function () use ($then, $names, &$done): void {
         if ($done) {
             return;
         }
         $done = true;
+        $run = g285RunId();
+        $named = $names === null ? null : $names($run);
         g285Web()->thread()->record([
             new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
                 toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
-        ]);
-        $then(g285RunId());
+        ], $named);
+        $then($run);
     };
     G360::$queue[] = G360::FAIL;
     $ended = null;
@@ -3187,6 +3190,45 @@ it('leaves a question open that nobody answered before the second Stop, and star
         expect($this->ran['weather'])->toBe(1)
             ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('approved');
     }
+});
+
+/** The application's question is ended: a yes to it is refused, and no later turn starts its call. */
+function expectOwnQuestionEnded(): void
+{
+    expect(g285Web()->approvalStatus('own_apr_1'))->toBe('cancelled')
+        ->and(fn () => g285Worker()->approve('own_apr_1'))->toThrow(ApprovalNotPending::class)
+        ->and(test()->ran['weather'])->toBe(0);
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect(test()->ran['weather'])->toBe(0)
+            ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('cancelled');
+    }
+}
+
+it('ends with a Stop a question the application stored with a run id, whichever run that is', function (string $named): void {
+    $seen = [];
+    askedByTheApplicationMeanwhile(function (string $run) use (&$seen): void {
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+        $seen[] = g285Cancel(g285Web(), $run);
+    }, fn (string $run): string => $named === 'the stopped run' ? $run : 'run_'.str_repeat('1', 24));
+    expect($seen)->toBe(['pending', CancelOutcome::Ok]);
+
+    expectOwnQuestionEnded();
+})->with(['the stopped run', 'another run']);
+
+it('takes no yes to a question the application stores after the Stop with the id of the stopped run', function (): void {
+    $seen = [];
+    askedByTheApplicationMeanwhile(function () use (&$seen): void {
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+    }, function (string $run) use (&$seen): string {
+        $seen[] = g285Cancel(g285Web(), $run);
+
+        return $run;
+    });
+    expect($seen)->toBe([CancelOutcome::Ok, 'cancelled']);
+
+    expectOwnQuestionEnded();
 });
 
 it('starts what a person answered during a run once when nobody stopped the run', function (): void {
