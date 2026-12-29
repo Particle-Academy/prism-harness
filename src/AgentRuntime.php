@@ -360,6 +360,7 @@ final readonly class AgentRuntime
                 // A runner start runs in the mode its declaration names; the
                 // session's mode slot is written only once the start commits.
                 $mode = $this->modes->forAgent($session->agent())->resolve($start['mode'] ?? $session->mode());
+                $this->assertUsableLimits($session, $mode, $context);
                 // Which run tree this run belongs to: decided once, here (G-381).
                 $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
                 // And how many steps it may take, from facts this runtime holds (G-387).
@@ -778,8 +779,9 @@ final readonly class AgentRuntime
      * linked child that lost its binding, or a supplied context that is
      * cancelled or whose time or tool-call limit is spent, would refuse the
      * resume after the decision was written, consuming the approval with
-     * nothing done. Steps and cost never refuse a decision: acting on it
-     * makes no model call. A cancelled run tree is refused by RunTrees.
+     * nothing done. Steps and cost do not refuse to store a decision: it
+     * stays, and a run with steps left acts on it. A cancelled run tree is
+     * refused by RunTrees.
      *
      * @internal Called by the session before it records decisions.
      *
@@ -1108,6 +1110,7 @@ final readonly class AgentRuntime
 
             try {
                 $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
+                $this->assertUsableLimits($session, $mode, $context);
                 // Which run tree this run belongs to: decided once, here (G-381).
                 $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
                 // And how many steps it may take, from facts this runtime holds (G-387).
@@ -1664,6 +1667,7 @@ final readonly class AgentRuntime
     private function streamStepTree(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
+        $this->assertUsableLimits($session, $mode, $context);
         $runId = $tagger->claimRunId();
         // Which run tree this run belongs to: decided once, here (G-381).
         $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
@@ -1827,6 +1831,7 @@ final readonly class AgentRuntime
     private function streamCapped(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, RunStepTagger $tagger, ?string $actor = null): Generator
     {
         $mode = $this->modes->forAgent($session->agent())->resolve($session->mode());
+        $this->assertUsableLimits($session, $mode, $context);
         $runId = $tagger->claimRunId();
         // Which run tree this run belongs to: decided once, here (G-381).
         $membership = app(RunTrees::class)->begin($session, $runId, $context, $prompt);
@@ -4345,28 +4350,31 @@ final readonly class AgentRuntime
     }
 
     /**
-     * `max_steps_ceiling` as a count (G-387): unset is no ceiling; a whole
-     * number is itself (a negative one 0); anything else, a non-finite or
-     * fractional number, one past the JSON-safe range, or a word, is 0. A
-     * ceiling that cannot be read never removes the cap.
+     * `max_steps_ceiling` as a count: unset is no ceiling. One that is no
+     * usable number is refused, as every other limit is.
      */
     private function stepCeilingConfig(?Session $session): ?int
     {
-        $value = $session === null ? ($this->config['max_steps_ceiling'] ?? null) : $this->agentValue($session, 'max_steps_ceiling');
-        if ($value === null) {
-            return null;
-        }
-        if (is_int($value)) {
-            return max(0, min($value, 9007199254740991));
-        }
-        if (is_string($value) && preg_match('/\A[0-9]{1,15}\z/', $value) === 1) {
-            return (int) $value;
-        }
-        if (is_float($value) && is_finite($value) && floor($value) === $value && $value >= 0 && $value <= 9007199254740991) {
-            return (int) $value;
-        }
+        $steps = RunBudget::steps($session === null ? ($this->config['max_steps_ceiling'] ?? null) : $this->agentValue($session, 'max_steps_ceiling'));
 
-        return 0;
+        // Not past what every reader of a stored count takes as a number.
+        return $steps === null ? null : min($steps, 9007199254740991);
+    }
+
+    /**
+     * Reads every configured limit this turn is held to, before there is a
+     * run: one that is no usable number is refused with nothing begun.
+     */
+    private function assertUsableLimits(Session $session, AgentMode $mode, ?RunContext $context): void
+    {
+        if ($context === null) {
+            $this->ceilingFor($session, $mode);
+            $this->floatConfig('max_cost_usd');
+            $this->nullableIntConfig('max_seconds');
+        }
+        if ($context === null || $session->agent() !== null) {
+            $this->nullableIntConfig('max_output_tokens_per_call', $session);
+        }
     }
 
     /**

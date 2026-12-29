@@ -317,26 +317,6 @@ final class RunLedger
     }
 
     /**
-     * Check cancellation, time and the tool-call count before acting on the
-     * person's recorded decisions, but not the step limit and not COST.
-     * Resolving makes no model call (G-387): a run parked on its last step,
-     * or with its cost spent, still runs the calls it was approved for and
-     * records their results, then stops on its budget with no model step
-     * after them. A decision that was accepted is acted on. The model call
-     * after them is admitted by {@see self::assertCallAvailable()}, where an
-     * unmetered cost cap still fails closed.
-     */
-    public function assertResolutionAvailable(RunBudget $budget): void
-    {
-        $this->guarded(function () use ($budget): void {
-            $stop = $this->exhaustionNow(self::forResolution($budget));
-            if ($stop !== null) {
-                throw $stop === self::CANCELLED && $this->cancelled ? RunNotPermitted::cancelled() : RunNotPermitted::exhausted($this->stopText($stop));
-            }
-        });
-    }
-
-    /**
      * Why acting on recorded decisions may not proceed now (a cancel, time,
      * the tool-call count), or null. The check a decision is refused on
      * before it is recorded, and the one the resume makes before it acts.
