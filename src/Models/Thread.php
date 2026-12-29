@@ -5875,7 +5875,16 @@ class Thread extends Model implements ThreadContract
             $scope = $payload['harness_tool_names'] ?? null;
             if (is_array($scope) && array_is_list($scope) && array_filter($scope, static fn (mixed $name): bool => ! is_string($name) || $name === '' || $name === '*') === []) {
                 /** @var list<string> $scope */
-                return array_values(array_unique($scope));
+                $scope = array_values(array_unique($scope));
+                $step = self::storedMessage($stored);
+                if ($step instanceof AssistantMessage && self::recordedByHost($step)) {
+                    // The application wrote this list: it adds no tool to those its step asks about.
+                    $asked = array_values(array_intersect($scope, self::requestedToolNames($step)));
+
+                    return $asked === [] ? $scope : $asked;
+                }
+
+                return $scope;
             }
 
             // Older workers did not persist the offer. Never reconstruct the
