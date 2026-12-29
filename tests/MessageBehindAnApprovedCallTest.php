@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Event;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Context\CompactionOutcome;
 use Prism\Harness\Contracts\CompactionStrategy;
+use Prism\Harness\Contracts\HasErrorCode;
 use Prism\Harness\Events\ApprovalNotCarriedOut;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Modes\ModeRegistry;
@@ -223,7 +224,18 @@ it('refuses a message of another process while the run holds the session and a r
         $rows[] = DB::table('harness_thread_messages')->count();
     };
 
-    behindApprove($way, $ids);
+    if ($row === 'a step with a question') {
+        // The new question waits for a person, so the run asks the provider nothing more.
+        $ended = null;
+        try {
+            $ended = behindApprove($way, $ids);
+        } catch (HasErrorCode $ended) {
+        }
+        expect($ended)->toBeInstanceOf(HasErrorCode::class)
+            ->and($ended?->code())->toBe('parked_elsewhere');
+    } else {
+        behindApprove($way, $ids);
+    }
 
     expect($refused)->toBeInstanceOf(SessionLocked::class)
         ->and($rows[1])->toBe($rows[0])
