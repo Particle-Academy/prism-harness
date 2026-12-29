@@ -1407,8 +1407,8 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   not started yet when it was carrying out several: the model reads `Not run: the run was
   cancelled.` for each. What is asked after the cancel is not affected. A cancel on the ledger
   of a `RunContext` stops that run only, and a later run can carry its approved calls out.
-  `plan.cancel()` ends the plan. A turn that is already running goes on to its end, and its calls
-  that need no approval still run. To stop that turn too, cancel its run with `session.cancel(runId)`.
+  `$plan->cancel()` ends the plan. A turn that is already running goes on to its end, and its calls
+  that need no approval still run. To stop that turn too, cancel its run with `$session->cancel($runId)`.
   An approved call that a plan's step asked for does not start once that plan was cancelled or
   replaced.
   Where a later run ended without carrying the answers out, `cancel()` takes the id of the run that

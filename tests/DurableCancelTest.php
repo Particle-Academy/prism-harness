@@ -1121,9 +1121,19 @@ it('reads the cancel record as committed now right before it stores the start of
 });
 
 it('locks the row it reads as committed now, and only that one', function (): void {
-    $connection = new MySqlConnection(static fn (): never => throw new LogicException('No database here.'));
+    // The queries as they are handed to the connection. It pretends, so none is sent.
+    $connection = new MySqlConnection(new PDO('sqlite::memory:'));
+    $queries = new ArrayObject;
+    $connection->beforeExecuting(static function (string $query) use ($queries): void {
+        $queries[] = $query;
+    });
     $store = new DatabaseSessionStore($connection);
-    $sql = fn (Closure $read): string => implode("\n", array_column($connection->pretend(static fn (): mixed => $read()), 'query'));
+    $sql = static function (Closure $read) use ($connection, $queries): string {
+        $queries->exchangeArray([]);
+        $connection->pretend(static fn (): mixed => $read());
+
+        return implode("\n", $queries->getArrayCopy());
+    };
 
     expect($sql(fn (): ?array => $store->current('a:cancel')))->toContain('`key` = ?')->toEndWith('lock in share mode')
         ->and($sql(fn (): ?array => $store->get('a:cancel')))->toContain('`key` = ?')->not->toContain('lock in share mode');
@@ -1297,14 +1307,21 @@ it('never starts an approved call of a cancelled subagent child', function (?str
     }
 
     expect($this->ran['weather'])->toBe(0)
-        ->and(g285ChildWeb()->approvalStatus($asked[0]))->toBe('cancelled');
+        ->and(g285ChildWeb()->approvalStatus($asked[0]))->toBe('cancelled')
+        // And the model of the child reads the same.
+        ->and((string) json_encode(g285ChildWeb()->thread()->storedMessages()->get()->pluck('payload')))
+        ->toContain(RUN_WAS_CANCELLED)
+        ->not->toContain('Not run: the delegation');
 })->with(['a tree of the harness' => [null], 'a tree of the application' => ['host_root']]);
 
-// Flags are bounded. Those of the step the session still waits on stay.
+// Flags are bounded. Those of the step the session still waits on stay: one
+// that would fall out is put behind the newest again, here at the 20th later
+// cancel and at the 40th.
 it('keeps the cancel of a step that still waits, however many runs are cancelled later', function (string $flag): void {
     [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
     $session = g285Web();
-    $runId = g285RunId();
+    // The run that asked.
+    $runId = (string) $session->thread()->approvalRunId($asked);
     $key = $session->key().':cancel';
     $store = new DatabaseSessionStore(DB::connection());
     expect(g285Cancel($session, $runId))->toBe(CancelOutcome::Ok);
@@ -1319,7 +1336,7 @@ it('keeps the cancel of a step that still waits, however many runs are cancelled
         $record['approvals'] += array_fill_keys(array_map(fn (int $n): string => 'other_'.$n, range(1, 250)), 'then');
     }
     $store->put($key, $record);
-    foreach (range(1, 25) as $n) {
+    foreach (range(1, 40) as $n) {
         (fn () => $this->recordCancel('run_'.str_pad((string) $n, 24, '0', STR_PAD_LEFT), false))->call($session);
     }
 
@@ -1350,12 +1367,17 @@ it('runs the calls of a new turn after a cancel, and an approved one once', func
     expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
 });
 
-/** A plan of `$steps` steps a person approved, not advanced yet. */
-function approvedPlan(int $steps): void
+/**
+ * A plan of `$steps` steps a person approved, not advanced yet. `$gated` names
+ * the tools that need an approval: the modes are read once, when first used.
+ *
+ * @param  list<string>  $gated
+ */
+function approvedPlan(int $steps, array $gated = ['weather']): void
 {
     config()->set('prism-harness.agent.modes.chat.plans', true);
     config()->set('prism-harness.plans.enabled', true);
-    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', $gated);
     G360::calls([['plan_draft', ['goal' => 'Plan the trip', 'steps' => G360::steps($steps)]]]);
     $pending = g285Worker()->send('Plan the trip')->pendingApprovals()[0];
     G360::text('Plan approved.');
@@ -1487,8 +1509,7 @@ it('refuses a yes to what a turn asked after its plan was cancelled', function (
 })->with(['advance', 'streamAdvance']);
 
 it('starts no further approved call once the plan is cancelled between two of them', function (): void {
-    approvedPlan(2);
-    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    approvedPlan(2, ['search', 'weather']);
     $this->during['search'] = fn () => cancelPlan();
     G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
     advancePlan('advance');
