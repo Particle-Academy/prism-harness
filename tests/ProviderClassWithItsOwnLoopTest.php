@@ -341,6 +341,55 @@ it('keeps the calls of every step of the turn when a later step has such ids', f
         ->and($this->ran)->toBe(['pay ALICE', 'pay BOB', 'pay CAROL']);
 })->with(['send', 'sendStructured'])->with(['arguments by name' => false, 'arguments by position' => true]);
 
+it('tells the next turn of each call once when a call and an equal one after it got their arguments by position and the first did not return', function (string $form): void {
+    $test = $this;
+    config()->set('prism-harness.agent.modes.chat.tools', ['flaky']);
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('flaky')->for('Fails once.')->withStringParameter('to', 'Who')->withoutErrorHandling()->using(function (string $to) use ($test): string {
+            $test->ran[] = 'flaky '.$to;
+
+            return count($test->ran) === 1 ? throw new DomainException('broken') : 'DONE '.$to;
+        }),
+    ]);
+    $this->provider->byPosition = true;
+    $this->provider->steps = [[new ToolCall('c', 'flaky', ['to' => 'ALICE']), new ToolCall('c', 'flaky', ['to' => 'ALICE'])]];
+
+    expect(ownLoopCode(ownLoopTurn($form, 'go')))->toBe('duplicate_tool_call_id')
+        ->and(ownLoopTold($this, $form))->toBe([['flaky', 'ALICE', 'Tool call has no stored result, it may have run'], ['flaky', 'ALICE', 'DONE ALICE']])
+        ->and($this->ran)->toBe(['flaky ALICE', 'flaky ALICE']);
+})->with(['send', 'sendStructured']);
+
+it('still tells the next turn that a call may have run when only the result of an equal call is stored', function (bool $byPosition): void {
+    // The tool calls itself with the arguments it got. The inner call does
+    // not return, and no step of the provider class holds it.
+    $test = $this;
+    config()->set('prism-harness.agent.modes.chat.tools', ['twin']);
+    app(ToolRegistry::class)->registerMany([
+        (new Tool)->as('twin')->for('Calls itself once.')->withStringParameter('to', 'Who')->withoutErrorHandling()->using(function (string $to) use ($test, $byPosition): string {
+            $test->ran[] = 'twin '.$to;
+            if (count($test->ran) > 1) {
+                throw new DomainException('broken');
+            }
+            try {
+                foreach ($test->provider->offered as $tool) {
+                    $tool->name() === 'twin' && $tool->handle(...($byPosition ? [$to] : ['to' => $to]));
+                }
+            } catch (DomainException) {
+                // The outer call goes on.
+            }
+
+            return 'RETURNED '.$to;
+        }),
+    ]);
+    $this->provider->byPosition = $byPosition;
+    $this->provider->steps = [[new ToolCall('a', 'twin', ['to' => 'ALICE'])]];
+
+    expect(ownLoopTurn('send', 'go'))->toBeNull()
+        ->and($this->ran)->toBe(['twin ALICE', 'twin ALICE'])
+        ->and(ownLoopTold($this, 'send'))->toEqualCanonicalizing([['twin', 'ALICE', 'Tool call has no stored result, it may have run'], ['twin', 'ALICE', 'RETURNED ALICE']])
+        ->and($this->ran)->toBe(['twin ALICE', 'twin ALICE']);
+})->with(['arguments by name' => false, 'arguments by position' => true]);
+
 it('keeps what a call did whose id an earlier turn used', function (string $form): void {
     $this->provider->steps = [[new ToolCall('c', 'pay', ['to' => 'ALICE'])]];
     expect(ownLoopTurn($form, 'go'))->toBeNull();

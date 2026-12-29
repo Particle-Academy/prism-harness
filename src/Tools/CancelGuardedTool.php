@@ -72,8 +72,10 @@ final class CancelGuardedTool extends DelegatingTool
 
         // The write-ahead journal row of an ungated call core runs inside a
         // model step, whose step is not stored yet (G-387 round 16): until
-        // its result is durable, the thread says it ran, or may have.
-        RunHooks::beforeUngatedCall($this->runId, $this->name(), $args);
+        // its result is durable, the thread says it ran, or may have. Its
+        // arguments stand under their names, as in the stored step: the row
+        // goes when a call with the same tool and arguments is stored.
+        RunHooks::beforeUngatedCall($this->runId, $this->name(), RunningStep::named($args, array_keys($this->inner->parameters())));
 
         // While it runs, a successful skill_read inside it is this run's
         // (G-391.4).

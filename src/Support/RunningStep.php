@@ -151,6 +151,22 @@ final class RunningStep
     }
 
     /**
+     * The arguments of a call under the names of the tool's parameters, as
+     * the step stores them: a provider class of the application can pass
+     * them by position.
+     *
+     * @param  array<int|string, mixed>  $arguments
+     * @param  list<string>  $parameters  the names of the tool's parameters
+     * @return array<int|string, mixed>
+     */
+    public static function named(array $arguments, array $parameters): array
+    {
+        return $arguments !== [] && array_is_list($arguments) && count($arguments) <= count($parameters)
+            ? array_combine(array_slice($parameters, 0, count($arguments)), $arguments)
+            : $arguments;
+    }
+
+    /**
      * The tool of a call is entered now.
      *
      * @param  array<int|string, mixed>  $arguments
@@ -176,10 +192,7 @@ final class RunningStep
         if ($approved === null && $run->step === null) {
             // A provider class of the application runs its calls itself. The
             // call is kept as the tool got it, and stored under an id of its own.
-            if ($arguments !== [] && array_is_list($arguments) && count($arguments) <= count($parameters)) {
-                $arguments = array_combine(array_slice($parameters, 0, count($arguments)), $arguments);
-            }
-            $run->alone[] = ['call' => new ToolCall('', $tool, $arguments), 'result' => null];
+            $run->alone[] = ['call' => new ToolCall('', $tool, self::named($arguments, $parameters)), 'result' => null];
 
             return array_key_last($run->alone);
         }
