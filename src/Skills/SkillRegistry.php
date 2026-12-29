@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Skills;
 
-use InvalidArgumentException;
+use Prism\Harness\Exceptions\SkillRefused;
 use Prism\Prism\Tool;
 
 final readonly class SkillRegistry
@@ -29,18 +29,18 @@ final readonly class SkillRegistry
     public function read(string $name, string $path): string
     {
         if (preg_match('/^[a-z0-9][a-z0-9_-]*$/', $name) !== 1) {
-            throw new InvalidArgumentException('Skill name is invalid.');
+            throw new SkillRefused('Skill name is invalid.');
         }
 
         $relative = str_replace('\\', '/', trim($path));
         if ($relative === '' || str_starts_with($relative, '/') || preg_match('#(^|/)\.\.(/|$)#', $relative) === 1) {
-            throw new InvalidArgumentException('Skill path must stay inside the registered skill.');
+            throw new SkillRefused('Skill path must stay inside the registered skill.');
         }
 
         $skillRoot = realpath($this->root.DIRECTORY_SEPARATOR.$name);
         $file = realpath($this->root.DIRECTORY_SEPARATOR.$name.DIRECTORY_SEPARATOR.str_replace('/', DIRECTORY_SEPARATOR, $relative));
         if ($skillRoot === false || $file === false || ! is_file($file) || ! str_starts_with($file, $skillRoot.DIRECTORY_SEPARATOR)) {
-            throw new InvalidArgumentException(sprintf('Skill resource [%s/%s] was not found.', $name, $relative));
+            throw new SkillRefused(sprintf('Skill resource [%s/%s] was not found.', $name, $relative));
         }
 
         $contents = file_get_contents($file);
@@ -59,7 +59,7 @@ final readonly class SkillRegistry
             ->withStringParameter('path', 'Path relative to that skill root, such as remotion-create/REFERENCE.md.')
             ->using(function (string $skill, string $path) use ($allowedSkills): string {
                 if ($allowedSkills !== null && ! in_array($skill, $allowedSkills, true)) {
-                    throw new InvalidArgumentException('This skill is not available in the active agent mode.');
+                    throw new SkillRefused('This skill is not available in the active agent mode.');
                 }
 
                 return $this->read($skill, $path);
