@@ -698,9 +698,9 @@ that outlasts its turn is different: the turn is held until the tool completes, 
 In a step that harness 0.26.12 or later stored, an approval your application stored with `record()` is
 used by the next `send('')` or `stream('')`. A `sendStructured('')` without a time limit, a cost limit
 and subagents can leave such an approval unused on Azure, DeepSeek, Groq, Ollama, OpenAI's chat
-completions, Qwen, xAI and Z: the turn then answers and the call does not run, not in a later turn
-either. The call can still run there, for example when a system message stands behind its step. Use
-`send('')` to run it. When the call did not run, the model reads
+completions, Perplexity, Qwen, Replicate, xAI and Z: the turn then answers and the call does not run,
+not in a later turn either. The call can still run there, for example when a system message stands
+behind its step. Use `send('')` to run it. When the call did not run, the model reads
 `Tool call was not run because a message followed its approval`. To run the call, let the model
 ask for it again.
 
@@ -2516,7 +2516,15 @@ runs with no further model step, and the next `advance()` blocks the plan.
   `Tool call was not run because its tool is not offered`. Register the tool, and choose the mode that
   lists it, before you store the question. When a tool source fails at that moment, `record()` fails
   with its error and stores nothing. On a thread you reached without its session, the harness notes it
-  only when nothing registered for the thread's agent could supply the tool.
+  only when nothing registered for the thread's agent could supply the tool. A source you register with
+  `ToolRegistry::registerProvider()` can list in `names` every tool name it can ever supply; without
+  that list the harness cannot tell in advance what it supplies, and notes nothing on such a thread.
+  With the list the rule above applies there too, and a name you leave out counts as not supplied, also
+  when the source supplies that tool later: a session still offers it, but the call of that stored step
+  never runs.
+- `approvalStatus()` and a plan can read `denied` for an approved call that ran, when its denial was
+  stored after the call started and its tool returned exactly the text the harness itself gives a call
+  it refuses. This changes only what is shown, never whether a call runs.
 - When your application stores a step itself and runs one of its calls, the harness does not know that
   the call ran, and an approval given after that can run it again. Store the result of each call your
   application runs before you ask for an approval.
