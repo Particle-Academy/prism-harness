@@ -28,7 +28,7 @@ use Prism\Prism\ValueObjects\ToolOutput;
 use Prism\Prism\ValueObjects\ToolResult;
 use Tests\Support\G360;
 
-const UNSERIALISABLE_TEXT = "The tool's result could not be serialised, so it was not recorded.";
+const UNSERIALISABLE_TEXT = 'The tool ran, but its result could not be written as JSON, so it is not shown. Running it again may repeat what it did.';
 
 beforeEach(function (): void {
     Http::preventStrayRequests();
