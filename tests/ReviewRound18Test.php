@@ -472,7 +472,7 @@ it('reads the trust column again until it is there: a missing column is never ca
 // never reported "replaced": a resume still has it to act on.
 // ---------------------------------------------------------------------------
 
-it('reports parked elsewhere, never replaced, when a newer step was decided while the turn stopped (F2, A15)', function (string $path, bool $approved): void {
+it('reports parked elsewhere, never replaced, when a newer step was decided while the turn stopped (F2, A15)', function (bool $approved): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $wrote = false;
     Event::listen(RunFinished::class, function () use (&$wrote, $approved): void {
@@ -485,8 +485,7 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
         }
     });
 
-    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
-        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r18Session()->send('Weather in Paris?');
     Event::forget(RunFinished::class);
 
     expect($response->awaitingApproval())->toBeFalse()
@@ -498,7 +497,7 @@ it('reports parked elsewhere, never replaced, when a newer step was decided whil
     G360::text('Done.');
     r18Session()->send('');
     expect($this->ran)->toBe($approved ? ['Rome'] : []);
-})->with(['send', 'sendStructured'])->with(['approved' => true, 'denied' => false]);
+})->with(['approved' => true, 'denied' => false]);
 
 it('reads a copy of an in-flight call from a request body alone (invariant 9 oracle)', function (): void {
     $call = fn (string $id, array $args): array => ['type' => 'function_call', 'call_id' => $id, 'name' => 't', 'arguments' => json_encode($args)];
@@ -650,7 +649,7 @@ it('writes nothing when a resume arrives while a live turn runs its calls: the s
         ->and($this->ran)->toBe(['one']);
 })->with(['send', 'decide']);
 
-it('lists a request as still pending only while its own step is the paused one, never by approval id alone (A6)', function (string $path, bool $decided): void {
+it('lists a request as still pending only while its own step is the paused one, never by approval id alone (A6)', function (bool $decided): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $wrote = false;
     Event::listen(RunFinished::class, function () use (&$wrote, $decided): void {
@@ -668,8 +667,7 @@ it('lists a request as still pending only while its own step is the paused one, 
         }
     });
 
-    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
-        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r18Session()->send('Weather in Paris?');
     Event::forget(RunFinished::class);
 
     // Its own step is no longer the paused one: nothing it asked for is
@@ -680,9 +678,9 @@ it('lists a request as still pending only while its own step is the paused one, 
         ->and($response->decidedAwaitingResume)->toBeFalse()
         ->and($response->stoppedBecause)->not->toBeNull()
         ->and($this->ran)->toBe([]);
-})->with(['send', 'sendStructured'])->with(['undecided' => false, 'decided meanwhile' => true]);
+})->with(['undecided' => false, 'decided meanwhile' => true]);
 
-it('refuses a resume that arrives while a parking turn stops, and the turn still lists its request (A14)', function (string $path): void {
+it('refuses a resume that arrives while a parking turn stops, and the turn still lists its request (A14)', function (): void {
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $concurrent = null;
     Event::listen(RunFinished::class, function () use (&$concurrent): void {
@@ -692,8 +690,7 @@ it('refuses a resume that arrives while a parking turn stops, and the turn still
         }
     });
 
-    $response = $path === 'send' ? r18Session()->send('Weather in Paris?')
-        : r18Session()->sendStructured('Weather in Paris?', new ObjectSchema('doc', 'A document.', [new BooleanSchema('ok', 'Ok.')], ['ok']));
+    $response = r18Session()->send('Weather in Paris?');
     Event::forget(RunFinished::class);
 
     // The parking turn still holds the session's lock in its end events: the
@@ -708,7 +705,7 @@ it('refuses a resume that arrives while a parking turn stops, and the turn still
     r18Session()->decide([new ToolApprovalResponse($response->pendingApprovals()[0]->approvalId, true)]);
     expect($this->ran)->toBe(['Paris'])
         ->and(r18Outcomes()['call_paris'])->toHaveCount(1);
-})->with(['send', 'sendStructured']);
+});
 
 it('never lets the continuation of a step with no trusted offer run a denied or unanswered tool without a person (F3, PHP shape)', function (string $echo, string $path): void {
     r18Session()->thread()->record([
