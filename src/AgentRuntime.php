@@ -5432,8 +5432,18 @@ final readonly class AgentRuntime
                     return $starting = $starts === null || $starts();
                 }, $session->runLease(),
                 // A Stop that lands after the turn began, too: this run's own
-                // flag, or that of what the approval was asked for.
-                static fn (string $id): bool => $session->cancelRequestedFor($runId) || $session->approvalCancelled($id));
+                // flag, or that of what the approval was asked for. Asked again
+                // with a locking read as the last thing before the start is
+                // stored: the transaction can have an older snapshot.
+                static function (string $id) use ($session, $runId): bool {
+                    foreach ([false, true] as $now) {
+                        if ($session->cancelRequestedFor($runId, $now) || $session->approvalCancelled($id, now: $now)) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                });
             if ($started instanceof ApprovalNotCarriedOut) {
                 event($started);
 

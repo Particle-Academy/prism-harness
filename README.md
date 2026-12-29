@@ -1407,6 +1407,8 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   not started yet when it was carrying out several: the model reads `Not run: the run was
   cancelled.` for each. What is asked after the cancel is not affected. A cancel on the ledger
   of a `RunContext` stops that run only, and a later run can carry its approved calls out.
+  A durable store of your own that reads from a database snapshot should implement
+  `ReadsCurrentState`, as the database store does, so that a cancel is seen up to the start of a call.
 - **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
   handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
   `cancelled` only when its durable flag, its tree's, or its own ledger says so.

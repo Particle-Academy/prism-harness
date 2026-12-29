@@ -2,12 +2,14 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Events\QueryExecuted;
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
-use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
+use Prism\Harness\Contracts\ReadsCurrentState;
 use Prism\Harness\Enums\CancelOutcome;
 use Prism\Harness\Enums\CompleteOutcome;
 use Prism\Harness\Events\PendingToolSettled;
@@ -33,7 +35,6 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\PendingTool;
-use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Schema\StringSchema;
@@ -46,6 +47,7 @@ use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
+use Tests\Fixtures\SwitchingStore;
 use Tests\Support\G360;
 
 // G-285: a durable, cross-process cancel. Every test drives the public
@@ -1039,35 +1041,148 @@ it('ends the second call of an application\'s own step when the run that carries
     expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 });
 
-// The cancel lands after the turn read the conversation and checked the run,
-// while the policy is asked about the call: the start is not stored.
-it('stores no start for an approved call when the cancel lands just before it', function (): void {
-    config()->set('prism-harness.agent.authorize_tools', true);
-    app()->forgetInstance(ToolAuthorizer::class);
-    app()->forgetInstance(AgentRuntime::class);
-    Gate::define(ToolAuthorizer::ABILITY, fn (?Participant $user, Session $session, Tool $tool): bool => true);
+/**
+ * From now on another worker cancels the run once, in the step that stores the
+ * start of an approved call: after the policies were asked and the run was
+ * checked, as that step reads the stored mode. What the cancel answered is noted.
+ *
+ * @return ArrayObject<int, CancelOutcome>
+ */
+function cancelsAsTheStartIsStored(): ArrayObject
+{
     $level = DB::transactionLevel();
-    $armed = false;
-    $outcome = null;
-    Gate::define(ToolAuthorizer::CALL_ABILITY, function (?Participant $user, Session $session, Tool $tool, array $arguments) use (&$armed, &$outcome, $level): bool {
-        // Only in the step that stores the start, which holds the thread.
-        if ($armed && $outcome === null && DB::transactionLevel() > $level) {
-            $outcome = g285Cancel(g285Web(), g285RunId());
+    $outcome = new ArrayObject;
+    $done = false;
+    DB::listen(function (QueryExecuted $query) use ($outcome, $level, &$done): void {
+        // That step holds the thread, in a transaction.
+        if ($done || DB::transactionLevel() <= $level || preg_match('/^\s*select\b/i', $query->sql) !== 1
+            || array_filter($query->bindings, static fn (mixed $value): bool => is_string($value) && str_ends_with($value, ':mode') && ! str_starts_with($value, 'lock:')) === []) {
+            return;
         }
-
-        return true;
+        $done = true;
+        $outcome[] = g285Cancel(g285Web(), g285RunId());
     });
+
+    return $outcome;
+}
+
+// The cancel lands after the turn read the conversation and checked the run,
+// in the step that would store the start of the call: it is not stored.
+it('stores no start for an approved call when the cancel lands just before it', function (): void {
     [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
-    $armed = true;
+    $outcome = cancelsAsTheStartIsStored();
 
     expect(g285Turn('send', '')?->code())->toBe('run_cancelled')
-        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and($outcome[0])->toBe(CancelOutcome::Ok)
         ->and($this->ran['weather'])->toBe(0)
         ->and(G360::threadText())->not->toContain('"harness_started"')
         ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
     G360::text('Fine.');
     g285Turn('send', 'Something else');
     expect($this->ran['weather'])->toBe(0);
+});
+
+/** The database store, noting when an entry is read as committed now, and how deep in transactions. */
+final class NotesCurrentReads extends DatabaseSessionStore
+{
+    /** @var list<array{string, int}> */
+    public array $reads = [];
+
+    #[Override]
+    public function current(string $key): ?array
+    {
+        $this->reads[] = [$key, DB::transactionLevel()];
+
+        return parent::current($key);
+    }
+}
+
+it('reads the cancel record as committed now right before it stores the start of an approved call', function (): void {
+    answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    $level = DB::transactionLevel();
+    $store = new NotesCurrentReads(DB::connection());
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store, $store, runtime: app(AgentRuntime::class));
+    $after = null;
+    DB::listen(function (QueryExecuted $query) use ($store, &$after): void {
+        if ($after === null && str_contains(implode(' ', array_filter($query->bindings, is_string(...))), '"harness_started"')) {
+            $after = count($store->reads);
+        }
+    });
+    G360::text('Sunny.');
+    $session->send('');
+
+    expect($this->ran['weather'])->toBe(1)
+        ->and($store->reads)->not->toBe([])
+        // All of them before the start is stored, inside its transaction.
+        ->and($after)->toBe(count($store->reads))
+        ->and(array_column($store->reads, 0))->toContain($session->key().':cancel')
+        ->and(min(array_column($store->reads, 1)))->toBeGreaterThan($level);
+});
+
+it('locks the row it reads as committed now, and only that one', function (): void {
+    $connection = new MySqlConnection(static fn (): never => throw new LogicException('No database here.'));
+    $store = new DatabaseSessionStore($connection);
+    $sql = fn (Closure $read): string => implode("\n", array_column($connection->pretend(static fn (): mixed => $read()), 'query'));
+
+    expect($sql(fn (): ?array => $store->current('a:cancel')))->toContain('`key` = ?')->toEndWith('lock in share mode')
+        ->and($sql(fn (): ?array => $store->get('a:cancel')))->toContain('`key` = ?')->not->toContain('lock in share mode');
+});
+
+it('sees a cancel just before a start with a store that has no such read', function (): void {
+    $store = SwitchingStore::forTheApplication('database');
+    app()->forgetInstance(PrismHarness::class);
+    app()->forgetInstance(AgentRuntime::class);
+    expect($store)->not->toBeInstanceOf(ReadsCurrentState::class);
+    [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    $outcome = cancelsAsTheStartIsStored();
+
+    expect(g285Turn('send', '')?->code())->toBe('run_cancelled')
+        ->and($outcome[0])->toBe(CancelOutcome::Ok)
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+});
+
+/** The database store, whose read of an entry as committed now fails once when told to. */
+final class RefusesACurrentRead extends DatabaseSessionStore
+{
+    public bool $refuses = false;
+
+    #[Override]
+    public function current(string $key): ?array
+    {
+        if ($this->refuses) {
+            $this->refuses = false;
+
+            throw new RuntimeException('Lock wait timeout exceeded.');
+        }
+
+        return parent::current($key);
+    }
+}
+
+it('starts no call when the cancel record cannot be locked, and leaves its approval as it was', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    dropAfterTheAnswer(g285Worker(), $asked, [true, true]);
+    $store = new RefusesACurrentRead(DB::connection());
+    $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store, $store, runtime: app(AgentRuntime::class));
+    $this->during['search'] = function () use ($store): void {
+        $store->refuses = true;
+    };
+
+    expect(fn () => $session->send('Something else'))->toThrow(RuntimeException::class, 'Lock wait timeout exceeded.')
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(substr_count(G360::threadText(), '"harness_started"'))->toBe(1)
+        ->and(G360::threadText())->not->toContain('Something else')
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('approved');
+
+    // The yes stands: the next turn carries it out, once.
+    foreach (['', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
+    }
 });
 
 // A child answers in a session of its own. In a tree the application built,

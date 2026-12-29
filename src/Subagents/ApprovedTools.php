@@ -90,8 +90,8 @@ final class ApprovedTools
      */
     private static ?array $pass = null;
 
-    /** The refusal of a run that stopped before one of its approved calls started. */
-    private static ?RunNotPermitted $stopped = null;
+    /** What ended a run before one of its approved calls started: that call still waits. */
+    private static ?Throwable $stopped = null;
 
     /** @var list<ResolutionAnnouncement> resolutions in progress, innermost last */
     private static array $resolving = [];
@@ -333,7 +333,9 @@ final class ApprovedTools
         $admitted = $tool?->admitsCall($toolCall->arguments()) ?? true;
         try {
             $outcome = self::$starter === null ? null : (self::$starter)($toolCall, static fn (): bool => $admitted && ($tool?->stillAdmitsCall() ?? true));
-        } catch (RunNotPermitted $stopped) {
+        } catch (Throwable $stopped) {
+            // The run was stopped, or its start could not be stored: a lock
+            // the database did not give, say.
             $tool?->dropsCall();
 
             throw self::$stopped = $stopped;

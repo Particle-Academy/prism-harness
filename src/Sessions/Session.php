@@ -13,6 +13,7 @@ use Prism\Harness\Contracts\AgentTaskSource;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\ReadsCurrentState;
 use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\CancelOutcome;
@@ -2396,16 +2397,31 @@ class Session
      * Whether a person cancelled this run (G-285), read from the durable store.
      *
      * @internal Read by the runtime's cancel checks.
+     *
+     * @param  bool  $now  as committed now, also inside an older transaction, and locked until that ends ({@see ReadsCurrentState})
      */
-    public function cancelRequestedFor(string $runId): bool
+    public function cancelRequestedFor(string $runId, bool $now = false): bool
     {
-        $record = $this->durable->get($this->cancelKey());
+        $record = $this->durableEntry($this->cancelKey(), $now);
         $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
 
         // A run of a run tree a person cancelled is cancelled with it,
         // whichever session the cancel was made on: the tree the run began
         // in, and nothing else (G-381).
-        return array_key_exists($runId, $runs) || app(RunTrees::class)->treeCancelled($this, $this->runTree($runId));
+        return array_key_exists($runId, $runs) || app(RunTrees::class)->treeCancelled($this, $this->runTree($runId), $now);
+    }
+
+    /**
+     * An entry of the durable store; with `$now` as committed now, where the
+     * store can read it so.
+     *
+     * @internal
+     *
+     * @return array<string, mixed>|null
+     */
+    public function durableEntry(string $key, bool $now): ?array
+    {
+        return $now && $this->durable instanceof ReadsCurrentState ? $this->durable->current($key) : $this->durable->get($key);
     }
 
     /**
@@ -2415,20 +2431,22 @@ class Session
      * cancel on the ledger of a run context is not one.
      *
      * @internal Asked before an approved call starts, and when a turn begins.
+     *
+     * @param  bool  $now  as {@see self::cancelRequestedFor()} takes it
      */
-    public function approvalCancelled(string $approvalId, ?Thread $thread = null): bool
+    public function approvalCancelled(string $approvalId, ?Thread $thread = null, bool $now = false): bool
     {
         $thread ??= $this->thread();
         $asker = $thread->approvalRunId($approvalId);
-        if ($asker !== null && $this->cancelRequestedFor($asker)) {
+        if ($asker !== null && $this->cancelRequestedFor($asker, $now)) {
             return true;
         }
-        $approvals = $this->durable->get($this->cancelKey())['approvals'] ?? null;
+        $approvals = $this->durableEntry($this->cancelKey(), $now)['approvals'] ?? null;
         if (is_array($approvals) && array_key_exists($approvalId, $approvals)) {
             return true;
         }
         foreach ($thread->runsCarryingOut($approvalId) as $runId) {
-            if ($this->cancelRequestedFor($runId)) {
+            if ($this->cancelRequestedFor($runId, $now)) {
                 return true;
             }
         }

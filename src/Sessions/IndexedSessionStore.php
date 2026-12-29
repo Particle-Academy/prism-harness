@@ -8,12 +8,13 @@ use Closure;
 use Prism\Harness\Contracts\FencedSessionStore;
 use Prism\Harness\Contracts\HeldSessionLocks;
 use Prism\Harness\Contracts\MergesOwnedState;
+use Prism\Harness\Contracts\ReadsCurrentState;
 use Prism\Harness\Contracts\RenewsFencedLock;
 use Prism\Harness\Contracts\SessionStore;
 use Prism\Harness\Enums\Durability;
 
 /** Records logical resources before their first write; reads never allocate an index entry. */
-final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwnedState, RenewsFencedLock
+final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwnedState, ReadsCurrentState, RenewsFencedLock
 {
     public function __construct(
         private SessionStore $inner,
@@ -41,6 +42,12 @@ final readonly class IndexedSessionStore implements HeldSessionLocks, MergesOwne
     public function get(string $key): ?array
     {
         return $this->inner->get($key);
+    }
+
+    /** As the wrapped store reads it, with `get()` where that one has no such read. */
+    public function current(string $key): ?array
+    {
+        return $this->inner instanceof ReadsCurrentState ? $this->inner->current($key) : $this->inner->get($key);
     }
 
     public function put(string $key, array $payload, ?int $ttlSeconds = null): void
