@@ -92,6 +92,7 @@ beforeEach(function (): void {
             }),
     ]);
 
+    $this->releases = [];
     $this->events = [];
     $events = &$this->events;
     Event::listen([RunReaped::class, RunSuspect::class, RunCancelled::class, RunFinished::class, RunFailed::class, RunIndexOverflowed::class],
@@ -99,6 +100,21 @@ beforeEach(function (): void {
             $events[] = $event;
         });
 });
+
+// A killed worker never releases its lock, but this process lives on: what
+// it holds would still count as held in every test after this one.
+afterEach(function (): void {
+    foreach ($this->releases as $release) {
+        $release();
+    }
+});
+
+/** Takes the session's fenced lock for the rest of the test, as a worker that never releases it. */
+function g391Hold(Session $session): void
+{
+    $release = $session->holdFencedLock(300, 0);
+    test()->releases = [...test()->releases, $release];
+}
 
 /** The worker process's owner identity: host-a, pid 4242, started at G391_WORKER_START. */
 function g391WorkerOwners(?string $installation): void
@@ -170,7 +186,7 @@ function g391Names(array $events): array
 function g391Crashed(string $name = 'Ada'): string
 {
     $session = g391Worker($name);
-    $session->holdFencedLock(300, 0);
+    g391Hold($session);
     $runId = 'run_'.bin2hex(random_bytes(12));
     $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
     g391ExpireLease($session->key());
@@ -440,7 +456,7 @@ it('never takes a lease a new holder took while the reaper stalled, nor deletes 
     $stalling->onState = function () use ($key, &$holder): void {
         g391ExpireLease($key);
         $holder = g391Web();
-        $holder->holdFencedLock(300, 0);
+        g391Hold($holder);
     };
     $reaper = new RunReaper($stalling, new DatabaseSessionStore(DB::connection()), new G391Clock(G391_LATE),
         g391Probe([]), g391Registry('expired'), 'inst-a', 'host-b', 30, 86400);
@@ -582,7 +598,7 @@ it('lists without acting on a dry run, and writes its heartbeat only when it act
 
 it('reaps a named agent’s run through the same fence and the same rules', function (): void {
     $session = app(PrismHarness::class)->forAgent('scout')->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat');
-    $session->holdFencedLock(300, 0);
+    g391Hold($session);
     $runId = 'run_'.bin2hex(random_bytes(12));
     $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
     g391ExpireLease($session->key());
@@ -604,7 +620,7 @@ it('reaps a run on a session built over its own stores, with a reaper over those
     });
     $store = static fn (): DatabaseSessionStore => new DatabaseSessionStore(DB::connection(), 'g391_other_state');
     $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', $store(), $store(), runtime: app(AgentRuntime::class));
-    $session->holdFencedLock(300, 0);
+    g391Hold($session);
     $runId = 'run_'.bin2hex(random_bytes(12));
     $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);
     DB::table('g391_other_state')->where('key', 'lock:'.$session->key())->update(['expires_at' => '2000-01-01 00:00:00']);
@@ -662,7 +678,7 @@ it('logs a run it could not index under one stable key, at warning, with no erro
         }
     };
     $session = new Session(Participant::query()->firstOrCreate(['name' => 'Ada']), 'chat', new DatabaseSessionStore(DB::connection()), $failing, runtime: app(AgentRuntime::class));
-    $session->holdFencedLock(300, 0);
+    g391Hold($session);
     $runId = 'run_'.bin2hex(random_bytes(12));
     // The run still begins: the index is a candidate list, never the run's state.
     $session->beginRun($runId, 'chat', 'openai', 'gpt-4o', leaseSeconds: 300);

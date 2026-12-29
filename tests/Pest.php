@@ -4,6 +4,7 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Schema;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\Sessions\Session;
 use Prism\Prism\Providers\OpenAI\Maps\MessageMap as OpenAIMessageMap;
 use Tests\TestCase;
 
@@ -191,3 +192,14 @@ uses()->afterEach(function (): void {
     }
     expect($failures)->toBe([], 'The harness would send a call and its result that do not pair');
 })->in(__DIR__);
+
+// Which session locks this process holds is kept in a static list, and every
+// test runs in one process: a lock a test takes and never releases must not
+// count as held in the tests after it. Cleared before as well, because a
+// failure above ends the after-checks of its test.
+uses()->beforeEach(fn () => harnessForgetHeldLocks())->afterEach(fn () => harnessForgetHeldLocks())->in(__DIR__);
+
+function harnessForgetHeldLocks(): void
+{
+    (new ReflectionProperty(Session::class, 'held'))->setValue(null, []);
+}

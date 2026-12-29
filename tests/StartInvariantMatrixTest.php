@@ -626,7 +626,8 @@ it('holds every child-state reader at every phase of a runner start, inside and 
         if ($danger) {
             $tools[] = (new Tool)->as('danger')->for('Danger.')->withStringParameter('text', 'Text')
                 ->using(function (string $text): string {
-                    test()->ran['danger']++;
+                    $test = test();
+                    $test->ran = [...$test->ran, 'danger' => $test->ran['danger'] + 1];
 
                     return 'done';
                 });

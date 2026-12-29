@@ -45,12 +45,10 @@ function gatedBuildSession(): Session
 it('keeps an approved call whose gated tool fails to build at the resume, and runs it on the next', function (string $kind): void {
     $ran = [];
     $builds = 0;
-    $failNext = false;
-    $build = function () use (&$ran, &$builds, &$failNext): Tool {
+    $failing = false;
+    $build = function () use (&$ran, &$builds, &$failing): Tool {
         $builds++;
-        if ($failNext) {
-            $failNext = false;
-
+        if ($failing) {
             throw new RuntimeException('The MCP server is unavailable.');
         }
 
@@ -67,14 +65,16 @@ it('keeps an approved call whose gated tool fails to build at the resume, and ru
 
     $id = gatedBuildSession()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
 
-    // The first build at the resume fails.
-    $failNext = true;
+    // No build succeeds while the answer is given and the call resumed: the
+    // harness also builds the tool once to announce the answer.
+    $failing = true;
     $first = null;
     try {
         gatedBuildSession()->approve($id);
     } catch (Throwable $e) {
         $first = $e;
     }
+    $failing = false;
     $outcomes = [];
     foreach (gatedBuildSession()->thread()->storedMessages()->reorder('position')->get() as $row) {
         foreach ($row->payload['tool_results'] ?? [] as $result) {
