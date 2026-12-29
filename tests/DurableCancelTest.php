@@ -25,6 +25,7 @@ use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Exceptions\SessionLockLost;
+use Prism\Harness\Exceptions\UnmappableContent;
 use Prism\Harness\Flow\WorkflowBudgets;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Plans\Plans;
@@ -3107,5 +3108,68 @@ it('carries the stored yes out once when nobody stops the subagent\'s start', fu
         expect(g285Turn('send', $task))->toBeNull()
             ->and($this->ran['weather'])->toBe(1)
             ->and(g285ChildWeb()->approvalStatus($asked))->toBe('approved');
+    }
+});
+
+/**
+ * The pending record with a held step whose first row holds a value no version
+ * here can read.
+ *
+ * @param  array<string, mixed>  $record
+ * @return array<string, mixed>
+ */
+function withAnUnreadableHeldRow(array $record): array
+{
+    $record['held'][0]['payload']['additional_content'] = ['__prism_class' => 'Prism\Prism\ValueObjects\NoSuchValue'];
+
+    return $record;
+}
+
+it('stores the Stop of a run also when a held row cannot be read', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    dropAfterTheAnswer(g285Worker(), $asked, [true, true]);
+    $stopped = null;
+    $outcome = null;
+    $this->during['search'] = function () use (&$stopped, &$outcome): void {
+        $stopped = g285RunId();
+        g285Web()->putPendingToolRecord(withAnUnreadableHeldRow(['run_id' => 'run_'.str_repeat('a', 24), 'calls' => [], 'journal' => [], 'tool_names' => [],
+            'held' => [['type' => 'assistant', 'payload' => ['content' => '', 'tool_calls' => [], 'tool_approval_requests' => [['approval_id' => 'held_apr_1', 'tool_call_id' => 'held_1']]]]]]));
+        $outcome = g285Cancel(g285Web(), $stopped);
+    };
+    $refused = g285Turn('send', '');
+    g285Web()->putPendingToolRecord(null);
+
+    $record = (new DatabaseSessionStore(DB::connection()))->get(g285Web()->key().':cancel');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and($refused?->code())->toBe('run_cancelled')
+        ->and(array_keys($record['runs'] ?? []))->toBe([$stopped])
+        ->and($record['approvals'] ?? [])->toHaveKey($asked[1])
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+    $this->during = [];
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+it('ends what a held step asked for also when the step cannot be read at the Stop', function (): void {
+    [$run, $asked] = endedWhileItsStepIsHeld('failed', new ArrayObject);
+    $record = g285Web()->pendingToolRecord() ?? [];
+    g285Web()->putPendingToolRecord(withAnUnreadableHeldRow($record));
+    // The step cannot be stored, and the caller is told: the Stop itself stands.
+    expect(fn () => g285Cancel(g285Web(), $run))->toThrow(UnmappableContent::class)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled')
+        ->and(g285Web()->heldCancelRequestedFor($run))->toBeTrue();
+
+    // The row is readable again: the step is stored, and its call stays ended.
+    g285Web()->putPendingToolRecord($record);
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran['weather'])->toBe(0)
+            ->and(G360::outputs())->toBe(['call_g360_1' => PendingTools::CANCELLED_TEXT, 'call_g360_2' => RUN_WAS_CANCELLED])
+            ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
     }
 });
