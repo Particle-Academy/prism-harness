@@ -173,6 +173,8 @@ it('does not fail a step over a denial that was stored after its approved call h
     $plan['steps'][0]['state'] = 'held';
     $plan['steps'][0]['approvedIds'] = [];
     $plans->write(G360::session(), $plan, $plan['revision']);
+    // Reading the plan only loads it; this reads the approval into it.
+    app(Plans::class)->reconciled(G360::session());
 
     $step = g360Plan()['steps'][0];
     expect($step['state'])->toBe('running')
