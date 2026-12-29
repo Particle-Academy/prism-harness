@@ -240,7 +240,7 @@ final class Plans
         }
         $thread = $session->thread();
         $pending = $superseding ? [] : $thread->pendingApprovalCalls();
-        $decided = $thread->approvalDecisions();
+        $decided = $thread->reportedDecisions();
 
         return $this->mutate($session, fn (array $plan): array => PlanMachine::reconcile($plan, $pending, $decided, $this->now(), $this->runId($session), $superseding));
     }

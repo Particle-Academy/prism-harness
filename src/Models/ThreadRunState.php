@@ -8,6 +8,7 @@ use Closure;
 use LogicException;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Plans\PlanMachine;
+use Prism\Harness\Plans\PlanRefusal;
 use Prism\Harness\Sessions\SessionAddress;
 use Prism\Harness\Subagents\RunBudgets;
 use Prism\Harness\Support\BlankTurns;
@@ -489,6 +490,117 @@ trait ThreadRunState
     public function approvalDecisions(): array
     {
         return $this->readOnce(fn (): array => array_diff_key($this->recordedDecisions(), $this->approvalsToGiveAgain()));
+    }
+
+    /**
+     * approvalDecisions() as a person reads them: an approved call that was
+     * started, or has a result, before the first denial of it reads approved.
+     * That denial came too late to stop it, and `denied` would say that it
+     * did. Nothing that decides whether a call starts reads this.
+     *
+     * @internal Read for an approval's status and for a plan.
+     *
+     * @return array<string, bool>
+     */
+    public function reportedDecisions(): array
+    {
+        return $this->readOnce(function (): array {
+            $decided = $this->approvalDecisions();
+            $denied = array_filter($decided, static fn (bool $approved): bool => ! $approved);
+
+            return $denied === [] ? $decided : array_replace($decided, array_intersect_key($this->approvalsDeniedTooLate(), $denied));
+        });
+    }
+
+    /**
+     * The approvals whose call was started, or got its result, behind a
+     * stored approval and before any denial. One whose question or call is
+     * not the only one with its id is left out, and so is one whose started
+     * call was then refused for want of an approval: it did not run.
+     *
+     * @return array<string, true>
+     */
+    private function approvalsDeniedTooLate(): array
+    {
+        ['omit' => $omit, 'recovery' => $recovery, 'ignored' => $ignored] = $this->unreplayableRows();
+        $rows = $steps = $asking = $yes = $no = $started = [];
+        $asked = self::NOTHING_ASKED;
+        $newest = 0;
+        foreach ($this->rows() as $stored) {
+            $at = (int) $stored->position;
+            $leftOut = isset($omit[$at]) && ! isset($recovery[$at]);
+            $asked = self::askedWith($asked, $stored, $leftOut);
+            if (! isset($omit[$at])) {
+                $rows[$at] = $stored;
+                $message = $stored->type === MessageMapper::TYPE_ASSISTANT ? self::storedMessage($stored) : null;
+                if ($message instanceof AssistantMessage && $message->toolCalls !== []) {
+                    $steps[$newest = $at] = $message;
+                    foreach ($message->toolApprovalRequests as $request) {
+                        $asking[$request->approvalId][] = [$at, $request->toolCallId];
+                    }
+                }
+                foreach ($stored->type === MessageMapper::TYPE_TOOL_RESULT ? self::startedMarks($stored) : [] as $start) {
+                    // A mark that does not say its step means the newest one before it.
+                    $of = $start['step'] ?: $newest;
+                    foreach (isset($steps[$of]) ? self::startedCalls($start, $steps[$of]) : [] as $call) {
+                        $started[$of][$call->id] ??= $at;
+                    }
+                }
+            }
+            if ($leftOut && ! isset($ignored[$at])) {
+                continue;
+            }
+            foreach (StoredAnswer::ofRow((string) $stored->type, is_array($stored->payload ?? null) ? $stored->payload : []) as $response) {
+                if (! $response['approved'] || isset($recovery[$at])) {
+                    foreach (array_keys(self::denied($response['approval_id'], null, $asked)) as $id) {
+                        $no[$id] ??= $at;
+                    }
+                } elseif (! $leftOut) {
+                    $yes[$response['approval_id']] ??= $at;
+                }
+            }
+        }
+
+        $late = [];
+        foreach (array_intersect_key($asking, $yes, $no) as $id => $questions) {
+            [$position, $callId] = $questions[0];
+            $calls = array_values(array_filter($steps[$position]->toolCalls, static fn (ToolCall $call): bool => $call->id === $callId));
+            if (count($questions) !== 1 || count($calls) !== 1 || $yes[$id] <= $position || $yes[$id] >= $no[$id]) {
+                continue;
+            }
+            $outcome = $this->outcomeOf((string) $id);
+            $start = $started[$position][$callId] ?? null;
+            if ($start !== null) {
+                if ($start > $yes[$id] && $start < $no[$id] && ! self::refusedAfterStart($outcome)) {
+                    $late[$id] = true;
+                }
+
+                continue;
+            }
+            // Stored by a version that wrote no started row: its result says that it ran.
+            $before = static fn (int $end): array => array_filter($rows, static fn (int $at): bool => $at < $end, ARRAY_FILTER_USE_KEY);
+            if (! (is_string($outcome) && preg_match(self::NOT_RUN, $outcome) === 1)
+                && $this->hasOwnResult($before($no[$id]), $position, $calls[0], $omit)
+                && ! $this->hasOwnResult($before($yes[$id]), $position, $calls[0], $omit)) {
+                $late[$id] = true;
+            }
+        }
+
+        return $late;
+    }
+
+    /**
+     * Whether a started call reads that it was refused after its started row
+     * was stored: a denial can still arrive between the two, and then the
+     * run's own check for each gated call, or a plan tool's, stops it.
+     */
+    private static function refusedAfterStart(mixed $outcome): bool
+    {
+        return in_array($outcome, [
+            'Not run: this call needs approval, and none is recorded.',
+            PlanRefusal::forModel('plan.not_waiting'),
+            PlanRefusal::forModel('plan.no_running_step'),
+        ], true);
     }
 
     /**

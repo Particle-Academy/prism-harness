@@ -20,6 +20,7 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Tools\ToolPolicy;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
+use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Support\G360;
 
@@ -154,6 +155,30 @@ it('ends a step whose approval a person refused as failed, never done, even if t
     expect($step['state'])->toBe('failed')
         ->and($step['failure'])->toBe('approval_refused')
         ->and(G360::outputs())->toContain(PlanRefusalText('plan.no_running_step'));
+});
+
+it('does not fail a step over a denial that was stored after its approved call had run', function (): void {
+    g360Active();
+    G360::calls([['weather', ['city' => 'Paris']]]);
+    G360::session()->plan()->advance();
+    $id = g360Plan()['steps'][0]['approvalIds'][0];
+    G360::text('Sunny.');
+    G360::session()->approve($id);
+    expect($this->weatherRan)->toBe(1);
+
+    G360::session()->thread()->record([new ToolResultMessage([], [new ToolApprovalResponse($id, false, 'Too late.')])]);
+    // The plan as it was before anything read the approval into it.
+    $plans = app(Plans::class);
+    $plan = $plans->load(G360::session());
+    $plan['steps'][0]['state'] = 'held';
+    $plan['steps'][0]['approvedIds'] = [];
+    $plans->write(G360::session(), $plan, $plan['revision']);
+
+    $step = g360Plan()['steps'][0];
+    expect($step['state'])->toBe('running')
+        ->and($step['failure'])->toBeNull()
+        ->and($step['approvedIds'])->toBe([$id])
+        ->and($this->weatherRan)->toBe(1);
 });
 
 function PlanRefusalText(string $code): string

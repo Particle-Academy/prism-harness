@@ -2334,7 +2334,9 @@ class Session
      * ran), `interrupted` (approved, and its call was started but never got
      * a result: it may have run, and it is never run again; G-387 round 15),
      * or `unknown` (this thread never issued it). An approval in a
-     * cancelled run never reads `pending`.
+     * cancelled run never reads `pending`. A denial stored after the approved
+     * call had started, or had its result, did not stop it: the approval
+     * never reads `denied` for that.
      */
     public function approvalStatus(string $approvalId): string
     {
@@ -2344,7 +2346,7 @@ class Session
         if ($thread === null || $runId === null) {
             return 'unknown';
         }
-        $decided = $thread->approvalDecisions();
+        $decided = $thread->reportedDecisions();
         if (array_key_exists($approvalId, $decided)) {
             // A runner start ended the call, and it never ran (G-387): the
             // decision was never acted on, so the call reads as ended.
