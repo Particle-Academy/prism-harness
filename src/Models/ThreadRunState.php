@@ -147,7 +147,7 @@ trait ThreadRunState
      * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked
      * @param  list<array{message: mixed, approvals: list<string>}>  $ended
      * @param  array{key: string, token: string}|null  $lease
-     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>}
+     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>}
      */
     private static function runFacts(?array $context, ?array $parked = null, array $ended = [], ?array $lease = null): array
     {
@@ -167,6 +167,7 @@ trait ThreadRunState
             'marks' => ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null,
             'person' => $person,
             'asking' => is_array($context['asking'] ?? null) ? $context['asking'] : [],
+            'plans' => self::planSteps($context['plans'] ?? null),
         ];
     }
 
@@ -175,7 +176,7 @@ trait ThreadRunState
      * message and never inside it.
      *
      * @param  array<string, mixed>  $payload
-     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>}  $facts
+     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>, plans: list<array{session: string, plan: string, step: string}>}  $facts
      * @return array{0: array<string, mixed>, 1: bool} the payload, and whether the row is the harness's own
      */
     private function withRunFacts(array $payload, object $message, array $facts): array
@@ -187,6 +188,9 @@ trait ThreadRunState
             $asked = self::approvalsAskedByRun($message, $facts);
             if ($asked !== []) {
                 $payload[self::ASKED_BY_RUN] = $asked;
+            }
+            if ($facts['trusted'] && $facts['plans'] !== []) {
+                $payload[self::ASKED_FOR_PLAN] = $facts['plans'];
             }
         }
         foreach ($facts['ended'] as $ended) {
@@ -208,6 +212,60 @@ trait ThreadRunState
         }
 
         return [$payload, $facts['trusted']];
+    }
+
+    /**
+     * The payload key of a paused step naming the plan steps its run worked
+     * on. Written with the question, so it is there before the plan itself
+     * knows of the approval.
+     */
+    public const ASKED_FOR_PLAN = 'harness_asked_for_plan';
+
+    /**
+     * @internal
+     *
+     * @return list<array{session: string, plan: string, step: string}>
+     */
+    public static function planSteps(mixed $stored): array
+    {
+        $steps = [];
+        foreach (is_array($stored) ? $stored : [] as $step) {
+            if (is_array($step) && is_string($step['session'] ?? null) && is_string($step['plan'] ?? null) && is_string($step['step'] ?? null)) {
+                $steps[] = ['session' => $step['session'], 'plan' => $step['plan'], 'step' => $step['step']];
+            }
+        }
+
+        return $steps;
+    }
+
+    /**
+     * The plan steps this approval was asked for, as the harness's own row
+     * says; none for a question of an ordinary turn or of the application.
+     *
+     * @internal
+     *
+     * @return list<array{session: string, plan: string, step: string}>
+     */
+    public function approvalPlans(string $approvalId): array
+    {
+        $stored = $this->askingRow($approvalId);
+
+        return self::isTrusted($stored) && is_array($stored->payload ?? null) ? self::planSteps($stored->payload[self::ASKED_FOR_PLAN] ?? null) : [];
+    }
+
+    /**
+     * The plan steps the questions of the paused step were asked for: what a
+     * turn with no message goes on with.
+     *
+     * @internal
+     *
+     * @return list<array{session: string, plan: string, step: string}>
+     */
+    public function pausedStepPlans(): array
+    {
+        $approvalId = $this->pausedApprovalIds()[0] ?? null;
+
+        return $approvalId === null ? [] : $this->approvalPlans($approvalId);
     }
 
     /**
@@ -945,7 +1003,7 @@ trait ThreadRunState
 
     /**
      * Whether the call of this approval was ended because a person cancelled
-     * the run, and never started.
+     * the run, or because its plan was over, and never started.
      *
      * @internal
      */
@@ -955,7 +1013,8 @@ trait ThreadRunState
             foreach ($this->stepsNewestFirst() as $step) {
                 foreach ($step['assistant']->toolApprovalRequests as $request) {
                     if ($request->approvalId === $approvalId) {
-                        return ! isset($step['started'][$request->toolCallId]) && $this->outcomeOf($approvalId) === self::CANCELLED_RESULT;
+                        return ! isset($step['started'][$request->toolCallId]) && in_array($this->outcomeOf($approvalId),
+                            [self::CANCELLED_RESULT, self::PLAN_CANCELLED_RESULT, self::PLAN_ENDED_RESULT], true);
                     }
                 }
             }

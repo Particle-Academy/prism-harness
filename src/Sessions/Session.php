@@ -36,6 +36,7 @@ use Prism\Harness\Models\ThreadMessage;
 use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
+use Prism\Harness\Plans\PlanMachine;
 use Prism\Harness\Plans\Plans;
 use Prism\Harness\Runs\RunIndex;
 use Prism\Harness\Runs\RunOwners;
@@ -462,6 +463,19 @@ class Session
     }
 
     /**
+     * The plan steps the turn that started this child worked on; none when it
+     * worked on none.
+     *
+     * @internal Read by the plans for a run the runner did not start.
+     *
+     * @return list<array{session: string, plan: string, step: string}>
+     */
+    public function childPlanSteps(): array
+    {
+        return Thread::planSteps($this->savedRefs()['plan_steps'] ?? null);
+    }
+
+    /**
      * The run tree this child was last started in, as the root session key
      * and root run id; null for a session never started in a tree of this
      * runtime. A child resumed outside the runner continues that tree's
@@ -540,9 +554,10 @@ class Session
      *
      * @param  array{session: string, plan: string}|null  $planLedger
      * @param  array{session: string, run: string}|null  $tree
-     * @param  array{tree: array{session: string, run: string}|null, plan_ledger: array{session: string, plan: string}|null}|null  $confirmedRefs  the refs a provisional record reads as until it is confirmed
+     * @param  array{tree: array{session: string, run: string}|null, plan_ledger: array{session: string, plan: string}|null, plan_steps?: list<array{session: string, plan: string, step: string}>}|null  $confirmedRefs  the refs a provisional record reads as until it is confirmed
+     * @param  list<array{session: string, plan: string, step: string}>  $planSteps
      */
-    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null): self
+    public function rememberChildBinding(ChildBinding $binding, int $depth, ?array $planLedger = null, ?array $tree = null, ?int $stepCeiling = null, ?string $delegation = null, ?string $provisional = null, ?array $confirmedRefs = null, array $planSteps = []): self
     {
         $this->assertWritableResolution();
         $child = [
@@ -557,6 +572,9 @@ class Session
         }
         if ($tree !== null) {
             $child['tree'] = $tree;
+        }
+        if ($planSteps !== []) {
+            $child['plan_steps'] = $planSteps;
         }
         if ($stepCeiling !== null) {
             $child['step_ceiling'] = max(0, $stepCeiling);
@@ -576,6 +594,9 @@ class Session
                 'tree' => $confirmedRefs['tree'] ?? null,
                 'plan_ledger' => $confirmedRefs['plan_ledger'] ?? null,
             ];
+            if (($confirmedRefs['plan_steps'] ?? []) !== []) {
+                $child['confirmed_refs']['plan_steps'] = $confirmedRefs['plan_steps'];
+            }
         }
         // Under a key of its own (G-381): the session's durable record holds
         // host state, such as capabilities, that another process may change
@@ -1696,7 +1717,7 @@ class Session
                 continue;
             }
             // Settled, never pending: a cancelled run never resumes.
-            if ($this->approvalCancelled($id)) {
+            if ($this->approvalStop($id) !== null) {
                 $refused[$id] = 'run_cancelled';
 
                 continue;
@@ -2353,7 +2374,8 @@ class Session
     /**
      * Where an approval stands (G-285): `pending`, `approved`, `denied`,
      * `cancelled` (its run, or the run that carried the answers out, was
-     * cancelled before the call started, so it never runs), `superseded`
+     * cancelled before the call started, or the plan it was asked for was
+     * cancelled or is not live any more, so it never runs), `superseded`
      * (never decided, and a later turn ended it; or decided, and a subagent
      * runner start ended the call before any resume acted on it, so it never
      * ran), `interrupted` (approved, and its call was started but never got
@@ -2393,13 +2415,13 @@ class Session
             // never ran and now never will, so it is not `approved`. Also
             // once the call has the outcome that says so.
             if ($decided[$approvalId] && ($thread->endedByCancel($approvalId)
-                || (in_array($approvalId, $thread->approvedIdsAwaitingRun(), true) && $this->approvalCancelled($approvalId, $thread)))) {
+                || (in_array($approvalId, $thread->approvedIdsAwaitingRun(), true) && $this->approvalStop($approvalId, $thread) !== null))) {
                 return 'cancelled';
             }
 
             return $decided[$approvalId] ? 'approved' : 'denied';
         }
-        if ($this->approvalCancelled($approvalId, $thread) || $thread->endedByCancel($approvalId)) {
+        if ($this->approvalStop($approvalId, $thread) !== null || $thread->endedByCancel($approvalId)) {
             return 'cancelled';
         }
 
@@ -2438,12 +2460,59 @@ class Session
     }
 
     /**
+     * What the call of this approval reads when it never starts, whatever turn
+     * comes next: a person stopped what it was asked for
+     * ({@see self::approvalCancelled()}), or the plan it was asked for was
+     * cancelled, was replaced, or is over. Null when nothing stopped it.
+     *
+     * @internal Asked before an approved call starts, and when a turn begins.
+     *
+     * @param  bool  $now  as {@see self::cancelRequestedFor()} takes it
+     */
+    public function approvalStop(string $approvalId, ?Thread $thread = null, bool $now = false): ?string
+    {
+        $thread ??= $this->thread();
+        if ($this->approvalCancelled($approvalId, $thread, $now)) {
+            return Thread::CANCELLED_RESULT;
+        }
+        foreach ($thread->approvalPlans($approvalId) as $step) {
+            $stop = $this->planStop($step, $now);
+            if ($stop !== null) {
+                return $stop;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * What a call reads that was asked for a step of a plan which is not live
+     * any more; null while it is. The plan is read where it is stored: that of
+     * a subagent child's parent, too.
+     *
+     * @internal
+     *
+     * @param  array{session: string, plan: string, step: string}  $step
+     */
+    public function planStop(array $step, bool $now): ?string
+    {
+        $plan = $this->durableEntry(Plans::key($step['session']), $now)['plan'] ?? null;
+        $same = is_array($plan) && ($plan['id'] ?? null) === $step['plan'];
+        if ($same && PlanMachine::isLive($plan)) {
+            return null;
+        }
+
+        return $same && $plan['status'] === 'cancelled' ? Thread::PLAN_CANCELLED_RESULT : Thread::PLAN_ENDED_RESULT;
+    }
+
+    /**
      * Whether a person's Stop ended what this approval was asked for: the
      * run that asked was cancelled, or a run that carried out the answers to
      * its step. The call then never starts, whatever turn comes next. A
-     * cancel on the ledger of a run context is not one.
+     * cancel on the ledger of a run context is not one. Nor is the end of a
+     * plan: {@see self::approvalStop()} asks both.
      *
-     * @internal Asked before an approved call starts, and when a turn begins.
+     * @internal
      *
      * @param  bool  $now  as {@see self::cancelRequestedFor()} takes it
      */
@@ -2524,7 +2593,7 @@ class Session
         }
         $thread = $this->thread();
         foreach ($thread->pausedApprovalIds() as $approvalId) {
-            if ($this->approvalCancelled($approvalId, $thread)) {
+            if ($this->approvalStop($approvalId, $thread) !== null) {
                 return true;
             }
         }

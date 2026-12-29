@@ -48,12 +48,12 @@ final class PlanHandle
     public function advance(?RunContext $context = null): AdvanceOutcome
     {
         return $this->locked(function () use ($context): AdvanceOutcome {
-            [$outcome, $step] = $this->prepare();
+            [$outcome, $step, $planId] = $this->prepare();
             if ($step === null) {
                 return $outcome;
             }
             // This turn, and only this one, is the step's own (G-366).
-            $serving = $this->plans->servingStep($this->session);
+            $serving = $this->plans->servingStep($this->session, $planId, $step['id']);
             try {
                 $response = $this->session->send($this->prompt($step), context: $context);
             } catch (RunNotPermitted $refused) {
@@ -81,12 +81,12 @@ final class PlanHandle
     {
         $release = $this->session->holdPlanLock($this->lockTtl());
         try {
-            [$outcome, $step] = $this->prepare();
+            [$outcome, $step, $planId] = $this->prepare();
             if ($step === null) {
                 return $outcome;
             }
             $runId = null;
-            $serving = $this->plans->servingStep($this->session);
+            $serving = $this->plans->servingStep($this->session, $planId, $step['id']);
             try {
                 foreach ($this->session->streamSteps($this->prompt($step), context: $context) as $runStep) {
                     $runId ??= $runStep->runId;
@@ -176,7 +176,10 @@ final class PlanHandle
         return new PlanSnapshot($plan);
     }
 
-    /** The host stops the plan: every open step is skipped. */
+    /**
+     * The host stops the plan: every open step is skipped, and no call its
+     * steps asked a person for starts any more. A turn that is running goes on.
+     */
     public function cancel(RunContext $context): PlanSnapshot
     {
         $this->actor($context);
@@ -215,13 +218,13 @@ final class PlanHandle
     /**
      * Settle, check limits, choose, and claim, under the plan lock.
      *
-     * @return array{0: AdvanceOutcome, 1: array<string, mixed>|null}
+     * @return array{0: AdvanceOutcome, 1: array<string, mixed>|null, 2: string|null} what came of it, the step claimed, and its plan
      */
     private function prepare(): array
     {
         $plan = $this->plans->reconciled($this->session);
         if ($plan === null) {
-            return [new AdvanceOutcome('not_active', null), null];
+            return [new AdvanceOutcome('not_active', null), null, null];
         }
         $run = $this->session->run();
         $runFailed = is_array($run) && ($run['status'] ?? null) === 'failed';
@@ -243,13 +246,13 @@ final class PlanHandle
                 'blocked' => new AdvanceOutcome('blocked', $next['status'], reason: $value),
                 'done' => new AdvanceOutcome('done', $next['status']),
                 default => new AdvanceOutcome('not_active', $next['status']),
-            }, null];
+            }, null, null];
         }
         $claimed = PlanMachine::claim($next, (string) $value, 'advance_'.bin2hex(random_bytes(6)), $now + $this->lockTtl(), $now);
         $this->plans->write($this->session, $claimed, $next['revision']);
         foreach ($claimed['steps'] as $step) {
             if ($step['id'] === $value) {
-                return [new AdvanceOutcome('ran', 'active', $value), $step];
+                return [new AdvanceOutcome('ran', 'active', $value), $step, $claimed['id']];
             }
         }
 

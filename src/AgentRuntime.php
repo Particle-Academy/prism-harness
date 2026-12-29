@@ -369,7 +369,7 @@ final readonly class AgentRuntime
      * @param  list<string>|null  $toolNames
      * @param  array<array-key, mixed>  $attachments
      * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}|null  $start  a runner start the start gate let through (G-387)
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resumeBudget  what a turn resumed after its pending tools had left (G-391.6 A)
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, plans: list<array{session: string, plan: string, step: string}>}|null  $resumeBudget  what a turn resumed after its pending tools had left (G-391.6 A)
      */
     private function sendLocked(Session $session, string $prompt, ?array $toolNames, ?RunContext $context, array $attachments, ?string &$runId, ?array $start = null, ?array $resumeBudget = null, ?string $actor = null): AgentResponse
     {
@@ -415,7 +415,7 @@ final readonly class AgentRuntime
                     if ($start === null || $child === null) {
                         throw new \LogicException('A runner start begins only through the start gate.');
                     }
-                    [$undo, $delegation, $answers] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId);
+                    [$undo, $delegation, $answers] = $this->commitRunnerStart($session, $membership, $facts, $child, $start, $runId, app(Plans::class)->worksOn((string) $context?->parentRunId));
                     // From here until its run ends, the start's own run reads
                     // what (b) committed on this Session object (G-387); every
                     // other reader keeps the provisional rule. Only a view
@@ -3240,6 +3240,7 @@ final readonly class AgentRuntime
     private function endReading(string $runId): void
     {
         unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId], $this->heldTexts[$runId]);
+        app(Plans::class)->endWork($runId);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
         app(PendingTools::class)->detach($runId);
@@ -3696,7 +3697,7 @@ final readonly class AgentRuntime
         $facts = app(RunTrees::class)->parkFacts($runId);
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $removed = array_column($this->journalAnswered($runId, $messages), 'id');
-        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null, 'asking' => $this->asking[$runId] ?? []];
+        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null, 'asking' => $this->asking[$runId] ?? [], 'plans' => app(Plans::class)->worksOn($runId)];
         self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         RunningStep::stored($runId, $turn);
         unset($this->startEnds[$runId]);
@@ -3832,6 +3833,7 @@ final readonly class AgentRuntime
         // the run's tree membership and ledger are this run's: written with it.
         $record['parked'] = app(RunTrees::class)->parkFacts($runId);
         $record['asking'] = array_keys($this->asking[$runId] ?? []);
+        $record['plans'] = app(Plans::class)->worksOn($runId);
         $ended = [];
         foreach ($step as $index => $message) {
             if ($message instanceof ToolResultMessage && isset($this->endedByStart[$message])) {
@@ -3859,7 +3861,7 @@ final readonly class AgentRuntime
      * stored remainder only ever narrows the configured cap (review round
      * 2): a record edited in the store cannot lift it.
      *
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null  $resume
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, plans: list<array{session: string, plan: string, step: string}>}|null  $resume
      */
     private function resumeCost(?array $resume): ?float
     {
@@ -4243,7 +4245,7 @@ final readonly class AgentRuntime
      * host for anything else.
      *
      * @param  array<string, mixed>  $record
-     * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}|null what the turn resumes with; null: it does not
+     * @return array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, plans: list<array{session: string, plan: string, step: string}>}|null what the turn resumes with; null: it does not
      */
     private function settleHeld(Session $session, array $record, ?string $completer = null): ?array
     {
@@ -4287,7 +4289,7 @@ final readonly class AgentRuntime
         $thread = $session->thread();
         if ($messages !== []) {
             self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows),
-                ['answers' => null, 'journal' => $journal, 'asking' => array_fill_keys(array_filter(is_array($record['asking'] ?? null) ? $record['asking'] : [], 'is_string'), true)]);
+                ['answers' => null, 'journal' => $journal, 'asking' => array_fill_keys(array_filter(is_array($record['asking'] ?? null) ? $record['asking'] : [], 'is_string'), true), 'plans' => $record['plans'] ?? null]);
         }
         $session->runTasks()->releaseHeld($runId);
         $heldCancelled = $session->heldCancelRequestedFor($runId);
@@ -4377,18 +4379,19 @@ final readonly class AgentRuntime
             return null;
         }
 
-        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $completer];
+        return ['tool_names' => $names, 'steps_left' => $steps, 'cost_left' => $cost, 'actor' => $completer, 'plans' => Thread::planSteps($record['plans'] ?? null)];
     }
 
     /**
      * The turn continues as a new run, outside the completion's lock, with
      * the run's own tool offer and what its budget had left (review F1).
      *
-     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string}  $resume
+     * @param  array{tool_names: list<string>, steps_left: int, cost_left: ?float, actor: ?string, plans: list<array{session: string, plan: string, step: string}>}  $resume
      */
     private function resumeAfterTools(Session $session, array $resume): void
     {
         $runId = null;
+        $continued = app(Plans::class)->continuing($session, $resume['plans']);
         try {
             $this->sendLocked($session, '', $resume['tool_names'], null, [], $runId, resumeBudget: $resume, actor: $resume['actor']);
         } catch (Throwable $failure) {
@@ -4396,6 +4399,7 @@ final readonly class AgentRuntime
             // say how the resume ended. Only the class is reported.
             report(new RuntimeException('A turn could not resume after its tools completed: '.ClassLabel::of($failure).'.'));
         } finally {
+            $continued();
             $this->forgetRun($runId);
         }
     }
@@ -4853,6 +4857,7 @@ final readonly class AgentRuntime
         try {
             $trees = app(RunTrees::class);
             $plans = app(Plans::class);
+            $plans->beginWork($session, $runId, $prompt, $run->parentRunId, $started !== null);
             // A child's ceiling is its delegation's lifetime budget: the steps
             // it used since the runner last started it, live holds of other
             // runs included, are claimed from in ONE locked write, and this
@@ -5250,7 +5255,7 @@ final readonly class AgentRuntime
     {
         $this->tellNotCarriedOut($session, $runId, $session->thread()->endRepeatedIdStep(Session::REPEATED_CALL_ID_REASON, $runId));
         $thread = $session->thread();
-        $thread->endCancelledCalls(static fn (string $id): bool => $session->approvalCancelled($id, $thread), $runId);
+        $thread->endCancelledCalls(static fn (string $id): ?string => $session->approvalStop($id, $thread), $runId);
         foreach ($session->thread()->endCallsAMessageFollowed($runId) as $call) {
             event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
         }
@@ -5432,17 +5437,19 @@ final readonly class AgentRuntime
                     return $starting = $starts === null || $starts();
                 }, $session->runLease(),
                 // A Stop that lands after the turn began, too: this run's own
-                // flag, or that of what the approval was asked for. Asked again
+                // flag, that of what the approval was asked for, or the end of
+                // its plan. Asked again
                 // with a locking read as the last thing before the start is
                 // stored: the transaction can have an older snapshot.
-                static function (string $id) use ($session, $runId): bool {
+                static function (string $id) use ($session, $runId): ?string {
                     foreach ([false, true] as $now) {
-                        if ($session->cancelRequestedFor($runId, $now) || $session->approvalCancelled($id, now: $now)) {
-                            return true;
+                        $stop = $session->cancelRequestedFor($runId, $now) ? Thread::CANCELLED_RESULT : $session->approvalStop($id, now: $now);
+                        if ($stop !== null) {
+                            return $stop;
                         }
                     }
 
-                    return false;
+                    return null;
                 });
             if ($started instanceof ApprovalNotCarriedOut) {
                 event($started);
@@ -5640,9 +5647,10 @@ final readonly class AgentRuntime
      *                                       claims its steps from before its task row exists.
      * @param  array{mode: string, parent: Session, root: string, tree_left: ?int, base: int, context_left: int}  $start
      *                                                                                                                    The third value says whether the start carries out stored answers.
+     * @param  list<array{session: string, plan: string, step: string}>  $planSteps  the plan steps the run that starts the child works on
      * @return array{0: Closure(): void, 1: string, 2: bool}
      */
-    private function commitRunnerStart(Session $session, array $membership, array $facts, ChildBinding $child, array $start, string $runId): array
+    private function commitRunnerStart(Session $session, array $membership, array $facts, ChildBinding $child, array $start, string $runId, array $planSteps): array
     {
         $trees = app(RunTrees::class);
         $release = $trees->holdForStart($session, $membership, $start['tree_left'], $runId);
@@ -5668,14 +5676,14 @@ final readonly class AgentRuntime
             $mode = $start['mode'];
             $answers = false;
             $undo = $trees->commitChild($session, $delegation, $ceiling,
-                static function () use ($session, $child, $membership, $refs, $ceiling, $delegation, $mode, $runId): Closure {
+                static function () use ($session, $child, $membership, $refs, $ceiling, $delegation, $mode, $runId, $planSteps): Closure {
                     // What (b) replaces, read inside its lock.
                     $priorChild = $session->childRecord();
                     $priorMode = $session->modeSlot();
                     // The refs the child reads as now: its last CONFIRMED
                     // tree and plan ledger, kept beside the provisional
                     // record until its task row exists.
-                    $confirmed = ['tree' => $session->childTree(), 'plan_ledger' => $session->childPlanLedger()];
+                    $confirmed = ['tree' => $session->childTree(), 'plan_ledger' => $session->childPlanLedger(), 'plan_steps' => $session->childPlanSteps()];
                     $restore = static function () use ($session, $priorChild, $priorMode, $mode, $runId): void {
                         $session->restoreChildRecord($priorChild);
                         // Only while the slot is still this start's, checked in the write.
@@ -5683,7 +5691,7 @@ final readonly class AgentRuntime
                     };
                     try {
                         $session->rememberChildBinding($child, $membership['depth'], $refs['plan_ledger'], $refs['tree'], $ceiling, $delegation,
-                            provisional: $runId, confirmedRefs: $confirmed);
+                            provisional: $runId, confirmedRefs: $confirmed, planSteps: $planSteps);
                         // Provisional too (G-387): the mode before it until the task row exists.
                         $session->usingProvisionalMode($mode, $runId);
                     } catch (Throwable $failure) {
@@ -5812,7 +5820,7 @@ final readonly class AgentRuntime
     {
         $thread = Thread::existingAt($child->address());
         $decided = $thread === null ? [] : array_filter($thread->decidedApprovalIdsAwaitingResult(),
-            static fn (string $id): bool => ! $child->approvalCancelled($id, $thread));
+            static fn (string $id): bool => $child->approvalStop($id, $thread) === null);
 
         return $decided !== [] && $this->answersCount($child);
     }

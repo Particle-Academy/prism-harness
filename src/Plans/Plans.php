@@ -77,6 +77,21 @@ final class Plans
      */
     private array $advancing = [];
 
+    /**
+     * The plan step each of those turns works on, by session, as it was claimed.
+     *
+     * @var array<string, list<array{session: string, plan: string, step: string}>>
+     */
+    private array $claimed = [];
+
+    /**
+     * The plan steps each running run works on, by run id: its own plan's,
+     * and those of the runs that started it.
+     *
+     * @var array<string, list<array{session: string, plan: string, step: string}>>
+     */
+    private array $worksOn = [];
+
     /** @var (Closure(string, string): void)|null */
     private ?Closure $reapDispatcher = null;
 
@@ -245,7 +260,8 @@ final class Plans
         return $this->mutate($session, fn (array $plan): array => PlanMachine::reconcile($plan, $pending, $decided, $this->now(), $this->runId($session), $superseding));
     }
 
-    private static function key(string $sessionKey): string
+    /** @internal Where a session's plan is kept in the durable store. */
+    public static function key(string $sessionKey): string
     {
         return $sessionKey.':plan';
     }
@@ -641,22 +657,102 @@ final class Plans
      *
      * @internal
      *
+     * @param  string|null  $planId  the plan and the step it claimed: what the turn asks a person is asked for them
      * @return Closure(): void
      */
-    public function servingStep(Session $session): Closure
+    public function servingStep(Session $session, ?string $planId = null, ?string $stepId = null): Closure
     {
         $key = $session->key();
         $this->advancing[$key] = ($this->advancing[$key] ?? 0) + 1;
+        $before = $this->claimed[$key] ?? [];
+        if ($planId !== null && $stepId !== null) {
+            $this->claimed[$key] = [['session' => $key, 'plan' => $planId, 'step' => $stepId]];
+        }
         $released = false;
 
-        return function () use ($key, &$released): void {
+        return function () use ($key, $before, &$released): void {
             if ($released) {
                 return;
             }
             $released = true;
+            $this->claimed[$key] = $before;
+            if ($before === []) {
+                unset($this->claimed[$key]);
+            }
             $this->advancing[$key] = ($this->advancing[$key] ?? 1) - 1;
             if ($this->advancing[$key] <= 0) {
                 unset($this->advancing[$key]);
+            }
+        };
+    }
+
+    /**
+     * Note the plan steps a run works on, as it begins: the step advance()
+     * claimed for it, those the questions it resumes were asked for, and those
+     * of the run that started it. A turn on a subagent child that the runner
+     * did not start works on the steps the child was started for while their
+     * plan is live. An ordinary turn works on none, whatever the plan is.
+     *
+     * What such a run asks a person is stored with these steps, and an
+     * approved call starts only while their plans are live
+     * ({@see Session::approvalStop()}).
+     *
+     * @internal Called by the runtime.
+     */
+    public function beginWork(Session $session, string $runId, string $prompt, ?string $parentRunId, bool $byRunner): void
+    {
+        $steps = [
+            ...($this->claimed[$session->key()] ?? []),
+            ...($parentRunId === null ? [] : $this->worksOn($parentRunId)),
+            ...($prompt === '' ? $session->thread()->pausedStepPlans() : []),
+        ];
+        foreach ($byRunner || ! $this->enabled() ? [] : $session->childPlanSteps() as $step) {
+            if ($session->planStop($step, false) === null) {
+                $steps[] = $step;
+            }
+        }
+        if ($steps !== []) {
+            $this->worksOn[$runId] = array_values(array_unique($steps, SORT_REGULAR));
+        }
+    }
+
+    /**
+     * The plan steps this run works on, while it runs.
+     *
+     * @internal
+     *
+     * @return list<array{session: string, plan: string, step: string}>
+     */
+    public function worksOn(string $runId): array
+    {
+        return $this->worksOn[$runId] ?? [];
+    }
+
+    /** @internal The run is over. */
+    public function endWork(string $runId): void
+    {
+        unset($this->worksOn[$runId]);
+    }
+
+    /**
+     * Let the turn that goes on once a step's pending tools have settled work
+     * on what the run before it did, until the returned release is called.
+     *
+     * @internal
+     *
+     * @param  list<array{session: string, plan: string, step: string}>  $steps
+     * @return Closure(): void
+     */
+    public function continuing(Session $session, array $steps): Closure
+    {
+        $key = $session->key();
+        $before = $this->claimed[$key] ?? [];
+        $this->claimed[$key] = $steps;
+
+        return function () use ($key, $before): void {
+            $this->claimed[$key] = $before;
+            if ($before === []) {
+                unset($this->claimed[$key]);
             }
         };
     }

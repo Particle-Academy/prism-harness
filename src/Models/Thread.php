@@ -3027,7 +3027,7 @@ class Thread extends Model implements ThreadContract
      * stored, behind the step or before it. Returns true when it was written, or, when `$starts`
      * answers no (the mode or a policy refuses the call, so it will not run),
      * when it could have been. `$starts` is asked last, under the lock, and
-     * `$cancelled` right after it: CANCELLED_RESULT when it answers yes.
+     * `$stopped` right after it: what it answers, when it answers something.
      * Otherwise the call must not run: false; the text of that denial, or
      * that its question is not clear (see askedElsewhere()); or, when a
      * message stands behind its step (see messageFollowed()), what
@@ -3038,16 +3038,16 @@ class Thread extends Model implements ThreadContract
      *
      * @param  (Closure(): bool)|null  $starts
      * @param  array{key: string, token: string}|null  $lease  the run's lease: once it lapsed, nothing is written and the call does not run
-     * @param  (Closure(string): bool)|null  $cancelled  whether a person's Stop ended what the approval with this id was asked for: no start is stored then, and the call reads that
+     * @param  (Closure(string): ?string)|null  $stopped  what the call of the approval with this id reads when a person stopped what it was asked for, or null: no start is stored then
      */
-    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null, ?array $lease = null, ?Closure $cancelled = null): bool|string|ApprovalNotCarriedOut
+    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null, ?array $lease = null, ?Closure $stopped = null): bool|string|ApprovalNotCarriedOut
     {
         $key = $this->sessionKeyOrNull();
         if ($runId === '' || $key === null || ! Session::holdsLock($key)) {
             throw new \LogicException('Only the harness runtime records a started row, inside its run.');
         }
 
-        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts, $lease, $cancelled): bool|string|ApprovalNotCarriedOut {
+        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts, $lease, $stopped): bool|string|ApprovalNotCarriedOut {
             self::assertLease($lease);
             $step = $this->resolvableStep();
             if ($step === null || $step['position'] !== $position) {
@@ -3116,8 +3116,9 @@ class Thread extends Model implements ThreadContract
             if ($starts !== null && ! $starts()) {
                 return true;
             }
-            if ($cancelled !== null && $cancelled($approvalId)) {
-                return self::CANCELLED_RESULT;
+            $stop = $stopped === null ? null : $stopped($approvalId);
+            if ($stop !== null) {
+                return $stop;
             }
 
             $this->storeRow((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
@@ -4253,6 +4254,12 @@ class Thread extends Model implements ThreadContract
     /** What a call reads that a person's Stop kept from starting. */
     public const CANCELLED_RESULT = 'Not run: the run was cancelled.';
 
+    /** What a call reads whose plan was cancelled before it started. */
+    public const PLAN_CANCELLED_RESULT = 'Not run: the plan this call was proposed under was cancelled.';
+
+    /** What a call reads whose plan was over, replaced or gone before it started. */
+    public const PLAN_ENDED_RESULT = 'Not run: the plan this call was proposed under is no longer active.';
+
     /** What an approved call reads when a message was stored after its step before it started. */
     public const PASSED_RESULT = 'Tool call was not run because a message followed its approval';
 
@@ -4438,19 +4445,19 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Ends the open calls of the paused step that a person's Stop kept from
-     * starting, before a turn reads the conversation: the model reads
-     * CANCELLED_RESULT for them. Left to the outcomes that say so: a call
+     * Ends the open calls of the paused step that a person's Stop, or the end
+     * of their plan, kept from starting, before a turn reads the conversation:
+     * the model reads the text `$stopped` gives. Left to the outcomes that say so: a call
      * whose start is stored, or that an earlier version or the application
      * may have run, and one a person refused.
      *
      * @internal
      *
-     * @param  Closure(string): bool  $cancelled  whether a Stop ended what the approval with this id was asked for
+     * @param  Closure(string): ?string  $stopped  what the call of the approval with this id reads, or null when nothing stopped it
      */
-    public function endCancelledCalls(Closure $cancelled, string $runId, bool $locked = false): void
+    public function endCancelledCalls(Closure $stopped, string $runId, bool $locked = false): void
     {
-        [$position, $results] = $this->readOnce(function () use ($cancelled): array {
+        [$position, $results] = $this->readOnce(function () use ($stopped): array {
             $step = $this->resolvableStep();
             $results = [];
             foreach ($step === null || $step['assistant']->toolApprovalRequests === [] ? [] : $this->callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
@@ -4459,8 +4466,8 @@ class Thread extends Model implements ThreadContract
                 }
                 foreach ($step['assistant']->toolApprovalRequests as $request) {
                     if ($request->toolCallId === $call->id && ! isset($this->approvalsToGiveAgain()[$request->approvalId])
-                        && ($this->recordedDecisions()[$request->approvalId] ?? null) !== false && $cancelled($request->approvalId)) {
-                        $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), self::CANCELLED_RESULT, $call->resultId);
+                        && ($this->recordedDecisions()[$request->approvalId] ?? null) !== false && ($stop = $stopped($request->approvalId)) !== null) {
+                        $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), $stop, $call->resultId);
 
                         break;
                     }
@@ -4473,8 +4480,8 @@ class Thread extends Model implements ThreadContract
             return;
         }
         if (! $locked) {
-            $this->deciding(function () use ($cancelled, $runId): void {
-                $this->endCancelledCalls($cancelled, $runId, true);
+            $this->deciding(function () use ($stopped, $runId): void {
+                $this->endCancelledCalls($stopped, $runId, true);
             });
 
             return;
