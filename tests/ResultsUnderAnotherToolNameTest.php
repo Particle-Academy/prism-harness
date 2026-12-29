@@ -6,8 +6,16 @@ use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\AgentRuntime;
 use Prism\Harness\Contracts\HasErrorCode;
+use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Models\Thread;
+use Prism\Harness\Modes\ModeRegistry;
+use Prism\Harness\Plans\Plans;
+use Prism\Harness\PrismHarness;
+use Prism\Harness\Sessions\Session;
+use Prism\Harness\Subagents\RunTrees;
+use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Support\FallbackCalls;
 use Prism\Harness\Support\MessageMapper;
 use Prism\Harness\Tools\ToolRegistry;
@@ -1568,3 +1576,109 @@ it('reads every stored row as it lies when each result has the id and the tool o
         expect($read[$at])->toBe($row);
     }
 })->with(['gemini' => ['gemini'], 'openai' => ['openai']]);
+
+// A mode, or a subagent's declaration, can name another provider than the
+// settings do. What the application records between two turns is read the way
+// the provider of those turns pairs a result, not the way of the settings.
+
+const ELSEWHERE_MODELS = ['openai' => 'gpt-4o', 'gemini' => 'gemini-3-pro'];
+
+/** The settings name `$default`; the mode of session `solo`, or the subagent under `chat`, sends to `$other`. */
+function elsewhereSetUp(object $test, string $who, string $default, string $other): void
+{
+    Http::preventStrayRequests();
+    config()->set('prism.providers.openai.api_key', 'sk-test');
+    config()->set('prism.providers.openai.api_format', 'responses');
+    config()->set('prism.providers.gemini.api_key', 'sk-test');
+    config()->set('prism-harness.agent.provider', $default);
+    config()->set('prism-harness.agent.model', ELSEWHERE_MODELS[$default]);
+    $named = ['provider' => $other, 'model' => ELSEWHERE_MODELS[$other]];
+    config()->set('prism-harness.agent.modes.paying', ['system_prompt' => 'Pay.', 'tools' => ['pay'], 'skills' => [], 'max_steps' => 8, 'requires_approval' => ['pay'], ...($who === 'a mode' ? $named : [])]);
+    config()->set('prism-harness.agent.modes.chat.tools', []);
+    config()->set('prism-harness.agent.modes.chat.subagents', ['helper' => ['description' => 'Helps.', 'mode' => 'paying', 'max_steps' => 8, ...$named]]);
+    foreach ([ModeRegistry::class, RunTrees::class, Plans::class] as $class) {
+        app()->forgetInstance($class);
+    }
+    $test->paid = $test->requests = $test->sentTo = [];
+    $test->ended = null;
+    $test->calls = $who === 'a mode' ? [['pay', ['to' => 'ALICE']]] : [['helper', ['task' => 'Pay Alice.']], ['pay', ['to' => 'ALICE']]];
+    app(ToolRegistry::class)->register((new Tool)->as('pay')->for('Pay.')->withStringParameter('to', 'Who')->using(function (string $to) use ($test): string {
+        $test->paid = [...$test->paid, $to];
+
+        return "PAID {$to}";
+    }));
+    Http::fake(function (Request $request) use ($test) {
+        $provider = str_contains($request->url(), 'openai') ? 'openai' : 'gemini';
+        $test->sentTo = [...$test->sentTo, $provider];
+        $test->requests = [...$test->requests, json_decode((string) $request->body(), true)];
+        $calls = $test->calls;
+        [$tool, $arguments] = array_shift($calls) ?? [null, []];
+        $test->calls = $calls;
+        $n = count($test->requests);
+        if ($provider === 'gemini') {
+            return Http::response(['candidates' => [['content' => ['role' => 'model', 'parts' => [$tool !== null ? ['functionCall' => ['name' => $tool, 'args' => $arguments]] : ['text' => 'done']]], 'finishReason' => 'STOP']],
+                'usageMetadata' => ['promptTokenCount' => 1, 'candidatesTokenCount' => 1]]);
+        }
+
+        return Http::response(['id' => "resp_{$n}", 'object' => 'response', 'created_at' => 1, 'status' => 'completed', 'model' => 'gpt-4o',
+            'output' => [$tool !== null
+                ? ['id' => "fc_{$n}", 'type' => 'function_call', 'status' => 'completed', 'call_id' => "call_{$n}", 'name' => $tool, 'arguments' => json_encode($arguments)]
+                : ['id' => "m{$n}", 'type' => 'message', 'status' => 'completed', 'role' => 'assistant', 'content' => [['type' => 'output_text', 'text' => 'done', 'annotations' => []]]]],
+            'usage' => ['input_tokens' => 1, 'input_tokens_details' => ['cached_tokens' => 0], 'output_tokens' => 1, 'output_tokens_details' => ['reasoning_tokens' => 0], 'total_tokens' => 2]]);
+    });
+}
+
+/** A session as another request would have it. */
+function elsewhereSession(string $scope): Session
+{
+    foreach ([AgentRuntime::class, SubagentRunner::class, PrismHarness::class] as $class) {
+        app()->forgetInstance($class);
+    }
+
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session($scope);
+}
+
+it('takes the application\'s result for an approved call and does not run it when the turns go to another provider than the settings name', function (string $who, string $default, string $other, string $way): void {
+    elsewhereSetUp($this, $who, $default, $other);
+    $scope = $who === 'a mode' ? 'solo' : 'chat::sub::helper';
+    if ($who === 'a mode') {
+        elsewhereSession($scope)->usingMode('paying');
+    }
+    elsewhereSession($who === 'a mode' ? $scope : 'chat')->send('go');
+    $step = elsewhereSession($scope)->thread()->storedMessages()->where('type', 'assistant')->sole()->payload;
+    $call = $step['tool_calls'][0];
+    $approval = $step['tool_approval_requests'][0]['approval_id'];
+    expect($this->sentTo)->toBe($who === 'a mode' ? [$other] : [$default, $other, $default]);
+
+    // The yes is stored while another request holds the session.
+    $release = elsewhereSession($scope)->holdFencedLock(30, 0);
+    try {
+        expect(fn () => elsewhereSession($scope)->decide([new ToolApprovalResponse($approval, true)]))->toThrow(SessionLocked::class);
+    } finally {
+        $release();
+    }
+
+    $result = new ToolResult($call['id'], 'pay', ['to' => 'ALICE'], 'FROM THE APP', $call['result_id'] ?? null);
+    $thread = elsewhereSession($scope)->thread();
+    match ($way) {
+        'record()' => $thread->record([new ToolResultMessage([$result])]),
+        'record() with a run id' => $thread->record([new ToolResultMessage([$result])], 'a-run'),
+        'record() beside the yes' => $thread->record([new ToolResultMessage([$result], [new ToolApprovalResponse($approval, true)])]),
+        'recordForRun() from outside the run' => $thread->recordForRun([new ToolResultMessage([$result])], 'a-run'),
+    };
+
+    foreach (['next', 'again'] as $prompt) {
+        elsewhereSession($scope)->send($prompt);
+
+        $stored = elsewhereSession($scope)->thread()->storedMessages()->where('type', 'tool_result')->get()
+            ->flatMap(static fn ($row): array => array_column($row->payload['tool_results'] ?? [], 'result'))->all();
+        expect($stored)->toBe(['FROM THE APP'])
+            ->and($this->sentTo[count($this->sentTo) - 1])->toBe($other);
+        namedOutcome($this, [], [['ALICE', ['FROM THE APP']]]);
+    }
+
+    // The checks after each test read every thread by the settings' provider.
+    config()->set('prism-harness.agent.provider', $other);
+})->with(['a mode', 'a subagent'])
+    ->with(['settings openai, turns gemini' => ['openai', 'gemini'], 'settings gemini, turns openai' => ['gemini', 'openai']])
+    ->with(['record()', 'record() with a run id', 'record() beside the yes', 'recordForRun() from outside the run']);

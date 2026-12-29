@@ -667,7 +667,7 @@ it('upgrades a request stored before bindings were kept: it binds to its own ste
 // 7. Threads an earlier version wrote: a replaced step reads replaced, once.
 // ---------------------------------------------------------------------------
 
-it('reads a step an earlier version replaced without an outcome as replaced, and never runs it', function (string $shape): void {
+it('never runs the call of a step an earlier version replaced by a later step, and runs it once when only a message followed', function (string $shape): void {
     $approval = r15Park();
     $session = r15Session();
     (fn () => $this->recordDecisions([new ToolApprovalResponse($approval, true)]))->call($session);
@@ -679,7 +679,7 @@ it('reads a step an earlier version replaced without an outcome as replaced, and
         'type' => $shape === 'a user row' ? 'user' : 'assistant', 'run_id' => null,
         'payload' => $shape === 'a user row'
             ? ['content' => 'Something else.', 'additional_content' => [], 'additional_attributes' => []]
-            : ['content' => '', 'tool_calls' => [r15Call('Oslo', 'call_later')], 'additional_content' => [], 'tool_approval_requests' => []],
+            : ['content' => '', 'tool_calls' => [[...r15Call('Oslo', 'call_later'), 'result_id' => 'call_later']], 'additional_content' => [], 'tool_approval_requests' => []],
     ]);
 
     $decision = r15Try(fn () => r15Session()->decide([new ToolApprovalResponse($approval, true)]));
@@ -698,11 +698,13 @@ it('reads a step an earlier version replaced without an outcome as replaced, and
             }
         }
     }
-    expect($this->ran)->toBe([])
+    // Behind a message the approval still stands: the call runs, once.
+    $runs = $shape === 'a user row';
+    expect($this->ran)->toBe($runs ? ['Paris'] : [])
         ->and($decision)->not->toBe('recorded')
-        ->and($replayed)->toBe([R15_REPLACED])
+        ->and($replayed)->toBe([$runs ? 'Sunny in Paris' : R15_REPLACED])
         ->and(count(r15Outcomes()['call_paris'] ?? []))->toBeLessThanOrEqual(1)
-        ->and(r15Session()->approvalStatus($approval))->toBe('superseded');
+        ->and(r15Session()->approvalStatus($approval))->toBe($runs ? 'approved' : 'superseded');
 })->with(['a user row', 'a later step']);
 
 // ---------------------------------------------------------------------------
@@ -723,16 +725,21 @@ it('never runs a call whose denial was stored when its resume was refused, whate
     G360::text('Again.');
 
     $after = r15Session();
-    $approve = r15Try(fn () => $then === 'decide' ? $after->decide([new ToolApprovalResponse($approval, true)])
-        : (fn () => $this->recordDecisions([new ToolApprovalResponse($approval, true)]))->call($after));
+    $yes = [new ToolApprovalResponse($approval, true)];
+    $approve = r15Try(fn () => match ($then) {
+        'decide' => $after->decide($yes),
+        'streamDecision' => iterator_to_array($after->streamDecision($yes), false),
+        'recordDecisions' => (fn () => $this->recordDecisions($yes))->call($after),
+    });
     r15Try(fn () => r15Session()->send(''));
 
+    // The yes is taken, and the no before it stands.
     expect($locked)->toBe('locked')
-        ->and($approve)->toBe('approval_not_pending')
+        ->and($approve)->toBe('recorded')
         ->and($this->ran)->toBe([])
         ->and(r15Outcomes())->toBe(['call_paris' => ['No.']])
         ->and(r15Session()->approvalStatus($approval))->toBe('denied');
-})->with(['decide', 'recordDecisions']);
+})->with(['decide', 'streamDecision', 'recordDecisions']);
 
 it('denies a call whose approval no run acted on when a denial arrives after it (d)', function (): void {
     $approval = r15Park();

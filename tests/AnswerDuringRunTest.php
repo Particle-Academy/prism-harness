@@ -552,6 +552,14 @@ dataset('during refused', function (): Generator {
     }
 });
 
+dataset('during refused with a message', function (): Generator {
+    foreach (['send() of a run', 'sendStructured() of a run', 'stream() of a run', 'send() with a cap', 'sendStructured() with a cap', 'stream() with a cap'] as $form) {
+        foreach (['cancelled', 'no time left', 'no step left', ...(str_ends_with($form, 'with a cap') ? ['its cost is unknown'] : [])] as $reason) {
+            yield "{$form}: {$reason}" => [$form, $reason];
+        }
+    }
+});
+
 it('leaves the question open when the turn is refused at its start, and the approval given then runs the call once', function (string $form, string $reason): void {
     duringShortMode();
     $this->names = ['ALICE'];
@@ -594,7 +602,38 @@ it('keeps an approval stored before the turn that is refused at its start, and t
 
     expect($this->paid)->toBe(['ALICE'])
         ->and($this->requests)->toHaveCount(3);
-})->with('during refused');
+})->with('during refused with a message');
+
+/** How many results are stored. */
+function duringResults(): int
+{
+    return DB::table('harness_thread_messages')->where('type', 'tool_result')->pluck('payload')
+        ->sum(static fn (string $payload): int => count(json_decode($payload, true)['tool_results'] ?? []));
+}
+
+it('carries out an approval stored before an empty turn with no step left, stores the result, stops, and never runs the call again', function (string $form): void {
+    duringShortMode();
+    $this->names = ['ALICE'];
+    [$alice] = payAsk();
+    payWhileHeld(fn () => payAnswer('decide()', [[$alice, true]]));
+
+    $refused = duringRefusedTurn($form, 'no step left');
+
+    expect($refused)->toBeInstanceOf(RunNotPermitted::class)
+        ->and(payStored())->toBe([[$alice, true]])
+        ->and($this->requests)->toHaveCount(1)
+        ->and($this->paid)->toBe(['ALICE'])
+        ->and(duringResults())->toBe(1);
+
+    foreach (['', 'last'] as $prompt) {
+        paySession()->send($prompt);
+
+        expect($this->paid)->toBe(['ALICE'])
+            ->and(duringResults())->toBe(1)
+            ->and(payTold($this))->toBe(['call_1' => 'PAID ALICE']);
+    }
+    expect($this->requests)->toHaveCount(3);
+})->with(['a plain send()', 'a plain sendStructured()', 'a plain stream()']);
 
 it('closes the question when the turn started and is refused at its first request', function (string $form): void {
     $this->names = ['ALICE'];
