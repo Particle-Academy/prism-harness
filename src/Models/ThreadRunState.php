@@ -1078,14 +1078,21 @@ trait ThreadRunState
     {
         $payload = $this->askingRow($approvalId)->payload ?? null;
         $payload = is_array($payload) ? $payload : [];
+        $before = [];
         foreach (StoredAnswer::questions($payload['tool_approval_requests'] ?? null) as $question) {
             if ($question['approval_id'] !== $approvalId) {
+                $before[] = $question['tool_call_id'];
+
                 continue;
             }
             $calls = is_array($payload['tool_calls'] ?? null) ? $payload['tool_calls'] : [];
             $named = array_values(array_filter($calls, static fn (mixed $call): bool => is_array($call) && ($call['id'] ?? null) === $question['tool_call_id'] && is_string($call['name'] ?? null)));
 
-            return count($named) === 1 ? ['name' => $named[0]['name'], 'arguments' => $named[0]['arguments'] ?? []] : null;
+            // Calls that share an id are asked about in their order: the
+            // first question is about the first of them.
+            $call = count($named) === 1 ? $named[0] : ($named[count(array_keys($before, $question['tool_call_id'], true))] ?? null);
+
+            return $call === null ? null : ['name' => $call['name'], 'arguments' => $call['arguments'] ?? []];
         }
 
         return null;
