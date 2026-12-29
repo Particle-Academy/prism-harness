@@ -938,8 +938,8 @@ trait ThreadRunState
 
     /**
      * How many calls of the paused step a person approved, for this tool and
-     * these arguments, that have no result yet: the evidence a gated tool
-     * asks for before it runs. A step that repeats an id gives none.
+     * these arguments, that have no result yet. A step that repeats an id
+     * gives none.
      *
      * @internal
      *
@@ -947,26 +947,47 @@ trait ThreadRunState
      */
     public function approvedCallsAwaitingResult(string $name, string $argumentsDigest, ?string $runId = null): int
     {
-        return $this->readOnce(function () use ($name, $argumentsDigest, $runId): int {
+        return count($this->approvedCallIdsAwaitingResult($name, $argumentsDigest, $runId));
+    }
+
+    /**
+     * Whether a person approved this very call of the paused step, and it has
+     * no result yet: the evidence a gated tool asks for before it runs. A
+     * call of a step that repeats an id has none.
+     *
+     * @internal
+     *
+     * @param  string  $argumentsDigest  the arguments the tool is about to run with
+     * @param  string  $runId  the run that started the call
+     */
+    public function approvedCallAwaitsResult(ToolCall $call, string $argumentsDigest, string $runId): bool
+    {
+        return in_array($call->id, $this->approvedCallIdsAwaitingResult($call->name, $argumentsDigest, $runId), true);
+    }
+
+    /** @return list<string> */
+    private function approvedCallIdsAwaitingResult(string $name, string $argumentsDigest, ?string $runId): array
+    {
+        return $this->readOnce(function () use ($name, $argumentsDigest, $runId): array {
             $step = $this->waitingStep($runId);
             if ($step === null || $this->pausedStepRepeatsCallIds()) {
-                return 0;
+                return [];
             }
             $decided = $this->approvalDecisions();
             $replaced = array_fill_keys($this->replacedApprovalIds(), true);
-            $count = 0;
+            $ids = [];
             foreach ($step['open'] as $call) {
                 foreach ($step['assistant']->toolApprovalRequests as $request) {
                     if ($request->toolCallId === $call->id && ($decided[$request->approvalId] ?? false) && ! isset($replaced[$request->approvalId])
                         && $call->name === $name && self::argumentsDigest($call->argumentsForResult()) === $argumentsDigest) {
-                        $count++;
+                        $ids[] = $call->id;
 
                         break;
                     }
                 }
             }
 
-            return $count;
+            return $ids;
         });
     }
 

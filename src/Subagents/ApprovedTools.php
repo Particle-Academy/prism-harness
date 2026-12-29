@@ -81,6 +81,15 @@ final class ApprovedTools
      */
     private static ?Closure $starter = null;
 
+    /**
+     * The approved call that runs next, and the run that stored its start.
+     * The gate in front of its tool lets this call through, once
+     * ({@see self::takePass()}).
+     *
+     * @var array{run: string, call: ToolCall}|null
+     */
+    private static ?array $pass = null;
+
     /** The refusal of a run that stopped before one of its approved calls started. */
     private static ?RunNotPermitted $stopped = null;
 
@@ -278,7 +287,39 @@ final class ApprovedTools
      */
     protected static function executeToolCall(array $tools, ToolCall $toolCall, string $messageId, bool $deferClassification = false): array
     {
-        return Session::whileRunning(static fn (): array => self::startedToolCall($tools, $toolCall, $messageId, $deferClassification));
+        [$outer, self::$pass] = [self::$pass, null];
+        try {
+            return Session::whileRunning(static fn (): array => self::startedToolCall($tools, $toolCall, $messageId, $deferClassification));
+        } finally {
+            // A pass no gate took ends with its call.
+            self::$pass = $outer;
+        }
+    }
+
+    /**
+     * The run stored the start of this approved call, which runs next.
+     *
+     * @internal
+     */
+    public static function givePass(string $runId, ToolCall $call): void
+    {
+        self::$pass = ['run' => $runId, 'call' => $call];
+    }
+
+    /**
+     * The approved call of this tool the run has just started. A second
+     * question for it, or one asked for any other call, gets null.
+     *
+     * @internal
+     */
+    public static function takePass(string $runId, string $tool): ?ToolCall
+    {
+        if (self::$pass === null || self::$pass['run'] !== $runId || self::$pass['call']->name !== $tool) {
+            return null;
+        }
+        [$call, self::$pass] = [self::$pass['call'], null];
+
+        return $call;
     }
 
     /**
