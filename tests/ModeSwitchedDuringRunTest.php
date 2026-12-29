@@ -445,6 +445,53 @@ it('follows a switch only the lasting copy shows, for a subagent and for a named
     'a named agent, no switch' => ['a named agent', false, 2, ['wipe']],
 ]);
 
+/** The session of the subagent "helper", as another worker opens it. */
+function switchedHelper(): Session
+{
+    app()->forgetInstance(PrismHarness::class);
+
+    return app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::helper');
+}
+
+// The runner starts the subagent in its own mode. Its task is stored with its
+// first reply, so the switch is made during that reply or during the next one.
+it('follows a switch of a subagent\'s own session while the model of the subagent answers', function (bool $stored, bool $lastingOnly, bool $known, ?string $to): void {
+    config()->set('prism-harness.agent.modes.child.tools', ['wipe', 'switch']);
+    config()->set('prism-harness.agent.modes.with helper.subagents.helper.max_steps', 5);
+    switchedSession()->usingMode('with helper');
+    if ($known && $to !== null) {
+        // The mode the session had before the runner started the subagent.
+        switchedHelper()->usingMode($to);
+    }
+    $tasks = null;
+    $switch = static function () use ($lastingOnly, $to, &$tasks): void {
+        $helper = switchedHelper();
+        $tasks = $helper->thread()->storedMessages()->where('type', 'user')->count();
+        if ($to === null) {
+            return;
+        }
+        $lastingOnly ? app(SessionStoreManager::class)->durable()->put($helper->key().':mode', ['mode' => $to]) : $helper->usingMode($to);
+    };
+    // The second request is the first of the subagent.
+    $this->replies = $stored ? [['helper'], ['switch'], ['wipe']] : [['helper'], ['wipe']];
+    $this->meanwhile = [$stored ? 2 : 1 => $switch];
+    switchedTurn('send');
+
+    $first = $stored ? ['switch'] : [];
+    expect($tasks)->toBe($stored ? 1 : 0)
+        ->and($this->ran)->toBe($to === null ? [...$first, 'wipe'] : $first)
+        // A subagent that waits for a person sends nothing more itself.
+        ->and($this->sent)->toHaveCount(count($first) + ($to === 'asking' ? 3 : 4))
+        ->and(switchedHelper()->thread()->pendingApprovalIds())->toHaveCount($to === 'asking' ? 1 : 0)
+        ->and(switchedHelper()->mode())->toBe($to ?? 'child');
+    if ($to === 'without') {
+        expect($this->sent[count($first) + 2])->toContain(SWITCHED_AWAY);
+    }
+})->with(['before its task is stored' => [false], 'after its task is stored' => [true]])
+    ->with(['both copies' => [false], 'the lasting copy only' => [true]])
+    ->with(['a new mode' => [false], 'the mode from before the start' => [true]])
+    ->with(['a mode without the tool' => ['without'], 'a mode that asks' => ['asking'], 'no switch' => [null]]);
+
 it('gains no tool from a wider mode the session is switched to during a run', function (): void {
     switchedSession()->usingMode('asking');
     $this->replies = [['wipe']];
