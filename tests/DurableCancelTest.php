@@ -3142,9 +3142,9 @@ function askedByTheApplicationMeanwhile(Closure $then, ?Closure $names = null): 
 }
 
 /** A person answers while the run goes on: the answer is stored, and nothing acts on it yet. */
-function answeredMeanwhile(string $approvalId): void
+function answeredMeanwhile(string $approvalId, ?Session $session = null): void
 {
-    (fn () => $this->recordDecisions([new ToolApprovalResponse($approvalId, true)]))->call(g285Web());
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($approvalId, true)]))->call($session ?? g285Web());
 }
 
 it('ends with a second Stop what a person answered after the first', function (string $first): void {
@@ -3341,6 +3341,10 @@ it('carries the stored yes out once when nobody stops the subagent\'s start', fu
  * on the subagent's session, a yes to it is stored, and `$then` happens. The
  * provider then fails, so the start stores nothing and is undone.
  *
+ * The session takes no decision before the start has stored its task: it is
+ * refused, and nothing is stored. 'a decision' is the row a decision leaves
+ * that was checked before the start and is written during it.
+ *
  * @param  Closure(string): void  $then  given the id of the start
  */
 function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
@@ -3352,13 +3356,14 @@ function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
     g285Worker()->send('go');
     $before = g285ChildWeb()->run()['id'] ?? null;
     $start = null;
+    $refused = null;
     $done = false;
     Event::listen(RunStarted::class, function (RunStarted $event) use (&$start): void {
         if ($event->sessionKey === g285ChildWeb()->key()) {
             $start ??= $event->runId;
         }
     });
-    G360::$onRequest = function () use ($stored, $then, &$start, &$done): void {
+    G360::$onRequest = function () use ($stored, $then, $before, &$start, &$refused, &$done): void {
         if ($start === null || $done) {
             return;
         }
@@ -3367,10 +3372,15 @@ function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
             new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
                 toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
         ]);
-        $yes = new ToolApprovalResponse('own_apr_1', true);
+        try {
+            answeredMeanwhile('own_apr_1', g285ChildWeb());
+        } catch (RunNotPermitted $refusal) {
+            $refused = [$refusal->code(), g285ChildWeb()->approvalStatus('own_apr_1')];
+        }
+        $yes = new ToolResultMessage([], [new ToolApprovalResponse('own_apr_1', true)]);
         $stored === 'record()'
-            ? g285ChildWeb()->thread()->record([new ToolResultMessage([], [$yes])])
-            : (fn () => $this->recordDecisions([$yes]))->call(g285ChildWeb());
+            ? g285ChildWeb()->thread()->record([$yes])
+            : g285ChildWeb()->thread()->recordDecisions($yes, $before);
         $then($start);
     };
     G360::calls([['run_op', ['task' => 'Again']]]);
@@ -3381,6 +3391,7 @@ function answeredWhileTheSubagentStarts(string $stored, Closure $then): void
     G360::$queue = [];
 
     expect($done)->toBeTrue()
+        ->and($refused)->toBe(['child_binding_missing', 'pending'])
         ->and($before)->not->toBeNull()
         ->and(g285ChildWeb()->run()['id'] ?? null)->toBe($before)
         ->and(g285ChildWeb()->thread()->storedMessages()->where('run_id', $start)->exists())->toBeFalse()
