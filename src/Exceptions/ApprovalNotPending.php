@@ -19,7 +19,7 @@ final class ApprovalNotPending extends RuntimeException implements HasErrorCode
     /**
      * Why each decision was not recorded, by approval id: `not_waiting`,
      * `step_recovered`, `step_replaced`, `conversation_went_on`,
-     * `several_questions`, `call_started`, `call_answered`, or
+     * `several_questions`, `call_started`, `call_answered`, `run_cancelled`, or
      * `batch_refused` for an approval refused only because of another
      * decision of the batch. An approval recorded before is not named: it
      * stands.
@@ -41,6 +41,7 @@ final class ApprovalNotPending extends RuntimeException implements HasErrorCode
             $denied !== [] => new self('A decision could not be recorded, so no approval given with it was recorded. The denials given in time were recorded.'),
             in_array('step_recovered', $notRecorded, true) => self::stepRecovered(),
             in_array('not_waiting', $notRecorded, true) => self::inBatch(),
+            in_array('run_cancelled', $notRecorded, true) => self::cancelled(),
             default => new self('A decision came too late for its call, so no decision was recorded.'),
         };
         $failure->notRecorded = $notRecorded;
@@ -57,6 +58,11 @@ final class ApprovalNotPending extends RuntimeException implements HasErrorCode
     public static function stepRecovered(): self
     {
         return new self('A decision named an approval whose step was recovered and can no longer run, so no decision was recorded.');
+    }
+
+    public static function cancelled(): self
+    {
+        return new self('A decision named an approval of a run that was cancelled and does not resume, so no decision was recorded.');
     }
 
     #[\Override]
