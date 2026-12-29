@@ -2711,8 +2711,9 @@ class Session
      * rewrites the session's other durable state, written under the session
      * lock the run begins in. The newest runs are kept, by an explicit
      * sequence rather than the store's key order, and a run whose approvals
-     * the thread is still parked on is never dropped: a resume that keeps
-     * failing must not forget the tree it resumes.
+     * the thread is still parked on is never dropped, nor one that began to
+     * carry their answers out: a resume that keeps failing must not forget
+     * the tree it resumes, nor that a person stopped it.
      *
      * @param  array{tree: mixed, depth: mixed}  $membership
      */
@@ -2723,14 +2724,7 @@ class Session
         $runs = is_array($stored['runs'] ?? null) ? $stored['runs'] : [];
         $seq = is_int($stored['seq'] ?? null) ? $stored['seq'] + 1 : 1;
         $runs[$id] = [...$membership, 'seq' => $seq];
-        $parked = [];
-        $thread = $this->thread();
-        foreach ($thread->pausedApprovalIds() as $approvalId) {
-            $runId = $thread->approvalRunId($approvalId);
-            if ($runId !== null) {
-                $parked[$runId] = true;
-            }
-        }
+        $parked = $this->runsOfWaitingStep();
         $order = [];
         foreach ($runs as $runId => $entry) {
             $order[(string) $runId] = is_array($entry) && is_int($entry['seq'] ?? null) ? $entry['seq'] : 0;
@@ -2743,6 +2737,26 @@ class Session
             }
         }
         $this->fencedDurable($this->runTreesKey(), fn () => $this->durable->put($this->runTreesKey(), ['seq' => $seq, 'runs' => $kept]));
+    }
+
+    /**
+     * The runs whose Stop ends what the step that waits now asked for (see
+     * approvalCancelled()): those that asked, and those that began to carry
+     * the answers out while a call of it is open.
+     *
+     * @return array<string, true>
+     */
+    private function runsOfWaitingStep(): array
+    {
+        $thread = $this->thread();
+        $runs = [];
+        foreach ($thread->pausedApprovalIds() as $approvalId) {
+            foreach (array_filter([$thread->approvalRunId($approvalId), ...$thread->runsCarryingOut($approvalId)]) as $runId) {
+                $runs[$runId] = true;
+            }
+        }
+
+        return $runs;
     }
 
     private function runTreesKey(): string
@@ -2768,11 +2782,6 @@ class Session
         $approvals = is_array($record['approvals'] ?? null) ? $record['approvals'] : [];
         $now = now()->toIso8601String();
         $thread = $this->thread();
-        $paused = $thread->pausedApprovalIds();
-        $askers = [];
-        foreach ($paused as $approvalId) {
-            $askers[(string) $thread->approvalRunId($approvalId)] = true;
-        }
         foreach ($answersStep ? [...$thread->decidedApprovalIdsAwaitingResult(), ...$thread->pendingApprovalIds()] : [] as $approvalId) {
             if ($thread->approvalRunId($approvalId) !== null || ($thread->approvalDecisions()[$approvalId] ?? null) !== null) {
                 $approvals[$approvalId] = $now;
@@ -2785,11 +2794,11 @@ class Session
             $runs[$runId] = $now;
         }
         // A held step waits too: it is stored once its tools settle.
-        $waiting = array_fill_keys([...$paused, ...PendingTools::openApprovals($this->pendingToolRecord())], true);
+        $waiting = array_fill_keys([...$thread->pausedApprovalIds(), ...PendingTools::openApprovals($this->pendingToolRecord())], true);
         // Bounded: the newest flags are the ones a run or an approval can
         // still ask about, and those of the step that still waits, however old.
         $this->durable->put($this->cancelKey(), [
-            'runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true) + array_intersect_key($runs, $askers),
+            'runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true) + array_intersect_key($runs, $this->runsOfWaitingStep()),
             'approvals' => array_slice($approvals, -self::CANCELLED_APPROVALS, preserve_keys: true) + array_intersect_key($approvals, $waiting),
         ]);
     }
