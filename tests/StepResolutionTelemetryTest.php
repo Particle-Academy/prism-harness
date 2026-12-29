@@ -15,8 +15,8 @@ use Tests\Fixtures\Participant;
 // The step-by-step paths (a mode that declares subagents, a cost-capped run,
 // and every stream) resolve a resumed run's approvals themselves. On 0.26.7
 // that resolution dispatched no ToolInvoked unless the host had a telemetry
-// context of its own open, so no listener ran between an approved call and
-// its record. A listener that ends the process in a way PHP cannot catch (a
+// context of its own open. Now each approved call is reported once, after its
+// result is stored. A listener that ends the process in a way PHP cannot catch (a
 // time limit, running out of memory, a killed worker) loses whatever is not
 // yet recorded; it must not be handed that window on these paths.
 //
@@ -90,8 +90,8 @@ it('dispatches no resolution event before the approved call is recorded on the s
     expect($this->ran['weather'])->toBe(1)
         // Every event that did reach a listener found its call recorded.
         ->and(array_filter($recordedAtDispatch, fn (int $recorded): bool => $recorded === 0))->toBe([])
-        // As on 0.26.7: these paths report no resolution without a host context.
-        ->and($recordedAtDispatch)->toBe([]);
+        // One report for the one call, after its result was stored.
+        ->and($recordedAtDispatch)->toBe([1]);
 })->with([
     'subagents, approve' => ['subagents', 'approve'],
     'capped, approve' => ['capped', 'approve'],

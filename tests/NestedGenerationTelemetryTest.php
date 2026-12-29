@@ -159,21 +159,20 @@ it('keeps a host deferral over what the approved tool dispatches', function (str
 
         return;
     }
-    // In 0.26.7's order: on the plain path the generation the resolution stands
-    // in for starts first, then the approved tool's body (its application
-    // event, its nested generation and that generation's two calls, in its open
-    // trace), then the approved call, inside the outer generation's open trace.
-    // The step path reports no approved call without a host telemetry context.
+    // The approved call is carried out before the turn's own generation: first
+    // the approved tool's body (its application event, its nested generation
+    // and that generation's two calls, in its open trace), then the turn's
+    // generation, then the approved call. Its report waits for the start of
+    // that generation, which the host's deferral holds back too, so it goes
+    // out under a trace of its own.
     $names = array_map(fn (array $seen): string => $seen[0].(count($seen) === 3 ? ($seen[2] ? ':open' : ':closed') : ''), $order);
-    expect($names)->toBe($path === 'plain'
-        ? ['started', 'audit', 'started', 'search:open', 'weather:open', 'weather:open']
-        : ['audit', 'started', 'search:open', 'weather:open', 'started']);
+    expect($names)->toBe(['audit', 'started', 'search:open', 'weather:open', 'started', 'weather:closed']);
 })->with(['plain', 'subagents'])->with(['host flushes' => false, 'host fails' => true]);
 
-// Under a host's Event::defer() over ToolInvoked, each approved call's event
-// follows its tool's own events in the host's list, so the host's flush runs
-// in 0.26.7's order.
-it('keeps each approved call\'s event right after its tool\'s own in a host flush', function (string $path): void {
+// Under a host's Event::defer(), each approved call's event follows its tool's
+// own events in the host's list: the calls are carried out and stored first,
+// and reported after that.
+it('keeps each approved call\'s event behind its tool\'s own in a host flush', function (string $path): void {
     config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
     if ($path === 'subagents') {
         config()->set('prism-harness.agent.modes.child', ['system_prompt' => 'A child.', 'tools' => [], 'skills' => [], 'max_steps' => 1]);
@@ -204,7 +203,7 @@ it('keeps each approved call\'s event right after its tool\'s own in a host flus
         $order[] = 'invoked:'.$event->toolName;
     });
 
-    // The step path reports the resolution only under a host telemetry context.
+    // The step path is read under a telemetry context of the host.
     $host = $path === 'subagents' ? new TelemetryContext(traceId: 'host-trace', operation: TelemetryOperation::Text, provider: 'host', model: 'host', startedAt: microtime(true)) : null;
     if ($host !== null) {
         Telemetry::stack()->push($host);
@@ -215,7 +214,7 @@ it('keeps each approved call\'s event right after its tool\'s own in a host flus
         Telemetry::end($host);
     }
 
-    expect(array_slice($order, 0, 4))->toBe(['audit:search', 'invoked:search', 'audit:weather', 'invoked:weather']);
+    expect(array_slice($order, 0, 4))->toBe(['audit:search', 'audit:weather', 'invoked:search', 'invoked:weather']);
 })->with(['plain', 'subagents']);
 
 // A resume with telemetry off reports nothing at all.
