@@ -3031,6 +3031,79 @@ it('starts the second approved call once after many refused turns when nobody st
     expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
 });
 
+/** One question about a call whose asking run has no run tree of its own, or none that is known. Returns its approval id. */
+function askedWithoutATree(string $by): string
+{
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    if ($by === 'a run under a context of the application') {
+        G360::calls([['weather', ['city' => 'Detroit']]]);
+
+        return g285Worker()->send('go', null, [], RunContext::root('host_run', new RunBudget(20)))->pendingApprovals()[0]->approvalId;
+    }
+    g285Worker()->thread()->record([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'call_g360_1')],
+            toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+    ]);
+
+    return 'own_apr_1';
+}
+
+// The run that carries the answer out ends before the call starts. The session
+// then no longer knows it as its last run.
+it('starts an approved call later only when the run that was to carry the answer out was not stopped', function (string $by, bool $stopped, string $lost, string $path): void {
+    $asked = askedWithoutATree($by);
+    dropAfterTheAnswer(g285Worker(), [$asked], [true]);
+    expect(g285Web()->approvalStatus($asked))->toBe('approved');
+    $carrying = null;
+    $outcome = null;
+    Event::listen(RunStarted::class, function (RunStarted $event) use ($stopped, &$carrying, &$outcome): void {
+        if ($carrying !== null) {
+            return;
+        }
+        $carrying = $event->runId;
+        if (! $stopped) {
+            throw new RuntimeException('The run ends here.');
+        }
+        $outcome = g285Cancel(g285Web(), $carrying);
+    });
+    $ended = null;
+    try {
+        g285Worker()->send('');
+    } catch (Throwable $ended) {
+    }
+    expect($ended)->toBeInstanceOf($stopped ? RunNotPermitted::class : RuntimeException::class)
+        ->and($outcome)->toBe($stopped ? CancelOutcome::Ok : null)
+        ->and(g285RunId())->toBe($carrying)
+        ->and($this->ran['weather'])->toBe(0);
+
+    if ($lost === 'its state is gone') {
+        (new DatabaseSessionStore(DB::connection()))->forget(g285Web()->key().':ephemeral');
+        expect(g285Web()->run())->toBeNull();
+    } else {
+        refusedTurns(1);
+        expect(g285RunId())->not->toBe($carrying);
+    }
+
+    if (! $stopped) {
+        G360::text('Fine.');
+    }
+    $refused = g285Turn($path, '');
+    expect($refused?->code())->toBe($stopped ? 'run_cancelled' : null)
+        ->and($this->ran['weather'])->toBe($stopped ? 0 : 1)
+        ->and(g285Web()->approvalStatus($asked))->toBe($stopped ? 'cancelled' : 'approved');
+
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        expect(g285Turn('send', $prompt))->toBeNull()
+            ->and($this->ran['weather'])->toBe($stopped ? 0 : 1)
+            ->and(G360::outputs())->toBe(['call_g360_1' => $stopped ? RUN_WAS_CANCELLED : 'Sunny']);
+    }
+})->with(['a run under a context of the application', 'the application'])
+    ->with(['stopped' => [true], 'not stopped' => [false]])
+    ->with(['its state is gone', 'a later turn failed'])
+    ->with(['send', 'stream']);
+
 /**
  * While the run waits for the provider, the application stores a step of its
  * own with a question, and `$then` happens. The provider then fails, so the
