@@ -2272,6 +2272,8 @@ class Thread extends Model implements ThreadContract
      * those of the earlier call. Sent, one would be read as the result of
      * another call of this step. None while a call of the step has neither a
      * result nor a refusal, or while the call with the id has none of its own.
+     * A result that can mean either call (see entriesOf()) is sent: it says of
+     * neither what it gave.
      *
      * @param  array<string, non-empty-list<ToolCall>>  $byKey  the calls of the step, by id and tool
      * @param  array<string, list<array{int, int, ToolResult, bool, bool}>>  $given  their results, each with its row's position and its index
@@ -2295,7 +2297,7 @@ class Thread extends Model implements ThreadContract
         }
 
         return array_values(array_map(static fn (array $one): array => [$one[0], $one[1]],
-            array_filter($others, static fn (array $one): bool => ! $one[3] && in_array($asStored($one[2]->args), $before, true))));
+            array_filter($others, static fn (array $one): bool => ! $one[3] && $one[2]->result !== self::EARLIER_INTERRUPTED_RESULT && in_array($asStored($one[2]->args), $before, true))));
     }
 
     /**
