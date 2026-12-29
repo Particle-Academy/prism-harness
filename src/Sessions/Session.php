@@ -32,6 +32,7 @@ use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Harness\Flow\FlowToolset;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Models\ThreadMessage;
+use Prism\Harness\Modes\ModeRegistry;
 use Prism\Harness\Participants\ParticipantRef;
 use Prism\Harness\Plans\PlanHandle;
 use Prism\Harness\Plans\Plans;
@@ -388,9 +389,41 @@ class Session
     public function childBinding(): ?ChildBinding
     {
         $saved = $this->savedChild();
-        if ($saved === null) {
-            return null;
+
+        return $saved === null ? null : self::bindingOf($saved);
+    }
+
+    /**
+     * The provider the next turn of the session at `$key` would send to: a
+     * subagent's from the binding it was started with, any other session's
+     * its own, then its mode's, then `$default`. The order the runtime takes.
+     *
+     * @internal Asked by the session's thread while no run holds the session.
+     *
+     * @param  Closure(string): bool  $confirmed  whether the start with this run id recorded its task
+     */
+    public static function providerAt(string $key, ModeRegistry $modes, SessionStore $ephemeral, SessionStore $durable, ?string $default, Closure $confirmed): ?string
+    {
+        $state = self::stateAt($ephemeral, $key);
+        [$saved, $counts] = self::childAt($durable, $key, $confirmed);
+        $child = $counts && $saved !== null ? self::bindingOf($saved) : null;
+        $own = $child === null ? ($state['provider'] ?? null) : $child->provider;
+        if (is_string($own) && $own !== '') {
+            return $own;
         }
+        try {
+            $mode = $modes->resolve(self::modeIn($state, $durable, $key, $confirmed))->provider;
+        } catch (\InvalidArgumentException|\RuntimeException) {
+            // No turn can start in a mode that cannot be read.
+            $mode = null;
+        }
+
+        return $mode ?? $child->parentModeProvider ?? $default;
+    }
+
+    /** @param  array<string, mixed>  $saved */
+    private static function bindingOf(array $saved): ChildBinding
+    {
         $field = static fn (string $key): ?string => is_string($saved[$key] ?? null) ? $saved[$key] : null;
 
         return new ChildBinding($field('provider'), $field('model'), $field('parent_mode_provider'), $field('parent_mode_model'));
@@ -693,15 +726,24 @@ class Session
      */
     private function storedChild(): array
     {
-        $saved = $this->durable->get($this->childKey())['child_binding'] ?? null;
+        return self::childAt($this->durable, $this->key(), fn (string $run): bool => $this->ownsStart($run) || $this->taskRowExists($run));
+    }
+
+    /**
+     * @param  Closure(string): bool  $confirmed
+     * @return array{0: ?array<string, mixed>, 1: bool}
+     */
+    private static function childAt(SessionStore $durable, string $key, Closure $confirmed): array
+    {
+        $saved = $durable->get($key.':child')['child_binding'] ?? null;
         // A binding saved before it had a key of its own.
-        $saved ??= ($this->durable->get($this->durableKey()) ?? [])['child_binding'] ?? null;
+        $saved ??= ($durable->get($key.':durable') ?? [])['child_binding'] ?? null;
         if (! is_array($saved)) {
             return [null, false];
         }
         if (array_key_exists('provisional', $saved)) {
             $run = $saved['provisional'];
-            if (! is_string($run) || ! self::isRunId($run) || (! $this->ownsStart($run) && ! $this->taskRowExists($run))) {
+            if (! is_string($run) || ! self::isRunId($run) || ! $confirmed($run)) {
                 return [$saved, false];
             }
         }
@@ -2818,10 +2860,9 @@ class Session
         $this->lease = ['key' => $key, 'token' => $token];
         $this->leaseTtl = $ttlSeconds;
         $released = false;
-        $held = self::$held[$key] ?? null;
-        self::$held[$key] = ['answering' => null];
+        self::$held[$key][$token] = ['answering' => null];
 
-        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released, $held): void {
+        return function () use ($store, $key, $token, $previous, $previousMerge, $previousLease, $previousTtl, &$released): void {
             if ($released) {
                 return;
             }
@@ -2831,11 +2872,7 @@ class Session
             $this->lease = $previousLease;
             $this->leaseTtl = $previousTtl;
             $this->cachedState = null;
-            if ($held === null) {
-                unset(self::$held[$key]);
-            } else {
-                self::$held[$key] = $held;
-            }
+            self::forgetHeld($key, $token);
             try {
                 RunLeases::release($key, $token);
             } finally {
@@ -2876,8 +2913,7 @@ class Session
                 ? fn (Closure $change): ?array => $store->mergeIfOwned($key, $token, $change, $this->ttlSeconds) : null;
             $this->lease = ['key' => $key, 'token' => $token];
             $this->leaseTtl = $ttlSeconds;
-            $held = self::$held[$key] ?? null;
-            self::$held[$key] = ['answering' => null];
+            self::$held[$key][$token] = ['answering' => null];
             try {
                 $owned();
 
@@ -2888,11 +2924,7 @@ class Session
                 $this->lease = $previousLease;
                 $this->leaseTtl = $previousTtl;
                 $this->cachedState = null;
-                if ($held === null) {
-                    unset(self::$held[$key]);
-                } else {
-                    self::$held[$key] = $held;
-                }
+                self::forgetHeld($key, $token);
                 RunLeases::release($key, $token);
             }
         }, $ttlSeconds, $waitSeconds);
@@ -2982,12 +3014,38 @@ class Session
     }
 
     /**
-     * The session locks this process holds, by session key, with the step
-     * position the run holding each one is answering.
+     * The session locks this process holds, by session key and lock token,
+     * with the step position the run holding each one is answering. One
+     * process can hold two for a session, when the lease of the first lapsed:
+     * each ends alone, in any order, and the newest one held is read.
      *
-     * @var array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string, provider?: string, running?: array<string, true>}>
+     * @var array<string, non-empty-array<string, array{answering: ?int, readUpTo?: ?int, run?: ?string, provider?: string, running?: array<string, true>}>>
      */
     private static array $held = [];
+
+    /** The lock with `$token` is no longer held; any other for `$key` stays. */
+    private static function forgetHeld(string $key, string $token): void
+    {
+        $left = self::$held[$key] ?? [];
+        unset($left[$token]);
+        if ($left === []) {
+            unset(self::$held[$key]);
+        } else {
+            self::$held[$key] = $left;
+        }
+    }
+
+    /**
+     * What is known of the newest lock held for `$key`; empty when none is.
+     *
+     * @return array{answering?: ?int, readUpTo?: ?int, run?: ?string, provider?: string, running?: array<string, true>}
+     */
+    private static function held(string $key): array
+    {
+        $locks = self::$held[$key] ?? [];
+
+        return $locks === [] ? [] : $locks[array_key_last($locks)];
+    }
 
     /** @internal Whether THIS process holds the session lock for `$key`. */
     public static function holdsLock(string $key): bool
@@ -2998,20 +3056,20 @@ class Session
     /** @internal The step position the run holding `$key` is answering, if any. */
     public static function answering(string $key): ?int
     {
-        return self::$held[$key]['answering'] ?? null;
+        return self::held($key)['answering'] ?? null;
     }
 
     /** @internal The provider the run holding `$key` sends to, once it is known. */
     public static function sendingTo(string $key): ?string
     {
-        return self::$held[$key]['provider'] ?? null;
+        return self::held($key)['provider'] ?? null;
     }
 
     /** @internal Record the provider the run holding `$key` sends to: its mode or its start can name another than the session. */
     public static function rememberProvider(string $key, string $provider): void
     {
         if (isset(self::$held[$key])) {
-            self::$held[$key]['provider'] = $provider;
+            self::$held[$key][array_key_last(self::$held[$key])]['provider'] = $provider;
         }
     }
 
@@ -3019,22 +3077,22 @@ class Session
     public static function rememberAnswering(string $key, ?int $position): void
     {
         if (isset(self::$held[$key])) {
-            self::$held[$key]['answering'] = $position;
+            self::$held[$key][array_key_last(self::$held[$key])]['answering'] = $position;
         }
     }
 
     /** @internal The newest stored position when the run holding `$key` read the conversation. */
     public static function readUpTo(string $key): ?int
     {
-        return self::$held[$key]['readUpTo'] ?? null;
+        return self::held($key)['readUpTo'] ?? null;
     }
 
     /** @internal Record the newest stored position when the run `$runId` holding `$key` read the conversation. */
     public static function rememberReadUpTo(string $key, ?int $position, ?string $runId = null): void
     {
         if (isset(self::$held[$key])) {
-            self::$held[$key]['readUpTo'] = $position;
-            self::$held[$key]['run'] = $runId;
+            self::$held[$key][array_key_last(self::$held[$key])]['readUpTo'] = $position;
+            self::$held[$key][array_key_last(self::$held[$key])]['run'] = $runId;
         }
     }
 
@@ -3045,7 +3103,7 @@ class Session
      */
     public static function runningCalls(string $key): array
     {
-        return self::$held[$key]['running'] ?? [];
+        return self::held($key)['running'] ?? [];
     }
 
     /**
@@ -3056,7 +3114,7 @@ class Session
     public static function rememberRunningCalls(string $key, array $calls): void
     {
         if (isset(self::$held[$key])) {
-            self::$held[$key]['running'] = $calls;
+            self::$held[$key][array_key_last(self::$held[$key])]['running'] = $calls;
         }
     }
 
@@ -3073,7 +3131,7 @@ class Session
      */
     public static function whileRunning(Closure $call): mixed
     {
-        $before = array_map(static fn (array $held): array => $held['running'] ?? [], self::$held);
+        $before = array_map(static fn (array $locks): array => $locks[array_key_last($locks)]['running'] ?? [], self::$held);
         try {
             return $call();
         } finally {
@@ -3086,7 +3144,7 @@ class Session
     /** @internal The id of the run holding `$key` that read the conversation, if any. */
     public static function heldRun(string $key): ?string
     {
-        return self::$held[$key]['run'] ?? null;
+        return self::held($key)['run'] ?? null;
     }
 
     /**

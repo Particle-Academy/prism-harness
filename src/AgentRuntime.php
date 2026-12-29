@@ -894,7 +894,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $offer = new ToolOffer;
             $tools = $this->heldBack($offer, $mode, $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped),
-                $mode, $runId, run: $run, closes: ! $ending), $scoped);
+                $mode, $runId, run: $run, closes: ! $ending, prompt: $committedStart ? '' : $prompt), $scoped);
             // The history is read HERE, once, and handed to Prism as
             // messages rather than as a Thread. See newMessages() for why
             // this run has to know exactly which message objects it sent.
@@ -1211,7 +1211,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $offer = new ToolOffer;
             $tools = $this->heldBack($offer, $mode, $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped),
-                $mode, $runId, run: $run), $scoped);
+                $mode, $runId, run: $run, prompt: $prompt), $scoped);
             $history = SentHistory::of($session->thread()->historyToSend());
             $userMessage = $prompt === '' ? null : new UserMessage($prompt, $attachments);
 
@@ -1760,7 +1760,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $offer = new ToolOffer;
             $gate = new StepGate($runId);
-            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped), $mode, $runId, $closed, $run);
+            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped), $mode, $runId, $closed, $run, prompt: $prompt);
             $stepTools = GatedStepTool::all($tools, $gate);
             if ($stepTools === null) {
                 $gate = null;
@@ -1928,7 +1928,7 @@ final readonly class AgentRuntime
             $this->beginReading($session, $runId, $run);
             $offer = new ToolOffer;
             $gate = new StepGate($runId);
-            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped), $mode, $runId, $closed, $run);
+            $tools = $this->settled($session, $this->authorizedTools($mode, $session, $toolNames, $run, $runId, $scoped), $mode, $runId, $closed, $run, prompt: $prompt);
             $stepTools = GatedStepTool::all($tools, $gate);
             if ($stepTools === null) {
                 $gate = null;
@@ -5133,6 +5133,8 @@ final readonly class AgentRuntime
      * Done before the run reads the conversation, so no request holds a call
      * without a result. Then each call nobody decided gets its result, and
      * `$closed` holds those. Without `$closes` no call is given a result here.
+     * `$prompt` is the message of the turn: only a turn without one goes on
+     * with nothing left to spend, to carry out a stored answer.
      *
      * @param  list<Tool>  $tools
      * @param  list<ToolResult>|null  $closed
@@ -5141,11 +5143,11 @@ final readonly class AgentRuntime
      *
      * @return list<Tool>
      */
-    private function settled(Session $session, array $tools, AgentMode $mode, string $runId, ?array &$closed = null, ?RunContext $run = null, bool $closes = true): array
+    private function settled(Session $session, array $tools, AgentMode $mode, string $runId, ?array &$closed = null, ?RunContext $run = null, bool $closes = true, string $prompt = ''): array
     {
         // Before any question is closed: a run refused here leaves each one
         // open. One that only has a stored answer to carry out goes on.
-        if ($run !== null && ! $this->actsOnDecisionsFirst($session, $run, $run->budget, '')) {
+        if ($run !== null && ! $this->actsOnDecisionsFirst($session, $run, $run->budget, $prompt)) {
             $run->ledger->assertCallAvailable($run->budget);
         }
         $offered = [];

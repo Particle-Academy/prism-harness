@@ -4885,9 +4885,9 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * The provider this thread's session sends to: the one the session was
-     * set to use, else its agent's, else the harness's. Null when none is
-     * configured.
+     * The provider this thread's session sends to: what the run that holds it
+     * sends to, else what its next turn would (see Session::providerAt()).
+     * Null when none is configured.
      */
     private function replayProvider(): ?string
     {
@@ -4897,22 +4897,21 @@ class Thread extends Model implements ThreadContract
     private function configuredProvider(): ?string
     {
         $key = $this->sessionKeyOrNull();
-        if ($key !== null) {
-            // A run that holds the session says itself what it sends to.
-            if (Session::sendingTo($key) !== null) {
-                return Session::sendingTo($key);
-            }
-            $store = app(SessionStoreManager::class)->ephemeral();
-            $state = $store->get($key.':ephemeral') ?? $store->get($key);
-            if (is_array($state) && is_string($state['provider'] ?? null) && $state['provider'] !== '') {
-                return $state['provider'];
-            }
+        // A run that holds the session says itself what it sends to.
+        if ($key !== null && ($sending = Session::sendingTo($key)) !== null) {
+            return $sending;
         }
         $agents = config('prism-harness.agents', []);
         $agent = is_string($this->agent_id) && is_array($agents) ? ($agents[$this->agent_id] ?? null) : null;
         $provider = is_array($agent) && array_key_exists('provider', $agent) ? $agent['provider'] : config('prism-harness.agent.provider');
+        $provider = is_string($provider) && $provider !== '' ? $provider : null;
+        if ($key === null) {
+            return $provider;
+        }
+        $stores = app(SessionStoreManager::class);
 
-        return is_string($provider) && $provider !== '' ? $provider : null;
+        return Session::providerAt($key, app(ModeRegistry::class)->forAgent($this->agent_id), $stores->ephemeral(), $stores->durable(), $provider,
+            fn (string $run): bool => $this->storedMessages()->where('type', MessageMapper::TYPE_USER)->where('run_id', $run)->exists());
     }
 
     /**
