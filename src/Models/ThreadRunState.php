@@ -147,7 +147,7 @@ trait ThreadRunState
      * @param  array{harness_steps_used: int, harness_steps_left: int}|null  $parked
      * @param  list<array{message: mixed, approvals: list<string>}>  $ended
      * @param  array{key: string, token: string}|null  $lease
-     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>}
+     * @return array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>}
      */
     private static function runFacts(?array $context, ?array $parked = null, array $ended = [], ?array $lease = null): array
     {
@@ -166,6 +166,7 @@ trait ThreadRunState
             'lease' => is_array($context['lease'] ?? null) ? $context['lease'] : $lease,
             'marks' => ($context['marks'] ?? null) instanceof BlankTurns ? $context['marks'] : null,
             'person' => $person,
+            'asking' => is_array($context['asking'] ?? null) ? $context['asking'] : [],
         ];
     }
 
@@ -174,7 +175,7 @@ trait ThreadRunState
      * message and never inside it.
      *
      * @param  array<string, mixed>  $payload
-     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>}  $facts
+     * @param  array{trusted: bool, parked: array{harness_steps_used: int, harness_steps_left: int}|null, ended: list<array{message: mixed, approvals: list<string>}>, journal: list<int>, lease: array<array-key, mixed>|null, marks: BlankTurns|null, person: list<array{message: UserMessage, meta: array<string, mixed>}>, asking: array<array-key, mixed>}  $facts
      * @return array{0: array<string, mixed>, 1: bool} the payload, and whether the row is the harness's own
      */
     private function withRunFacts(array $payload, object $message, array $facts): array
@@ -183,6 +184,10 @@ trait ThreadRunState
             // The steps the parked run used, its children included, and
             // what it had left: the count its resume continues.
             $payload = [...$payload, ...($facts['parked'] ?? [])];
+            $asked = self::approvalsAskedByRun($message, $facts);
+            if ($asked !== []) {
+                $payload[self::ASKED_BY_RUN] = $asked;
+            }
         }
         foreach ($facts['ended'] as $ended) {
             if ($message instanceof ToolResultMessage && $ended['message'] === $message) {
@@ -203,6 +208,41 @@ trait ThreadRunState
         }
 
         return [$payload, $facts['trusted']];
+    }
+
+    /**
+     * The payload key of a paused step naming the approvals the run asked for
+     * itself: neither the mode nor the tool asks for them.
+     */
+    public const ASKED_BY_RUN = 'harness_asked_by_run';
+
+    /**
+     * @param  array{trusted: bool, asking: array<array-key, mixed>, ...}  $facts  see runFacts()
+     * @return list<string> the approval ids
+     */
+    private static function approvalsAskedByRun(AssistantMessage $step, array $facts): array
+    {
+        if (! $facts['trusted'] || $facts['asking'] === []) {
+            return [];
+        }
+        $calls = array_filter($step->toolCalls, static fn (ToolCall $call): bool => isset($facts['asking'][$call->name]));
+        $ids = array_fill_keys(array_map(static fn (ToolCall $call): string => $call->id, $calls), true);
+
+        return array_values(array_map(static fn (ToolApprovalRequest $request): string => $request->approvalId,
+            array_filter($step->toolApprovalRequests, static fn (ToolApprovalRequest $request): bool => isset($ids[$request->toolCallId]))));
+    }
+
+    /**
+     * Whether a run asked a person about this call itself. Read from a row the
+     * harness wrote only: what an application's row says of it counts for nothing.
+     */
+    private function askedByRun(AssistantMessage $step, int $position, ToolCall $call): bool
+    {
+        $stored = $this->rowAt($position);
+        $asked = self::isTrusted($stored) && is_array($stored->payload ?? null) ? ($stored->payload[self::ASKED_BY_RUN] ?? null) : null;
+
+        return is_array($asked) && array_filter($step->toolApprovalRequests,
+            static fn (ToolApprovalRequest $request): bool => $request->toolCallId === $call->id && in_array($request->approvalId, $asked, true)) !== [];
     }
 
     /**

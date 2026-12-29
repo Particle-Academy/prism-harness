@@ -240,6 +240,14 @@ final readonly class AgentRuntime
      */
     private \ArrayObject $blankTurns;
 
+    /**
+     * The tools each run asks a person about itself: neither its mode nor the
+     * tool asks (see approvalScopedOffer()).
+     *
+     * @var \ArrayObject<string, array<string, true>> by run id, then by tool name
+     */
+    private \ArrayObject $asking;
+
     /** @param array<string, mixed> $config */
     public function __construct(
         private ModeRegistry $modes,
@@ -285,6 +293,9 @@ final readonly class AgentRuntime
         /** @var \ArrayObject<string, BlankTurns> $blankTurns */
         $blankTurns = new \ArrayObject;
         $this->blankTurns = $blankTurns;
+        /** @var \ArrayObject<string, array<string, true>> $asking */
+        $asking = new \ArrayObject;
+        $this->asking = $asking;
         $this->startSettles = new RunSettles;
         $this->enteredStarts = new WeakMap;
         // A malformed step deadline is refused before anything runs (G-430).
@@ -3039,6 +3050,10 @@ final readonly class AgentRuntime
             if ($scope['trusted'] && (! in_array($tool->name(), $scope['requested'], true) || $tool->hasApprovalConfigured())) {
                 return $tool;
             }
+            if (! $tool->hasApprovalConfigured()) {
+                // Neither the mode nor the tool asks: this run does.
+                $this->asking[$runId] = [...($this->asking[$runId] ?? []), $tool->name() => true];
+            }
             $gates = [];
             $gated = $this->gated($session, DelegatingTool::beneath($tool, GatedTool::class), $runId, $gates, person: ! $scope['trusted']);
 
@@ -3208,7 +3223,7 @@ final readonly class AgentRuntime
     /** The run ended: forget what its reading kept. */
     private function endReading(string $runId): void
     {
-        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId]);
+        unset($this->startEnds[$runId], $this->failed[$runId], $this->journal[$runId], $this->blankTurns[$runId], $this->asking[$runId]);
         $this->detachHooks($runId);
         unset($this->hooksOff[$runId]);
         app(PendingTools::class)->detach($runId);
@@ -3624,7 +3639,7 @@ final readonly class AgentRuntime
         $facts = app(RunTrees::class)->parkFacts($runId);
         $endedRows = array_map(fn (ToolResultMessage $message): array => ['message' => $message, 'approvals' => $this->endedByStart[$message]], $ended);
         $removed = array_column($this->journalAnswered($runId, $messages), 'id');
-        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null];
+        $context = ['answers' => Session::answering($session->key()), 'journal' => $removed, 'person' => $person, 'marks' => $this->blankTurns[$runId] ?? null, 'asking' => $this->asking[$runId] ?? []];
         self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $facts, $endedRows), $context);
         RunningStep::stored($runId, $turn);
         unset($this->startEnds[$runId]);
@@ -3759,6 +3774,7 @@ final readonly class AgentRuntime
         // What the record of this step needs (review F5), computed now, while
         // the run's tree membership and ledger are this run's: written with it.
         $record['parked'] = app(RunTrees::class)->parkFacts($runId);
+        $record['asking'] = array_keys($this->asking[$runId] ?? []);
         $ended = [];
         foreach ($step as $index => $message) {
             if ($message instanceof ToolResultMessage && isset($this->endedByStart[$message])) {
@@ -4213,7 +4229,8 @@ final readonly class AgentRuntime
         }
         $thread = $session->thread();
         if ($messages !== []) {
-            self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows), ['answers' => null, 'journal' => $journal]);
+            self::recordInRun($session, $runId, static fn () => $thread->record($messages, $runId, $names, $parked, $endedRows),
+                ['answers' => null, 'journal' => $journal, 'asking' => array_fill_keys(array_filter(is_array($record['asking'] ?? null) ? $record['asking'] : [], 'is_string'), true)]);
         }
         $session->runTasks()->releaseHeld($runId);
         $heldCancelled = $session->heldCancelRequestedFor($runId);
