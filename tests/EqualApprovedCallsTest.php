@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use Illuminate\Support\Facades\Event;
 use Prism\Harness\AgentRuntime;
-use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Exceptions\StructuredSchemaViolation;
 use Prism\Prism\Events\Telemetry\GenerationStarted;
 use Prism\Prism\Exceptions\PrismStructuredDecodingException;
@@ -186,8 +185,8 @@ it('runs each of two equal calls once when their approvals are sent again', func
 
     expect($this->paid)->toBe(['ALICE', 'ALICE'])
         ->and($again)->toHaveCount(3)
-        ->and($again[1])->toBeInstanceOf(ApprovalNotPending::class)
-        ->and($again[2])->toBeInstanceOf(ApprovalNotPending::class);
+        ->and($again[1])->toBeNull()
+        ->and($again[2])->toBeNull();
 
     paySession()->send('last');
 
