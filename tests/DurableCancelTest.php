@@ -1223,6 +1223,68 @@ it('never starts an approved call of a cancelled run when its plan goes on to th
         ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
 })->with(['advance', 'streamAdvance']);
 
+// Another request asks the session to forget its state while a run works. The
+// run is still there to be stopped, and nothing else of the state is.
+it('stops a run whose session was told to forget its state meanwhile', function (string $path): void {
+    g285Web()->usingModel('gpt-4o-mini')->usingMaxSteps(7);
+    $outcome = null;
+    $foreign = null;
+    $left = null;
+    $this->during['search'] = function () use (&$outcome, &$foreign, &$left): void {
+        $runId = g285RunId();
+        g285Web()->forget();
+        $left = g285Web()->state();
+        $foreign = g285Cancel(g285Web(), 'run_'.str_repeat('e', 24));
+        $outcome = g285Cancel(g285Web(), $runId);
+    };
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    G360::text('This step must never be asked for.');
+
+    expect(g285Turn($path)?->code())->toBe('run_cancelled')
+        ->and($foreign)->toBe(CancelOutcome::Refused)
+        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(array_keys($left))->toBe(['run', 'run_history'])
+        ->and(array_intersect_key($left['run'], ['mode' => 1, 'provider' => 1, 'model' => 1]))->toBe([])
+        ->and(g285Web()->run()['status'])->toBe('cancelled')
+        ->and([g285Web()->model(), g285Web()->maxSteps()])->toBe([null, null])
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled']);
+
+    // The run has ended: the next one that asks drops its record too.
+    g285Web()->forget();
+    expect(g285Web()->state())->toBe([]);
+})->with(['send', 'stream', 'streamSteps']);
+
+it('stops a run that waits for a person after its session forgot its state', function (string $form): void {
+    if ($form === 'answered') {
+        [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    } else {
+        config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+        G360::calls([['weather', ['city' => 'Detroit']]]);
+        $asked = g285Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    }
+    $runId = g285RunId();
+    g285Web()->forget();
+    G360::text('Bob is done.');
+    g285Worker('Bob')->send('mine');
+    $foreign = g285RunId('Bob');
+    $this->events = [];
+
+    expect(g285Cancel(g285Web(), $foreign))->toBe(CancelOutcome::Refused)
+        ->and($this->events)->toBe([])
+        ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::Ok)
+        ->and(g285EventNames($this->events))->toBe(['RunCancelRequested', 'RunCancelled'])
+        ->and([$this->events[1]->parentRunId, $this->events[1]->rootRunId, $this->events[1]->turnId])->toBe([null, null, null])
+        ->and(g285Cancel(g285Web(), $runId))->toBe(CancelOutcome::NotRunning)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran['weather'])->toBe(0)
+        ->and(G360::outputs())->toBe(['call_g360_1' => RUN_WAS_CANCELLED])
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+})->with(['answered', 'not answered']);
+
 it('never reads a tool result or a host row as a cancel', function (): void {
     // A tool's own result that says what a cancel refusal says is the tool's
     // text, not a cancel: only Session::cancel() writes the flag.
@@ -1702,6 +1764,21 @@ it('announces RunCancelled once for a waiting root whose run tree is cancelled, 
     expect(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::NotRunning)
         ->and(g501Cancelled($this->events, $root))->toBe(1)
         ->and(g501Cancelled($this->events, $child))->toBe(1)
+        ->and($this->ran['weather'])->toBe(0);
+});
+
+it('stops a run that waits for a tool after its session forgot its state', function (): void {
+    $capabilities = new ArrayObject;
+    [$root] = g501AwaitingRoot($capabilities);
+    g285Web()->forget();
+    $this->events = [];
+
+    expect(g285Web()->runStatus($root))->toBe('awaiting_tool')
+        ->and(g285Cancel(g285Web(), $root))->toBe(CancelOutcome::Ok)
+        ->and(g285Web()->runStatus($root))->toBe('cancelled')
+        ->and(g501Cancelled($this->events, $root))->toBe(1)
+        ->and(g285Worker()->pendingTools())->toBe([])
+        ->and(g285Worker()->completeTool($capabilities[0], 'Late.'))->toBe(CompleteOutcome::AlreadyDone)
         ->and($this->ran['weather'])->toBe(0);
 });
 

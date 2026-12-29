@@ -118,7 +118,11 @@ defaults. When the stored mode is no longer configured, or cannot be read, the t
 anything runs. It never goes on in the default mode, which could allow more. `forget()` leaves one
 entry in the durable store, so that every worker knows the mode was forgotten. The entry holds the
 session's key as the store writes it, and nothing of the conversation. Without a named agent, that
-key contains the participant's id and the scope in readable form.
+key contains the participant's id and the scope in readable form. While a run works or waits for a
+tool, `forget()` keeps that run's record without its mode and model, so that `cancel()` still reaches it.
+The ephemeral store has to keep a run's state as long as the run can last (`ephemeral_ttl`, and no early
+eviction): `cancel()` cannot find a working run whose state is gone. One that waits for a person it finds
+in the thread; the events of that cancel carry no parent, root or turn id.
 
 When your application changes a mode under the same name while a run goes on, the change counts from
 the next run. A tool that now needs approval still runs without it until then. To have it count for

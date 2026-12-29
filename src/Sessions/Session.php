@@ -2080,6 +2080,12 @@ class Session
             if (is_array($prior) && ($prior['id'] ?? null) === $runId && ! $this->taskRowExists((string) ($stored['id'] ?? ''))) {
                 $run = $prior;
             }
+            if ($run === null && Thread::existingAt($this->address()) !== null) {
+                // The state is gone, and the thread still names the run that
+                // waits for a person: a yes to it is not carried out either.
+                $waiting = $this->waitingRuns();
+                $run = $waiting === [] ? null : ['id' => in_array($runId, $waiting, true) ? $runId : $waiting[0]];
+            }
             if ($run === null) {
                 return CancelOutcome::NoTurn;
             }
@@ -2533,14 +2539,16 @@ class Session
      */
     private function parkedOn(string $runId): bool
     {
-        $thread = $this->thread();
-        foreach ([...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()] as $approvalId) {
-            if ($thread->approvalRunId($approvalId) === $runId) {
-                return true;
-            }
-        }
+        return in_array($runId, $this->waitingRuns(), true);
+    }
 
-        return false;
+    /** @return list<string> the runs that asked what the thread still waits on, as their own rows name them */
+    private function waitingRuns(): array
+    {
+        $thread = $this->thread();
+        $runs = array_map($thread->approvalRunId(...), [...$thread->pendingApprovalIds(), ...$thread->decidedApprovalIdsAwaitingResult()]);
+
+        return array_values(array_unique(array_filter($runs, is_string(...))));
     }
 
     /**
@@ -3244,13 +3252,22 @@ class Session
      * state cannot be dropped after it, the default mode counts all the same;
      * only the mode in a state an earlier version wrote counts until the next
      * forget().
+     *
+     * The record of a run that still works, or waits for a tool, stays without
+     * its mode and model until the run ends: {@see self::cancel()} finds the
+     * run by it. The next forget() after that drops it.
      */
     public function forget(): self
     {
         $this->cachedState = null;
         $this->changing(function (): void {
             $this->durable->put($this->key().':mode', ['mode' => null, 'forgotten' => true]);
-            $this->ephemeral->forget($this->ephemeralKey());
+            $kept = $this->runToKeep($this->storedState());
+            if ($kept === []) {
+                $this->ephemeral->forget($this->ephemeralKey());
+            } else {
+                $this->ephemeral->put($this->ephemeralKey(), $kept, $this->ttlSeconds);
+            }
             // Pre-runtime releases stored ephemeral state at the unsuffixed key.
             // One that ends in ":mode" holds the mode of another session.
             if (! str_ends_with($this->key(), ':mode')) {
@@ -3259,6 +3276,31 @@ class Session
         });
 
         return $this;
+    }
+
+    /**
+     * What forget() keeps of `$state`: the run that has not ended, and the ids
+     * of the runs before it. A run that waits for a person is found by the
+     * thread, so nothing of it is kept.
+     *
+     * @param  array<string, mixed>  $state
+     * @return array<string, mixed>
+     */
+    private function runToKeep(array $state): array
+    {
+        $run = is_array($state['run'] ?? null) ? $state['run'] : [];
+        $current = $this->currentRun($run === [] ? null : $run) ?? [];
+        $pending = $this->pendingToolRecord();
+        if (! in_array($current['status'] ?? null, ['running', 'awaiting_tool'], true)
+            && ($pending === null || ($pending['run_id'] ?? null) !== ($current['id'] ?? '') || ($pending['held'] ?? []) === [])) {
+            return [];
+        }
+        $forgotten = ['mode' => true, 'provider' => true, 'model' => true];
+        if (is_array($run['prior'] ?? null)) {
+            $run['prior'] = array_diff_key($run['prior'], $forgotten);
+        }
+
+        return ['run' => array_diff_key($run, $forgotten), ...array_intersect_key($state, ['run_history' => true])];
     }
 
     /**
