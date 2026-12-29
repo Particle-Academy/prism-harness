@@ -287,6 +287,23 @@ it('refuses through the tool, writing nothing, a delegation into a child a perso
         ->and(sgChild()->approvalStatus(sgChild()->thread()->pendingApprovalIds()[0]))->toBe('pending');
 });
 
+it('refuses through the tool, writing nothing, a delegation into a child whose open question the application recorded', function (): void {
+    G360::calls([['worker', ['task' => 'Go']]]);
+    G360::text('Child done.');
+    G360::text('Root done.');
+    sgRoot()->send('Go');
+    sgChild()->thread()->record([
+        new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Rome'], 'own_1')], [], [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+    ]);
+    $turn = sgToolTurn('Start over');
+
+    expect($turn['outputs'])->toContain('"outcome":"denied"')->and($turn['outputs'])->toContain('waiting on a person')
+        ->and($turn['requests'])->toBe(2)
+        ->and($turn['after'])->toBe($turn['before'])
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(sgChild()->approvalStatus('own_apr_1'))->toBe('pending');
+});
+
 it('refuses through the tool, writing nothing, a delegation into a child a running turn holds', function (): void {
     sgParkedChild();
     $pending = sgChild()->thread()->pendingApprovalIds();

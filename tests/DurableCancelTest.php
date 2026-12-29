@@ -3335,7 +3335,9 @@ it('ends what a held step asked for also when the step cannot be read at the Sto
     g285Web()->putPendingToolRecord(withAnUnreadableHeldRow($record));
     // The step cannot be stored, and the caller is told: the Stop itself stands.
     expect(fn () => g285Cancel(g285Web(), $run))->toThrow(UnmappableContent::class)
-        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled')
+        // The conversation does not hold the step, so it does not know the question.
+        ->and(g285Web()->approvalStatus($asked))->toBe('unknown')
+        ->and($this->ran['weather'])->toBe(0)
         ->and(g285Web()->heldCancelRequestedFor($run))->toBeTrue();
 
     // The row is readable again: the step is stored, and its call stays ended.
