@@ -244,6 +244,7 @@ it('starts neither of two calls of one step that share the id of such a result',
     namedOutcome($this, []);
 })->with([
     'openai, name of no tool' => ['openai', 'other'],
+    'openai, name of the first' => ['openai', 'pay'],
     'gemini, name of no tool' => ['gemini', 'other'],
     'gemini, name of the first' => ['gemini', 'pay'],
 ]);

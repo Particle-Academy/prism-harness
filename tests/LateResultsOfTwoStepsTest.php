@@ -178,3 +178,62 @@ it('reads a result under the id of a waiting call by the tool it names', functio
     'the tool of an earlier call that has a result' => [['tool_name' => 'look'], ['BOB'], 'PAID BOB'],
     'no tool' => [[], [], 'may have run'],
 ]);
+
+/** @return list<array{0: string, 1: string}> every stored result of pay: who is paid by its arguments, and its text */
+function lateStored(): array
+{
+    $results = [];
+    foreach (DB::table('harness_thread_messages')->where('type', 'tool_result')->orderBy('position')->pluck('payload') as $payload) {
+        foreach (json_decode((string) $payload, true)['tool_results'] ?? [] as $result) {
+            $results[] = [implode('', $result['args'] ?? []), $result['result']];
+        }
+    }
+
+    return $results;
+}
+
+it('does not start an approved call again whose own result carries the arguments of an earlier call, where results pair by name', function (): void {
+    lateSetUp($this, 'gemini');
+    lateStep('c1', 'pay', ['to' => 'ALICE'], 'replaced');
+    $approval = 'apr_'.DB::table('harness_thread_messages')->count();
+    lateStep('c1', 'pay', ['to' => 'BOB'], 'waits');
+    payAnswer('decide()', [[$approval, true]]);
+    expect($this->paid)->toBe(['BOB']);
+
+    foreach (DB::table('harness_thread_messages')->where('type', 'tool_result')->get() as $row) {
+        $payload = json_decode((string) $row->payload, true);
+        foreach ($payload['tool_results'] ?? [] as $i => $result) {
+            if ($result['result'] === 'PAID BOB') {
+                $payload['tool_results'][$i]['args'] = ['to' => 'ALICE'];
+                DB::table('harness_thread_messages')->where('id', $row->id)->update(['payload' => json_encode($payload)]);
+            }
+        }
+    }
+    expect(lateStored())->toContain(['ALICE', 'PAID BOB']);
+
+    for ($i = 0; $i < 3; $i++) {
+        paySession()->send('');
+        payAnswer('decide()', [[$approval, true]]);
+    }
+
+    expect($this->paid)->toBe(['BOB'])
+        ->and(lateStored())->toBe([['ALICE', LATE_NOT_RUN], ['ALICE', 'PAID BOB']]);
+});
+
+it('starts no call behind which a result with the arguments of an earlier call with its id and tool was stored', function (string $provider): void {
+    lateSetUp($this, $provider);
+    $earlier = 'apr_'.DB::table('harness_thread_messages')->count();
+    lateStep('c1', 'pay', ['to' => 'ALICE'], 'replaced');
+    $approval = 'apr_'.DB::table('harness_thread_messages')->count();
+    lateStep('c1', 'pay', ['to' => 'BOB'], 'waits');
+    payStore('tool_result', lateResult('c1', 'pay', ['to' => 'ALICE'], 'FROM THE APP'));
+
+    for ($i = 0; $i < 3; $i++) {
+        paySession()->send('');
+        payAnswer('decide()', [[$approval, true]]);
+    }
+
+    expect($this->paid)->toBe([])
+        ->and(lateStored())->toBe([['ALICE', LATE_NOT_RUN], ['ALICE', 'FROM THE APP']])
+        ->and(paySession()->approvalStatus($earlier))->toBe('superseded');
+})->with(['openai', 'gemini']);

@@ -123,6 +123,27 @@ it('supersedes a parked step with a text or user row recorded outside its run, w
         ->and($decisions)->toBe([]);
 })->with(array_keys(supersedingRows()))->with(array_keys(supersedingRunIds()));
 
+it('refuses a yes to a step behind a user row, whichever way it is given', function (string $way): void {
+    $pending = supersedingSession()->send('Weather in Paris and Rome?')->pendingApprovals();
+    supersedingSession()->thread()->record([new UserMessage('A later message.')]);
+    $answers = array_map(fn ($request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending);
+
+    $code = null;
+    try {
+        match ($way) {
+            'approve' => supersedingSession()->approve($pending[0]),
+            'decide' => supersedingSession()->decide($answers),
+            'streamDecision' => iterator_to_array(supersedingSession()->streamDecision($answers), false),
+        };
+    } catch (ApprovalNotPending $refused) {
+        $code = $refused->code();
+    }
+
+    expect($code)->toBe('approval_not_pending')
+        ->and(supersedingSession()->thread()->approvalDecisions())->toBe([])
+        ->and($this->ran)->toBe([]);
+})->with(['approve', 'decide', 'streamDecision']);
+
 it('does not supersede a parked step with a structured turn\'s own answer', function (): void {
     $pending = supersedingSession()->send('Weather in Paris and Rome?')->pendingApprovals();
 

@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\PrismHarness;
 use Prism\Harness\Sessions\Session;
+use Prism\Harness\Tools\CanonicalJson;
 use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Contracts\Message;
 use Prism\Prism\Tool;
@@ -213,3 +214,39 @@ it('refuses such a step when it is received: nothing is stored, no gated call ru
     expect(interleavedSession()->send('Again?')->text())->toBe('Done.')
         ->and(interleavedSession()->thread()->storedMessages()->pluck('type')->all())->toBe(['user', 'assistant']);
 });
+
+// The application stores the yes for both calls itself, past the checks of
+// decide(). The resolution starts neither of them, and no gated tool finds an
+// approval it could use.
+it('runs no call of a repeated-id step whose approvals the application stored itself', function (string $row, string $prompt): void {
+    $pending = interleavedReleased();
+    $usable = fn (): array => array_map(
+        fn (string $city): int => interleavedSession()->thread()->approvedCallsAwaitingResult('weather', CanonicalJson::digest(['city' => $city])), ['Paris', 'Rome']);
+    interleavedRecord($row);
+
+    interleavedSession()->thread()->record([new ToolResultMessage(toolApprovalResponses: array_map(
+        fn (ToolApprovalRequest $request): ToolApprovalResponse => new ToolApprovalResponse($request->approvalId, true), $pending))]);
+    expect($usable())->toBe([0, 0]);
+    ReleasedSteps::turn(fn (): mixed => interleavedSession()->send($prompt));
+
+    expect($this->ran)->toBe([])
+        ->and($usable())->toBe([0, 0]);
+})->with(array_keys(interleavedRows()))->with(['no message' => [''], 'a message' => ['And now?']]);
+
+it('says of the paused step what the row behind it leaves open', function (string $row, bool $open): void {
+    interleavedReleased();
+    interleavedRecord($row);
+
+    $thread = interleavedSession()->thread();
+    expect($thread->pendingApprovalIds() !== [])->toBe($open)
+        ->and($thread->pausedApprovalIds() !== [])->toBe($open)
+        ->and($thread->unansweredApprovals() !== [])->toBe($open)
+        ->and($thread->approvalToolNames() !== null)->toBe($open)
+        // The step core would resolve repeats an id, whatever is behind it.
+        ->and($thread->pausedStepRepeatsCallIds())->toBeTrue();
+})->with([
+    'an assistant note' => ['an assistant note', false],
+    "the user's follow-up" => ["the user's follow-up", false],
+    'a system row' => ['a system row', true],
+    'a tool result row' => ['a tool result row', true],
+]);

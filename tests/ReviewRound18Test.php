@@ -383,7 +383,7 @@ it('takes one result under an id that two calls share, and refuses the next (A3)
     // model never reads it.
     expect($second)->toStartWith(DuplicateToolCallId::class.':')
         ->and($after)->toBe($rows)
-        ->and(r18SentOutputs()['x'] ?? [])->not->toContain('r1')
+        ->and(r18SentOutputs()['x'] ?? [])->toBe([])
         ->and($this->ran)->toBe([]);
 });
 

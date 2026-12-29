@@ -577,10 +577,13 @@ it('records a superseding host row on a shared thread behind the one result of t
 
     $rows = Thread::shared('admin-review')->storedMessages()->orderBy('position')->get()
         ->map(fn ($row): string => (string) $row->type)->all();
-    $settled = Thread::shared('admin-review')->storedMessages()->orderBy('position')->get()[2]->payload['tool_results'] ?? [];
+    $payload = Thread::shared('admin-review')->storedMessages()->orderBy('position')->get()[2]->payload;
+    $settled = $payload['tool_results'] ?? [];
     expect($outcome)->toBe('recorded')
         ->and($rows)->toBe(['user', 'assistant', 'tool_result', 'user'])
-        ->and(array_column($settled, 'tool_call_id'))->toBe(['call_x']);
+        ->and(array_column($settled, 'tool_call_id'))->toBe(['call_x'])
+        ->and(array_column($settled, 'result'))->toBe([R15_INTERRUPTED])
+        ->and($payload['harness_replaced'] ?? null)->toBe(['approval_ids' => ['apr_x']]);
 });
 
 // ---------------------------------------------------------------------------

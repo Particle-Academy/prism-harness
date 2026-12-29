@@ -289,9 +289,13 @@ function behindStoredYes(object $test): void
 
 it('stores what became of an approved call that ends without a run, and dispatches no event for it', function (Closure $end, string $text, bool $atOnce): void {
     behindStoredYes($this);
+    [[$approval]] = payStored();
 
     $end();
     expect(behindStored('fc_1'))->toBe($atOnce ? [$text] : []);
+    if ($atOnce) {
+        expect(paySession()->approvalStatus($approval))->toBe('superseded');
+    }
 
     paySession()->send('Go on.');
     expect(behindStored('fc_1'))->toBe([$text])
@@ -302,6 +306,9 @@ it('stores what became of an approved call that ends without a run, and dispatch
         ->and(behindStored('fc_1'))->toBe([$text])
         ->and(payTold($this)['call_1'])->toBe($text)
         ->and($this->told)->toBe([]);
+    if ($atOnce) {
+        expect(paySession()->approvalStatus($approval))->toBe('superseded');
+    }
 })->with([
     'the mode no longer asks about its tool' => [function (): void {
         config()->set('prism-harness.agent.modes.chat.requires_approval', []);
@@ -310,6 +317,9 @@ it('stores what became of an approved call that ends without a run, and dispatch
     }, 'Tool call was not run because its tool does not take approval requests', false],
     'the application stores a user message' => [function (): void {
         paySession()->thread()->record([new UserMessage('Never mind.')]);
+    }, 'Tool call was not run because a later step replaced it', true],
+    'the application stores a reply' => [function (): void {
+        paySession()->thread()->record([new AssistantMessage('It is done.')]);
     }, 'Tool call was not run because a later step replaced it', true],
     'the application stores a step' => [function (): void {
         paySession()->thread()->record([
