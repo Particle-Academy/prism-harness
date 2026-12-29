@@ -834,10 +834,11 @@ it('reads core\'s deadline as this step\'s only when it is this step\'s and has 
     'this step\'s deadline, passed' => [120.0, 120.5, true],
 ]);
 
-it('reads a real Guzzle timeout by its class, not only its message', function (string $class, bool $deadline): void {
-    // Guzzle 7 (the lowest supported) has no ConnectTimeoutException; its
-    // timeout is read from errno 28 (the test below) and the message. Only
-    // that major skips: on Guzzle 8 a missing class fails the test.
+it('reads a real Guzzle timeout by the number in its text', function (string $class, string $text, bool $deadline): void {
+    // Core puts an exception of its own in the place of Guzzle's and keeps only
+    // cURL's number from the text, so the class is lost. Guzzle 7 (the lowest
+    // supported) has no ConnectTimeoutException. Only that major skips: on
+    // Guzzle 8 a missing class fails the test.
     if (! class_exists($class) && constant('GuzzleHttp\\ClientInterface::MAJOR_VERSION') < 8) {
         $this->markTestSkipped($class.' is not in Guzzle 7.');
     }
@@ -845,14 +846,15 @@ it('reads a real Guzzle timeout by its class, not only its message', function (s
     StreamDeadline::useClock(function () use (&$now): float {
         return $now;
     });
-    Http::fake(['*' => function (HttpRequest $request) use (&$now, $class) {
+    Http::fake(['*' => function (HttpRequest $request) use (&$now, $class, $text) {
         $now = 1000.0;
 
-        throw new $class('the transfer stopped', $request->toPsrRequest());
+        throw new $class($text, $request->toPsrRequest());
     }]);
     $caught = null;
+    $session = deadlineSession()->withStepDeadline(120);
     try {
-        deadlineSession()->withStepDeadline(120)->send('go');
+        $session->send('go');
     } catch (Throwable $thrown) {
         $caught = $thrown;
     }
@@ -863,9 +865,16 @@ it('reads a real Guzzle timeout by its class, not only its message', function (s
     } else {
         expect($caught)->not->toBeInstanceOf(StepDeadlineExceeded::class);
     }
+    if ($class === ConnectTimeoutException::class && ! $deadline) {
+        expect($caught)->toBeInstanceOf(ConnectionException::class)
+            ->and($session->run()['status'] ?? null)->toBe('failed')
+            ->and($session->run() ?? [])->not->toHaveKey('deadline_failure');
+    }
 })->with([
-    'a connect timeout' => [ConnectTimeoutException::class, true],
-    'could not connect' => [ConnectException::class, false],
+    'a connect timeout' => [ConnectTimeoutException::class, 'cURL error 28: Connection timed out after 5001 milliseconds', true],
+    // A known limit: without the number nothing says that it was a timeout.
+    'a connect timeout whose text has no number' => [ConnectTimeoutException::class, 'the transfer stopped', false],
+    'could not connect' => [ConnectException::class, 'the transfer stopped', false],
 ]);
 
 it('reads a timeout by what core passes on, never by an errno it dropped', function (int $errno, bool $deadline): void {
