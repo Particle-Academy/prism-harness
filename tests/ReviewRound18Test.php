@@ -1318,7 +1318,7 @@ it('writes no decision for a resumer whose lease lapsed after its pending check,
 
     expect($fired)->toBeTrue()
         ->and($second)->toBe('recorded')
-        ->and($first)->toBe('lock_lost')
+        ->and($first)->toBe('lock_lost', (string) json_encode(['ran' => $this->ran, 'decisions' => r18DecisionRows($approval), 'events' => $events, 'first' => $firstApproves, 'second' => $secondApproves, 'path' => $path]))
         // ONE decision for the approval: the lapsed resumer wrote none.
         ->and(r18DecisionRows($approval))->toBe([['approved' => $secondApproves]])
         // ONE audit event, the second's: a refused decision is never announced.
