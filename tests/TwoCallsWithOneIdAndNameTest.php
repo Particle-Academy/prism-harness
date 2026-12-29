@@ -142,15 +142,17 @@ it('stores two payments under one id once each, with their own arguments, and pa
     $session()->send('');
     $session()->send('next');
 
-    $results = [];
+    $results = ['pay' => [], 'ask' => []];
     foreach (DB::table('harness_thread_messages')->where('type', 'tool_result')->orderBy('position')->pluck('payload') as $payload) {
         foreach (json_decode((string) $payload, true)['tool_results'] as $result) {
-            if ($result['tool_name'] === 'pay') {
-                $results[] = [$result['args'], $result['result']];
-            }
+            $results[$result['tool_name']][] = [$result['args'], $result['result']];
         }
     }
-    expect($results)->toBe([[['to' => '2'], 'PAID'], [['to' => '1'], 'PAID']])
-        ->and(array_filter($ran, static fn (string $one): bool => str_starts_with($one, 'pay:')))->toBe([])
-        ->and(count($ran))->toBeLessThanOrEqual(1);
+    // The step is left out, so its third call is not carried out either. It was
+    // approved with no record of its start, so it may have run before.
+    expect($ran)->toBe([])
+        ->and($results)->toBe([
+            'pay' => [[['to' => '2'], 'PAID'], [['to' => '1'], 'PAID']],
+            'ask' => [[['to' => '3'], 'Tool call has no stored result, it may have run']],
+        ]);
 });
