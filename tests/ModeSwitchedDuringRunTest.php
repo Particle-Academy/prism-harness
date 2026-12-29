@@ -790,6 +790,8 @@ it('starts an approved subagent of a step that was held only when the mode of th
 
 it('carries out an answer to a step stored without the declaration about a tool no mode delegates by its name', function (string $to): void {
     helperModes();
+    // Both modes ask about the tool: one that does not takes no approval of it.
+    config()->set('prism-harness.agent.modes.every tool, asking', [...config('prism-harness.agent.modes.asking'), 'tools' => ['*']]);
     switchedSession()->usingMode('asking');
     $this->replies = [['wipe']];
     switchedTurn('send');
@@ -799,7 +801,7 @@ it('carries out an answer to a step stored without the declaration about a tool 
     switchedYes('decide', $ids);
 
     expect($ids)->toHaveCount(1)->and($this->ran)->toBe(['wipe'])->and($this->sent)->toHaveCount(2);
-})->with(['no switch' => ['asking'], 'another mode' => ['also wide']]);
+})->with(['no switch' => ['asking'], 'another mode' => ['every tool, asking']]);
 
 it('carries out an answer to a step the application recorded under the declaration of the turn', function (): void {
     helperModes();
