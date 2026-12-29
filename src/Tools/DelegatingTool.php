@@ -135,12 +135,17 @@ abstract class DelegatingTool extends Tool
      */
     public function __call(string $method, array $arguments): mixed
     {
-        if (str_starts_with($method, '__') || ! method_exists($this->inner, $method) || ! (new ReflectionMethod($this->inner, $method))->isPublic()
-            || (new ReflectionMethod($this->inner, $method))->isStatic()) {
+        // Each layer stands in for the next: the first that has the method answers.
+        $tool = $this->inner;
+        while ($tool instanceof self && ! method_exists($tool, $method)) {
+            $tool = $tool->inner;
+        }
+        if (str_starts_with($method, '__') || ! method_exists($tool, $method) || ! (new ReflectionMethod($tool, $method))->isPublic()
+            || (new ReflectionMethod($tool, $method))->isStatic()) {
             throw new Error('Call to undefined method '.static::class.'::'.$method.'()');
         }
 
-        return $this->inner->{$method}(...$arguments);
+        return $tool->{$method}(...$arguments);
     }
 
     /** A public property the wrapped tool's class declares. */
@@ -176,8 +181,11 @@ abstract class DelegatingTool extends Tool
 
     private function exposes(string $property): bool
     {
-        return property_exists($this->inner, $property) && (new ReflectionProperty($this->inner, $property))->isPublic()
-            && ! (new ReflectionProperty($this->inner, $property))->isStatic();
+        if (property_exists($this->inner, $property) && (new ReflectionProperty($this->inner, $property))->isPublic()) {
+            return ! (new ReflectionProperty($this->inner, $property))->isStatic();
+        }
+
+        return $this->inner instanceof self && $this->inner->exposes($property);
     }
 
     /**
