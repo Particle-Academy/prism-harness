@@ -29,8 +29,6 @@ use Prism\Harness\Support\ProviderItems;
 use Prism\Harness\Support\RunLeases;
 use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
-use Prism\Prism\Schema\BooleanSchema;
-use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;

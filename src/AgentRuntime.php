@@ -4545,18 +4545,6 @@ final readonly class AgentRuntime
         return $key === 'max_seconds' ? RunBudget::seconds($value) : RunBudget::outputTokens($value);
     }
 
-    /**
-     * What a response cost, or null when the provider did not say.
-     *
-     * Passed through as null rather than coerced to zero — see
-     * {@see RunLedger::recordCost()} for why that distinction is the whole
-     * difference between an enforced cost cap and a decorative one.
-     */
-    private function costOf(TextResponse $response): ?float
-    {
-        return $response->usage->cost;
-    }
-
     private function stringConfig(string $key, ?Session $session = null): string
     {
         $value = $session === null ? ($this->config[$key] ?? null) : $this->agentValue($session, $key);
