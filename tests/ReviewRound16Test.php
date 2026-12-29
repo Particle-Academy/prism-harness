@@ -21,6 +21,8 @@ use Prism\Harness\Sessions\Session;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Subagents\SubagentRunner;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Schema\BooleanSchema;
+use Prism\Prism\Schema\ObjectSchema;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\ToolResultMessage;
@@ -345,16 +347,23 @@ it('refuses a nested send by a tool on its session while its run holds it: no ne
         ->and(r16RequestAnswersEveryCall())->toBeTrue();
 });
 
-it('gives every call of a step no longer paused that has no outcome one in the replay', function (): void {
-    $thread = r16Session()->thread();
-    $thread->record([
+/** A step the application recorded: an ungated call without a result beside a gated one. */
+function r16StepWithAnOpenCall(bool $answered = true): void
+{
+    r16Session()->thread()->record([
         new UserMessage('Go.'),
         new AssistantMessage('', [new ToolCall('u1', 'echo', ['text' => 'a'], 'u1'), new ToolCall('c1', 'weather', ['city' => 'Rome'], 'c1')], [],
             [new ToolApprovalRequest('apr_c1', 'c1')]),
-        new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Rome'], 'Sunny in Rome', 'c1')], [new ToolApprovalResponse('apr_c1', true)]),
-        new AssistantMessage('Done.'),
+        ...($answered ? [
+            new ToolResultMessage([new ToolResult('c1', 'weather', ['city' => 'Rome'], 'Sunny in Rome', 'c1')], [new ToolApprovalResponse('apr_c1', true)]),
+            new AssistantMessage('Done.'),
+        ] : []),
     ]);
+}
 
+/** What messages() answers each call with, by call id. @return array<string, list<string>> */
+function r16ReadOutputs(): array
+{
     $results = [];
     foreach (r16Session()->thread()->messages() as $message) {
         if ($message instanceof ToolResultMessage) {
@@ -363,9 +372,71 @@ it('gives every call of a step no longer paused that has no outcome one in the r
             }
         }
     }
-    // The ungated call has no result of its own: it may have run.
     ksort($results);
-    expect($results)->toBe(['c1' => ['Sunny in Rome'], 'u1' => [R16_INTERRUPTED]]);
+
+    return $results;
+}
+
+it('gives every call of a step no longer paused that has no outcome one in the replay', function (string $form): void {
+    r16StepWithAnOpenCall();
+    $read = r16ReadOutputs();
+    $stored = r16Outcomes();
+
+    G360::text('{"ok":true}');
+    match ($form) {
+        'send()' => r16Session()->send('Next?'),
+        'stream()' => iterator_to_array(r16Session()->stream('Next?'), false),
+        'sendStructured()' => r16Session()->sendStructured('Next?', new ObjectSchema('answer', 'Answer', [new BooleanSchema('ok', 'Done')], ['ok'])),
+    };
+
+    // No tool ran, and one request went out.
+    expect([$this->ran, $this->echoed])->toBe([[], []])
+        ->and(Http::recorded())->toHaveCount(1);
+    // The ungated call has no result of its own: it may have run.
+    $sent = r16SentOutputs();
+    ksort($sent);
+    expect($sent)->toBe(['c1' => ['Sunny in Rome'], 'u1' => [R16_INTERRUPTED]])
+        ->and(r16RequestAnswersEveryCall())->toBeTrue()
+        // messages() leaves the open call of the last step with calls open.
+        // Its answer is made for the request and never stored.
+        ->and($read)->toBe(['c1' => ['Sunny in Rome']])
+        ->and($stored)->toBe(['c1' => ['Sunny in Rome']])
+        ->and(r16Outcomes())->toBe($stored);
+})->with(['send()', 'stream()', 'sendStructured()']);
+
+it('answers the call without an outcome in the request of a resumed approval too', function (): void {
+    r16StepWithAnOpenCall(answered: false);
+    G360::text('Done.');
+
+    r16Session()->decide([new ToolApprovalResponse('apr_c1', true)]);
+
+    // The approved call ran once, the other one not at all.
+    expect([$this->ran, $this->echoed])->toBe([['Rome'], []])
+        ->and(Http::recorded())->toHaveCount(1);
+    $sent = r16SentOutputs();
+    ksort($sent);
+    expect($sent)->toBe(['c1' => ['Sunny in Rome'], 'u1' => [R16_INTERRUPTED]])
+        ->and(r16RequestAnswersEveryCall())->toBeTrue();
+});
+
+it('still answers the call without an outcome once a later step has calls', function (): void {
+    r16StepWithAnOpenCall();
+    G360::calls([['echo', ['text' => 'b'], 'call_b']]);
+    G360::text('Echoed.');
+    r16Session()->send('Next?');
+    G360::text('Later.');
+    r16Session()->send('And later?');
+
+    // Only the new call ran.
+    expect([$this->ran, $this->echoed])->toBe([[], ['b']])
+        ->and(Http::recorded())->toHaveCount(3);
+    $answers = ['c1' => ['Sunny in Rome'], 'call_b' => ['echo:b'], 'u1' => [R16_INTERRUPTED]];
+    $sent = r16SentOutputs();
+    ksort($sent);
+    expect($sent)->toBe($answers)
+        ->and(r16RequestAnswersEveryCall())->toBeTrue()
+        // No longer the last step with calls: messages() answers it as well.
+        ->and(r16ReadOutputs())->toBe($answers);
 });
 
 it('stops a run before another model step once a newer step on its session waits on approval (a nested park)', function (): void {

@@ -130,9 +130,51 @@ it('runs nothing for a denial under a made-up id, and ends the question that was
         ->and(array_values(array_column(array_filter($outcomes, static fn (array $one): bool => $one['tool_name'] === 'weather'), 'result')))->toBe(['Not approved: the stored answer was not a clear yes.'])
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 
-    // The question is closed: a yes that comes now starts nothing.
-    expect(fn () => g354Session()->approve($pending))->toThrow(ApprovalNotPending::class)
-        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+    // The question is closed: a yes that comes now starts no call. What ran
+    // is read first, whatever the yes itself does.
+    $try = static function (Closure $act): ?Throwable {
+        try {
+            $act();
+        } catch (Throwable $error) {
+            return $error;
+        }
+
+        return null;
+    };
+    $rows = g354Rows();
+    $sent = count(Http::recorded());
+    $error = $try(static fn (): mixed => g354Session()->approve($pending));
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+
+    // The yes is taken without effect and without an error: the no stands,
+    // the yes is not stored, and no row that was there has changed. The turn
+    // goes on with one request, whose reply is the only new row.
+    $after = g354Rows();
+    expect($error)->toBeNull()
+        ->and($sent)->toBe(2)
+        ->and(Http::recorded())->toHaveCount(3)
+        ->and(array_slice($after, 0, count($rows)))->toBe($rows)
+        ->and(array_column(array_slice($after, count($rows)), 'type'))->toBe(['assistant'])
+        ->and(array_merge(...array_map(static fn (array $row): array => array_column($row['payload']['tool_approval_responses'] ?? [], 'approved', 'approval_id'), $after)))
+        ->toBe(['approval-never-issued' => false]);
+
+    // The model reads each call's stored outcome in it, once.
+    $outputs = static fn (int $request): array => collect(json_decode((string) Http::recorded()[$request][0]->body(), true)['input'])
+        ->where('type', 'function_call_output')->map(static fn (array $item): array => [$item['call_id'], $item['output']])->values()->all();
+    $read = [
+        ['call_AZkZynIOpPQwJ4fyZETY4eTP', 'The tigers game is today at 3pm in detroit'],
+        ['call_huHZrdh8RFUy8a8Uqbb2qV1x', 'Not approved: the stored answer was not a clear yes.'],
+    ];
+    expect($outputs(2))->toBe($read);
+
+    // Nor does the message after it start the call.
+    $error = $try(static fn (): mixed => g354Session()->send('And tomorrow?'));
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and($error)->toBeNull()
+        ->and(Http::recorded())->toHaveCount(4)
+        ->and($outputs(3))->toBe($read);
 });
 
 it('refuses a made-up id alongside the real one, and records neither', function (): void {
