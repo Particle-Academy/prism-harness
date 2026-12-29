@@ -4257,7 +4257,7 @@ class Thread extends Model implements ThreadContract
     /** What a call reads whose plan was cancelled before it started. */
     public const PLAN_CANCELLED_RESULT = 'Not run: the plan this call was proposed under was cancelled.';
 
-    /** What a call reads whose plan was over, replaced or gone before it started. */
+    /** What a call reads whose plan was replaced or gone before it started. */
     public const PLAN_ENDED_RESULT = 'Not run: the plan this call was proposed under is no longer active.';
 
     /** What an approved call reads when a message was stored after its step before it started. */
@@ -4445,8 +4445,8 @@ class Thread extends Model implements ThreadContract
     }
 
     /**
-     * Ends the open calls of the paused step that a person's Stop, or the end
-     * of their plan, kept from starting, before a turn reads the conversation:
+     * Ends the open calls of the paused step that a person's Stop, or their
+     * plan being replaced, kept from starting, before a turn reads the conversation:
      * the model reads the text `$stopped` gives. Left to the outcomes that say so: a call
      * whose start is stored, or that an earlier version or the application
      * may have run, and one a person refused.

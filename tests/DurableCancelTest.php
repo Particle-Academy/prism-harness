@@ -1414,7 +1414,7 @@ it('never starts an approved call of a cancelled run when its plan goes on to th
 
 const PLAN_WAS_CANCELLED = 'Not run: the plan this call was proposed under was cancelled.';
 
-const PLAN_IS_OVER = 'Not run: the plan this call was proposed under is no longer active.';
+const PLAN_NOT_ACTIVE = 'Not run: the plan this call was proposed under is no longer active.';
 
 /** The step of an approved plan asks a person about one call. Returns its approval id. */
 function planAsks(string $path = 'advance'): string
@@ -1521,7 +1521,7 @@ it('does not bring the call of a cancelled plan back with a new plan', function 
         ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
 });
 
-it('never starts an approved call whose plan is replaced, over or gone', function (string $now): void {
+it('never starts an approved call whose plan is replaced or gone', function (string $now): void {
     $asked = planAsks();
     dropAfterTheAnswer(g285Worker(), [$asked], [true]);
     $store = new DatabaseSessionStore(DB::connection());
@@ -1529,7 +1529,6 @@ it('never starts an approved call whose plan is replaced, over or gone', functio
     $plan = $store->get($key)['plan'];
     match ($now) {
         'replaced' => $store->put($key, ['plan' => [...$plan, 'id' => 'plan_other']]),
-        'over' => $store->put($key, ['plan' => [...$plan, 'status' => 'done']]),
         'gone' => $store->forget($key),
     };
     expect(g285Web()->approvalStatus($asked))->toBe('cancelled');
@@ -1537,8 +1536,8 @@ it('never starts an approved call whose plan is replaced, over or gone', functio
     G360::text('Fine.');
     g285Turn('send', 'Something else');
     expect($this->ran['weather'])->toBe(0)
-        ->and(array_values(G360::outputs()))->toContain(PLAN_IS_OVER);
-})->with(['replaced', 'over', 'gone']);
+        ->and(array_values(G360::outputs()))->toContain(PLAN_NOT_ACTIVE);
+})->with(['replaced', 'gone']);
 
 it('still starts the approved call of an ordinary turn when a plan is cancelled', function (string $when): void {
     approvedPlan(2);
@@ -1603,20 +1602,82 @@ it('starts no call when its plan cannot be read, and leaves its approval standin
     expect($this->ran['weather'])->toBe(1);
 });
 
-// A subagent asks in a session of its own, for the step that started it.
-it('holds the approved call of a subagent to the plan whose step started it', function (string $then): void {
+// The last step asks and reports in one reply. Its yes is stored, the process is
+// gone before the call starts, and the plan then settles as done.
+it('starts the approved call of a plan that was completed meanwhile, once', function (string $plan): void {
+    approvedPlan(1);
+    G360::calls([['plan_complete_step', ['summary' => 'Looked it up']], ['weather', ['city' => 'Detroit']]]);
+    advancePlan($plan);
+    $asked = g285Worker()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1);
+    dropAfterTheAnswer(g285Worker(), $asked, [true]);
+    $requests = count(Http::recorded());
+    advancePlan($plan);
+    expect(g285Web()->plan()->current()?->toArray()['status'] ?? null)->toBe('done')
+        ->and(Http::recorded())->toHaveCount($requests)
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g285Web()->approvalStatus($asked[0]))->toBe('approved');
+
+    G360::text('Sunny.');
+    g285Worker()->send('');
+    expect($this->ran['weather'])->toBe(1);
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g285Web()->approvalStatus($asked[0]))->toBe('approved');
+})->with(['advance', 'streamAdvance']);
+
+/** The step of an approved plan starts a subagent, which asks about one call. Returns its session. */
+function planChild(int $steps, bool $reports = false): Closure
+{
     config()->set('prism-harness.agent.modes.op_runner', [
-        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 6,
     ]);
     config()->set('prism-harness.agent.modes.chat.subagents', [
-        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 6],
     ]);
-    approvedPlan(2);
+    approvedPlan($steps);
     G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
     G360::calls([['weather', ['city' => 'Detroit']]]);
+    if ($reports) {
+        G360::calls([['plan_complete_step', ['summary' => 'Started the Op']]]);
+    }
     G360::text('Root done.');
     advancePlan('advance');
-    $child = fn (): Session => app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+
+    return fn (): Session => app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+}
+
+// The subagent of the last step still waits when its parent's plan is done.
+it('starts the approved call of a subagent whose parent plan was completed, and none of its later calls is held by a new plan', function (): void {
+    $child = planChild(1, reports: true);
+    $asked = $child()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1);
+    advancePlan('advance');
+    expect(g285Web()->plan()->current()?->toArray()['status'] ?? null)->toBe('done')
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(g285ChildWeb()->approvalStatus($asked[0]))->toBe('pending');
+    G360::text('Sunny.');
+    $child()->approve($asked[0]);
+    expect($this->ran['weather'])->toBe(1)
+        ->and(g285ChildWeb()->approvalStatus($asked[0]))->toBe('approved');
+
+    // An ordinary turn on the subagent, after the plan: not the plan's question.
+    G360::calls([['weather', ['city' => 'Rome']]]);
+    $later = $child()->send('And Rome?')->pendingApprovals();
+    expect($later)->toHaveCount(1);
+    approvedPlan(2);
+    expect(g285Web()->plan()->current()?->toArray()['status'] ?? null)->toBe('active')
+        ->and(g285ChildWeb()->approvalStatus($later[0]->approvalId))->toBe('pending');
+    G360::text('Sunny too.');
+    $child()->approve($later[0]->approvalId);
+    expect($this->ran['weather'])->toBe(2)
+        ->and(g285ChildWeb()->approvalStatus($later[0]->approvalId))->toBe('approved');
+});
+
+// A subagent asks in a session of its own, for the step that started it.
+it('holds the approved call of a subagent to the plan whose step started it', function (string $then): void {
+    $child = planChild(2);
     $asked = $child()->thread()->pendingApprovalIds();
     expect($asked)->toHaveCount(1);
     if ($then === 'the plan is live') {

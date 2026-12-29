@@ -1003,7 +1003,7 @@ trait ThreadRunState
 
     /**
      * Whether the call of this approval was ended because a person cancelled
-     * the run, or because its plan was over, and never started.
+     * the run, or because its plan was cancelled or replaced, and never started.
      *
      * @internal
      */

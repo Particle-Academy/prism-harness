@@ -5443,8 +5443,8 @@ final readonly class AgentRuntime
                     return $starting = $starts === null || $starts();
                 }, $session->runLease(),
                 // A Stop that lands after the turn began, too: this run's own
-                // flag, that of what the approval was asked for, or the end of
-                // its plan. Asked again
+                // flag, that of what the approval was asked for, or its plan
+                // cancelled or replaced. Asked again
                 // with a locking read as the last thing before the start is
                 // stored: the transaction can have an older snapshot.
                 static function (string $id) use ($session, $runId): ?string {

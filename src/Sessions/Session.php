@@ -2375,7 +2375,7 @@ class Session
      * Where an approval stands (G-285): `pending`, `approved`, `denied`,
      * `cancelled` (its run, or the run that carried the answers out, was
      * cancelled before the call started, or the plan it was asked for was
-     * cancelled or is not live any more, so it never runs), `superseded`
+     * cancelled or replaced, so it never runs), `superseded`
      * (never decided, and a later turn ended it; or decided, and a subagent
      * runner start ended the call before any resume acted on it, so it never
      * ran), `interrupted` (approved, and its call was started but never got
@@ -2463,7 +2463,7 @@ class Session
      * What the call of this approval reads when it never starts, whatever turn
      * comes next: a person stopped what it was asked for
      * ({@see self::approvalCancelled()}), or the plan it was asked for was
-     * cancelled, was replaced, or is over. Null when nothing stopped it.
+     * cancelled or replaced. Null when nothing stopped it.
      *
      * @internal Asked before an approved call starts, and when a turn begins.
      *
@@ -2486,9 +2486,9 @@ class Session
     }
 
     /**
-     * What a call reads that was asked for a step of a plan which is not live
-     * any more; null while it is. The plan is read where it is stored: that of
-     * a subagent child's parent, too.
+     * What a call reads that was asked for a step of a plan which was
+     * cancelled, or which another plan replaced; null for any other. A plan
+     * that was completed stops nothing: nobody said no.
      *
      * @internal
      *
@@ -2496,13 +2496,28 @@ class Session
      */
     public function planStop(array $step, bool $now): ?string
     {
-        $plan = $this->durableEntry(Plans::key($step['session']), $now)['plan'] ?? null;
-        $same = is_array($plan) && ($plan['id'] ?? null) === $step['plan'];
-        if ($same && PlanMachine::isLive($plan)) {
+        $plan = $this->planOf($step, $now);
+        if (PlanMachine::isLive($plan) || ($plan['status'] ?? null) === 'done') {
             return null;
         }
 
-        return $same && $plan['status'] === 'cancelled' ? Thread::PLAN_CANCELLED_RESULT : Thread::PLAN_ENDED_RESULT;
+        return ($plan['status'] ?? null) === 'cancelled' ? Thread::PLAN_CANCELLED_RESULT : Thread::PLAN_ENDED_RESULT;
+    }
+
+    /**
+     * The plan of this step as it is stored, that of a subagent child's parent
+     * too; null when it is gone or another plan stands there.
+     *
+     * @internal
+     *
+     * @param  array{session: string, plan: string, step: string}  $step
+     * @return array<string, mixed>|null
+     */
+    public function planOf(array $step, bool $now): ?array
+    {
+        $plan = $this->durableEntry(Plans::key($step['session']), $now)['plan'] ?? null;
+
+        return is_array($plan) && ($plan['id'] ?? null) === $step['plan'] ? $plan : null;
     }
 
     /**

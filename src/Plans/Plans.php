@@ -694,8 +694,8 @@ final class Plans
      * plan is live. An ordinary turn works on none, whatever the plan is.
      *
      * What such a run asks a person is stored with these steps, and an
-     * approved call starts only while their plans are live
-     * ({@see Session::approvalStop()}).
+     * approved call does not start once a plan of theirs was cancelled or
+     * replaced ({@see Session::approvalStop()}).
      *
      * @internal Called by the runtime.
      */
@@ -707,7 +707,7 @@ final class Plans
             ...($prompt === '' ? $session->thread()->pausedStepPlans() : []),
         ];
         foreach ($byRunner || ! $this->enabled() ? [] : $session->childPlanSteps() as $step) {
-            if ($session->planStop($step, false) === null) {
+            if (PlanMachine::isLive($session->planOf($step, false))) {
                 $steps[] = $step;
             }
         }

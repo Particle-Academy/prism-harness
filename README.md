@@ -1409,7 +1409,8 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   of a `RunContext` stops that run only, and a later run can carry its approved calls out.
   `plan.cancel()` ends the plan. A turn that is already running goes on to its end, and its calls
   that need no approval still run. To stop that turn too, cancel its run with `session.cancel(runId)`.
-  An approved call that a plan's step asked for starts only while that plan is live.
+  An approved call that a plan's step asked for does not start once that plan was cancelled or
+  replaced.
   Where a later run ended without carrying the answers out, `cancel()` takes the id of the run that
   asked or of that later run. Do not wrap a turn in a database transaction of your own: a run stores
   each step as it goes, and other processes have to see it.
