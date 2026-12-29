@@ -49,9 +49,10 @@ final class StructuredTranscript
      * @param  list<string>  $offered  the names of the tools the run offered
      * @param  BlankTurns|null  $blank  the blank turns the run asked again after (G-391.3)
      * @param  bool  $passed  whether the document satisfies the schema; only then is it stored parsed
+     * @param  bool  $failed  whether an error ended the turn: a last step that called tools is then no answer
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null, bool $passed = false): array
+    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null, bool $passed = false, bool $failed = false): array
     {
         // A step whose calls repeat an id is refused before anything of the
         // turn is stored, including a step whose calls are not written below
@@ -105,11 +106,14 @@ final class StructuredTranscript
         // The call of core's own tool does not wait: it is the document.
         if ($last instanceof Step && ($last->toolResults !== []
             || ($ran && $last->finishReason === FinishReason::ToolCalls && self::unanswered($last) !== []))) {
-            $messages[] = new AssistantMessage('', $last->toolCalls, $last->additionalContent);
+            $messages[] = new AssistantMessage($failed ? $last->text : '', $last->toolCalls, $last->additionalContent);
             $messages[] = new ToolResultMessage([...$last->toolResults, ...array_map(static fn (ToolCall $call): ToolResult => new ToolResult(
                 $call->id, $call->name, $call->argumentsForResult(),
                 $call->name === ToolStructuredStrategy::STRUCTURED_OUTPUT_TOOL_NAME && ! in_array($call->name, $offered, true) ? self::DOCUMENT_RECEIVED : RunningStep::NOT_STARTED,
                 $call->resultId), self::unanswered($last))]);
+            if ($failed) {
+                return $messages;
+            }
         }
 
         // The answer holds no calls, so it keeps no provider content that

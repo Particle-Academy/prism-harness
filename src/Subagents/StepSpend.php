@@ -35,6 +35,9 @@ final class StepSpend
     /** The model began to answer the open call: an error from here on is no refusal. */
     private bool $replied = false;
 
+    /** The run ended with an error after the last call it asked for. */
+    private bool $failed = false;
+
     public function __construct(private readonly RunLedger $ledger) {}
 
     public function asked(): void
@@ -44,7 +47,7 @@ final class StepSpend
             $this->total = null;
         }
         $this->asked = $this->open = true;
-        $this->replied = false;
+        $this->replied = $this->failed = false;
     }
 
     public function replied(): void
@@ -71,9 +74,15 @@ final class StepSpend
 
     public function failed(Throwable $failure): void
     {
+        $this->failed = true;
         if ($this->open && ! $this->replied && self::refusedFree($failure)) {
             $this->open = false;
         }
+    }
+
+    public function hasFailed(): bool
+    {
+        return $this->failed;
     }
 
     public function record(): void

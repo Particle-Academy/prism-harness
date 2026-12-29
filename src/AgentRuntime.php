@@ -1293,10 +1293,10 @@ final readonly class AgentRuntime
                 || self::structuredResolvesApprovals($generation->provider()) || $session->thread()->resolutionWouldTrail($prompt !== '');
             $response = ! $run->capped()
                 ? (new StepCalls($this->stepDeadline($session, $mode)))->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema): void {
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema, $spend): void {
                         $this->refuseReusedCallIds($session, $response);
                         $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
-                            $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
+                            $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current())), $spend->hasFailed()), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
                         $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
