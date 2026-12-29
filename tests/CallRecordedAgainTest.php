@@ -124,6 +124,31 @@ it('does not run the call once the question recorded again was denied', function
     expect($this->paid)->toBe([]);
 })->with('recorded again providers')->with('recorded again ways');
 
+// The step has a call of its own too, so it replaces the step before it, and
+// the question asked first is no longer open.
+it('runs only the new call of a step that also holds a call recorded again', function (string $provider, bool $ran, string $way): void {
+    [$id, $approval] = recordedAgainFirst($this, $provider, $ran);
+    paySession()->thread()->record([new AssistantMessage('Payments.', [
+        new ToolCall($id, 'pay', ['to' => 'ALICE'], 'call_again'), new ToolCall('fc_own', 'pay', ['to' => 'BOB'], 'call_own'),
+    ], [], [new ToolApprovalRequest('apr_again', $id), new ToolApprovalRequest('apr_own', 'fc_own')])]);
+    $paid = $ran ? ['ALICE'] : [];
+
+    $told = payAnswer($way, [['apr_again', true]]);
+    expect($told)->toBeInstanceOf(ApprovalNotPending::class)
+        ->and($told->notRecorded)->toBe(['apr_again' => 'not_waiting']);
+    if (! $ran) {
+        $told = payAnswer($way, [[$approval, true]]);
+        expect($told)->toBeInstanceOf(ApprovalNotPending::class)
+            ->and($told->notRecorded)->toBe([$approval => 'call_answered']);
+    }
+    expect($this->paid)->toBe($paid)
+        ->and(payAnswer($way, [['apr_own', true]]))->toBeNull()
+        ->and($this->paid)->toBe([...$paid, 'BOB']);
+    paySession()->send('next');
+
+    expect($this->paid)->toBe([...$paid, 'BOB']);
+})->with(['openai', 'gemini'])->with('recorded again earlier calls')->with('recorded again ways');
+
 // What is not the same call runs, once, on the approval of its own question.
 
 it('runs a call with an id of its own on its own approval', function (string $provider, bool $ran, string $way): void {
@@ -168,3 +193,20 @@ it('runs a call the model makes again on its own approval', function (string $pr
 
     expect($this->paid)->toBe(['ALICE', 'ALICE']);
 })->with('recorded again providers')->with('recorded again ways');
+
+// OpenAI's Responses format keeps the id the provider gave, beside the call id.
+it('runs a call the model makes again under the same id on its own approval', function (string $way): void {
+    [$id] = recordedAgainFirst($this, 'openai', true);
+    $this->names = ['ALICE'];
+    $this->from = 1;
+    $this->ownIds = [$id];
+    [$question] = paySession()->send('Once more.')->pendingApprovals();
+
+    expect($question->toolCallId)->toBe($id)
+        ->and($this->paid)->toBe(['ALICE'])
+        ->and(payAnswer($way, [[$question->approvalId, true]]))->toBeNull()
+        ->and($this->paid)->toBe(['ALICE', 'ALICE']);
+    paySession()->send('next');
+
+    expect($this->paid)->toBe(['ALICE', 'ALICE']);
+})->with('recorded again ways');

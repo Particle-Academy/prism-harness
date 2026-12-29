@@ -230,6 +230,33 @@ it('refuses a message of another process while the run holds the session and a r
         ->and($this->paid)->toBe(['ALICE']);
 })->with('behind ways')->with('behind messages')->with(['a text reply', 'a step with a question']);
 
+// A step without a question asks for nothing, so a message behind it ends
+// nothing and is stored at once. The run goes on, and holds the session.
+it('stores a message of another process at once behind a step of the application without a question, and still refuses its turn', function (string $way, string $kind): void {
+    $ids = payAsk();
+    $refused = [];
+    $rows = [];
+    $this->during = function () use ($kind, &$refused, &$rows): void {
+        paySession()->thread()->record([new AssistantMessage('Later.', [new ToolCall('fc_9', 'pay', ['to' => 'CAROL'], 'call_9')])]);
+        $rows[] = DB::table('harness_thread_messages')->count();
+        $refused[] = behindElsewhere(fn () => paySession()->thread()->record(behindMessage($kind)));
+        $rows[] = DB::table('harness_thread_messages')->count();
+        $refused[] = behindElsewhere(fn () => paySession()->send('Now.'));
+        $rows[] = DB::table('harness_thread_messages')->count();
+    };
+
+    behindApprove($way, $ids);
+
+    expect($refused[0])->toBeNull()
+        ->and($refused[1])->toBeInstanceOf(SessionLocked::class)
+        ->and($rows)->toBe([$rows[0], $rows[0] + 1, $rows[0] + 1])
+        ->and($this->paid)->toBe(['ALICE'])
+        ->and(behindStored('fc_1'))->toBe(['PAID ALICE']);
+    paySession()->send('Go on.');
+
+    expect($this->paid)->toBe(['ALICE']);
+})->with('behind ways')->with('behind messages');
+
 it('does not start the second call when another process stored a message after the lock ran out', function (string $way, string $kind): void {
     $ids = payAsk();
     $key = paySession()->key();
