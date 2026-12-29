@@ -527,7 +527,7 @@ it('never selects a copy of the paused step whose tool_calls are not objects (P2
     // runs twice, and no resume adds an outcome after the first.
     expect(r15Session()->thread()->pendingApprovalIds())->toBe([])
         ->and(count($this->ran))->toBeLessThanOrEqual(1)
-        ->and(count(r15Outcomes()['call_paris'] ?? []))->toBeLessThanOrEqual(1, (string) json_encode(r15Outcomes()))
+        ->and(count(r15Outcomes()['call_paris'] ?? []))->toBeLessThanOrEqual(1, (string) json_encode([...r15Outcomes(), 'ran' => $this->ran]))
         ->and($entries[1])->toBe($entries[0])
         ->and($entries[2])->toBe($entries[0]);
     foreach (r15Session()->thread()->messages() as $message) {
