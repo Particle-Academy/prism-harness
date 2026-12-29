@@ -103,6 +103,7 @@ use Prism\Harness\Support\SentHistory;
 use Prism\Harness\Support\StepCallIds;
 use Prism\Harness\Support\StepDeadline;
 use Prism\Harness\Support\StepGate;
+use Prism\Harness\Support\StoredStepCheck;
 use Prism\Harness\Support\ToolResultRuns;
 use Prism\Harness\Support\TurnAttachments;
 use Prism\Harness\Support\TurnCallIds;
@@ -952,7 +953,9 @@ final readonly class AgentRuntime
 
             // G-391.4: activated tools, and a person's injected messages,
             // recorded with everything the run has not yet recorded.
-            $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, &$history, $runId, $offer): void {
+            $delivered = false;
+            $this->armBoundary($session, $runId, $run, $offer, function (array $current, array $person) use ($session, &$history, &$delivered, $runId, $offer): void {
+                $delivered = true;
                 $all = [...$current, ...array_column($person, 'message')];
                 $this->recordTurn($session, $this->newMessageObjects($all, $history), $runId, $offer->current(), $person);
                 $history = $all;
@@ -975,15 +978,15 @@ final readonly class AgentRuntime
             $this->rememberingRunningCalls($generation, $session, $spend, $run, $runId);
             $response = ! $run->capped()
                 ? (new StepCalls($this->stepDeadline($session, $mode)))->text($generation, $run,
-                    function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
+                    function (TextResponse $response) use ($session, &$history, &$delivered, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessages($response, $history, $delivered), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank)
                 : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->text($generation, $run,
-                    function (TextResponse $response) use ($session, &$history, $runId, $offer): void {
-                        $this->recordTurn($session, $this->newMessages($response, $history), $runId, $offer->current());
+                    function (TextResponse $response) use ($session, &$history, &$delivered, $runId, $offer): void {
+                        $this->recordTurn($session, $this->newMessages($response, $history, $delivered), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, $runId, $offer): void {
                         $this->recordTurn($session, $this->withoutHeldTexts($this->newOfResolution($messages, $history), $runId), $runId, $offer->current());
                         $history = $messages;
@@ -4608,17 +4611,20 @@ final readonly class AgentRuntime
      * exists to prevent, on the approval path only.
      *
      * @param  list<Message>  $history
+     * @param  bool  $delivered  whether this run stored the turn so far behind a person's message
      * @return list<Message>
      */
-    private function newMessages(TextResponse $response, array $history): array
+    private function newMessages(TextResponse $response, array $history, bool $delivered): array
     {
         $new = $this->newMessageObjects($response->messages->values()->all(), $history);
         // A person's message stores the turn so far. When the turn then ends
         // with an error, the step before that message comes back in new
-        // objects: it is stored already.
-        $steps = array_filter($history, static fn (Message $message): bool => $message instanceof AssistantMessage);
+        // objects: it is stored already. In any other turn a reply that
+        // equals the one before it is a reply of its own.
+        $steps = $delivered ? array_filter($history, static fn (Message $message): bool => $message instanceof AssistantMessage) : [];
         $last = $steps === [] ? null : $steps[array_key_last($steps)];
-        if ($last !== null && $new !== [] && $new[0] == $last && ! $response->messages->contains(static fn (Message $message): bool => PortableHistory::original($message) === $last)) {
+        if ($last !== null && $new !== [] && $new[0] instanceof AssistantMessage
+            && StoredStepCheck::canonical(MessageMapper::toArray($new[0])) === StoredStepCheck::canonical(MessageMapper::toArray($last)) && ! $response->messages->contains(static fn (Message $message): bool => PortableHistory::original($message) === $last)) {
             array_shift($new);
             if ($new !== [] && $new[0] instanceof ToolResultMessage) {
                 array_shift($new);
