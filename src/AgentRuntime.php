@@ -4572,9 +4572,21 @@ final readonly class AgentRuntime
             return false;
         };
 
+        // Where a format pairs a result by its place, core sends the results
+        // of a step in the order of its calls, in a message of its own. The
+        // results and answers in it are still those of the history.
+        $held = [];
+        foreach ($history as $message) {
+            foreach ($message instanceof ToolResultMessage ? [...$message->toolResults, ...$message->toolApprovalResponses] : [] as $entry) {
+                $held[spl_object_id($entry)] = true;
+            }
+        }
+        $isReordered = static fn (Message $message): bool => $message instanceof ToolResultMessage && $message->toolResults !== []
+            && array_filter([...$message->toolResults, ...$message->toolApprovalResponses], static fn (ToolResult|ToolApprovalResponse $entry): bool => ! isset($held[spl_object_id($entry)])) === [];
+
         return array_values(array_filter(
             $messages,
-            static fn (Message $message): bool => ! isset($sent[spl_object_id($message)]) && ! $isCopy($message),
+            static fn (Message $message): bool => ! isset($sent[spl_object_id($message)]) && ! $isCopy($message) && ! $isReordered($message),
         ));
     }
 
