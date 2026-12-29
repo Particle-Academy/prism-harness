@@ -2927,3 +2927,100 @@ it('starts the second approved call once after many refused turns when nobody st
     g285Turn('send', 'And then?');
     expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
 });
+
+/**
+ * While the run waits for the provider, the application stores a step of its
+ * own with a question, and `$then` happens. The provider then fails, so the
+ * run stores nothing behind that step.
+ *
+ * @param  Closure(string): void  $then  given the id of the run
+ */
+function askedByTheApplicationMeanwhile(Closure $then): void
+{
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    $done = false;
+    G360::$onRequest = function () use ($then, &$done): void {
+        if ($done) {
+            return;
+        }
+        $done = true;
+        g285Web()->thread()->record([
+            new AssistantMessage('', [new ToolCall('own_1', 'weather', ['city' => 'Detroit'], 'own_1')],
+                toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1')]),
+        ]);
+        $then(g285RunId());
+    };
+    G360::$queue[] = G360::FAIL;
+    $ended = null;
+    try {
+        g285Worker()->send('go');
+    } catch (Throwable $ended) {
+    }
+    expect($ended)->not->toBeNull()
+        ->and($done)->toBeTrue();
+    G360::$queue = [];
+}
+
+/** A person answers while the run goes on: the answer is stored, and nothing acts on it yet. */
+function answeredMeanwhile(string $approvalId): void
+{
+    (fn () => $this->recordDecisions([new ToolApprovalResponse($approvalId, true)]))->call(g285Web());
+}
+
+it('ends with a second Stop what a person answered after the first', function (string $first): void {
+    $seen = [];
+    $stopped = null;
+    askedByTheApplicationMeanwhile(function (string $run) use ($first, &$seen, &$stopped): void {
+        $stopped = $run;
+        $first === 'of the run'
+            ? $seen[] = g285Cancel(g285Web(), $run)
+            : app(RunTrees::class)->cancelTree(g285Web(), ['session' => g285Web()->key(), 'run' => $run]);
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+        answeredMeanwhile('own_apr_1');
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+        $seen[] = g285Cancel(g285Web(), $run);
+        $seen[] = g285Web()->approvalStatus('own_apr_1');
+    });
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran['weather'])->toBe(0);
+    }
+
+    $record = (new DatabaseSessionStore(DB::connection()))->get(g285Web()->key().':cancel');
+    expect($seen)->toBe([...($first === 'of the run' ? [CancelOutcome::Ok] : []), 'pending', 'approved', CancelOutcome::Ok, 'cancelled'])
+        ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('cancelled')
+        ->and(array_keys($record['runs'] ?? []))->toBe([$stopped])
+        ->and(array_keys($record['approvals'] ?? []))->toBe(['own_apr_1'])
+        // Announced once, by the first Stop of the run; one of its tree announces nothing for it.
+        ->and(count(array_filter($this->events, fn (object $event): bool => $event instanceof RunCancelRequested)))->toBe($first === 'of the run' ? 1 : 0);
+})->with(['of the run', 'of its tree']);
+
+it('leaves a question open that nobody answered before the second Stop, and starts its call once', function (): void {
+    askedByTheApplicationMeanwhile(function (string $run): void {
+        g285Cancel(g285Web(), $run);
+        g285Cancel(g285Web(), $run);
+    });
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('pending');
+    answeredMeanwhile('own_apr_1');
+
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran['weather'])->toBe(1)
+            ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('approved');
+    }
+});
+
+it('starts what a person answered during a run once when nobody stopped the run', function (): void {
+    askedByTheApplicationMeanwhile(fn (string $run) => answeredMeanwhile('own_apr_1'));
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g285Web()->approvalStatus('own_apr_1'))->toBe('approved');
+
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('Fine.');
+        g285Turn('send', $prompt);
+        expect($this->ran['weather'])->toBe(1);
+    }
+});

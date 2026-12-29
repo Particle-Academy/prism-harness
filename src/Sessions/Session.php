@@ -2132,13 +2132,15 @@ class Session
             $requested = $this->cancelRequestedFor($runId);
             $status = $run['status'] ?? null;
             if ($status === 'running') {
-                // Twice is harmless: the flag is already set, and the run
-                // stops once. Only the first cancel announces it.
+                // Twice is harmless: the run stops once, and only the first
+                // cancel announces it. Each is recorded: a person can have
+                // answered a question since an earlier one, and that one can
+                // have been made on another run of the tree.
+                // A runner start that has not recorded its task answers no
+                // step yet: what its session waits on stays as it is.
+                $this->recordCancel($runId, ($run['provisional'] ?? null) !== true || $this->taskRowExists($runId));
+                $this->cancelTreeOf($runId);
                 if (! $requested) {
-                    // A runner start that has not recorded its task answers no
-                    // step yet: what its session waits on stays as it is.
-                    $this->recordCancel($runId, ($run['provisional'] ?? null) !== true || $this->taskRowExists($runId));
-                    $this->cancelTreeOf($runId);
                     $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                         $this->agent(), $tag('turn_id'), 'running');
                 }
