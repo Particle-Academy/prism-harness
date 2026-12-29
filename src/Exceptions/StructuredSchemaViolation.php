@@ -83,7 +83,10 @@ final class StructuredSchemaViolation extends RuntimeException implements HasErr
         );
     }
 
-    /** The raw text the model returned, exactly as it arrived. */
+    /**
+     * The raw text of the reply, as the provider class returned it. It is
+     * unchecked: nothing in it is known to satisfy the schema.
+     */
     public function document(): string
     {
         return $this->document;

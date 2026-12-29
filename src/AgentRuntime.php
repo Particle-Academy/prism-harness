@@ -1249,18 +1249,20 @@ final readonly class AgentRuntime
             $this->rememberingRunningCalls($generation, $session, $spend, $run, $runId);
             $response = ! $run->capped()
                 ? (new StepCalls($this->stepDeadline($session, $mode)))->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank): void {
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema): void {
                         $this->refuseReusedCallIds($session, $response);
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank), $runId, $offer->current());
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
+                            $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
                         $userMessage = null;
                     }, $this->starter($session, $runId, $run), $spend, $fallback, $blank)
                 : $this->budgetedCalls($run, $provider, $model, $this->stepDeadline($session, $mode))->structured($generation, $run,
-                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank): void {
+                    function (StructuredResponse $response) use ($session, &$userMessage, $runId, $offer, $blank, $schema): void {
                         $this->refuseReusedCallIds($session, $response);
-                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank), $runId, $offer->current());
+                        $this->recordTurn($session, StructuredTranscript::of($response, $userMessage, RunningStep::ran($runId), $this->toolNames($offer->current()), $blank,
+                            $this->documentPassed($session, $runId, $schema, $response, $blank, $this->toolNames($offer->current()))), $runId, $offer->current());
                     }, function (array $messages) use ($session, &$history, &$userMessage, $runId, $offer): void {
                         $this->recordTurn($session, $this->newMessageObjects($messages, $history), $runId, $offer->current());
                         $history = $messages;
@@ -1386,6 +1388,24 @@ final readonly class AgentRuntime
         return $problems === []
             ? null
             : StructuredSchemaViolation::failsSchema($response->text, $problems);
+    }
+
+    /**
+     * Whether the document of this response may be stored as the answer: the
+     * turn has ended with it and it satisfies the schema. A check that fails
+     * for any other reason answers no, and the turn is stored without it.
+     *
+     * @param  list<string>  $offered  the names of the tools the run offered
+     */
+    private function documentPassed(Session $session, string $runId, Schema $schema, StructuredResponse $response, BlankTurns $blank, array $offered): bool
+    {
+        try {
+            return ! $blank->empty()
+                && $this->awaitedBy($session, $runId) === []
+                && ! $this->violationIn($schema, $response, $offered) instanceof StructuredSchemaViolation;
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     /**

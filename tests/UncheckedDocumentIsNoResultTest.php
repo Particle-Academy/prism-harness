@@ -106,12 +106,20 @@ it('gives no document of a turn whose call waits for a person', function (string
         ->and($violation?->code())->toBe('structured_unreadable')
         ->and($violation?->getMessage())->not->toContain((string) UNCHECKED_TITLE)
         ->and($violation?->problems())->toBe([])
-        // The text of the model as it wrote it, never a parsed document.
-        ->and($violation?->document())->toBe($form === 'native output format' ? uncheckedText() : '')
+        // Neither form leaves a text: core reads the document out of it.
+        ->and($violation?->document())->toBe('')
         ->and($this->paid)->toBe([])
         ->and($finished)->toBe(0)
         ->and($session->run()['status'] ?? null)->toBe('failed')
         ->and($session->thread()->pendingApprovalIds())->toBe([]);
+
+    // The turn is stored, and no row holds the document.
+    $rows = pendingRows();
+    expect(array_column($rows, 'type'))->toContain('assistant')
+        ->and(json_encode($rows))->not->toContain((string) UNCHECKED_TITLE);
+    foreach ($rows as $row) {
+        expect($row['payload']['additional_content'] ?? [])->not->toHaveKey('structured');
+    }
 })->with(['native output format', 'tool mode']);
 
 it('gives no document of a turn that waits for a long-running tool, and stores none', function (string $form): void {

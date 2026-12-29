@@ -662,7 +662,8 @@ budget, the lock, the events — asking the provider for structured output.
 
 **The thread keeps the text, with the parsed object beside it.** The assistant
 message is the raw document, and `structured` rides along in the message's
-metadata. A later turn replays the conversation as messages and reads the text,
+metadata once the document has passed its schema. A refused document has no
+`structured` in the thread. A later turn replays the conversation as messages and reads the text,
 so a thread that contains a structured answer reads like any other — the same
 argument `stream()` makes about a transcript that differs by request shape.
 
@@ -676,7 +677,7 @@ try {
 } catch (StructuredSchemaViolation $violation) {
     $violation->code();       // structured_schema_violation, or structured_unreadable
     $violation->problems();   // every way it missed, not the first
-    $violation->document();   // what the model actually said
+    $violation->document();   // what the model actually said, unchecked
 }
 ```
 

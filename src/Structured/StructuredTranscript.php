@@ -33,7 +33,8 @@ use Prism\Prism\ValueObjects\ToolResult;
  * person reading it cannot audit the work.
  *
  * THE DOCUMENT IS STORED AS TEXT, with the parsed object beside it under
- * `structured`. The text is the record and the object is a view of it: every
+ * `structured` when it satisfies the schema. A refused document keeps its text
+ * only. The text is the record and the object is a view of it: every
  * reader that handles a thread today keeps working, and a reader that wants the
  * document parsed has it without re-parsing. No provider message map reads that
  * key, so it stays in storage rather than going back out to a model.
@@ -47,9 +48,10 @@ final class StructuredTranscript
      * @param  bool  $ran  whether the run started any call
      * @param  list<string>  $offered  the names of the tools the run offered
      * @param  BlankTurns|null  $blank  the blank turns the run asked again after (G-391.3)
+     * @param  bool  $passed  whether the document satisfies the schema; only then is it stored parsed
      * @return list<Message>
      */
-    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null): array
+    public static function of(Response $response, ?UserMessage $prompt, bool $ran = false, array $offered = [], ?BlankTurns $blank = null, bool $passed = false): array
     {
         // A step whose calls repeat an id is refused before anything of the
         // turn is stored, including a step whose calls are not written below
@@ -117,7 +119,7 @@ final class StructuredTranscript
         $answer = new AssistantMessage(
             $response->text,
             [],
-            $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
+            ! $passed || $response->structured === null ? $content : [...$content, 'structured' => $response->structured],
         );
         // Flagged when the run ended on a blank turn.
         $blank?->flagFinal([$answer]);
