@@ -52,6 +52,8 @@ beforeEach(function (): void {
         ->push($fixture('tool-calls'))
         ->push($fixture('after-tools'))
         ->push($fixture('text-reply'))
+        ->push($fixture('text-reply'))
+        // The no given again is taken as well, and its turn goes on.
         ->push($fixture('text-reply'));
 });
 
@@ -122,8 +124,9 @@ it('takes a second answer while the first is carried out, and runs a call once o
     }
 })->with([
     'approve, approve' => [true, true, ['recorded'], ['recorded', 'recorded'], 1],
-    'deny, deny' => [false, false, ['recorded'], ['recorded', 'approval_not_pending'], 0],
-    'deny then approve' => [false, true, ['recorded'], ['recorded', 'approval_not_pending'], 0],
+    'deny, deny' => [false, false, ['recorded'], ['recorded', 'recorded'], 0],
+    // The yes is taken without effect: the no stands.
+    'deny then approve' => [false, true, ['recorded'], ['recorded', 'recorded'], 0],
     // Storing the no calls the listener once more.
     'approve then deny' => [true, false, ['recorded', 'recorded'], ['recorded', 'approval_not_pending'], 0],
 ]);

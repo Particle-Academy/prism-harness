@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\Exceptions\ApprovalNotPending;
 use Prism\Harness\Models\Thread;
@@ -11,6 +12,8 @@ use Prism\Harness\Tools\ToolRegistry;
 use Prism\Prism\Tool;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
 use Tests\Fixtures\Participant;
+
+require_once __DIR__.'/Support/FallbackFixtures.php';
 
 // G-354. A decision is an answer to a question the run asked. An approval id
 // the run never issued, or one already answered, is not an answer to anything:
@@ -47,11 +50,16 @@ beforeEach(function (): void {
     ]);
 
     $fixture = fn (string $name): string => (string) file_get_contents(__DIR__.'/Fixtures/openai/'.$name.'.json');
+    // A streamed request gets a streamed reply: read as a stream, the other
+    // form holds no text, and an empty reply is asked for once more.
+    $reply = fn (Request $request) => ($request->data()['stream'] ?? false) === true
+        ? Http::response(openaiStream('gpt-4o', 'Bring a coat.'), 200, ['Content-Type' => 'text/event-stream'])
+        : Http::response($fixture('text-reply'));
     Http::fakeSequence()
         ->push($fixture('tool-calls'))
         ->push($fixture('after-tools'))
-        ->push($fixture('text-reply'))
-        ->push($fixture('text-reply'));
+        ->pushResponse($reply)
+        ->pushResponse($reply);
 });
 
 function g354Session(): Session
@@ -117,7 +125,8 @@ it('runs nothing for a denial under a made-up id, and ends the question that was
     g354Session()->deny('approval-never-issued', 'no');
 
     $outcomes = array_merge(...array_values(array_map(static fn (array $row): array => $row['payload']['tool_results'] ?? [], g354Rows())));
-    expect(json_encode(g354Rows()))->not->toContain('approval-never-issued')
+    // The no is kept under the id it was given for.
+    expect(substr_count((string) json_encode(g354Rows()), 'approval-never-issued'))->toBe(1)
         ->and(array_values(array_column(array_filter($outcomes, static fn (array $one): bool => $one['tool_name'] === 'weather'), 'result')))->toBe(['No approval response provided'])
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 

@@ -420,7 +420,7 @@ it('gives each host call the result computed for its own arguments', function ()
 
     $sent = r18SentOutputs();
     ksort($sent);
-    expect($sent)->toBe(['h1' => ['Tool call was not run because a later step replaced it'], 'h2' => ['r1'], 'h3' => ['r2']])
+    expect($sent)->toBe(['h1' => ['Tool call has no stored result, it may have run'], 'h2' => ['r1'], 'h3' => ['r2']])
         ->and($this->ran)->toBe([]);
 });
 
@@ -1213,8 +1213,8 @@ it('never lets a second resumer of the same run ride the first one\'s lease once
     G360::calls([['weather', ['city' => 'Paris'], 'call_paris']]);
     $approval = r18Session()->send('Weather in Paris?')->pendingApprovals()[0]->approvalId;
     $concurrent = null;
-    $runBefore = null;
-    $this->during = function () use (&$concurrent, &$runBefore, $second, $approval): void {
+    $runBefore = $runOfSecond = null;
+    $this->during = function () use (&$concurrent, &$runBefore, &$runOfSecond, $second, $approval): void {
         $runBefore = r18Session()->run();
         // The first resumer's lock and lease lapse while its call runs.
         DB::table('harness_session_state')->where('key', 'like', 'lock:%')->delete();
@@ -1222,6 +1222,7 @@ it('never lets a second resumer of the same run ride the first one\'s lease once
         $concurrent = r18Try(fn () => $second === 'decide'
             ? r18Session()->decide([new ToolApprovalResponse($approval, true)])
             : iterator_to_array(r18Session()->streamDecision([new ToolApprovalResponse($approval, true)]), false));
+        $runOfSecond = r18Session()->run()['id'] ?? null;
     };
     G360::text('Second.');
     G360::text('First.');
@@ -1233,15 +1234,16 @@ it('never lets a second resumer of the same run ride the first one\'s lease once
     $run = r18Session()->run();
 
     // The second resumer finds the call started, starts nothing, and goes on;
-    // the first, past its lease, writes neither its result nor its end, so the
-    // run is not marked finished by a worker that no longer holds it.
+    // the first, past its lease, writes neither its result nor its end: the
+    // session holds the run of the second, which ended by itself.
     expect($concurrent)->toBe('recorded')
         ->and($decided)->toBe('lock_lost')
         ->and($this->ran)->toBe(['Paris'])
         ->and($outcomes)->toBe([])
         ->and(r18Session()->thread()->storedMessages()->where('type', 'assistant')->where('payload', 'like', '%First.%')->count())->toBe(0)
         ->and($runBefore['status'] ?? null)->toBe('running')
-        ->and([$run['id'] ?? null, $run['status'] ?? null])->toBe([$runBefore['id'] ?? null, 'running']);
+        ->and($runOfSecond)->toBeString()->not->toBe($runBefore['id'] ?? null)
+        ->and([$run['id'] ?? null, $run['status'] ?? null])->toBe([$runOfSecond, 'completed']);
 
     // The next turn answers the call once, as interrupted; it never runs again.
     G360::text('Later.');

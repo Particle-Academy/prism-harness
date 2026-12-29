@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Http;
+use Prism\Harness\Exceptions\RunNotPermitted;
 use Prism\Harness\Exceptions\SessionLocked;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tools\ToolRegistry;
@@ -74,11 +75,18 @@ it('pays once for each approved call of a subagent beside an equal approved call
         ->and(bindingSession('planner', 'research', 'binding::sub::research')->thread()->pendingApprovalIds())->toHaveCount(2)
         ->and($this->paid)->toBe(0);
 
-    $byChild = null;
-    $child = function () use ($way, $approved, &$byChild): void {
+    $byChild = $stopped = null;
+    $child = function () use ($way, $approved, &$byChild, &$stopped): void {
         $before = $this->paid;
-        equalChildCallsApprove($way, $approved);
-        $byChild = $this->paid - $before;
+        try {
+            equalChildCallsApprove($way, $approved);
+        } catch (RunNotPermitted $stopped) {
+            // The running parent holds every step its tree has left. The child
+            // carries its answers out, which takes none, and stops before the
+            // model is asked again.
+        } finally {
+            $byChild = $this->paid - $before;
+        }
     };
     if ($parentCall === 'waits for its turn') {
         // Stored while another request holds the parent, and not carried out.
@@ -97,7 +105,8 @@ it('pays once for each approved call of a subagent beside an equal approved call
     }
 
     expect($byChild)->toBe($approved)
-        ->and($this->paid)->toBe($approved + 1);
+        ->and($this->paid)->toBe($approved + 1)
+        ->and($stopped === null)->toBe($parentCall === 'waits for its turn');
 
     bindingSession('planner', 'plan')->send('last');
 
