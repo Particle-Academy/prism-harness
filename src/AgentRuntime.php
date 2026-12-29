@@ -4604,7 +4604,20 @@ final readonly class AgentRuntime
      */
     private function newMessages(TextResponse $response, array $history): array
     {
-        return $this->newMessageObjects($response->messages->values()->all(), $history);
+        $new = $this->newMessageObjects($response->messages->values()->all(), $history);
+        // A person's message stores the turn so far. When the turn then ends
+        // with an error, the step before that message comes back in new
+        // objects: it is stored already.
+        $steps = array_filter($history, static fn (Message $message): bool => $message instanceof AssistantMessage);
+        $last = $steps === [] ? null : $steps[array_key_last($steps)];
+        if ($last !== null && $new !== [] && $new[0] == $last && ! $response->messages->contains(static fn (Message $message): bool => PortableHistory::original($message) === $last)) {
+            array_shift($new);
+            if ($new !== [] && $new[0] instanceof ToolResultMessage) {
+                array_shift($new);
+            }
+        }
+
+        return $new;
     }
 
     /** @param list<Message> $messages
