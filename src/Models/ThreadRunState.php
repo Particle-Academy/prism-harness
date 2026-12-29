@@ -914,6 +914,57 @@ trait ThreadRunState
     }
 
     /**
+     * The runs that began to act on the answers to the paused step while the
+     * call of this approval stayed open: those that stored the start of a
+     * call behind the step, or a message of their own. None once the call has
+     * an outcome. A row that only holds an answer names the run that was
+     * current then, not one that acted on it.
+     *
+     * @internal
+     *
+     * @return list<string>
+     */
+    public function runsCarryingOut(string $approvalId): array
+    {
+        return $this->readOnce(function () use ($approvalId): array {
+            $step = $this->waitingStep();
+            if ($step === null || ! in_array($approvalId, $this->openApprovals($step), true)) {
+                return [];
+            }
+            $runs = [];
+            foreach ($this->rows() as $stored) {
+                if ((int) $stored->position > $step['position'] && self::isTrusted($stored) && is_string($stored->run_id ?? null) && $stored->run_id !== ''
+                    && ($stored->type === MessageMapper::TYPE_USER || self::startedMark($stored) !== null)) {
+                    $runs[$stored->run_id] = true;
+                }
+            }
+
+            return array_map(strval(...), array_keys($runs));
+        });
+    }
+
+    /**
+     * Whether the call of this approval was ended because a person cancelled
+     * the run, and never started.
+     *
+     * @internal
+     */
+    public function endedByCancel(string $approvalId): bool
+    {
+        return $this->readOnce(function () use ($approvalId): bool {
+            foreach ($this->stepsNewestFirst() as $step) {
+                foreach ($step['assistant']->toolApprovalRequests as $request) {
+                    if ($request->approvalId === $approvalId) {
+                        return ! isset($step['started'][$request->toolCallId]) && $this->outcomeOf($approvalId) === self::CANCELLED_RESULT;
+                    }
+                }
+            }
+
+            return false;
+        });
+    }
+
+    /**
      * The call an approval was asked for, or null when its question names
      * none of its step, or several.
      *

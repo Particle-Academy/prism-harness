@@ -5249,6 +5249,8 @@ final readonly class AgentRuntime
     private function endSettledCallsOfPausedStep(Session $session, string $runId): void
     {
         $this->tellNotCarriedOut($session, $runId, $session->thread()->endRepeatedIdStep(Session::REPEATED_CALL_ID_REASON, $runId));
+        $thread = $session->thread();
+        $thread->endCancelledCalls(static fn (string $id): bool => $session->approvalCancelled($id, $thread), $runId);
         foreach ($session->thread()->endCallsAMessageFollowed($runId) as $call) {
             event(new ApprovalNotCarriedOut($session->key(), $runId, $call['approval_id'], $call['tool_call_id'], $call['result']));
         }
@@ -5428,7 +5430,10 @@ final readonly class AgentRuntime
             $started = $position === null ? false : $session->thread()->recordStarted($runId, $position, $call, Session::readUpTo($session->key()),
                 static function () use ($starts, &$starting): bool {
                     return $starting = $starts === null || $starts();
-                }, $session->runLease());
+                }, $session->runLease(),
+                // A Stop that lands after the turn began, too: this run's own
+                // flag, or that of what the approval was asked for.
+                static fn (string $id): bool => $session->cancelRequestedFor($runId) || $session->approvalCancelled($id));
             if ($started instanceof ApprovalNotCarriedOut) {
                 event($started);
 
@@ -5797,7 +5802,7 @@ final readonly class AgentRuntime
     {
         $thread = Thread::existingAt($child->address());
         $decided = $thread === null ? [] : array_filter($thread->decidedApprovalIdsAwaitingResult(),
-            static fn (string $id): bool => ! $child->cancelRequestedFor((string) $thread->approvalRunId($id)));
+            static fn (string $id): bool => ! $child->approvalCancelled($id, $thread));
 
         return $decided !== [] && $this->answersCount($child);
     }

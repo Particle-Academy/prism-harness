@@ -3026,7 +3026,8 @@ class Thread extends Model implements ThreadContract
      * under its own approval request, with no denial of that approval
      * stored, behind the step or before it. Returns true when it was written, or, when `$starts`
      * answers no (the mode or a policy refuses the call, so it will not run),
-     * when it could have been. `$starts` is asked last, under the lock.
+     * when it could have been. `$starts` is asked last, under the lock, and
+     * `$cancelled` right after it: CANCELLED_RESULT when it answers yes.
      * Otherwise the call must not run: false; the text of that denial, or
      * that its question is not clear (see askedElsewhere()); or, when a
      * message stands behind its step (see messageFollowed()), what
@@ -3037,15 +3038,16 @@ class Thread extends Model implements ThreadContract
      *
      * @param  (Closure(): bool)|null  $starts
      * @param  array{key: string, token: string}|null  $lease  the run's lease: once it lapsed, nothing is written and the call does not run
+     * @param  (Closure(string): bool)|null  $cancelled  whether a person's Stop ended what the approval with this id was asked for: no start is stored then, and the call reads that
      */
-    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null, ?array $lease = null): bool|string|ApprovalNotCarriedOut
+    public function recordStarted(string $runId, int $position, ToolCall $call, ?int $readUpTo = null, ?Closure $starts = null, ?array $lease = null, ?Closure $cancelled = null): bool|string|ApprovalNotCarriedOut
     {
         $key = $this->sessionKeyOrNull();
         if ($runId === '' || $key === null || ! Session::holdsLock($key)) {
             throw new \LogicException('Only the harness runtime records a started row, inside its run.');
         }
 
-        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts, $lease): bool|string|ApprovalNotCarriedOut {
+        return $this->deciding(function () use ($key, $runId, $position, $call, $readUpTo, $starts, $lease, $cancelled): bool|string|ApprovalNotCarriedOut {
             self::assertLease($lease);
             $step = $this->resolvableStep();
             if ($step === null || $step['position'] !== $position) {
@@ -3113,6 +3115,9 @@ class Thread extends Model implements ThreadContract
             }
             if ($starts !== null && ! $starts()) {
                 return true;
+            }
+            if ($cancelled !== null && $cancelled($approvalId)) {
+                return self::CANCELLED_RESULT;
             }
 
             $this->storeRow((int) $this->storedMessages()->max('position') + 1, MessageMapper::TYPE_TOOL_RESULT, $runId,
@@ -4245,6 +4250,9 @@ class Thread extends Model implements ThreadContract
     /** What a denied call reads when the person gave no reason, as core says it. */
     public const DENIED_RESULT = 'User denied tool execution';
 
+    /** What a call reads that a person's Stop kept from starting. */
+    public const CANCELLED_RESULT = 'Not run: the run was cancelled.';
+
     /** What an approved call reads when a message was stored after its step before it started. */
     public const PASSED_RESULT = 'Tool call was not run because a message followed its approval';
 
@@ -4427,6 +4435,51 @@ class Thread extends Model implements ThreadContract
         }
 
         return $before;
+    }
+
+    /**
+     * Ends the open calls of the paused step that a person's Stop kept from
+     * starting, before a turn reads the conversation: the model reads
+     * CANCELLED_RESULT for them. Left to the outcomes that say so: a call
+     * whose start is stored, or that an earlier version or the application
+     * may have run, and one a person refused.
+     *
+     * @internal
+     *
+     * @param  Closure(string): bool  $cancelled  whether a Stop ended what the approval with this id was asked for
+     */
+    public function endCancelledCalls(Closure $cancelled, string $runId, bool $locked = false): void
+    {
+        [$position, $results] = $this->readOnce(function () use ($cancelled): array {
+            $step = $this->resolvableStep();
+            $results = [];
+            foreach ($step === null || $step['assistant']->toolApprovalRequests === [] ? [] : $this->callsWithoutResult($step['assistant']->toolCalls, $step['results']) as $call) {
+                if (isset($step['started'][$call->id]) || $this->hostCallMayHaveRun($step['assistant'], $call, forWrite: false)) {
+                    continue;
+                }
+                foreach ($step['assistant']->toolApprovalRequests as $request) {
+                    if ($request->toolCallId === $call->id && ! isset($this->approvalsToGiveAgain()[$request->approvalId])
+                        && ($this->recordedDecisions()[$request->approvalId] ?? null) !== false && $cancelled($request->approvalId)) {
+                        $results[] = new ToolResult($call->id, $call->name, $call->argumentsForResult(), self::CANCELLED_RESULT, $call->resultId);
+
+                        break;
+                    }
+                }
+            }
+
+            return [$step['position'] ?? 0, $results];
+        });
+        if ($results === []) {
+            return;
+        }
+        if (! $locked) {
+            $this->deciding(function () use ($cancelled, $runId): void {
+                $this->endCancelledCalls($cancelled, $runId, true);
+            });
+
+            return;
+        }
+        $this->writeRows([new ToolResultMessage($results)], $runId, null, false, $position, false, true);
     }
 
     /**

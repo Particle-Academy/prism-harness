@@ -1695,8 +1695,7 @@ class Session
                 continue;
             }
             // Settled, never pending: a cancelled run never resumes.
-            $runId = $this->thread()->approvalRunId($id);
-            if ($runId !== null && $this->cancelRequestedFor($runId)) {
+            if ($this->approvalCancelled($id)) {
                 $refused[$id] = 'run_cancelled';
 
                 continue;
@@ -1907,6 +1906,9 @@ class Session
      */
     private const RUN_HISTORY = 20;
 
+    /** How many approvals ended by a cancel a session remembers beside those of the step that waits. */
+    private const CANCELLED_APPROVALS = 200;
+
     /**
      * @param  array{tree: array{session: string, run: string}|'host'|'none', depth: int}|null  $tree  the run tree the run belongs to, as it began (G-381)
      */
@@ -2093,7 +2095,9 @@ class Session
                 // Twice is harmless: the flag is already set, and the run
                 // stops once. Only the first cancel announces it.
                 if (! $requested) {
-                    $this->recordCancel($runId);
+                    // A runner start that has not recorded its task answers no
+                    // step yet: what its session waits on stays as it is.
+                    $this->recordCancel($runId, ($run['provisional'] ?? null) !== true || $this->taskRowExists($runId));
                     $this->cancelTreeOf($runId);
                     $events[] = new RunCancelRequested($this->key(), $runId, $tag('parent_run_id'), $tag('root_run_id'),
                         $this->agent(), $tag('turn_id'), 'running');
@@ -2328,7 +2332,8 @@ class Session
 
     /**
      * Where an approval stands (G-285): `pending`, `approved`, `denied`,
-     * `cancelled` (its run was cancelled before anyone decided), `superseded`
+     * `cancelled` (its run, or the run that carried the answers out, was
+     * cancelled before the call started, so it never runs), `superseded`
      * (never decided, and a later turn ended it; or decided, and a subagent
      * runner start ended the call before any resume acted on it, so it never
      * ran), `interrupted` (approved, and its call was started but never got
@@ -2365,15 +2370,16 @@ class Session
             }
 
             // Approved, never started, in a run a person then cancelled: it
-            // never ran and now never will (G-285), so it is not `approved`.
-            if ($decided[$approvalId] && $this->cancelRequestedFor($runId)
-                && in_array($approvalId, $thread->approvedIdsAwaitingRun(), true)) {
+            // never ran and now never will, so it is not `approved`. Also
+            // once the call has the outcome that says so.
+            if ($decided[$approvalId] && ($thread->endedByCancel($approvalId)
+                || (in_array($approvalId, $thread->approvedIdsAwaitingRun(), true) && $this->approvalCancelled($approvalId, $thread)))) {
                 return 'cancelled';
             }
 
             return $decided[$approvalId] ? 'approved' : 'denied';
         }
-        if ($this->cancelRequestedFor($runId)) {
+        if ($this->approvalCancelled($approvalId, $thread) || $thread->endedByCancel($approvalId)) {
             return 'cancelled';
         }
 
@@ -2394,6 +2400,34 @@ class Session
         // whichever session the cancel was made on: the tree the run began
         // in, and nothing else (G-381).
         return array_key_exists($runId, $runs) || app(RunTrees::class)->treeCancelled($this, $this->runTree($runId));
+    }
+
+    /**
+     * Whether a person's Stop ended what this approval was asked for: the
+     * run that asked was cancelled, or a run that carried out the answers to
+     * its step. The call then never starts, whatever turn comes next. A
+     * cancel on the ledger of a run context is not one.
+     *
+     * @internal Asked before an approved call starts, and when a turn begins.
+     */
+    public function approvalCancelled(string $approvalId, ?Thread $thread = null): bool
+    {
+        $thread ??= $this->thread();
+        $asker = $thread->approvalRunId($approvalId);
+        if ($asker !== null && $this->cancelRequestedFor($asker)) {
+            return true;
+        }
+        $approvals = $this->durable->get($this->cancelKey())['approvals'] ?? null;
+        if (is_array($approvals) && array_key_exists($approvalId, $approvals)) {
+            return true;
+        }
+        foreach ($thread->runsCarryingOut($approvalId) as $runId) {
+            if ($this->cancelRequestedFor($runId)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2453,8 +2487,7 @@ class Session
         }
         $thread = $this->thread();
         foreach ($thread->pausedApprovalIds() as $approvalId) {
-            $runId = $thread->approvalRunId($approvalId);
-            if ($runId !== null && $this->cancelRequestedFor($runId)) {
+            if ($this->approvalCancelled($approvalId, $thread)) {
                 return true;
             }
         }
@@ -2568,14 +2601,37 @@ class Session
         return $this->key().':run-trees';
     }
 
-    private function recordCancel(string $runId): void
+    /**
+     * Flag the run as cancelled and, in the same write, the approvals whose
+     * calls it would have started: a run that carries answers out has an id
+     * of its own, and the run that asked is not flagged. A question the
+     * application stored counts only once it is answered: one it stores while
+     * the run goes on is a new question.
+     */
+    private function recordCancel(string $runId, bool $answersStep = true): void
     {
         $record = $this->durable->get($this->cancelKey()) ?? [];
         $runs = is_array($record['runs'] ?? null) ? $record['runs'] : [];
-        $runs[$runId] = now()->toIso8601String();
-        // Bounded: the newest flags are the ones a run or an approval can still ask about.
-        $runs = array_slice($runs, -self::RUN_HISTORY, preserve_keys: true);
-        $this->durable->put($this->cancelKey(), ['runs' => $runs]);
+        $approvals = is_array($record['approvals'] ?? null) ? $record['approvals'] : [];
+        $now = now()->toIso8601String();
+        $thread = $this->thread();
+        $paused = $thread->pausedApprovalIds();
+        $askers = [];
+        foreach ($paused as $approvalId) {
+            $askers[(string) $thread->approvalRunId($approvalId)] = true;
+        }
+        foreach ($answersStep ? [...$thread->decidedApprovalIdsAwaitingResult(), ...$thread->pendingApprovalIds()] : [] as $approvalId) {
+            if ($thread->approvalRunId($approvalId) !== null || ($thread->approvalDecisions()[$approvalId] ?? null) !== null) {
+                $approvals[$approvalId] = $now;
+            }
+        }
+        $runs[$runId] = $now;
+        // Bounded: the newest flags are the ones a run or an approval can
+        // still ask about, and those of the step that still waits, however old.
+        $this->durable->put($this->cancelKey(), [
+            'runs' => array_slice($runs, -self::RUN_HISTORY, preserve_keys: true) + array_intersect_key($runs, $askers),
+            'approvals' => array_slice($approvals, -self::CANCELLED_APPROVALS, preserve_keys: true) + array_intersect_key($approvals, array_fill_keys($paused, true)),
+        ]);
     }
 
     /**

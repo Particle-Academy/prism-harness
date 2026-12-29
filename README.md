@@ -1398,7 +1398,11 @@ $outcome = $session->cancel($runId);   // CancelOutcome::Ok, NotRunning, NoTurn,
   cancelled run's `$session->run()` reads `status` and `failure` `cancelled`. A run whose
   approvals a person already decided, but that no resume has acted on yet (a decision stream
   dropped after it recorded the decision, say), is still parked, and is cancelled the same way:
-  the approved call never runs, and its approval reads `cancelled`, because it never ran.
+  the approved call never runs, and its approval reads `cancelled`, because it never ran. That
+  holds for a later turn with a new message too, and for the approved calls a cancelled run had
+  not started yet when it was carrying out several: the model reads `Not run: the run was
+  cancelled.` for each. What is asked after the cancel is not affected. A cancel on the ledger
+  of a `RunContext` stops that run only, and a later run can carry its approved calls out.
 - **Only a real cancel.** A `run_cancelled` refusal thrown by host code (a tool without error
   handling, a provider client) is not a cancel: the run fails, with `RunFailed`. A run ends
   `cancelled` only when its durable flag, its tree's, or its own ledger says so.

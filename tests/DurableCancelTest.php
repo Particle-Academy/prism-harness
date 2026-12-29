@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Http;
 use Prism\Harness\AgentRuntime;
 use Prism\Harness\Enums\CancelOutcome;
@@ -32,12 +33,18 @@ use Prism\Harness\Subagents\RunContext;
 use Prism\Harness\Subagents\RunTrees;
 use Prism\Harness\Tools\CancelGuardedTool;
 use Prism\Harness\Tools\PendingTool;
+use Prism\Harness\Tools\ToolAuthorizer;
 use Prism\Harness\Tools\ToolRegistry;
+use Prism\Prism\Schema\ObjectSchema;
+use Prism\Prism\Schema\StringSchema;
 use Prism\Prism\Streaming\StreamDeadline;
 use Prism\Prism\Tool;
 use Prism\Prism\Tools\LaravelMcpTool;
+use Prism\Prism\ValueObjects\Messages\AssistantMessage;
 use Prism\Prism\ValueObjects\Messages\UserMessage;
+use Prism\Prism\ValueObjects\ToolApprovalRequest;
 use Prism\Prism\ValueObjects\ToolApprovalResponse;
+use Prism\Prism\ValueObjects\ToolCall;
 use Tests\Fixtures\Participant;
 use Tests\Support\G360;
 
@@ -848,6 +855,373 @@ it('settles a run whose approval was decided but never acted on, and the approve
         ->and(Http::recorded())->toHaveCount($requests)
         ->and($this->ran)->toBe(['search' => 1, 'weather' => 0]);
 });
+
+/**
+ * A step with one or more gated calls, asked of a person and answered, and
+ * nothing acts on the answers: the stream that carries the decision is
+ * dropped once the decision is stored. Returns the ids asked under.
+ *
+ * @param  list<array{0: string, 1: array<string, mixed>}>  $calls
+ * @param  list<bool>  $answers  one for each question, in order
+ * @return list<string>
+ */
+function answeredAndNotActedOn(array $calls, array $answers = [true]): array
+{
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls($calls);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    expect($asked)->toHaveCount(count($answers));
+    dropAfterTheAnswer(g285Worker(), $asked, $answers);
+
+    return $asked;
+}
+
+/**
+ * @param  list<string>  $asked
+ * @param  list<bool>  $answers
+ */
+function dropAfterTheAnswer(Session $session, array $asked, array $answers, ?RunContext $context = null): void
+{
+    $stream = $session->streamDecision(array_map(fn (string $id, bool $yes): ToolApprovalResponse => new ToolApprovalResponse($id, $yes), $asked, $answers), $context);
+    expect($stream->current()->type)->toBe('decision_recorded');
+    unset($stream);
+}
+
+/** One turn with a message, whichever way it is sent. */
+function sayThrough(string $path, string $prompt): ?RunNotPermitted
+{
+    if ($path !== 'sendStructured') {
+        return g285Turn($path, $prompt);
+    }
+    try {
+        g285Worker()->sendStructured($prompt, new ObjectSchema('doc', 'Doc', [new StringSchema('title', 'Title')], ['title']));
+    } catch (RunNotPermitted $refused) {
+        return $refused;
+    }
+
+    return null;
+}
+
+dataset('turns with a message', ['send', 'stream', 'streamSteps', 'sendStructured']);
+
+const RUN_WAS_CANCELLED = 'Not run: the run was cancelled.';
+
+it('never starts an approved call of a cancelled run in a later turn', function (string $path): void {
+    [$asked] = answeredAndNotActedOn([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    $this->events = [];
+
+    G360::text('{"title":"Fine"}');
+    $refused = sayThrough($path, 'Something else');
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and($refused)->toBeNull()
+        ->and(G360::outputs())->toBe(['call_g360_1' => 'Found it', 'call_g360_2' => RUN_WAS_CANCELLED])
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled')
+        ->and(g285EventNames($this->events))->toBe(['RunFinished']);
+
+    // One outcome, stored once, and the same in every later turn.
+    G360::text('{"title":"Fine"}');
+    sayThrough($path, 'And more');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(G360::outputs())->toBe(['call_g360_1' => 'Found it', 'call_g360_2' => RUN_WAS_CANCELLED])
+        ->and(substr_count(G360::threadText(), RUN_WAS_CANCELLED))->toBe(1)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+})->with('turns with a message');
+
+it('takes no answer for a call of a cancelled run, before a later turn and after it', function (): void {
+    [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    g285Cancel(g285Web(), g285RunId());
+    $answers = [
+        fn () => g285Worker()->approve($asked),
+        fn () => g285Worker()->decide([new ToolApprovalResponse($asked, true)]),
+        fn () => iterator_to_array(g285Worker()->streamDecision([new ToolApprovalResponse($asked, true)]), false),
+    ];
+    foreach ($answers as $answer) {
+        expect($answer)->toThrow(ApprovalNotPending::class);
+    }
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    foreach ($answers as $answer) {
+        expect($answer)->toThrow(ApprovalNotPending::class);
+    }
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+});
+
+it('ends a question nobody answered with its cancelled run, and says so to the model', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    $asked = g285Worker()->send('go')->pendingApprovals()[0]->approvalId;
+    g285Cancel(g285Web(), g285RunId());
+
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(G360::outputs())->toBe(['call_g360_1' => RUN_WAS_CANCELLED])
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+});
+
+// The run that carries the answers out has an id of its own. Stopped during
+// its first call, it does not start the second, and neither does a later turn.
+it('ends the approved calls a cancelled run had not started yet for good', function (string $path): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    $asking = g285RunId();
+    $outcome = null;
+    $this->during['search'] = function () use (&$outcome, $asking): void {
+        $resuming = g285RunId();
+        expect($resuming)->not->toBe($asking);
+        $outcome = g285Cancel(g285Web(), $resuming);
+    };
+
+    expect(fn () => g285Worker()->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $asked)))
+        ->toThrow(RunNotPermitted::class, 'run_cancelled');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled')
+        ->and(fn () => g285Worker()->send(''))->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    foreach (['Something else', 'And more'] as $prompt) {
+        G360::text('{"title":"Fine"}');
+        sayThrough($path, $prompt);
+        expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+            ->and(G360::outputs()['call_g360_2'])->toBe(RUN_WAS_CANCELLED)
+            ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+    }
+})->with('turns with a message');
+
+// A cancel of the run tree, or one an earlier version recorded, flags no
+// approval. The start of the first call names the run that was cancelled.
+it('ends the second approved call by the run that started the first, where no approval is flagged', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    G360::calls([['search', ['query' => 'tigers']], ['weather', ['city' => 'Detroit']]]);
+    $asked = array_map(fn (object $request): string => $request->approvalId, g285Worker()->send('go')->pendingApprovals());
+    $this->during['search'] = function (): void {
+        g285Cancel(g285Web(), g285RunId());
+    };
+    expect(fn () => g285Worker()->decide(array_map(fn (string $id): ToolApprovalResponse => new ToolApprovalResponse($id, true), $asked)))
+        ->toThrow(RunNotPermitted::class, 'run_cancelled');
+    $store = new DatabaseSessionStore(DB::connection());
+    $key = g285Web()->key().':cancel';
+    $record = $store->get($key);
+    expect($record['approvals'])->toHaveKey($asked[1]);
+    unset($record['approvals']);
+    $store->put($key, $record);
+
+    expect(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+});
+
+// The application stored this step, so its questions name no run that asked.
+it('ends the second call of an application\'s own step when the run that carries it out is cancelled', function (): void {
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['search', 'weather']);
+    g285Worker()->thread()->record([
+        new UserMessage('go'),
+        new AssistantMessage('', [new ToolCall('own_1', 'search', ['query' => 'tigers'], 'own_1'), new ToolCall('own_2', 'weather', ['city' => 'Detroit'], 'own_2')],
+            toolApprovalRequests: [new ToolApprovalRequest('own_apr_1', 'own_1'), new ToolApprovalRequest('own_apr_2', 'own_2')]),
+    ]);
+    $this->during['search'] = function (): void {
+        expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    };
+    expect(fn () => g285Worker()->decide([new ToolApprovalResponse('own_apr_1', true), new ToolApprovalResponse('own_apr_2', true)]))
+        ->toThrow(RunNotPermitted::class, 'run_cancelled');
+
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 0]);
+});
+
+// The cancel lands after the turn read the conversation and checked the run,
+// while the policy is asked about the call: the start is not stored.
+it('stores no start for an approved call when the cancel lands just before it', function (): void {
+    config()->set('prism-harness.agent.authorize_tools', true);
+    app()->forgetInstance(ToolAuthorizer::class);
+    app()->forgetInstance(AgentRuntime::class);
+    Gate::define(ToolAuthorizer::ABILITY, fn (?Participant $user, Session $session, Tool $tool): bool => true);
+    $level = DB::transactionLevel();
+    $armed = false;
+    $outcome = null;
+    Gate::define(ToolAuthorizer::CALL_ABILITY, function (?Participant $user, Session $session, Tool $tool, array $arguments) use (&$armed, &$outcome, $level): bool {
+        // Only in the step that stores the start, which holds the thread.
+        if ($armed && $outcome === null && DB::transactionLevel() > $level) {
+            $outcome = g285Cancel(g285Web(), g285RunId());
+        }
+
+        return true;
+    });
+    [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    $armed = true;
+
+    expect(g285Turn('send', '')?->code())->toBe('run_cancelled')
+        ->and($outcome)->toBe(CancelOutcome::Ok)
+        ->and($this->ran['weather'])->toBe(0)
+        ->and(G360::threadText())->not->toContain('"harness_started"')
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran['weather'])->toBe(0);
+});
+
+// A child answers in a session of its own. In a tree the application built,
+// only the child's own cancel says that it stopped.
+it('never starts an approved call of a cancelled subagent child', function (?string $host): void {
+    config()->set('prism-harness.agent.modes.op_runner', [
+        'system_prompt' => 'You run one Op.', 'tools' => ['weather'], 'requires_approval' => ['weather'], 'skills' => [], 'max_steps' => 4,
+    ]);
+    config()->set('prism-harness.agent.modes.chat.tools', []);
+    config()->set('prism-harness.agent.modes.chat.subagents', [
+        'run_op' => ['description' => 'Run an Op.', 'mode' => 'op_runner', 'max_steps' => 3],
+    ]);
+    G360::calls([['run_op', ['task' => 'Run the billing Op']]]);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    G360::text('Root done.');
+    g285Worker()->send('go', null, [], $host === null ? null : RunContext::root($host, new RunBudget(20)));
+    $child = fn (): Session => app(PrismHarness::class)->for(Participant::query()->firstOrCreate(['name' => 'Ada']))->session('chat::sub::run_op');
+    $asked = $child()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1);
+    dropAfterTheAnswer($child(), $asked, [true], $host === null ? null : RunContext::root('host_answer', new RunBudget(20)));
+    expect(g285Cancel(g285ChildWeb(), (string) (g285ChildWeb()->run()['id'] ?? '')))->toBe(CancelOutcome::Ok);
+
+    foreach ([null, RunContext::root('host_later', new RunBudget(20))] as $context) {
+        G360::text('Fine.');
+        try {
+            $child()->send('Carry on', null, [], $context);
+        } catch (RunNotPermitted) {
+        }
+    }
+    // And the runner starts it again.
+    G360::$queue = [];
+    G360::calls([['run_op', ['task' => 'Again']]]);
+    G360::text('Child done.');
+    G360::text('Root done.');
+    try {
+        g285Worker()->send('again');
+    } catch (RunNotPermitted) {
+    }
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(g285ChildWeb()->approvalStatus($asked[0]))->toBe('cancelled');
+})->with(['a tree of the harness' => [null], 'a tree of the application' => ['host_root']]);
+
+// Flags are bounded. Those of the step the session still waits on stay.
+it('keeps the cancel of a step that still waits, however many runs are cancelled later', function (string $flag): void {
+    [$asked] = answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    $session = g285Web();
+    $runId = g285RunId();
+    $key = $session->key().':cancel';
+    $store = new DatabaseSessionStore(DB::connection());
+    expect(g285Cancel($session, $runId))->toBe(CancelOutcome::Ok);
+    $record = $store->get($key);
+    expect(array_keys($record['runs']))->toBe([$runId])
+        ->and(array_keys($record['approvals']))->toBe([$asked]);
+    if ($flag === 'the run') {
+        // As a version that kept only the runs stored it.
+        unset($record['approvals']);
+    } else {
+        $record['runs'] = [];
+        $record['approvals'] += array_fill_keys(array_map(fn (int $n): string => 'other_'.$n, range(1, 250)), 'then');
+    }
+    $store->put($key, $record);
+    foreach (range(1, 25) as $n) {
+        (fn () => $this->recordCancel('run_'.str_pad((string) $n, 24, '0', STR_PAD_LEFT), false))->call($session);
+    }
+
+    expect($store->get($key)['runs'])->toHaveCount($flag === 'the run' ? 21 : 20)
+        ->and(g285Web()->approvalStatus($asked))->toBe('cancelled');
+    G360::text('Fine.');
+    g285Turn('send', 'Something else');
+    expect($this->ran['weather'])->toBe(0);
+})->with(['the run', 'the approval']);
+
+// The reverse: a Stop ends what was asked before it, and nothing after it.
+it('runs the calls of a new turn after a cancel, and an approved one once', function (): void {
+    answeredAndNotActedOn([['weather', ['city' => 'Detroit']]]);
+    g285Cancel(g285Web(), g285RunId());
+
+    G360::calls([['search', ['query' => 'lions']], ['weather', ['city' => 'Rome']]]);
+    $asked = g285Worker()->send('Something else')->pendingApprovals();
+    expect($asked)->toHaveCount(1)
+        ->and($this->ran)->toBe(['search' => 1, 'weather' => 0])
+        ->and(g285Web()->approvalStatus($asked[0]->approvalId))->toBe('pending');
+
+    G360::text('It is sunny in Rome.');
+    g285Worker()->approve($asked[0]->approvalId);
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 1])
+        ->and(g285Web()->approvalStatus($asked[0]->approvalId))->toBe('approved');
+    G360::text('Fine.');
+    g285Turn('send', 'And more');
+    expect($this->ran)->toBe(['search' => 1, 'weather' => 1]);
+});
+
+/** A plan of `$steps` steps a person approved, not advanced yet. */
+function approvedPlan(int $steps): void
+{
+    config()->set('prism-harness.agent.modes.chat.plans', true);
+    config()->set('prism-harness.plans.enabled', true);
+    config()->set('prism-harness.agent.modes.chat.requires_approval', ['weather']);
+    G360::calls([['plan_draft', ['goal' => 'Plan the trip', 'steps' => G360::steps($steps)]]]);
+    $pending = g285Worker()->send('Plan the trip')->pendingApprovals()[0];
+    G360::text('Plan approved.');
+    g285Worker()->approve($pending->approvalId);
+}
+
+function advancePlan(string $path): void
+{
+    if ($path === 'advance') {
+        g285Worker()->plan()->advance();
+
+        return;
+    }
+    iterator_to_array(g285Worker()->plan()->streamAdvance(), false);
+}
+
+it('never starts an approved call of a cancelled run when its plan is resumed', function (string $path): void {
+    approvedPlan(2);
+    G360::calls([['weather', ['city' => 'Detroit']]]);
+    advancePlan($path);
+    $asked = g285Worker()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(1);
+    dropAfterTheAnswer(g285Worker(), $asked, [true]);
+    expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    advancePlan($path);
+    expect(g285Worker()->plan()->current()?->toArray()['blockedReason'] ?? null)->toBe('run_cancelled');
+
+    g285Worker()->plan()->resume(RunContext::metadata(actor: 'user:ada'));
+    $requests = count(Http::recorded());
+    G360::text('Fine.');
+    advancePlan($path);
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(Http::recorded())->toHaveCount($requests + 1)
+        ->and(g285Web()->approvalStatus($asked[0]))->toBe('cancelled');
+})->with(['advance', 'streamAdvance']);
+
+it('never starts an approved call of a cancelled run when its plan goes on to the next step', function (string $path): void {
+    approvedPlan(2);
+    G360::calls([['weather', ['city' => 'Detroit']], ['weather', ['city' => 'Rome']]]);
+    advancePlan($path);
+    $asked = g285Worker()->thread()->pendingApprovalIds();
+    expect($asked)->toHaveCount(2);
+    dropAfterTheAnswer(g285Worker(), $asked, [false, true]);
+    expect(g285Cancel(g285Web(), g285RunId()))->toBe(CancelOutcome::Ok);
+    $requests = count(Http::recorded());
+
+    G360::text('Fine.');
+    advancePlan($path);
+
+    expect($this->ran['weather'])->toBe(0)
+        ->and(Http::recorded())->toHaveCount($requests + 1)
+        ->and(g285Web()->approvalStatus($asked[0]))->toBe('denied')
+        ->and(g285Web()->approvalStatus($asked[1]))->toBe('cancelled');
+})->with(['advance', 'streamAdvance']);
 
 it('never reads a tool result or a host row as a cancel', function (): void {
     // A tool's own result that says what a cancel refusal says is the tool's
