@@ -11,7 +11,6 @@ use Prism\Harness\Enums\TaskState;
 use Prism\Harness\Exceptions\InvalidTaskIdentifier;
 use Prism\Harness\Exceptions\InvalidTaskOutcome;
 use Prism\Harness\Exceptions\TaskNotReleasable;
-use Prism\Harness\Exceptions\UnmappableTask;
 use Prism\Harness\Sessions\Session;
 use Prism\Harness\Tasks\TaskRecord;
 use Prism\Prism\Tool;
@@ -193,14 +192,11 @@ final class TaskCompletionTool
     }
 
     /**
-     * The package's own task errors keep their texts. Of any other error the
-     * model reads only that the task was not read or stored for certain.
+     * The error goes to the application. The model reads only that the task was
+     * not read or not stored for certain.
      */
     private static function failed(Throwable $failure, string $text): string
     {
-        if ($failure instanceof InvalidTaskIdentifier || $failure instanceof UnmappableTask) {
-            throw $failure;
-        }
         report($failure);
 
         return $text;

@@ -358,11 +358,16 @@ it('says that an outcome could not be stored for certain, stored or not', functi
     'the list is held' => ['locked', false],
 ]);
 
-it('keeps the texts of the errors about a task', function (string $at): void {
+it('gives an error about a task to the application and the model its own sentence', function (string $at, string $text): void {
+    Exceptions::fake();
     $failure = $at === 'find' ? UnmappableTask::corruptRecord('work', 'a row is no list') : InvalidTaskIdentifier::blank('worker');
 
-    expect($at === 'find' ? toldCompletes(find: $failure) : toldCompletes(release: $failure))->toContain($failure->getMessage());
-})->with(['find', 'release']);
+    expect($at === 'find' ? toldCompletes(find: $failure) : toldCompletes(release: $failure))->toBe($text)
+        ->and(toldReported($failure::class))->toBe($failure);
+})->with([
+    'find' => ['find', 'The task could not be read. No outcome was recorded.'],
+    'release' => ['release', 'The outcome could not be stored for certain. Check the task before you report it again.'],
+]);
 
 it('refuses a task that was closed meanwhile, and closes one that is held', function (): void {
     expect(json_decode(toldCompletes(release: TaskNotReleasable::alreadyResolved('t-1', TaskState::Done)), true)['reason'])->toStartWith('You do not hold that task')
