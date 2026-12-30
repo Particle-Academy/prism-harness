@@ -10,7 +10,7 @@ name: Factcheck
 
 on:
   push:
-    branches: [main, "*.x", "release/*.x"]
+    branches: [main, "*.x", "checks/**", "release/*.x"]
   pull_request:
   # Claims rot without anything here changing — a sibling renames a class, a
   # package gets published. The nightly notices.

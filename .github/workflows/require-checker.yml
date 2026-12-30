@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "*.x"
+      - "checks/**"
       - "release/*.x"
   pull_request:
 
@@ -110,6 +111,9 @@ jobs:
           # takes whatever is newest that day.
           tools: composer-require-checker:4.17.0
 
+      - name: Take the core of this check from its commit
+        shell: bash
+        run: composer config --global repositories.candidate-core "$(cat .github/candidate-core.json)"
       - name: Install composer dependencies
         uses: ramsey/composer-install@a8d0d959dab41457692a5e2041bd9b757a119e3f # 3.2.1
 

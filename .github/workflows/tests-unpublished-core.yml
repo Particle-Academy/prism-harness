@@ -1,0 +1,406 @@
+name: Tests against a core that is not published
+
+on:
+  push:
+    branches:
+      - "checks/**"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    needs: [third-party]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest]
+        php: [8.2, 8.3, 8.4]
+        laravel: [12.*, 13.*]
+        stability: [prefer-lowest, prefer-stable]
+        include:
+          - laravel: 12.*
+            testbench: 10.*
+          - laravel: 13.*
+            testbench: 11.*
+        exclude:
+          # Laravel 13 requires PHP 8.3+.
+          - php: 8.2
+            laravel: 13.*
+
+    name: P${{ matrix.php }} - L${{ matrix.laravel }} - ${{ matrix.stability }} - ${{ matrix.os }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ matrix.php }}
+          # sqlite/pdo_sqlite are what the suite runs against, and the schema
+          # relies on foreign keys actually being enforced.
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
+          coverage: none
+
+      - name: Setup problem matchers
+        run: |
+          echo "::add-matcher::${{ runner.tool_cache }}/php.json"
+          echo "::add-matcher::${{ runner.tool_cache }}/phpunit.json"
+
+      - name: Take the core of this check from its commit
+        shell: bash
+        run: composer config --global repositories.candidate-core "$(cat .github/candidate-core.json)"
+      - name: Install dependencies
+        run: |
+          composer require "laravel/framework:${{ matrix.laravel }}" "orchestra/testbench:${{ matrix.testbench }}" --no-interaction --no-update
+          composer update --${{ matrix.stability }} --prefer-dist --no-interaction
+
+      - name: List installed dependencies
+        run: composer show -D
+
+      # Each leg must install the core it is meant to test: prefer-lowest the
+      # lowest admitted minor, prefer-stable the highest. Without this a leg
+      # that silently resolves another core still passes, and a test skipped on
+      # an older core reads as one that ran.
+      - name: The leg installed the core it is meant to test
+        env:
+          STABILITY: ${{ matrix.stability }}
+        run: |
+          python3 tools/core_floor.py --self-test
+          constraint="$(jq -r '.require["particle-academy/prism"]' composer.json)"
+          want="$(python3 tools/core_floor.py --leg "$STABILITY" "$constraint")" || exit 1
+          [ -n "$want" ] || exit 1
+          got="$(composer show particle-academy/prism --format=json | jq -er '.versions | if length == 1 then .[0] else error("expected exactly one installed version") end')" || exit 1
+          case "${got#v}" in
+            "$want".*) echo "$STABILITY installed particle-academy/prism $got (wanted $want.x of $constraint)" ;;
+            *) echo "::error::$STABILITY installed particle-academy/prism $got, expected $want.x of $constraint"; exit 1 ;;
+          esac
+
+      - name: The installed core must be that commit
+        shell: bash
+        run: |
+          have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
+          echo "Installed core: ${have}"
+          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+      # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
+      # composer.lock is gitignored -- correct for a library, since consumers
+      # resolve their own -- Dependabot has no lock to scan, so it reported zero
+      # open alerts. That zero was never a measurement: the first audit ever run
+      # found the same Laravel advisory in eight of ten PHP repositories.
+      #
+      # Runs after the install so it audits what CI actually RESOLVED, and before
+      # the tests so a vulnerable tree fails the run rather than passing quietly.
+      - name: Audit dependencies for known advisories
+        run: composer audit --no-interaction
+
+      - name: Execute tests
+        run: vendor/bin/pest
+
+  formula-engine:
+    name: Optional formula engine (PHP 8.4, exact Packagist stub)
+    runs-on: ubuntu-latest
+    needs: [third-party]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
+          coverage: none
+      - name: Take the core of this check from its commit
+        shell: bash
+        run: composer config --global repositories.candidate-core "$(cat .github/candidate-core.json)"
+      - name: Install Harness test dependencies without the optional engine
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+      - name: Install the isolated exact engine fixture without executing it
+        working-directory: tools/engine-fixture/fancy-formula
+        run: composer install --prefer-dist --no-interaction --no-progress --no-scripts --no-plugins --no-autoloader
+      - name: The installed core must be that commit
+        shell: bash
+        run: |
+          have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
+          echo "Installed core: ${have}"
+          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+      - name: Audit both dependency sets
+        run: |
+          composer audit --no-interaction
+          composer audit --no-interaction --working-dir=tools/engine-fixture/fancy-formula
+      - name: Verify the installed dist tree before loading the SDK, then exercise the actual stub
+        run: php tools/engine-fixture/fancy-formula/run.php
+
+  formula-engine-real:
+    name: Optional formula engine (PHP 8.4, exact Packagist 0.1.0)
+    runs-on: ubuntu-latest
+    needs: [third-party]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
+          coverage: none
+      - name: Take the core of this check from its commit
+        shell: bash
+        run: composer config --global repositories.candidate-core "$(cat .github/candidate-core.json)"
+      - name: Install Harness test dependencies without the optional engine
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+      - name: Install the isolated exact real-engine fixture without executing it
+        working-directory: tools/engine-fixture/fancy-formula-real
+        run: composer install --prefer-dist --no-interaction --no-progress --no-scripts --no-plugins --no-autoloader
+      - name: The installed core must be that commit
+        shell: bash
+        run: |
+          have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
+          echo "Installed core: ${have}"
+          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+      - name: Audit both dependency sets
+        run: |
+          composer audit --no-interaction
+          composer audit --no-interaction --working-dir=tools/engine-fixture/fancy-formula-real
+      - name: Verify the complete installed dist before loading the SDK, then exercise the real engine
+        run: php tools/engine-fixture/fancy-formula-real/run.php
+
+  flow-engine:
+    name: Flow engine (PHP 8.4, exact Packagist 0.66.0)
+    runs-on: ubuntu-latest
+    needs: [third-party]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, fileinfo
+          coverage: none
+      - name: Take the core of this check from its commit
+        shell: bash
+        run: composer config --global repositories.candidate-core "$(cat .github/candidate-core.json)"
+      - name: Install Harness test dependencies without the optional engine
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+      - name: Install the locked engine fixture without executing it
+        working-directory: tools/engine-fixture/fancy-flow
+        run: composer install --prefer-dist --no-interaction --no-progress --no-scripts --no-plugins --no-autoloader
+      - name: The installed core must be that commit
+        shell: bash
+        run: |
+          have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
+          echo "Installed core: ${have}"
+          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+      - name: Audit both dependency sets
+        run: |
+          composer audit --no-interaction
+          composer audit --no-interaction --working-dir=tools/engine-fixture/fancy-flow
+      - name: Run the workflow tests through the real engine
+        env:
+          HARNESS_REQUIRE_FLOW_ENGINE: '1'
+        run: vendor/bin/pest tests/FlowToolBoundaryTest.php tests/FlowBridgeTest.php
+
+  third-party:
+    name: Third-party dependency allowlist
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # This job only reads files, so it keeps no token in .git/config for
+      # the fetched checker to find.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Every direct dependency must be approved on the org allowlist and still
+      # maintained. The list is fetched, never vendored, so there is no copy here
+      # to drift. This has to pass BEFORE a tag is pushed: Packagist publishes a
+      # Composer package the moment its tag exists, so the release guard, which
+      # requires this workflow to have succeeded, can only withhold the GitHub
+      # release. It cannot withdraw a version.
+      - name: Fetch the third-party allowlist
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: Particle-Academy/.github
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
+          path: .third-party-allowlist
+          persist-credentials: false
+
+      - name: Verify the pinned checkout
+        # Generated by pin-github-checks.mjs -- edit the pin with that tool, not by
+        # hand. The ref above is a commit SHA, and every file the fetched code reads
+        # is hashed here, so a push to the source repo cannot change what runs in
+        # this workflow until someone reviews it and re-pins. It runs from the
+        # workspace with nothing preloaded, so neither the job's working-directory
+        # nor a variable an earlier step left behind decides what it reads or runs.
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+          BASH_ENV: ''
+          ENV: ''
+          SHELLOPTS: ''
+          BASHOPTS: ''
+          LD_PRELOAD: ''
+          LD_LIBRARY_PATH: ''
+          LD_AUDIT: ''
+          DYLD_INSERT_LIBRARIES: ''
+          DYLD_LIBRARY_PATH: ''
+          PIN_ROOT: .third-party-allowlist
+          PIN_DIR: .third-party-allowlist/third-party
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
+          PIN_SHA256: |
+            1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
+            1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const { execFileSync } = require("node:child_process");
+          const env = process.env;
+          const fail = [];
+          const head = execFileSync("git", ["-C", env.PIN_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+          if (head !== env.PIN_SHA) fail.push("checkout is at " + head + ", pinned " + env.PIN_SHA);
+          const want = env.PIN_SHA256.split(String.fromCharCode(10)).map((l) => l.trim()).filter(Boolean);
+          if (!want.length) fail.push("no file hashes are pinned");
+          for (const entry of want) {
+            const [hash, ...rest] = entry.split(" ").filter(Boolean);
+            const file = rest.join(" ");
+            let got = "missing";
+            try {
+              const text = fs.readFileSync(env.PIN_DIR + "/" + file, "latin1");
+              const lf = text.split(String.fromCharCode(13, 10)).join(String.fromCharCode(10));
+              got = crypto.createHash("sha256").update(lf, "latin1").digest("hex");
+            } catch {}
+            if (got !== hash) fail.push(file + " sha256 is " + got + ", pinned " + hash);
+          }
+          for (const f of fail) console.log("::error::Pinned checkout mismatch: " + f);
+          if (fail.length) {
+            console.log("::error::Refusing to run fetched code that does not match its pin. Review the upstream change, then re-pin with pin-github-checks.mjs.");
+            process.exit(1);
+          }
+          console.log("Pinned checkout verified: " + head + ", " + want.length + " files match.");
+          '
+
+      - name: Third-party dependency allowlist
+        run: |
+          node .third-party-allowlist/third-party/check.mjs --repo .
+          node .third-party-allowlist/third-party/check.mjs --repo tools/engine-fixture/fancy-formula
+          node .third-party-allowlist/third-party/check.mjs --repo tools/engine-fixture/fancy-formula-real
+          node .third-party-allowlist/third-party/check.mjs --repo tools/engine-fixture/fancy-flow
+          node -e "require('node:fs').rmSync('.third-party-allowlist',{recursive:true,force:true})"
+
+  release-notes:
+    name: Release-notes check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The checker is vendored rather than fetched, because for a Composer
+      # package the pre-tag run is the only control that can prevent publication
+      # and it has to work from the tree being tagged, offline, without piping a
+      # remote script into a shell. That buys a copy, and an unchecked copy is one
+      # that has already drifted without telling anyone -- prism-parity found 38
+      # of 111 hand-maintained copies stale. So it is diffed, not trusted.
+      - name: Fetch the canonical checker
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: Particle-Academy/.github
+          ref: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
+          path: .canonical
+          persist-credentials: false
+
+      - name: Verify the pinned checkout
+        # Generated by pin-github-checks.mjs -- edit the pin with that tool, not by
+        # hand. The ref above is a commit SHA, and every file the fetched code reads
+        # is hashed here, so a push to the source repo cannot change what runs in
+        # this workflow until someone reviews it and re-pins. It runs from the
+        # workspace with nothing preloaded, so neither the job's working-directory
+        # nor a variable an earlier step left behind decides what it reads or runs.
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          NODE_OPTIONS: ''
+          NODE_PATH: ''
+          BASH_ENV: ''
+          ENV: ''
+          SHELLOPTS: ''
+          BASHOPTS: ''
+          LD_PRELOAD: ''
+          LD_LIBRARY_PATH: ''
+          LD_AUDIT: ''
+          DYLD_INSERT_LIBRARIES: ''
+          DYLD_LIBRARY_PATH: ''
+          PIN_ROOT: .canonical
+          PIN_DIR: .canonical/third-party
+          PIN_SHA: 3ea248be6bbb57b4ccf258fb17d1a64608fce732
+          PIN_SHA256: |
+            1b97061617b07bffbccbe6aa76ecc7f8b16e74458a113c5032380aa966798498  check.mjs
+            1547306d567749d7410040cae2bfb9a648902de95c3378f6c5af54245c896e11  gate-graph.mjs
+            6206b5544078d380e6cd15b66fb83757b250680d242712dac3eabb1f632d5c0e  allowlist.json
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const crypto = require("node:crypto");
+          const { execFileSync } = require("node:child_process");
+          const env = process.env;
+          const fail = [];
+          const head = execFileSync("git", ["-C", env.PIN_ROOT, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+          if (head !== env.PIN_SHA) fail.push("checkout is at " + head + ", pinned " + env.PIN_SHA);
+          const want = env.PIN_SHA256.split(String.fromCharCode(10)).map((l) => l.trim()).filter(Boolean);
+          if (!want.length) fail.push("no file hashes are pinned");
+          for (const entry of want) {
+            const [hash, ...rest] = entry.split(" ").filter(Boolean);
+            const file = rest.join(" ");
+            let got = "missing";
+            try {
+              const text = fs.readFileSync(env.PIN_DIR + "/" + file, "latin1");
+              const lf = text.split(String.fromCharCode(13, 10)).join(String.fromCharCode(10));
+              got = crypto.createHash("sha256").update(lf, "latin1").digest("hex");
+            } catch {}
+            if (got !== hash) fail.push(file + " sha256 is " + got + ", pinned " + hash);
+          }
+          for (const f of fail) console.log("::error::Pinned checkout mismatch: " + f);
+          if (fail.length) {
+            console.log("::error::Refusing to run fetched code that does not match its pin. Review the upstream change, then re-pin with pin-github-checks.mjs.");
+            process.exit(1);
+          }
+          console.log("Pinned checkout verified: " + head + ", " + want.length + " files match.");
+          '
+
+      - name: The vendored checker must match the canonical one
+        run: |
+          for pair in check.sh:check-release-notes.sh check.test.sh:check-release-notes.test.sh; do
+            diff -u ".canonical/release-notes/${pair%%:*}" "tools/${pair##*:}" || {
+              echo "::error::tools/${pair##*:} has drifted from the pinned canonical repository release-notes/${pair%%:*}. Change the canonical file and re-vendor it; do not patch the copy."
+              exit 1
+            }
+          done
+          echo "Both vendored files match the canonical checker."
+          rm -rf .canonical
+
+      # tools/check-release-notes.sh refuses a tag annotation that does not say
+      # whether the release breaks anything. It runs in publish.yml's guard, and
+      # a release manager runs it by hand before tagging.
+      #
+      # It is tested HERE because a guard nobody tried to defeat is the recurring
+      # way one of these ends up checking nothing. The suite asserts both
+      # directions, and its sharpest case is a note that discusses breakage in
+      # prose while declaring nothing: a plain `grep -i breaking` passes that, and
+      # three real annotations in this estate are exactly that shape.
+      - name: tools/check-release-notes.sh must refuse what it claims to
+        run: sh tools/check-release-notes.test.sh
