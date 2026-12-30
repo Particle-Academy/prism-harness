@@ -54,6 +54,7 @@ jobs:
         run: node --test .github/scripts/release-guard.test.mjs .github/scripts/workflows.test.mjs
 
       - name: Check claims
+        if: ${{ !cancelled() }}
         run: node .parity/tools/factcheck.mjs
 
       # --strict promotes version drift from a warning to a failure. Nightly
