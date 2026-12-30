@@ -1209,7 +1209,7 @@ it('releases the session lock when a workflow tool throws', function (): void {
     $result = runFlowShape('tool_use alone', 'throws', flowSession());
 
     expect($result->ok)->toBeFalse()
-        ->and((string) $result->error)->toContain('tool broke');
+        ->and((string) $result->error)->toContain('the tool failed and gave no result');
 
     $release = flowHoldLock();
     $release();

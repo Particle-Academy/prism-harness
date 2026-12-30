@@ -237,6 +237,29 @@ it('returns, fails and reads its arguments as the tool does when the call is all
         ->using(fn (string $filter): string => 'got '.$filter), ['filter' => '{"k":"v"}']],
 ]);
 
+it('gives the failure of a class with a method of its own as the tool does, once', function (Closure $build, array $args, int $reports): void {
+    $plain = guardOutcome($build(new ExtraMethodTool), $args);
+    Exceptions::fake();
+    $wrapped = guarded($build(new ExtraMethodTool), true);
+
+    expect($wrapped)->toBeInstanceOf(ExtraMethodTool::class)
+        ->and(guardOutcome($wrapped, $args))->toBe($plain);
+    Exceptions::assertReportedCount($reports);
+})->with([
+    'its handler throws' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->using(fn (string $query): string => throw new RuntimeException('boom')), ['query' => 'a'], 1],
+    'an argument is missing' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->using(fn (string $query): string => 'ran'), [], 0],
+    'an argument has no such name' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->using(fn (string $query): string => 'ran'), ['query' => 'a', 'other' => 'b'], 0],
+    'its own words for a failure' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->failed(fn (Throwable $e): string => 'handled '.$e->getMessage())->using(fn (string $query): string => throw new RuntimeException('boom')), ['query' => 'a'], 0],
+    'its failure handler fails' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->failed(fn (Throwable $e): string => throw new LogicException('twice'))->using(fn (string $query): string => throw new RuntimeException('boom')), ['query' => 'a'], 0],
+    'without error handling' => [fn (Tool $tool): Tool => $tool->as('search')->for('S')->withStringParameter('query', 'Q')
+        ->withoutErrorHandling()->using(fn (string $query): string => throw new LogicException('raw')), ['query' => 'a'], 0],
+]);
+
 it('does not offer a tool no guard can be put in front of', function (): void {
     OwnHandleTool::$ran = 0;
     $tool = (new OwnHandleTool)->as('own')->for('Own.')->withStringParameter('query', 'Q');
