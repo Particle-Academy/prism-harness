@@ -14,7 +14,7 @@ jobs:
     needs: [third-party]
     timeout-minutes: 20
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [ubuntu-latest]
         php: [8.2, 8.3, 8.4]
@@ -86,7 +86,7 @@ jobs:
         run: |
           have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
           echo "Installed core: ${have}"
-          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+          [ "${have}" = "0.157.0 061033e30c61ae7c2827fe849319d82a1a6bf959" ] || { echo "::error::Not the core of this check."; exit 1; }
       # NOTHING IN THIS ESTATE HAD EVER AUDITED A PHP DEPENDENCY. Where
       # composer.lock is gitignored -- correct for a library, since consumers
       # resolve their own -- Dependabot has no lock to scan, so it reported zero
@@ -128,7 +128,7 @@ jobs:
         run: |
           have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
           echo "Installed core: ${have}"
-          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+          [ "${have}" = "0.157.0 061033e30c61ae7c2827fe849319d82a1a6bf959" ] || { echo "::error::Not the core of this check."; exit 1; }
       - name: Audit both dependency sets
         run: |
           composer audit --no-interaction
@@ -163,7 +163,7 @@ jobs:
         run: |
           have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
           echo "Installed core: ${have}"
-          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+          [ "${have}" = "0.157.0 061033e30c61ae7c2827fe849319d82a1a6bf959" ] || { echo "::error::Not the core of this check."; exit 1; }
       - name: Audit both dependency sets
         run: |
           composer audit --no-interaction
@@ -198,7 +198,7 @@ jobs:
         run: |
           have="$(php -r 'require "vendor/autoload.php"; echo Composer\InstalledVersions::getPrettyVersion("particle-academy/prism"), " ", Composer\InstalledVersions::getReference("particle-academy/prism");')"
           echo "Installed core: ${have}"
-          [ "${have}" = "0.157.0 a53e5291dcbccb779d8924bbaa4181e97cfb6289" ] || { echo "::error::Not the core of this check."; exit 1; }
+          [ "${have}" = "0.157.0 061033e30c61ae7c2827fe849319d82a1a6bf959" ] || { echo "::error::Not the core of this check."; exit 1; }
       - name: Audit both dependency sets
         run: |
           composer audit --no-interaction
