@@ -90,7 +90,7 @@ it('raises when a tool fails, rather than passing the failure on as data', funct
     expect(fn (): mixed => $invoker->invoke('broken'))
         ->toThrow(ToolNotAvailable::class, 'The tool [broken] reported a failure')
         ->and(fn (): mixed => $invoker->invoke('broken'))
-        ->toThrow(ToolNotAvailable::class, 'the underlying thing failed');
+        ->toThrow(ToolNotAvailable::class, 'the tool failed and gave no result');
 });
 
 it('says which knob is unset when no model is configured', function (): void {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Prism\Harness\Exceptions;
 
+use Prism\Prism\Contracts\HasMessageForModel;
 use RuntimeException;
 
 /**
@@ -12,8 +13,10 @@ use RuntimeException;
  * Deliberately not a silent pass-through. The lock exists so that two requests
  * resolving the same session cannot both advance a run; running the callback
  * anyway on timeout would defeat the only thing it is for.
+ *
+ * A tool can meet a held session too. The model then reads this text.
  */
-final class SessionLocked extends RuntimeException
+final class SessionLocked extends RuntimeException implements HasMessageForModel
 {
     /** @var list<string> the approval ids whose denials were recorded before this was thrown (see Session::streamDecision()) */
     public array $denied = [];

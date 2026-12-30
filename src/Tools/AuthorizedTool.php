@@ -6,6 +6,7 @@ namespace Prism\Harness\Tools;
 
 use Closure;
 use LogicException;
+use Prism\Harness\Exceptions\ToolReportedFailure;
 use Prism\Harness\Models\Thread;
 use Prism\Harness\Sessions\Session;
 use Prism\Prism\Tool;
@@ -81,7 +82,7 @@ final class AuthorizedTool
             return null;
         }
 
-        $guard = function (...$args) use ($tool, $session, $check): string|ToolOutput|ToolError {
+        $guard = function (...$args) use ($tool, $session, $check): string|ToolOutput {
             /** @var array<string, mixed> $arguments */
             $arguments = $args;
 
@@ -106,7 +107,9 @@ final class AuthorizedTool
                 return $refused;
             }
 
-            // PASSED THROUGH UNCHANGED, including ToolError.
+            // PASSED THROUGH UNCHANGED, including ToolError, which a handler
+            // cannot return: it goes out as an exception, and the clone's
+            // failure handler below gives its text.
             //
             // An earlier draft json_encoded any non-string return into a
             // string. That turned Prism's first-class FAILURE value into an
@@ -116,9 +119,14 @@ final class AuthorizedTool
             // ToolError precisely so a failure cannot be mistaken for data —
             // would have lost the distinction. Wrapping a tool must not change
             // what the tool returns.
-            return $tool->handle(...$args);
+            $result = $tool->handle(...$args);
+
+            return $result instanceof ToolError ? throw new ToolReportedFailure($result) : $result;
         };
-        $guarded = (clone $tool)->using($guard);
+        // The tool has handled its failure already: its own handler was asked,
+        // the application was told, and an error it lets through stays one.
+        $guarded = (clone $tool)->using($guard)
+            ->failed(static fn (Throwable $failure): string => $failure instanceof ToolReportedFailure ? $failure->error->message : throw $failure);
 
         // The capability, not the shape: Tool's own handle() calls whatever
         // Tool's own resolveHandler() returns, so the clone is a guard only if
