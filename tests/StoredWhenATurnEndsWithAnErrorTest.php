@@ -39,6 +39,17 @@ const ENDED_NOT_SHOWN = 'The tool ran, but its result could not be written as JS
 
 const ENDED_STARTED = 'These tool calls of this turn were started before the error: ';
 
+/** A handler that can be sent to another process: it captures nothing, and belongs to no test. */
+function endedWide(): Closure
+{
+    return static function (string $at): string {
+        test()->ran = [...test()->ran, 'wide:'.$at];
+        (test()->inside)();
+
+        return 'WIDE '.$at;
+    };
+}
+
 beforeEach(function (): void {
     Http::preventStrayRequests();
     config()->set('prism.providers.anthropic.api_key', 'sk-ant-test');
@@ -71,7 +82,7 @@ beforeEach(function (): void {
         $tool('pay', static fn (string $at): string => 'PAID '.$at),
         $tool('crash', $crash),
         $tool('garble', static fn (string $at): string => "\xB1\x31"),
-        $tool('wide', static fn (string $at): string => 'WIDE '.$at)->concurrent(),
+        (new Tool)->as('wide')->for('A tool.')->withStringParameter('at', 'Where')->withoutErrorHandling()->using(endedWide())->concurrent(),
         $tool('widecrash', $crash)->concurrent(),
         (new Tool)->as('nest')->for('Takes a turn of its own.')->withStringParameter('at', 'Where')
             ->using(static fn (string $at): string => app(PrismHarness::class)->for(Participant::query()->firstOrFail())->session($at)->send('inner')->text()),
